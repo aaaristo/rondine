@@ -1,0 +1,42 @@
+[package]
+name = "rondine-azure"
+description = "Azure adapter for rondine: Functions (custom handler), Cosmos DB, Blob Storage, Storage Queues, Key Vault"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+readme.workspace = true
+rust-version.workspace = true
+
+[features]
+default = []
+# The reconciler for one Azure target (ARM REST) and the deployment package builder (used by the CLI).
+provision = ["dep:crc32fast"]
+# Reads the Cosmos DB change feed and Storage Queues and feeds Functions-shaped invocations to the
+# handler (tests, emulation).
+pump = []
+
+[dependencies]
+rondine.workspace = true
+rondine-fetch.workspace = true
+async-trait.workspace = true
+bytes.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio = { workspace = true, features = ["process"] }
+futures.workspace = true
+getrandom.workspace = true
+base64.workspace = true
+hmac.workspace = true
+sha2.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
+http-body-util.workspace = true
+reqwest = { version = "0.13", default-features = false, features = ["rustls", "query"] }
+crc32fast = { version = "1.5", optional = true }
+
+[dev-dependencies]
+rondine-azure = { path = ".", features = ["provision", "pump"] }
+rondine-conformance.workspace = true
+tokio = { workspace = true, features = ["io-util"] }
+reqwest = { version = "0.13", default-features = false, features = ["rustls", "query", "json"] }

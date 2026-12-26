@@ -1,0 +1,742 @@
+//! `rondine preview | up | status | down | login | secret` for cloud environments.
+//! Each target is handled by its provider's provisioner (AWS, Azure, GCP); this module only
+//! selects targets, builds once per provider, prints plans and asks for confirmation.
+
+use crate::describe::describe;
+use crate::project::Project;
+use serde_json::Value;
+use std::collections::BTreeMap;
+use std::io::{BufRead, Write};
+
+pub enum Command {
+    Preview,
+    Up { yes: bool },
+    Status,
+    Down { yes: bool, delete_data: bool },
+    Login,
+    SecretSet { name: String },
+    SecretList,
+}
+
+pub struct Selection {
+    pub env: Option<String>,
+    pub target: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum Provider {
+    Aws,
+    Azure,
+    Gcp,
+    Cloudflare,
+}
+
+impl Provider {
+    fn of(t: &Value) -> Result<Self, String> {
+        match t["provider"].as_str() {
+            Some("aws") => Ok(Provider::Aws),
+            Some("azure") => Ok(Provider::Azure),
+            Some("gcp") => Ok(Provider::Gcp),
+            Some("cloudflare") => Ok(Provider::Cloudflare),
+            Some(other) => Err(format!(
+                "target `{}` uses {other}, which has no adapter yet",
+                t["name"].as_str().unwrap_or("?")
+            )),
+            None => Err("target without a provider".to_owned()),
+        }
+    }
+}
+
+struct Env<'a> {
+    name: String,
+    production: bool,
+    targets: Vec<&'a Value>,
+    leader: Option<String>,
+    json: &'a Value,
+    local: bool,
+}
+
+fn strings(v: &Value) -> BTreeMap<String, String> {
+    v.as_object()
+        .map(|m| m.iter().filter_map(|(k, v)| Some((k.clone(), v.as_str()?.to_owned()))).collect())
+        .unwrap_or_default()
+}
+
+fn select<'a>(d: &'a Value, sel: &Selection) -> Result<Env<'a>, String> {
+    let errors: Vec<&str> = d["errors"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+    if !errors.is_empty() {
+        return Err(format!("the topology has problems (see `rondine describe`):\n  - {}", errors.join("\n  - ")));
+    }
+    let name = sel
+        .env
+        .clone()
+        .or_else(|| d["default_env"].as_str().map(str::to_owned))
+        .ok_or("no environment given and no default declared")?;
+    let e = d["environments"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|e| e["name"] == name.as_str())
+        .ok_or_else(|| format!("no environment named `{name}`"))?;
+    let all: Vec<&Value> = e["targets"].as_array().into_iter().flatten().collect();
+    let local = all.iter().all(|t| t["provider"] == "local");
+    let mut targets = Vec::new();
+    for t in &all {
+        if sel.target.as_deref().is_some_and(|only| Some(only) != t["name"].as_str()) {
+            continue;
+        }
+        if !local {
+            Provider::of(t)?;
+        }
+        targets.push(*t);
+    }
+    if targets.is_empty() {
+        return Err(format!("no matching target in environment `{name}`"));
+    }
+    let leader = e["leader"]
+        .as_array()
+        .and_then(|l| l.first())
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+        .or_else(|| (all.len() == 1).then(|| all[0]["name"].as_str().unwrap_or_default().to_owned()));
+    Ok(Env { name, production: e["production"] == true, targets, leader, json: e, local })
+}
+
+// ------------------------------------------------------------------ plan views
+
+struct StepView {
+    kind: String,
+    logical: String,
+    physical: String,
+    marker: &'static str,
+    text: String,
+}
+
+struct PlanView {
+    account: String,
+    steps: Vec<StepView>,
+    changes: bool,
+}
+
+struct StatusView {
+    account: String,
+    deployed: bool,
+    code: Option<String>,
+    last_modified: Option<String>,
+    url: Option<String>,
+}
+
+/// The provisioners share the same plan and status shapes; this turns each into the CLI's view.
+macro_rules! views {
+    ($view:ident, $adapter:ident) => {
+        mod $view {
+            use super::{PlanView, StatusView, StepView};
+            use ::$adapter::provision::{Change, Plan, Status};
+            pub fn plan(p: &Plan) -> PlanView {
+                PlanView {
+                    account: p.account.clone(),
+                    changes: p.has_changes(),
+                    steps: p
+                        .steps
+                        .iter()
+                        .map(|s| StepView {
+                            kind: s.kind.to_string(),
+                            logical: s.logical.clone(),
+                            physical: s.physical.clone(),
+                            marker: match s.change {
+                                Change::Create => "+",
+                                Change::Update(_) => "~",
+                                Change::Delete => "-",
+                                Change::Keep => " ",
+                                Change::Orphan => "?",
+                                Change::Attention(_) => "!",
+                            },
+                            text: s.change.to_string(),
+                        })
+                        .collect(),
+                }
+            }
+            pub fn status(s: Status) -> StatusView {
+                StatusView { account: s.account, deployed: s.deployed, code: s.code, last_modified: s.last_modified, url: s.url }
+            }
+        }
+    };
+}
+views!(aws_view, rondine_aws);
+views!(azure_view, rondine_azure);
+views!(gcp_view, rondine_gcp);
+views!(cf_view, rondine_cloudflare);
+
+fn print_plan(target: &str, plan: &PlanView) {
+    println!("\n{target} (account {}):", plan.account);
+    for s in &plan.steps {
+        println!("  {} {:<9} {:<28} {:<48} {}", s.marker, s.kind, s.logical, s.physical, s.text);
+    }
+}
+
+// ------------------------------------------------------------- per-provider glue
+
+/// One target, in its provider's terms, with clients.
+enum TargetCtx {
+    Aws(rondine_aws::provision::TargetSpec, rondine_aws::provision::Clients),
+    Azure(rondine_azure::provision::TargetSpec, rondine_azure::provision::Clients),
+    Gcp(rondine_gcp::provision::TargetSpec, rondine_gcp::provision::Clients),
+    Cloudflare(rondine_cloudflare::provision::TargetSpec, rondine_cloudflare::provision::Clients),
+}
+
+/// The SSO profile `rondine login` manages when an AWS target declares `.sso(..)` and no `.profile(..)`.
+fn aws_profile(app: &str, t: &Value) -> Option<String> {
+    if let Some(p) = t["profile"].as_str() {
+        return Some(p.to_owned());
+    }
+    t["sso"].is_object().then(|| format!("rondine-{app}-{}", t["name"].as_str().unwrap_or("target")))
+}
+
+async fn aws_sdk(app: &str, t: &Value) -> aws_config::SdkConfig {
+    use aws_config::{BehaviorVersion, Region};
+    let mut loader =
+        aws_config::defaults(BehaviorVersion::latest()).region(Region::new(t["region"].as_str().unwrap_or("us-east-1").to_owned()));
+    if let Some(profile) = aws_profile(app, t) {
+        // an explicit profile wins over any credentials in the environment
+        loader = loader
+            .profile_name(&profile)
+            .credentials_provider(aws_config::profile::ProfileFileCredentialsProvider::builder().profile_name(&profile).build());
+    }
+    if let Ok(endpoint) = std::env::var("RONDINE_AWS_ENDPOINT") {
+        loader = loader.endpoint_url(endpoint);
+    }
+    loader.load().await
+}
+
+fn gcp_token() -> std::sync::Arc<dyn rondine_gcp::rest::TokenSource> {
+    // CI uses a credentials file; people use their gcloud sign-in
+    if std::env::var("GOOGLE_APPLICATION_CREDENTIALS").is_ok() {
+        if let Ok(t) = rondine_gcp::provision::adc_token() {
+            return t;
+        }
+    }
+    rondine_gcp::provision::gcloud_token()
+}
+
+async fn target_ctx(app: &str, env: &Env<'_>, t: &Value) -> Result<TargetCtx, String> {
+    let name = t["name"].as_str().unwrap_or_default().to_owned();
+    let leader = env.leader.as_deref() == Some(name.as_str());
+    let region = t["region"].as_str().unwrap_or_default().to_owned();
+    let vars = strings(&env.json["vars"]);
+    let secret_refs = strings(&t["secret_refs"]);
+    let suffix = t["suffix"].as_str().map(str::to_owned);
+    Ok(match Provider::of(t)? {
+        Provider::Aws => {
+            let spec = rondine_aws::provision::TargetSpec {
+                app: app.to_owned(),
+                env: env.name.clone(),
+                target: name,
+                region: if region.is_empty() { "us-east-1".to_owned() } else { region },
+                account: t["account"].as_str().map(str::to_owned),
+                suffix,
+                leader,
+                vars,
+                secret_refs,
+            };
+            let sdk = aws_sdk(app, t).await;
+            TargetCtx::Aws(spec, rondine_aws::provision::Clients::new(&sdk, std::env::var("RONDINE_AWS_ENDPOINT").is_ok()))
+        }
+        Provider::Azure => {
+            let tenant = t["tenant"].as_str().map(str::to_owned);
+            let spec = rondine_azure::provision::TargetSpec {
+                app: app.to_owned(),
+                env: env.name.clone(),
+                target: name,
+                region,
+                account: t["subscription"].as_str().map(str::to_owned),
+                tenant: tenant.clone(),
+                suffix,
+                leader,
+                vars,
+                secret_refs,
+            };
+            TargetCtx::Azure(spec, rondine_azure::provision::Clients::developer(tenant.as_deref()))
+        }
+        Provider::Gcp => {
+            let spec = rondine_gcp::provision::TargetSpec {
+                app: app.to_owned(),
+                env: env.name.clone(),
+                target: name,
+                region,
+                account: t["project"].as_str().map(str::to_owned),
+                suffix,
+                leader,
+                vars,
+                secret_refs,
+            };
+            TargetCtx::Gcp(spec, rondine_gcp::provision::Clients::new(gcp_token()))
+        }
+        Provider::Cloudflare => {
+            let spec = rondine_cloudflare::provision::TargetSpec {
+                app: app.to_owned(),
+                env: env.name.clone(),
+                target: name,
+                account: t["account"].as_str().map(str::to_owned),
+                suffix,
+                leader,
+                vars,
+                secret_refs,
+                public_url: None,
+            };
+            let clients = rondine_cloudflare::provision::Clients::from_env()
+                .map_err(|e| format!("{e} (create an API token in the Cloudflare dashboard and set CLOUDFLARE_API_TOKEN)"))?;
+            TargetCtx::Cloudflare(spec, clients)
+        }
+    })
+}
+
+/// Build outputs: one compile per provider used by the environment.
+#[derive(Default)]
+struct Built {
+    aws: Option<rondine_aws::provision::Artifact>,
+    azure_binary: Option<Vec<u8>>,
+    gcp: Option<rondine_gcp::provision::Artifact>,
+    cloudflare: Option<rondine_cloudflare::provision::Artifact>,
+}
+
+fn build_all(p: &Project, env: &Env<'_>) -> Result<Built, String> {
+    let mut built = Built::default();
+    let providers: std::collections::HashSet<Provider> = env.targets.iter().filter_map(|t| Provider::of(t).ok()).collect();
+    if providers.contains(&Provider::Aws) {
+        built.aws = Some(crate::build::aws_artifact(&crate::build::binary(p, "aws")?));
+    }
+    if providers.contains(&Provider::Azure) {
+        let bin = crate::build::binary(p, "azure")?;
+        rondine_azure::provision::check_binary(&bin).map_err(s)?;
+        built.azure_binary = Some(bin);
+    }
+    if providers.contains(&Provider::Gcp) {
+        let bin = crate::build::binary(p, "gcp")?;
+        built.gcp = Some(rondine_gcp::provision::Artifact::from_binary(&bin).map_err(s)?);
+    }
+    if providers.contains(&Provider::Cloudflare) {
+        built.cloudflare = Some(crate::build::cloudflare_bundle(p)?);
+    }
+    Ok(built)
+}
+
+struct Manifests {
+    aws: rondine_aws::provision::ManifestSpec,
+    azure: rondine_azure::provision::ManifestSpec,
+    gcp: rondine_gcp::provision::ManifestSpec,
+    cloudflare: rondine_cloudflare::provision::ManifestSpec,
+}
+
+impl Manifests {
+    fn from_json(v: &Value) -> Result<Self, String> {
+        Ok(Manifests {
+            aws: rondine_aws::provision::ManifestSpec::from_json(v).map_err(s)?,
+            azure: rondine_azure::provision::ManifestSpec::from_json(v).map_err(s)?,
+            gcp: rondine_gcp::provision::ManifestSpec::from_json(v).map_err(s)?,
+            cloudflare: rondine_cloudflare::provision::ManifestSpec::from_json(v).map_err(s)?,
+        })
+    }
+}
+
+fn s<E: std::fmt::Display>(e: E) -> String {
+    e.to_string()
+}
+
+impl TargetCtx {
+    fn target(&self) -> &str {
+        match self {
+            TargetCtx::Aws(t, _) => &t.target,
+            TargetCtx::Azure(t, _) => &t.target,
+            TargetCtx::Gcp(t, _) => &t.target,
+            TargetCtx::Cloudflare(t, _) => &t.target,
+        }
+    }
+
+    /// Azure packages differ per target (timer functions for `once_globally` schedules only on the leader).
+    fn azure_artifact(&self, m: &Manifests, built: &Built) -> Result<Option<rondine_azure::provision::Artifact>, String> {
+        match (self, &built.azure_binary) {
+            (TargetCtx::Azure(t, _), Some(bin)) => Ok(Some(rondine_azure::provision::package(&m.azure, t, bin).map_err(s)?)),
+            _ => Ok(None),
+        }
+    }
+
+    async fn plan(&self, m: &Manifests, built: &Built) -> Result<PlanView, String> {
+        Ok(match self {
+            TargetCtx::Aws(t, c) => {
+                let hash = built.aws.as_ref().map(|a| a.hash.as_str());
+                aws_view::plan(&rondine_aws::provision::plan(c, t, &m.aws, hash).await.map_err(s)?)
+            }
+            TargetCtx::Azure(t, c) => {
+                let artifact = self.azure_artifact(m, built)?;
+                let hash = artifact.as_ref().map(|a| a.hash.as_str());
+                azure_view::plan(&rondine_azure::provision::plan(c, t, &m.azure, hash).await.map_err(s)?)
+            }
+            TargetCtx::Gcp(t, c) => {
+                let hash = built.gcp.as_ref().map(|a| a.hash.as_str());
+                gcp_view::plan(&rondine_gcp::provision::plan(c, t, &m.gcp, hash).await.map_err(s)?)
+            }
+            TargetCtx::Cloudflare(t, c) => {
+                let hash = built.cloudflare.as_ref().map(|a| a.hash.as_str());
+                cf_view::plan(&rondine_cloudflare::provision::plan(c, t, &m.cloudflare, hash).await.map_err(s)?)
+            }
+        })
+    }
+
+    async fn apply(&self, m: &Manifests, built: &Built, log: &(dyn Fn(String) + Sync)) -> Result<Option<String>, String> {
+        Ok(match self {
+            TargetCtx::Aws(t, c) => {
+                let a = built.aws.as_ref().ok_or("no AWS build")?;
+                rondine_aws::provision::apply(c, t, &m.aws, a, log).await.map_err(s)?.url
+            }
+            TargetCtx::Azure(t, c) => {
+                let a = self.azure_artifact(m, built)?.ok_or("no Azure build")?;
+                rondine_azure::provision::apply(c, t, &m.azure, &a, log).await.map_err(s)?.url
+            }
+            TargetCtx::Gcp(t, c) => {
+                let a = built.gcp.as_ref().ok_or("no GCP build")?;
+                rondine_gcp::provision::apply(c, t, &m.gcp, a, log).await.map_err(s)?.url
+            }
+            TargetCtx::Cloudflare(t, c) => {
+                let a = built.cloudflare.as_ref().ok_or("no Cloudflare build")?;
+                rondine_cloudflare::provision::apply(c, t, &m.cloudflare, a, log).await.map_err(s)?.url
+            }
+        })
+    }
+
+    async fn status(&self) -> Result<StatusView, String> {
+        Ok(match self {
+            TargetCtx::Aws(t, c) => aws_view::status(rondine_aws::provision::status(c, t).await.map_err(s)?),
+            TargetCtx::Azure(t, c) => azure_view::status(rondine_azure::provision::status(c, t).await.map_err(s)?),
+            TargetCtx::Gcp(t, c) => gcp_view::status(rondine_gcp::provision::status(c, t).await.map_err(s)?),
+            TargetCtx::Cloudflare(t, c) => cf_view::status(rondine_cloudflare::provision::status(c, t).await.map_err(s)?),
+        })
+    }
+
+    async fn down(&self, m: &Manifests, delete_data: bool, log: &(dyn Fn(String) + Sync)) -> Result<(), String> {
+        match self {
+            TargetCtx::Aws(t, c) => rondine_aws::provision::down(c, t, &m.aws, delete_data, log).await.map_err(s),
+            TargetCtx::Azure(t, c) => rondine_azure::provision::down(c, t, &m.azure, delete_data, log).await.map_err(s),
+            TargetCtx::Gcp(t, c) => rondine_gcp::provision::down(c, t, &m.gcp, delete_data, log).await.map_err(s),
+            TargetCtx::Cloudflare(t, c) => rondine_cloudflare::provision::down(c, t, &m.cloudflare, delete_data, log).await.map_err(s),
+        }
+    }
+
+    async fn secret_set(&self, name: &str, value: &str) -> Result<String, String> {
+        match self {
+            TargetCtx::Aws(t, c) => rondine_aws::provision::secret_set(c, t, name, value).await.map_err(s),
+            TargetCtx::Azure(t, c) => rondine_azure::provision::secret_set(c, t, name, value).await.map_err(s),
+            TargetCtx::Gcp(t, c) => rondine_gcp::provision::secret_set(c, t, name, value).await.map_err(s),
+            TargetCtx::Cloudflare(t, c) => rondine_cloudflare::provision::secret_set(c, t, name, value).await.map_err(s),
+        }
+    }
+
+    /// Whether the secret has a value. Values are never read.
+    async fn secret_is_set(&self, name: &str) -> Result<bool, String> {
+        use rondine_aws::provision::SecretStatus as AwsS;
+        use rondine_azure::provision::SecretStatus as AzS;
+        use rondine_cloudflare::provision::SecretStatus as CfS;
+        use rondine_gcp::provision::SecretStatus as GcpS;
+        Ok(match self {
+            TargetCtx::Aws(t, c) => matches!(rondine_aws::provision::secret_status(c, t, name).await.map_err(s)?, AwsS::Set),
+            TargetCtx::Azure(t, c) => matches!(rondine_azure::provision::secret_status(c, t, name).await.map_err(s)?, AzS::Set),
+            TargetCtx::Gcp(t, c) => matches!(rondine_gcp::provision::secret_status(c, t, name).await.map_err(s)?, GcpS::Set),
+            TargetCtx::Cloudflare(t, c) => {
+                matches!(rondine_cloudflare::provision::secret_status(c, t, name).await.map_err(s)?, CfS::Set)
+            }
+        })
+    }
+}
+
+// ------------------------------------------------------------------- helpers
+
+fn runtime() -> Result<tokio::runtime::Runtime, String> {
+    tokio::runtime::Builder::new_multi_thread().enable_all().build().map_err(s)
+}
+
+fn confirm(question: &str, expected: &str) -> bool {
+    print!("{question} ");
+    let _ = std::io::stdout().flush();
+    let mut line = String::new();
+    let _ = std::io::stdin().lock().read_line(&mut line);
+    line.trim() == expected
+}
+
+/// Reads one line from stdin, without echo when it is a terminal.
+fn read_secret(prompt: &str) -> Result<String, String> {
+    use std::io::IsTerminal;
+    let tty = std::io::stdin().is_terminal();
+    if tty {
+        print!("{prompt}");
+        let _ = std::io::stdout().flush();
+        let _ = std::process::Command::new("stty").arg("-echo").stdin(std::process::Stdio::inherit()).status();
+    }
+    let mut line = String::new();
+    let read = std::io::stdin().lock().read_line(&mut line);
+    if tty {
+        let _ = std::process::Command::new("stty").arg("echo").stdin(std::process::Stdio::inherit()).status();
+        println!();
+    }
+    read.map_err(s)?;
+    let value = line.trim_end_matches(['\n', '\r']).to_owned();
+    if value.is_empty() {
+        return Err("empty value".to_owned());
+    }
+    Ok(value)
+}
+
+fn local_secrets_path(p: &Project) -> std::path::PathBuf {
+    p.root.join(".rondine").join("secrets.local.json")
+}
+
+fn local_secrets(p: &Project) -> BTreeMap<String, String> {
+    std::fs::read_to_string(local_secrets_path(p)).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default()
+}
+
+fn check_secret(declared: &[String], env: &Env<'_>, name: &str) -> Result<(), String> {
+    if !declared.iter().any(|d| d == name) {
+        return Err(format!("the app does not declare a secret named `{name}`"));
+    }
+    if !env.json["secrets"].as_array().is_some_and(|a| a.iter().any(|s| s == name)) {
+        return Err(format!("environment `{}` does not provide `{name}`; add `.secret(\"{name}\")` to it", env.name));
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------- run
+
+pub fn run(p: &Project, cmd: Command, sel: Selection) -> Result<(), String> {
+    let d = describe(p)?;
+    let env = select(&d, &sel)?;
+    let manifest = &d["manifest"];
+    let app = manifest["app"].as_str().unwrap_or_default().to_owned();
+    let declared_secrets: Vec<String> =
+        manifest["secrets"].as_array().into_iter().flatten().filter_map(|s| s["name"].as_str().map(str::to_owned)).collect();
+    if let Ok(e) = std::env::var("RONDINE_AWS_ENDPOINT") {
+        println!("rondine: using the AWS endpoint {e}");
+    }
+    let log = |line: String| println!("    {line}");
+
+    // local environments: only secrets are managed here; running them is `rondine start`
+    if env.local {
+        return match cmd {
+            Command::SecretSet { name } => {
+                check_secret(&declared_secrets, &env, &name)?;
+                let value = read_secret(&format!("value for {name} in `{}`: ", env.name))?;
+                let mut all = local_secrets(p);
+                all.insert(name.clone(), value);
+                let path = local_secrets_path(p);
+                if let Some(parent) = path.parent() {
+                    std::fs::create_dir_all(parent).map_err(s)?;
+                }
+                std::fs::write(&path, serde_json::to_string_pretty(&all).unwrap_or_default()).map_err(s)?;
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+                }
+                println!("stored `{name}` in {} (gitignored)", path.display());
+                Ok(())
+            }
+            Command::SecretList => {
+                let set = local_secrets(p);
+                for name in &declared_secrets {
+                    println!("  {name:<24} {}", if set.contains_key(name) { "set" } else { "MISSING" });
+                }
+                Ok(())
+            }
+            _ => Err(format!("environment `{}` only has a local target; use `rondine start --env {}`", env.name, env.name)),
+        };
+    }
+
+    let manifests = Manifests::from_json(manifest)?;
+    let rt = runtime()?;
+    match cmd {
+        Command::Preview | Command::Up { .. } => {
+            let built = build_all(p, &env)?;
+            rt.block_on(async {
+                let mut plans = Vec::new();
+                for t in &env.targets {
+                    let ctx = target_ctx(&app, &env, t).await?;
+                    let plan = ctx.plan(&manifests, &built).await?;
+                    print_plan(ctx.target(), &plan);
+                    plans.push((ctx, plan));
+                }
+                let Command::Up { yes } = cmd else { return Ok(()) };
+                if !plans.iter().any(|(_, p)| p.changes) {
+                    println!("\nenvironment `{}` is up to date", env.name);
+                    return Ok(());
+                }
+                let (prompt, expected) = if env.production {
+                    (format!("\n`{}` is a production environment. Type its name to apply:", env.name), env.name.clone())
+                } else {
+                    ("\nApply these changes? [y/N]".to_owned(), "y".to_owned())
+                };
+                if !yes && !confirm(&prompt, &expected) {
+                    return Err("cancelled".to_owned());
+                }
+                for (ctx, plan) in &plans {
+                    if !plan.changes {
+                        continue;
+                    }
+                    println!("\napplying {}:", ctx.target());
+                    if let Some(url) = ctx.apply(&manifests, &built, &log).await? {
+                        println!("  {} is live at {url}", ctx.target());
+                    }
+                }
+                Ok(())
+            })
+        }
+        Command::Status => rt.block_on(async {
+            for t in &env.targets {
+                let ctx = target_ctx(&app, &env, t).await?;
+                let st = ctx.status().await?;
+                println!("{} (account {}):", ctx.target(), st.account);
+                if st.deployed {
+                    println!("  deployed   {}", st.last_modified.unwrap_or_default());
+                    println!("  code       {}", st.code.unwrap_or_default());
+                    println!("  url        {}", st.url.unwrap_or_default());
+                } else {
+                    println!("  not deployed");
+                }
+            }
+            Ok(())
+        }),
+        Command::Down { yes, delete_data } => rt.block_on(async {
+            let what = if delete_data {
+                "the app, its triggers AND ALL DATA (tables, buckets, queues)"
+            } else {
+                "the app and its triggers (data is kept)"
+            };
+            println!("This removes {what} of environment `{}`.", env.name);
+            if !yes && !confirm(&format!("Type `{}` to continue:", env.name), &env.name) {
+                return Err("cancelled".to_owned());
+            }
+            for t in &env.targets {
+                let ctx = target_ctx(&app, &env, t).await?;
+                println!("{}:", ctx.target());
+                ctx.down(&manifests, delete_data, &log).await?;
+            }
+            Ok(())
+        }),
+        Command::SecretSet { name } => {
+            check_secret(&declared_secrets, &env, &name)?;
+            let value = read_secret(&format!("value for {name} in `{}`: ", env.name))?;
+            rt.block_on(async {
+                for t in &env.targets {
+                    let ctx = target_ctx(&app, &env, t).await?;
+                    let id = ctx.secret_set(&name, &value).await?;
+                    println!("{}: stored `{name}` in {id}", ctx.target());
+                }
+                Ok(())
+            })
+        }
+        Command::SecretList => rt.block_on(async {
+            for t in &env.targets {
+                let ctx = target_ctx(&app, &env, t).await?;
+                let refs = strings(&t["secret_refs"]);
+                println!("{}:", ctx.target());
+                for name in &declared_secrets {
+                    let state = if ctx.secret_is_set(name).await? { "set" } else { "MISSING" };
+                    let source = refs.get(name).map(|r| format!(" (from {r})")).unwrap_or_default();
+                    println!("  {name:<24} {state}{source}");
+                }
+            }
+            Ok(())
+        }),
+        Command::Login => rt.block_on(async {
+            for t in &env.targets {
+                login(&app, &env, t).await?;
+            }
+            Ok(())
+        }),
+    }
+}
+
+// --------------------------------------------------------------------- login
+
+/// Writes an AWS SSO profile into `~/.aws/config` if it is missing.
+fn ensure_sso_profile(profile: &str, t: &Value) -> Result<(), String> {
+    let home = std::env::var("HOME").map_err(|_| "HOME is not set")?;
+    let path = std::path::Path::new(&home).join(".aws").join("config");
+    let existing = std::fs::read_to_string(&path).unwrap_or_default();
+    if existing.contains(&format!("[profile {profile}]")) {
+        return Ok(());
+    }
+    let account = t["account"].as_str().ok_or("the target declares no account")?;
+    let region = t["region"].as_str().unwrap_or("us-east-1");
+    let section = format!(
+        "\n[profile {profile}]\n# managed by rondine login\nsso_start_url = {}\nsso_region = {region}\nsso_account_id = {account}\nsso_role_name = {}\nregion = {region}\n",
+        t["sso"]["start_url"].as_str().unwrap_or_default(),
+        t["sso"]["role"].as_str().unwrap_or_default()
+    );
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(s)?;
+    }
+    let mut f = std::fs::OpenOptions::new().create(true).append(true).open(&path).map_err(s)?;
+    f.write_all(section.as_bytes()).map_err(s)?;
+    println!("  added profile `{profile}` to {}", path.display());
+    Ok(())
+}
+
+fn run_tool(program: &str, args: &[&str]) -> Result<(), String> {
+    let status = std::process::Command::new(program)
+        .args(args)
+        .status()
+        .map_err(|e| format!("cannot run `{program}` (is it installed?): {e}"))?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(format!("`{program} {}` failed", args.join(" ")))
+    }
+}
+
+/// Checks that the signed-in identity reaches the declared account (each provisioner's status
+/// performs that identity check), signing in with the provider's own tool when it does not.
+async fn login(app: &str, env: &Env<'_>, t: &Value) -> Result<(), String> {
+    let name = t["name"].as_str().unwrap_or("?").to_owned();
+    if Provider::of(t)? == Provider::Cloudflare && std::env::var("CLOUDFLARE_API_TOKEN").is_err() {
+        return Err(format!(
+            "{name}: Cloudflare uses an API token: create one in the Cloudflare dashboard (Workers, D1, R2 and Queues edit \
+             permissions on the target's account) and set CLOUDFLARE_API_TOKEN"
+        ));
+    }
+    if let Ok(st) = target_ctx(app, env, t).await?.status().await {
+        println!("{name}: ✓ signed in, account {}", st.account);
+        return Ok(());
+    }
+    match Provider::of(t)? {
+        Provider::Aws => {
+            let Some(profile) = aws_profile(app, t) else {
+                return Err(format!(
+                    "{name}: no valid AWS credentials for the declared account. Declare `.sso(start_url, role)` or `.profile(..)` on the target"
+                ));
+            };
+            if t["sso"].is_object() {
+                ensure_sso_profile(&profile, t)?;
+            }
+            println!("{name}: signing in with AWS profile `{profile}`…");
+            run_tool("aws", &["sso", "login", "--profile", &profile])?;
+        }
+        Provider::Azure => {
+            println!("{name}: signing in with the Azure CLI…");
+            match t["tenant"].as_str() {
+                Some(tenant) => run_tool("az", &["login", "--tenant", tenant])?,
+                None => run_tool("az", &["login"])?,
+            }
+        }
+        Provider::Gcp => {
+            println!("{name}: signing in with gcloud…");
+            run_tool("gcloud", &["auth", "login"])?;
+        }
+        Provider::Cloudflare => {
+            return Err(format!("{name}: the token in CLOUDFLARE_API_TOKEN cannot reach the declared account"));
+        }
+    }
+    let st = target_ctx(app, env, t)
+        .await?
+        .status()
+        .await
+        .map_err(|e| format!("{name}: still not signed in to the declared account: {e}"))?;
+    println!("{name}: ✓ signed in, account {}", st.account);
+    Ok(())
+}

@@ -1,0 +1,10 @@
+/build
+/target
+/.wrangler
+/.dev.vars
+/wrangler.toml
+/Cargo.lock
+/state
+/home
+/wrangler.log
+/dist

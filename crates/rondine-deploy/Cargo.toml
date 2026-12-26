@@ -1,0 +1,18 @@
+[package]
+name = "rondine-deploy"
+description = "Topology in Rust for rondine apps: targets, bindings to existing infrastructure, replication links"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+readme.workspace = true
+rust-version.workspace = true
+
+# Pure data and validation: no cloud SDKs. The `rondine` CLI does the deploying.
+[dependencies]
+rondine.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+serde.workspace = true

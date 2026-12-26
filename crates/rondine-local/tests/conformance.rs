@@ -1,0 +1,116 @@
+use async_trait::async_trait;
+use rondine::http::RawRequest;
+use rondine::{App, Ctx, Error, Result, Timestamp};
+use rondine_conformance::{Harness, HttpTrace};
+use rondine_local::LocalRuntime;
+use http_body_util::BodyExt;
+use std::net::SocketAddr;
+use std::time::{Duration, Instant};
+
+/// The runtime, and the address its HTTP server listens on.
+struct Local(LocalRuntime, SocketAddr);
+
+impl Local {
+    async fn new(rt: LocalRuntime) -> Self {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("listen");
+        let addr = listener.local_addr().expect("address");
+        let server = rt.clone();
+        tokio::spawn(async move { server.serve_listener(listener).await });
+        Local(rt, addr)
+    }
+}
+
+/// One request over a real TCP connection, recording when each body frame arrives.
+async fn send(addr: SocketAddr, req: RawRequest) -> Result<HttpTrace> {
+    let io = |e: &dyn std::fmt::Display| Error::unavailable(e.to_string());
+    let stream = tokio::net::TcpStream::connect(addr).await.map_err(|e| io(&e))?;
+    let (mut sender, conn) = hyper::client::conn::http1::handshake(hyper_util::rt::TokioIo::new(stream)).await.map_err(|e| io(&e))?;
+    tokio::spawn(conn);
+    let uri = match &req.query {
+        Some(q) => format!("{}?{q}", req.path),
+        None => req.path.clone(),
+    };
+    let mut builder = hyper::Request::builder().method(req.method.clone()).uri(uri).header("host", addr.to_string());
+    for (k, v) in &req.headers {
+        builder = builder.header(k, v);
+    }
+    let request = builder.body(http_body_util::Full::new(req.body.clone())).map_err(|e| io(&e))?;
+    let started = Instant::now();
+    let res = sender.send_request(request).await.map_err(|e| io(&e))?;
+    let (parts, mut body) = res.into_parts();
+    let mut chunks = Vec::new();
+    while let Some(frame) = body.frame().await {
+        if let Ok(data) = frame.map_err(|e| io(&e))?.into_data() {
+            chunks.push((started.elapsed(), data));
+        }
+    }
+    Ok(HttpTrace { status: parts.status, headers: parts.headers, chunks })
+}
+
+#[async_trait]
+impl Harness for Local {
+    fn ctx(&self) -> Ctx {
+        self.0.ctx().clone()
+    }
+    async fn drain(&self) -> Result<()> {
+        self.0.drain().await.map(|_| ())
+    }
+    async fn tick(&self, schedule: &str) -> Result<()> {
+        self.0.tick(schedule).await
+    }
+    fn advance(&self, d: Duration) -> bool {
+        self.0.advance(d);
+        true
+    }
+    async fn http(&self, req: RawRequest) -> Option<Result<HttpTrace>> {
+        Some(send(self.1, req).await)
+    }
+    fn fetch_url(&self) -> Option<String> {
+        Some(format!("http://{}/rn/hello", self.1))
+    }
+}
+
+fn start() -> Timestamp {
+    Timestamp::from_millis(1_798_156_800_000) // 2026-12-25T00:00:00Z
+}
+
+#[tokio::test]
+async fn conformance_in_memory() {
+    let report = rondine_conformance::run(|app: App| async move {
+        Local::new(
+            LocalRuntime::builder(app)
+                .manual_clock(start())
+                .secret(rondine_conformance::SECRET_NAME, rondine_conformance::SECRET_VALUE)
+                .build()
+                .expect("valid app"),
+        )
+        .await
+    })
+    .await;
+    report.assert_all_passed();
+    assert!(report.skipped.is_empty());
+}
+
+#[tokio::test]
+async fn conformance_on_disk() {
+    let base = std::env::temp_dir().join(format!("rondine-conformance-{}", std::process::id()));
+    let counter = std::sync::atomic::AtomicUsize::new(0);
+    let report = rondine_conformance::run(|app: App| {
+        let dir = base.join(counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst).to_string());
+        // on disk, the secret comes from a secrets file, as `rondine secret set` writes it
+        std::fs::create_dir_all(&dir).expect("data dir");
+        let secrets = dir.join("secrets.json");
+        std::fs::write(
+            &secrets,
+            serde_json::json!({ rondine_conformance::SECRET_NAME: rondine_conformance::SECRET_VALUE }).to_string(),
+        )
+        .expect("secrets file");
+        async move {
+            Local::new(LocalRuntime::builder(app).data_dir(dir).secrets_file(secrets).manual_clock(start()).build().expect("valid app"))
+                .await
+        }
+    })
+    .await;
+    let _ = std::fs::remove_dir_all(&base);
+    report.assert_all_passed();
+}

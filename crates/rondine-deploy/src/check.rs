@@ -1,0 +1,200 @@
+use crate::topology::{Environments, Mesh, Target};
+use rondine::app::Manifest;
+use rondine::entity::Replicate;
+use rondine::names::validate_resource_name;
+use rondine::schedule::RunPolicy;
+use rondine::ResourceKind;
+use std::collections::HashSet;
+
+/// Checks a topology against the app before anything is deployed.
+pub fn check(manifest: &Manifest, envs: &Environments) -> Vec<String> {
+    let mut errs = Vec::new();
+    if envs.envs.is_empty() {
+        errs.push("no environments are defined".to_owned());
+    }
+    if let Some(d) = &envs.default_env {
+        if envs.get(d).is_none() {
+            errs.push(format!("default environment `{d}` is not defined"));
+        }
+    }
+    let mut env_names = HashSet::new();
+    for (name, env) in &envs.envs {
+        let p = |m: String| format!("env `{name}`: {m}");
+        if let Err(e) = validate_resource_name("environment", name) {
+            errs.push(e);
+        }
+        if !env_names.insert(name.as_str()) {
+            errs.push(format!("environment `{name}` is defined twice"));
+        }
+        if env.targets.is_empty() {
+            errs.push(p("has no targets".to_owned()));
+        }
+        let mut names = HashSet::new();
+        let mut locals = 0;
+        for t in &env.targets {
+            if let Err(e) = validate_resource_name("target", t.name()) {
+                errs.push(p(e));
+            }
+            if !names.insert(t.name()) {
+                errs.push(p(format!("target `{}` appears twice", t.name())));
+            }
+            if matches!(t, Target::Local(_)) {
+                locals += 1;
+            }
+            let account_hint = match t {
+                Target::Aws(_) => Some("its AWS account with `.account(..)`"),
+                Target::Azure(_) => Some("its Azure subscription with `.subscription(..)`"),
+                Target::Gcp(_) => Some("its GCP project with `.project(..)`"),
+                Target::Cloudflare(_) => Some("its Cloudflare account id with `.account(..)`"),
+                _ => None,
+            };
+            if let (Some(hint), None) = (account_hint, t.account()) {
+                errs.push(p(format!("target `{}` must declare {hint}", t.name())));
+            }
+            if let Some(needs_region) = match t {
+                Target::Aws(t) => Some(t.region.is_none()),
+                Target::Azure(t) => Some(t.region.is_none()),
+                Target::Gcp(t) => Some(t.region.is_none()),
+                _ => None,
+            } {
+                if needs_region {
+                    errs.push(p(format!("target `{}` needs a region", t.name())));
+                }
+            }
+            for b in t.bindings() {
+                let known = match b.resource.kind {
+                    ResourceKind::Table => manifest.tables.iter().any(|x| x.name == b.resource.name),
+                    ResourceKind::Bucket => manifest.buckets.iter().any(|x| x.name == b.resource.name),
+                    ResourceKind::Queue => manifest.queues.iter().any(|x| x.name == b.resource.name),
+                };
+                if !known {
+                    errs.push(p(format!(
+                        "target `{}` binds {:?} `{}`, which app() does not register",
+                        t.name(),
+                        b.resource.kind,
+                        b.resource.name
+                    )));
+                }
+            }
+        }
+        if locals > 1 {
+            errs.push(p("has more than one local target".to_owned()));
+        }
+        if locals > 0 && env.targets.len() > locals {
+            errs.push(p("mixes a local target with cloud targets; use separate environments".to_owned()));
+        }
+        // configuration: everything declared is provided, nothing undeclared is set
+        for var in env.vars.keys() {
+            if !manifest.vars.iter().any(|v| v.name == var) {
+                errs.push(p(format!("sets variable `{var}`, which the app does not declare")));
+            }
+        }
+        for v in manifest.vars.iter().filter(|v| v.default.is_none()) {
+            if !env.vars.contains_key(v.name) {
+                errs.push(p(format!("does not set the required variable `{}`", v.name)));
+            }
+        }
+        for s in &env.secrets {
+            if !manifest.secrets.iter().any(|x| x.name == s) {
+                errs.push(p(format!("provides secret `{s}`, which the app does not declare")));
+            }
+        }
+        for s in &manifest.secrets {
+            if !env.secrets.contains(s.name) {
+                errs.push(p(format!("does not provide the secret `{}` (add `.secret(\"{}\")`)", s.name, s.name)));
+            }
+        }
+        for t in &env.targets {
+            for name in t.secret_refs().keys() {
+                if !manifest.secrets.iter().any(|x| x.name == name) {
+                    errs.push(p(format!("target `{}` references secret `{name}`, which the app does not declare", t.name())));
+                }
+            }
+        }
+        for l in &env.leader {
+            if !names.contains(l.as_str()) {
+                errs.push(p(format!("leader `{l}` is not one of its targets")));
+            }
+        }
+        let cloud_targets = env.targets.iter().filter(|t| !matches!(t, Target::Local(_))).count();
+        let once_globally = manifest.schedules.iter().any(|s| s.run == RunPolicy::OnceGlobally);
+        if cloud_targets > 1 && once_globally && env.leader.is_empty() {
+            errs.push(p("has several targets and `run = once_globally` schedules, so it needs `.leader(..)`".to_owned()));
+        }
+        if let Some(r) = &env.replication {
+            if let Mesh::Links { links } = &r.mesh {
+                for l in links {
+                    for end in [&l.from, &l.to] {
+                        if !names.contains(end.as_str()) {
+                            errs.push(p(format!("replication link names `{end}`, which is not one of its targets")));
+                        }
+                    }
+                    if l.from == l.to {
+                        errs.push(p(format!("replication link from `{}` to itself", l.from)));
+                    }
+                }
+            }
+            if env.targets.len() < 2 {
+                errs.push(p("configures replication but has fewer than two targets".to_owned()));
+            }
+            for res in r.only.iter().flatten() {
+                match res.kind {
+                    ResourceKind::Table => match manifest.tables.iter().find(|t| t.name == res.name) {
+                        None => errs.push(p(format!("replicates table `{}`, which app() does not register", res.name))),
+                        Some(t) if t.replicate == Replicate::None => errs.push(p(format!(
+                            "replicates table `{}`, which is declared `replicate = none`",
+                            res.name
+                        ))),
+                        _ => {}
+                    },
+                    ResourceKind::Bucket => match manifest.buckets.iter().find(|b| b.name == res.name) {
+                        None => errs.push(p(format!("replicates bucket `{}`, which app() does not register", res.name))),
+                        Some(b) if !b.replicate => errs.push(p(format!(
+                            "replicates bucket `{}`, which is not declared `replicate = true`",
+                            res.name
+                        ))),
+                        _ => {}
+                    },
+                    ResourceKind::Queue => errs.push(p(format!("queues are not replicated (`{}`)", res.name))),
+                }
+            }
+        }
+    }
+    errs.extend(check_isolation(envs));
+    errs
+}
+
+/// Production environments get their own accounts, subscriptions and projects.
+/// Non-production environments may share one; Cloudflare accounts may always be shared.
+fn check_isolation(envs: &Environments) -> Vec<String> {
+    let mut errs = Vec::new();
+    let users = |provider: &str, account: &str| -> Vec<&str> {
+        envs.envs
+            .iter()
+            .filter(|(_, e)| e.targets.iter().any(|t| t.provider() == provider && t.account() == Some(account)))
+            .map(|(n, _)| n.as_str())
+            .collect()
+    };
+    for (name, env) in envs.envs.iter().filter(|(_, e)| e.production) {
+        let mut reported = HashSet::new();
+        for t in &env.targets {
+            let (provider, Some(account)) = (t.provider(), t.account()) else { continue };
+            if provider == "cloudflare" || !reported.insert((provider, account)) {
+                continue;
+            }
+            let others: Vec<&str> = users(provider, account).into_iter().filter(|n| n != name).collect();
+            if !others.is_empty() {
+                let what = match provider {
+                    "aws" => "AWS account",
+                    "azure" => "Azure subscription",
+                    _ => "GCP project",
+                };
+                errs.push(format!(
+                    "env `{name}` is production but shares {what} `{account}` with {}; production needs its own",
+                    others.iter().map(|o| format!("env `{o}`")).collect::<Vec<_>>().join(", ")
+                ));
+            }
+        }
+    }
+    errs
+}

@@ -1,0 +1,215 @@
+//! A thin Azure Resource Manager REST client: GET / PUT / PATCH / POST / DELETE with bearer
+//! tokens, waiting for long-running operations.
+
+use crate::auth::{Credential, ARM_SCOPE};
+use crate::util::transport;
+use rondine::{Error, Result};
+use reqwest::Method;
+use serde_json::Value;
+use std::time::{Duration, Instant};
+
+pub const ARM_ENDPOINT: &str = "https://management.azure.com";
+
+pub struct Arm {
+    http: reqwest::Client,
+    credential: Credential,
+    endpoint: String,
+    /// Longest wait for one long-running operation.
+    pub timeout: Duration,
+}
+
+/// A response with its status and JSON body (`Null` when empty).
+#[derive(Debug)]
+pub struct Response {
+    pub status: u16,
+    pub body: Value,
+    pub async_operation: Option<String>,
+    pub location: Option<String>,
+    pub retry_after: Option<u64>,
+}
+
+impl Response {
+    /// The ARM error code and message, if the body carries one.
+    pub fn error_text(&self) -> String {
+        let e = &self.body["error"];
+        if e.is_object() {
+            format!("{}: {}", e["code"].as_str().unwrap_or("error"), e["message"].as_str().unwrap_or_default())
+        } else {
+            self.body.to_string()
+        }
+    }
+    pub fn error_code(&self) -> &str {
+        self.body["error"]["code"].as_str().unwrap_or_default()
+    }
+}
+
+fn arm_error(what: &str, r: &Response) -> Error {
+    let msg = format!("{what}: HTTP {}: {}", r.status, r.error_text());
+    match r.status {
+        400 | 404 | 409 => Error::invalid(msg),
+        401 | 403 => Error::internal(format!("{msg} (does the signed-in identity have Owner or Contributor + User Access Administrator?)")),
+        _ => Error::unavailable(msg),
+    }
+}
+
+impl Arm {
+    pub fn new(http: reqwest::Client, credential: Credential) -> Self {
+        Arm { http, credential, endpoint: ARM_ENDPOINT.into(), timeout: Duration::from_secs(1200) }
+    }
+
+    /// Points at another endpoint (sovereign clouds, tests).
+    pub fn with_endpoint(mut self, endpoint: &str) -> Self {
+        self.endpoint = endpoint.trim_end_matches('/').to_owned();
+        self
+    }
+
+    pub fn credential(&self) -> &Credential {
+        &self.credential
+    }
+
+    fn url(&self, path: &str, api: &str) -> String {
+        if path.starts_with("https://") {
+            return path.to_owned();
+        }
+        let sep = if path.contains('?') { '&' } else { '?' };
+        format!("{}{path}{sep}api-version={api}", self.endpoint)
+    }
+
+    /// One request. `path` starts with `/subscriptions/...` (or is an absolute URL).
+    pub async fn send(&self, method: Method, path: &str, api: &str, body: Option<&Value>) -> Result<Response> {
+        let url = self.url(path, api);
+        for attempt in 0..6u32 {
+            let token = self.credential.token(ARM_SCOPE).await?.token;
+            let mut req = self.http.request(method.clone(), &url).bearer_auth(token).timeout(Duration::from_secs(120));
+            if let Some(b) = body {
+                req = req.header("content-type", "application/json").body(b.to_string());
+            }
+            let res = req.send().await.map_err(transport("Azure Resource Manager"))?;
+            let status = res.status().as_u16();
+            let header = |n: &str| res.headers().get(n).and_then(|v| v.to_str().ok()).map(str::to_owned);
+            let (async_operation, location) = (header("azure-asyncoperation"), header("location"));
+            let retry_after = header("retry-after").and_then(|v| v.parse().ok());
+            let text = res.text().await.map_err(transport("Azure Resource Manager"))?;
+            let body = if text.is_empty() { Value::Null } else { serde_json::from_str(&text).unwrap_or(Value::String(text)) };
+            if (status == 429 || status >= 500) && attempt < 5 {
+                tokio::time::sleep(Duration::from_secs(retry_after.unwrap_or(2u64.pow(attempt)).min(30))).await;
+                continue;
+            }
+            return Ok(Response { status, body, async_operation, location, retry_after });
+        }
+        Err(Error::unavailable("Azure Resource Manager kept failing"))
+    }
+
+    /// The resource, or `None` if it does not exist.
+    pub async fn get(&self, path: &str, api: &str) -> Result<Option<Value>> {
+        let r = self.send(Method::GET, path, api, None).await?;
+        match r.status {
+            200 => Ok(Some(r.body)),
+            404 => Ok(None),
+            _ => Err(arm_error(&format!("GET {path}"), &r)),
+        }
+    }
+
+    /// Every item of a list operation, following `nextLink`.
+    pub async fn list(&self, path: &str, api: &str) -> Result<Vec<Value>> {
+        let mut out = Vec::new();
+        let mut next = Some(self.url(path, api));
+        while let Some(url) = next.take() {
+            let r = self.send(Method::GET, &url, api, None).await?;
+            match r.status {
+                200 => {}
+                404 => return Ok(out),
+                _ => return Err(arm_error(&format!("GET {path}"), &r)),
+            }
+            out.extend(r.body["value"].as_array().cloned().unwrap_or_default());
+            next = r.body["nextLink"].as_str().map(str::to_owned);
+        }
+        Ok(out)
+    }
+
+    async fn wait(&self, what: &str, r: &Response) -> Result<()> {
+        let started = Instant::now();
+        let poll = r.async_operation.clone().or_else(|| r.location.clone());
+        let Some(url) = poll else { return Ok(()) };
+        let by_status = r.async_operation.is_some();
+        let mut delay = r.retry_after.unwrap_or(2).clamp(1, 15);
+        while started.elapsed() < self.timeout {
+            tokio::time::sleep(Duration::from_secs(delay)).await;
+            let p = self.send(Method::GET, &url, "", None).await?;
+            if by_status {
+                match p.body["status"].as_str().unwrap_or_default() {
+                    "Succeeded" => return Ok(()),
+                    "Failed" | "Canceled" => {
+                        return Err(Error::unavailable(format!("{what} failed: {}", p.body["error"])));
+                    }
+                    _ => {}
+                }
+            } else if p.status != 202 {
+                return if (200..300).contains(&p.status) { Ok(()) } else { Err(arm_error(what, &p)) };
+            }
+            delay = p.retry_after.unwrap_or(delay + 1).clamp(1, 15);
+        }
+        Err(Error::unavailable(format!("{what} did not finish within {} minutes", self.timeout.as_secs() / 60)))
+    }
+
+    /// Waits until the resource's `provisioningState` is final.
+    async fn settle(&self, what: &str, path: &str, api: &str) -> Result<Value> {
+        let started = Instant::now();
+        loop {
+            let v = self.get(path, api).await?.ok_or_else(|| Error::unavailable(format!("{what}: resource disappeared")))?;
+            let state = v["properties"]["provisioningState"].as_str().unwrap_or("Succeeded").to_owned();
+            match state.as_str() {
+                "Succeeded" => return Ok(v),
+                "Failed" | "Canceled" => return Err(Error::unavailable(format!("{what}: provisioning {state}"))),
+                _ if started.elapsed() > self.timeout => return Err(Error::unavailable(format!("{what}: still {state}"))),
+                _ => tokio::time::sleep(Duration::from_secs(5)).await,
+            }
+        }
+    }
+
+    /// Creates or updates a resource and waits until it is ready. Returns the resource.
+    pub async fn put(&self, path: &str, api: &str, body: &Value) -> Result<Value> {
+        let what = format!("PUT {path}");
+        let r = self.send(Method::PUT, path, api, Some(body)).await?;
+        if !(200..300).contains(&r.status) {
+            return Err(arm_error(&what, &r));
+        }
+        self.wait(&what, &r).await?;
+        self.settle(&what, path, api).await
+    }
+
+    /// A PUT whose response is the result (child settings such as `config/appsettings`).
+    pub async fn put_plain(&self, path: &str, api: &str, body: &Value) -> Result<Value> {
+        let r = self.send(Method::PUT, path, api, Some(body)).await?;
+        if !(200..300).contains(&r.status) {
+            return Err(arm_error(&format!("PUT {path}"), &r));
+        }
+        Ok(r.body)
+    }
+
+    /// A PUT that may fail with a status the caller handles (role assignments: 409 = exists).
+    pub async fn put_raw(&self, path: &str, api: &str, body: &Value) -> Result<Response> {
+        self.send(Method::PUT, path, api, Some(body)).await
+    }
+
+    pub async fn post(&self, path: &str, api: &str, body: Option<&Value>) -> Result<Value> {
+        let what = format!("POST {path}");
+        let r = self.send(Method::POST, path, api, body).await?;
+        if !(200..300).contains(&r.status) {
+            return Err(arm_error(&what, &r));
+        }
+        self.wait(&what, &r).await?;
+        Ok(r.body)
+    }
+
+    /// Deletes a resource and waits; a missing resource counts as deleted.
+    pub async fn delete(&self, path: &str, api: &str) -> Result<()> {
+        let what = format!("DELETE {path}");
+        let r = self.send(Method::DELETE, path, api, None).await?;
+        match r.status {
+            404 | 204 => Ok(()),
+            200..=299 => self.wait(&what, &r).await,
+            _ => Err(arm_error(&what, &r)),
+        }
+    }
+}

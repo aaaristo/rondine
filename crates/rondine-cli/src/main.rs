@@ -1,0 +1,184 @@
+//! The `rondine` command.
+//!
+//! The CLI is the engine; the app's deploy crate is a plugin it builds and asks
+//! (`<deploy binary> __rondine describe`). Nothing here links the app or any adapter.
+
+mod build;
+mod cloud;
+mod describe;
+mod init;
+mod project;
+mod start;
+
+use clap::{Parser, Subcommand};
+use std::path::PathBuf;
+use std::process::ExitCode;
+
+#[derive(Parser)]
+#[command(name = "rondine", version, about = "Build a backend once, run it locally or on any cloud")]
+struct Cli {
+    /// Deploy crate to use when the workspace has more than one.
+    #[arg(long, global = true)]
+    deploy: Option<String>,
+    #[command(subcommand)]
+    cmd: Cmd,
+}
+
+#[derive(Subcommand)]
+enum Cmd {
+    /// Create a new app: a workspace with an app crate and a deploy crate.
+    Init {
+        /// Directory to create.
+        dir: PathBuf,
+        /// App name (defaults to the directory name).
+        #[arg(long)]
+        name: Option<String>,
+        /// Use a local rondine checkout (default: the one this CLI was built from, else crates.io).
+        #[arg(long, conflicts_with = "rondine_git")]
+        rondine_path: Option<PathBuf>,
+        /// Use rondine from a git repository.
+        #[arg(long)]
+        rondine_git: Option<String>,
+    },
+    /// Show the app's resources, environments and targets, and any problems.
+    Describe {
+        /// Print the raw JSON the deploy crate returns.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Run the app locally, rebuilding and restarting when files change.
+    Start {
+        /// Environment to use (defaults to the one declared with `.default_env(..)`).
+        #[arg(long)]
+        env: Option<String>,
+        /// Run this many local regions that replicate with each other.
+        #[arg(long)]
+        regions: Option<u32>,
+        /// Port of the first region.
+        #[arg(long)]
+        port: Option<u16>,
+        /// Duplicate and delayed deliveries plus replication lag.
+        #[arg(long)]
+        chaos: bool,
+        /// Don't watch files for changes.
+        #[arg(long)]
+        no_watch: bool,
+        /// Delete local data before starting.
+        #[arg(long)]
+        fresh: bool,
+    },
+    /// Run the workspace tests (`cargo test --workspace`).
+    Test {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
+    /// Show what `up` would change in an environment (reads the cloud, changes nothing).
+    Preview {
+        env: Option<String>,
+        #[arg(long)]
+        target: Option<String>,
+    },
+    /// Deploy an environment: build, show the plan, ask, apply.
+    Up {
+        env: Option<String>,
+        #[arg(long)]
+        target: Option<String>,
+        /// Apply without asking.
+        #[arg(long)]
+        yes: bool,
+    },
+    /// Show what is deployed in an environment.
+    Status {
+        env: Option<String>,
+        #[arg(long)]
+        target: Option<String>,
+    },
+    /// Remove an environment's function and triggers; data is kept unless --delete-data.
+    Down {
+        env: String,
+        #[arg(long)]
+        target: Option<String>,
+        /// Also delete tables, buckets and queues, with everything in them.
+        #[arg(long)]
+        delete_data: bool,
+        #[arg(long)]
+        yes: bool,
+    },
+    /// Set or list secret values (values are never printed).
+    Secret {
+        #[command(subcommand)]
+        cmd: SecretCmd,
+    },
+    /// Sign in to every account an environment deploys to, and check it is the declared one.
+    Login {
+        env: Option<String>,
+        #[arg(long)]
+        target: Option<String>,
+    },
+}
+
+#[derive(Subcommand)]
+enum SecretCmd {
+    /// Store a secret's value in each target's secret store (read from stdin, not echoed).
+    Set {
+        env: String,
+        name: String,
+        #[arg(long)]
+        target: Option<String>,
+    },
+    /// Show which declared secrets have a value.
+    List {
+        env: String,
+        #[arg(long)]
+        target: Option<String>,
+    },
+}
+
+fn cloud_cmd(deploy: Option<String>, cmd: cloud::Command, env: Option<String>, target: Option<String>) -> Result<(), String> {
+    let p = project::discover(deploy.as_deref())?;
+    cloud::run(&p, cmd, cloud::Selection { env, target })
+}
+
+fn main() -> ExitCode {
+    let cli = Cli::parse();
+    let result = match cli.cmd {
+        Cmd::Init { dir, name, rondine_path, rondine_git } => init::init(&dir, name, rondine_path, rondine_git),
+        Cmd::Describe { json } => project::discover(cli.deploy.as_deref()).and_then(|p| describe::run(&p, json)),
+        Cmd::Start { env, regions, port, chaos, no_watch, fresh } => project::discover(cli.deploy.as_deref())
+            .and_then(|p| start::run(&p, start::Options { env, regions, port, chaos, watch: !no_watch, fresh })),
+        Cmd::Test { args } => project::discover(cli.deploy.as_deref()).and_then(|p| {
+            let status = std::process::Command::new("cargo")
+                .arg("test")
+                .arg("--workspace")
+                .args(&args)
+                .current_dir(&p.root)
+                .status()
+                .map_err(|e| format!("cannot run cargo: {e}"))?;
+            if status.success() {
+                Ok(())
+            } else {
+                Err("tests failed".to_owned())
+            }
+        }),
+        Cmd::Preview { env, target } => cloud_cmd(cli.deploy, cloud::Command::Preview, env, target),
+        Cmd::Up { env, target, yes } => cloud_cmd(cli.deploy, cloud::Command::Up { yes }, env, target),
+        Cmd::Status { env, target } => cloud_cmd(cli.deploy, cloud::Command::Status, env, target),
+        Cmd::Down { env, target, delete_data, yes } => {
+            cloud_cmd(cli.deploy, cloud::Command::Down { yes, delete_data }, Some(env), target)
+        }
+        Cmd::Login { env, target } => cloud_cmd(cli.deploy, cloud::Command::Login, env, target),
+        Cmd::Secret { cmd: SecretCmd::Set { env, name, target } } => {
+            cloud_cmd(cli.deploy, cloud::Command::SecretSet { name }, Some(env), target)
+        }
+        Cmd::Secret { cmd: SecretCmd::List { env, target } } => {
+            cloud_cmd(cli.deploy, cloud::Command::SecretList, Some(env), target)
+        }
+    };
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("error: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}

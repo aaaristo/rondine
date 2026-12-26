@@ -1,0 +1,291 @@
+use crate::util::{check_cron, route_params};
+use proc_macro2::{Span, TokenStream};
+use quote::{format_ident, quote, quote_spanned};
+use syn::parse::{Parse, ParseStream, Parser};
+use syn::punctuated::Punctuated;
+use syn::spanned::Spanned;
+use syn::{Error, Expr, FnArg, GenericArgument, Ident, ItemFn, LitStr, Meta, PathArguments, Result, Token, Type};
+
+struct EndpointArgs {
+    method: Ident,
+    path: LitStr,
+}
+
+impl Parse for EndpointArgs {
+    fn parse(input: ParseStream) -> Result<Self> {
+        let method: Ident = input.parse()?;
+        let path: LitStr = input.parse()?;
+        if !input.is_empty() {
+            return Err(input.error("expected `#[endpoint(METHOD \"/path\")]`"));
+        }
+        Ok(EndpointArgs { method, path })
+    }
+}
+
+/// Checks the common shape of handler functions and returns the argument types.
+fn handler_args(func: &ItemFn, what: &str) -> Result<Vec<Type>> {
+    if func.sig.asyncness.is_none() {
+        return Err(Error::new_spanned(func.sig.fn_token, format!("{what} functions must be `async fn`")));
+    }
+    if !func.sig.generics.params.is_empty() {
+        return Err(Error::new_spanned(&func.sig.generics, format!("{what} functions cannot be generic")));
+    }
+    func.sig
+        .inputs
+        .iter()
+        .map(|a| match a {
+            FnArg::Typed(pt) => Ok((*pt.ty).clone()),
+            FnArg::Receiver(r) => Err(Error::new_spanned(r, format!("{what} functions cannot take `self`"))),
+        })
+        .collect()
+}
+
+/// `Wrapper<Inner>` → `Some(Inner)` when the last path segment is `wrapper`.
+fn generic_of<'a>(ty: &'a Type, wrapper: &str) -> Option<&'a Type> {
+    let Type::Path(tp) = ty else { return None };
+    let seg = tp.path.segments.last()?;
+    if seg.ident != wrapper {
+        return None;
+    }
+    let PathArguments::AngleBracketed(args) = &seg.arguments else { return None };
+    args.args.iter().find_map(|a| match a {
+        GenericArgument::Type(t) => Some(t),
+        _ => None,
+    })
+}
+
+/// The unit struct that replaces the function, plus the function as `Name::call`.
+fn struct_and_call(func: &ItemFn) -> TokenStream {
+    let vis = &func.vis;
+    let name = &func.sig.ident;
+    let mut sig = func.sig.clone();
+    sig.ident = Ident::new("call", name.span());
+    let attrs = &func.attrs;
+    let block = &func.block;
+    quote! {
+        #(#attrs)*
+        #[allow(non_camel_case_types)]
+        #[derive(Debug, Clone, Copy)]
+        #vis struct #name;
+
+        impl #name {
+            #[doc(hidden)]
+            #[allow(clippy::too_many_arguments)]
+            #vis #sig #block
+        }
+    }
+}
+
+pub fn endpoint(attr: TokenStream, item: TokenStream) -> Result<TokenStream> {
+    let args: EndpointArgs = syn::parse2(attr)?;
+    let func: ItemFn = syn::parse2(item)?;
+    let tys = handler_args(&func, "endpoint")?;
+
+    let method_str = args.method.to_string();
+    if !["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"].contains(&method_str.as_str()) {
+        return Err(Error::new_spanned(&args.method, "expected GET, POST, PUT, PATCH, DELETE, HEAD or OPTIONS"));
+    }
+    let path = args.path.value();
+    let params = route_params(&path).map_err(|m| Error::new_spanned(&args.path, m))?;
+
+    // compile-time check: the Path extractor must take exactly the route's parameters
+    for ty in &tys {
+        if let Some(inner) = generic_of(ty, "Path") {
+            let n = match inner {
+                Type::Tuple(t) => t.elems.len(),
+                _ => 1,
+            };
+            if n != params.len() {
+                let listed = params.iter().map(|p| format!("{{{p}}}")).collect::<Vec<_>>().join(", ");
+                return Err(Error::new_spanned(
+                    ty,
+                    format!(
+                        "route `{path}` has {} path parameter(s) [{listed}] but this Path extracts {n}",
+                        params.len()
+                    ),
+                ));
+            }
+        }
+    }
+
+    let name = &func.sig.ident;
+    let name_str = name.to_string();
+    let method = &args.method;
+    let arg_idents: Vec<Ident> = (0..tys.len()).map(|i| format_ident!("__arg{}", i)).collect();
+    let extracts = tys.iter().zip(&arg_idents).map(|(ty, id)| {
+        quote_spanned! {ty.span()=>
+            let #id = match <#ty as ::rondine::http::FromRequest>::from_request(&__req, &__ctx) {
+                ::std::result::Result::Ok(v) => v,
+                ::std::result::Result::Err(e) => return ::rondine::http::IntoResponse::into_response(e),
+            };
+        }
+    });
+    let def = struct_and_call(&func);
+
+    Ok(quote! {
+        #def
+
+        impl ::rondine::app::IntoEndpoint for #name {
+            fn into_endpoint(self) -> ::rondine::app::EndpointDef {
+                ::rondine::app::EndpointDef::new(
+                    ::rondine::http::Method::#method,
+                    #path,
+                    #name_str,
+                    |__ctx: ::rondine::Ctx, __req: ::rondine::http::RawRequest|
+                        -> ::rondine::BoxFuture<'static, ::rondine::http::RawResponse> {
+                        ::std::boxed::Box::pin(async move {
+                            #(#extracts)*
+                            ::rondine::http::IntoResponse::into_response(#name::call(#(#arg_idents),*).await)
+                        })
+                    },
+                )
+            }
+        }
+    })
+}
+
+fn two_args(func: &ItemFn, tys: &[Type], what: &str, second: &str) -> Result<()> {
+    if tys.len() != 2 {
+        return Err(Error::new_spanned(
+            &func.sig.inputs,
+            format!("{what} functions take exactly two arguments: `(ctx: Ctx, {second})`"),
+        ));
+    }
+    Ok(())
+}
+
+pub fn on_change(attr: TokenStream, item: TokenStream) -> Result<TokenStream> {
+    let metas = Punctuated::<Meta, Token![,]>::parse_terminated.parse2(attr)?;
+    let func: ItemFn = syn::parse2(item)?;
+    let tys = handler_args(&func, "on_change")?;
+    two_args(&func, &tys, "on_change", "change: Change<Entity>")?;
+
+    let mut entity: Option<Type> = None;
+    let mut origin = quote!(Local);
+    for m in metas {
+        match m {
+            Meta::Path(p) => entity = Some(Type::Path(syn::TypePath { qself: None, path: p })),
+            Meta::NameValue(nv) if nv.path.is_ident("origin") => {
+                let v = match &nv.value {
+                    Expr::Path(p) => p.path.get_ident().map(|i| i.to_string()),
+                    _ => None,
+                };
+                origin = match v.as_deref() {
+                    Some("local") => quote!(Local),
+                    Some("any") => quote!(Any),
+                    _ => return Err(Error::new_spanned(nv.value, "expected `origin = local` or `origin = any`")),
+                };
+            }
+            other => return Err(Error::new_spanned(other, "expected an entity type and/or `origin = local|any`")),
+        }
+    }
+    let inferred = generic_of(&tys[1], "Change")
+        .cloned()
+        .ok_or_else(|| Error::new_spanned(&tys[1], "the second argument must be `Change<YourEntity>`"))?;
+    let entity = entity.unwrap_or(inferred);
+
+    let name = &func.sig.ident;
+    let name_str = name.to_string();
+    let def = struct_and_call(&func);
+    Ok(quote! {
+        #def
+
+        impl ::rondine::app::IntoChangeHandler for #name {
+            fn into_change_handler(self) -> ::rondine::app::ChangeHandlerDef {
+                ::rondine::app::ChangeHandlerDef::new::<#entity, _>(
+                    #name_str,
+                    ::rondine::change::ChangeOrigin::#origin,
+                    |__ctx, __change| -> ::rondine::BoxFuture<'static, ::rondine::Result<()>> {
+                        ::std::boxed::Box::pin(async move {
+                            ::rondine::app::HandlerResult::into_result(#name::call(__ctx, __change).await)
+                        })
+                    },
+                )
+            }
+        }
+    })
+}
+
+pub fn on_message(attr: TokenStream, item: TokenStream) -> Result<TokenStream> {
+    if !attr.is_empty() {
+        return Err(Error::new(Span::call_site(), "#[on_message] takes no arguments; the queue comes from the message type"));
+    }
+    let func: ItemFn = syn::parse2(item)?;
+    let tys = handler_args(&func, "on_message")?;
+    two_args(&func, &tys, "on_message", "message: YourMessage")?;
+    let msg = &tys[1];
+    let name = &func.sig.ident;
+    let name_str = name.to_string();
+    let def = struct_and_call(&func);
+    Ok(quote! {
+        #def
+
+        impl ::rondine::app::IntoMessageHandler for #name {
+            fn into_message_handler(self) -> ::rondine::app::MessageHandlerDef {
+                ::rondine::app::MessageHandlerDef::new::<#msg, _>(
+                    #name_str,
+                    |__ctx, __msg| -> ::rondine::BoxFuture<'static, ::rondine::Result<()>> {
+                        ::std::boxed::Box::pin(async move {
+                            ::rondine::app::HandlerResult::into_result(#name::call(__ctx, __msg).await)
+                        })
+                    },
+                )
+            }
+        }
+    })
+}
+
+pub fn schedule(attr: TokenStream, item: TokenStream) -> Result<TokenStream> {
+    let metas = Punctuated::<Meta, Token![,]>::parse_terminated.parse2(attr)?;
+    let func: ItemFn = syn::parse2(item)?;
+    let tys = handler_args(&func, "schedule")?;
+    two_args(&func, &tys, "schedule", "tick: Tick")?;
+
+    let mut cron: Option<LitStr> = None;
+    let mut run = quote!(OnceGlobally);
+    for m in metas {
+        match m {
+            Meta::NameValue(nv) if nv.path.is_ident("cron") => match &nv.value {
+                Expr::Lit(syn::ExprLit { lit: syn::Lit::Str(s), .. }) => {
+                    check_cron(&s.value()).map_err(|msg| Error::new_spanned(s, msg))?;
+                    cron = Some(s.clone());
+                }
+                other => return Err(Error::new_spanned(other, "expected `cron = \"m h dom mon dow\"`")),
+            },
+            Meta::NameValue(nv) if nv.path.is_ident("run") => {
+                let v = match &nv.value {
+                    Expr::Path(p) => p.path.get_ident().map(|i| i.to_string()),
+                    _ => None,
+                };
+                run = match v.as_deref() {
+                    Some("once_globally") => quote!(OnceGlobally),
+                    Some("every_region") => quote!(EveryRegion),
+                    _ => return Err(Error::new_spanned(nv.value, "expected `run = once_globally` or `run = every_region`")),
+                };
+            }
+            other => return Err(Error::new_spanned(other, "expected `cron = \"...\"` and optionally `run = once_globally|every_region`")),
+        }
+    }
+    let cron = cron.ok_or_else(|| Error::new(Span::call_site(), "missing `cron = \"...\"`"))?;
+    let name = &func.sig.ident;
+    let name_str = name.to_string();
+    let def = struct_and_call(&func);
+    Ok(quote! {
+        #def
+
+        impl ::rondine::app::IntoSchedule for #name {
+            fn into_schedule(self) -> ::rondine::app::ScheduleDef {
+                ::rondine::app::ScheduleDef::new(
+                    #name_str,
+                    #cron,
+                    ::rondine::schedule::RunPolicy::#run,
+                    |__ctx, __tick| -> ::rondine::BoxFuture<'static, ::rondine::Result<()>> {
+                        ::std::boxed::Box::pin(async move {
+                            ::rondine::app::HandlerResult::into_result(#name::call(__ctx, __tick).await)
+                        })
+                    },
+                )
+            }
+        }
+    })
+}

@@ -1,0 +1,94 @@
+use crate::blobs::SqliteBlobStore;
+use crate::clock::Clock;
+use crate::db::random_bytes;
+use crate::docs::SqliteDocStore;
+use crate::queue::SqliteQueue;
+use rondine::blob::BlobStore;
+use rondine::queue::QueueStore;
+use rondine::store::DocStore;
+use rondine::fetch::{FetchRequest, FetchResponse};
+use rondine::{BoxFuture, Error, Platform, Result, Timestamp};
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+
+/// The local implementation of [`rondine::Platform`].
+pub struct LocalPlatform {
+    pub(crate) docs: Arc<SqliteDocStore>,
+    pub(crate) blobs: Arc<SqliteBlobStore>,
+    pub(crate) queues: Arc<SqliteQueue>,
+    pub(crate) region: String,
+    pub(crate) clock: Clock,
+    /// Defaults the app declared with `.var_or(..)`.
+    pub(crate) var_defaults: HashMap<String, String>,
+    /// Variables set directly (tests).
+    pub(crate) vars: HashMap<String, String>,
+    /// Secrets set directly (tests).
+    pub(crate) secrets: HashMap<String, String>,
+    /// `{ "NAME": "value" }`, written by `rondine secret set` for local environments.
+    pub(crate) secrets_file: Option<PathBuf>,
+    /// Answers `ctx.fetch` instead of the network (tests).
+    pub(crate) fetch_handler: Option<FetchHandler>,
+}
+
+/// Stands in for the network in tests: see [`crate::LocalBuilder::fetch_handler`].
+pub type FetchHandler = Arc<dyn Fn(FetchRequest) -> BoxFuture<'static, Result<FetchResponse>> + Send + Sync>;
+
+impl Platform for LocalPlatform {
+    fn docs(&self) -> Arc<dyn DocStore> {
+        self.docs.clone()
+    }
+    fn blobs(&self) -> Arc<dyn BlobStore> {
+        self.blobs.clone()
+    }
+    fn queues(&self) -> Arc<dyn QueueStore> {
+        self.queues.clone()
+    }
+    fn region(&self) -> &str {
+        &self.region
+    }
+    fn target(&self) -> &str {
+        "local"
+    }
+    fn now(&self) -> Timestamp {
+        self.clock.now()
+    }
+    fn random_u128(&self) -> u128 {
+        u128::from_le_bytes(random_bytes::<16>())
+    }
+    fn sleep(&self, d: Duration) -> BoxFuture<'static, ()> {
+        Box::pin(tokio::time::sleep(d))
+    }
+    fn var(&self, name: &str) -> Option<String> {
+        self.vars
+            .get(name)
+            .cloned()
+            .or_else(|| std::env::var(name).ok())
+            .or_else(|| self.var_defaults.get(name).cloned())
+    }
+    fn secret<'a>(&'a self, name: &'a str) -> BoxFuture<'a, Result<String>> {
+        Box::pin(async move {
+            if let Some(v) = self.secrets.get(name) {
+                return Ok(v.clone());
+            }
+            // read on every call so `rondine secret set` applies without a restart
+            if let Some(path) = &self.secrets_file {
+                if let Ok(text) = std::fs::read_to_string(path) {
+                    let map: HashMap<String, String> = serde_json::from_str(&text)
+                        .map_err(|e| Error::internal(format!("{} is not a JSON object of strings: {e}", path.display())))?;
+                    if let Some(v) = map.get(name) {
+                        return Ok(v.clone());
+                    }
+                }
+            }
+            Err(Error::internal(format!("secret `{name}` is not set; run `rondine secret set <env> {name}`")))
+        })
+    }
+    fn fetch(&self, req: FetchRequest) -> BoxFuture<'static, Result<FetchResponse>> {
+        match &self.fetch_handler {
+            Some(h) => h(req),
+            None => rondine_fetch::fetch(req),
+        }
+    }
+}

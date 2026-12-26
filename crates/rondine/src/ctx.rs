@@ -1,0 +1,122 @@
+use crate::blob::{BlobStore, Bucket, BucketHandle};
+use crate::entity::Entity;
+use crate::fetch::{Fetch, FetchRequest, FetchResponse};
+use crate::http::Method;
+use crate::error::{Error, Result};
+use crate::id::Ulid;
+use crate::limits::{MAX_MESSAGE_BYTES, MAX_MESSAGE_DELAY};
+use crate::queue::{Message, QueueStore};
+use crate::store::DocStore;
+use crate::table::Table;
+use crate::time::Timestamp;
+use crate::BoxFuture;
+use std::sync::Arc;
+use std::time::Duration;
+
+/// What an adapter provides. Implemented by `rondine-local`, `rondine-aws`, ...
+pub trait Platform: Send + Sync + 'static {
+    fn docs(&self) -> Arc<dyn DocStore>;
+    fn blobs(&self) -> Arc<dyn BlobStore>;
+    fn queues(&self) -> Arc<dyn QueueStore>;
+    /// Region name, used as the origin of writes for replication.
+    fn region(&self) -> &str;
+    /// Target name from the topology (`aws-eu`, `local`, ...).
+    fn target(&self) -> &str;
+    fn now(&self) -> Timestamp;
+    fn random_u128(&self) -> u128;
+    fn sleep(&self, d: Duration) -> BoxFuture<'static, ()>;
+    /// Configuration value for the target (defaults declared by the app applied).
+    fn var(&self, name: &str) -> Option<String>;
+    /// A secret's value from the target's secret store. `Internal` if it is not configured
+    /// (a misconfiguration, so clients see a generic 500 and the details go to the logs).
+    fn secret<'a>(&'a self, name: &'a str) -> BoxFuture<'a, Result<String>>;
+    /// Sends an outbound HTTP request (see [`crate::fetch`]). The core has already checked the
+    /// URL, timeout and body size; adapters apply the timeout and follow redirects. Network
+    /// failures and timeouts are `Unavailable`.
+    fn fetch(&self, req: FetchRequest) -> BoxFuture<'static, Result<FetchResponse>>;
+}
+
+/// The handle every handler receives: tables, buckets, queues, time and config.
+#[derive(Clone)]
+pub struct Ctx {
+    platform: Arc<dyn Platform>,
+}
+
+impl Ctx {
+    pub fn new(platform: Arc<dyn Platform>) -> Self {
+        Ctx { platform }
+    }
+
+    /// Typed access to the table of `T`.
+    pub fn table<T: Entity>(&self) -> Table<T> {
+        Table::new(self.platform.docs())
+    }
+
+    /// Typed access to bucket `B`.
+    pub fn bucket<B: Bucket>(&self) -> BucketHandle<B> {
+        BucketHandle::new(self.platform.blobs())
+    }
+
+    /// Sends a message to the queue its type declares.
+    pub async fn send<M: Message>(&self, message: M) -> Result<()> {
+        self.send_delayed(message, Duration::ZERO).await
+    }
+
+    /// Sends a message that becomes visible after `delay` (at most 15 minutes).
+    pub async fn send_delayed<M: Message>(&self, message: M, delay: Duration) -> Result<()> {
+        if delay > MAX_MESSAGE_DELAY {
+            return Err(Error::limit_exceeded("message delay is longer than the portable 15 minutes"));
+        }
+        let body = serde_json::to_vec(&message)?;
+        if body.len() > MAX_MESSAGE_BYTES {
+            return Err(Error::limit_exceeded(format!(
+                "{}: message is {} bytes, the portable limit is {MAX_MESSAGE_BYTES}",
+                M::QUEUE,
+                body.len()
+            )));
+        }
+        self.platform.queues().send(M::QUEUE, body.into(), delay).await
+    }
+
+    pub fn now(&self) -> Timestamp {
+        self.platform.now()
+    }
+
+    /// A new ULID based on [`Ctx::now`].
+    pub fn ulid(&self) -> Ulid {
+        Ulid::from_parts(self.now().as_millis().max(0) as u64, self.platform.random_u128())
+    }
+
+    pub fn region(&self) -> &str {
+        self.platform.region()
+    }
+
+    pub fn target(&self) -> &str {
+        self.platform.target()
+    }
+
+    pub async fn sleep(&self, d: Duration) {
+        self.platform.sleep(d).await
+    }
+
+    /// A configuration variable the app declared with `.var(..)` or `.var_or(..)`.
+    pub fn var(&self, name: &str) -> Option<String> {
+        self.platform.var(name)
+    }
+
+    /// A secret the app declared with `.secret(..)`, from the target's secret store
+    /// (AWS Secrets Manager, Azure Key Vault, GCP Secret Manager, ...). Adapters cache values briefly.
+    pub async fn secret(&self, name: &str) -> Result<String> {
+        self.platform.secret(name).await
+    }
+
+    /// An outbound HTTP request that works on every target: build it, then `.await` it.
+    /// See [`crate::fetch`].
+    pub fn fetch(&self, method: Method, url: impl Into<String>) -> Fetch {
+        Fetch::new(self.platform.clone(), method, url)
+    }
+
+    pub fn platform(&self) -> &Arc<dyn Platform> {
+        &self.platform
+    }
+}

@@ -1,0 +1,317 @@
+# Rondine for coding agents
+
+Rondine is a Rust framework: one app runs on AWS, Azure, Google Cloud, Cloudflare and locally.
+Read this before writing code for an app that uses it. If you are changing Rondine itself, see
+the last section too.
+
+## Rules
+
+1. The app crate depends on `rondine` and `serde`, plus pure-logic crates if needed. Never add a
+   cloud SDK, a web framework, an HTTP client or `tokio` to it. `tokio` and `rondine-local` are
+   dev-dependencies, for tests.
+2. Register everything in `app()`. A handler or table that isn't registered does nothing.
+3. Get everything from `Ctx`: `ctx.now()`, `ctx.ulid()`, `ctx.sleep()`, `ctx.fetch()`, `ctx.var()`,
+   `ctx.secret()`. Don't use the system clock, random numbers, threads, environment variables, the
+   filesystem or global state: they break tests or some targets.
+4. Message, change and schedule handlers can run more than once. Make them idempotent.
+5. Where the app runs belongs in the deploy crate. Provider names never appear in the app crate.
+6. Never put a secret value in code. Declare its name with `.secret("NAME")`.
+7. Don't run `rondine up`, `rondine down` or `rondine secret set` unless the user asks: they change
+   real cloud accounts. `rondine down --delete-data` destroys data.
+
+## Work loop
+
+```sh
+cargo check            # keys, routes, extractors and field names are checked here
+rondine test           # cargo test --workspace, in-process
+rondine describe       # exits non-zero if the app or its environments have problems
+rondine start          # http://127.0.0.1:8700 (runs until stopped; use --no-watch in scripts)
+```
+
+`rondine describe --json` always exits 0; check that its `errors` array is empty.
+
+Install the command with `cargo install --git https://github.com/aaaristo/rondine rondine-cli`.
+Create an app with `rondine init my-app --rondine-git https://github.com/aaaristo/rondine`.
+
+## A complete app
+
+`app/src/lib.rs`:
+
+<!-- example:lib -->
+```rust
+use rondine::prelude::*;
+
+// Newtypes and unit enums can be key parts and path parameters.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, KeyPart)]
+#[serde(transparent)]
+pub struct UserId(pub String);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, KeyPart)]
+#[serde(rename_all = "snake_case")]
+pub enum Status {
+    Open,
+    Done,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Entity)]
+#[entity(
+    table = "tasks",
+    partition_key = user_id,
+    sort_key = id,
+    index(name = by_status, partition_key = status, sort_key = created_at),
+    replicate = lww,
+)]
+pub struct Task {
+    pub user_id: UserId,
+    pub id: Ulid,
+    pub title: String,
+    pub status: Status,
+    pub created_at: Timestamp,
+    #[serde(default)]
+    pub views: i64,
+    pub report: Option<BlobRef>,
+}
+
+#[derive(Bucket)]
+#[bucket(name = "reports", replicate = true)]
+pub struct Reports;
+
+#[derive(Debug, Clone, Serialize, Deserialize, Message)]
+#[message(queue = "write-report", max_attempts = 5)]
+pub struct WriteReport {
+    pub user_id: UserId,
+    pub id: Ulid,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct NewTask {
+    pub title: String,
+}
+
+#[endpoint(POST "/users/{user_id}/tasks")]
+pub async fn create_task(ctx: Ctx, Path(user_id): Path<UserId>, Json(req): Json<NewTask>) -> ApiResult<Created<Task>> {
+    if req.title.is_empty() {
+        return Err(ApiError::bad_request("title is empty"));
+    }
+    let task = Task {
+        user_id,
+        id: ctx.ulid(),
+        title: req.title,
+        status: Status::Open,
+        created_at: ctx.now(),
+        views: 0,
+        report: None,
+    };
+    ctx.table::<Task>().insert(&task).await?; // Conflict if the key exists
+    Ok(Created(task))
+}
+
+// `PageParams` reads ?limit=&cursor=, and the returned page carries the next cursor.
+#[endpoint(GET "/users/{user_id}/tasks")]
+pub async fn list_tasks(ctx: Ctx, Path(user_id): Path<UserId>, Query(p): Query<PageParams>) -> ApiResult<Json<Page<Task>>> {
+    let page = ctx.table::<Task>().query(Task::partition(&user_id)).desc().page(p).await?;
+    Ok(Json(page.map(Doc::into_inner)))
+}
+
+// Several path parameters are a tuple, in route order.
+#[endpoint(GET "/users/{user_id}/tasks/{id}")]
+pub async fn get_task(ctx: Ctx, Path((user_id, id)): Path<(UserId, Ulid)>) -> ApiResult<Json<Task>> {
+    let task = ctx.table::<Task>().get(&Task::key(&user_id, &id)).await?.or_not_found()?;
+    Ok(Json(task.into_inner()))
+}
+
+#[endpoint(POST "/users/{user_id}/tasks/{id}/done")]
+pub async fn finish_task(ctx: Ctx, Path((user_id, id)): Path<(UserId, Ulid)>) -> ApiResult<Json<Task>> {
+    // read, change, write; retried if someone else wrote in between, so the closure can run again
+    let task = ctx.table::<Task>().update(&Task::key(&user_id, &id), |t| t.status = Status::Done).await?;
+    Ok(Json(task.into_inner()))
+}
+
+#[endpoint(POST "/users/{user_id}/tasks/{id}/view")]
+pub async fn view_task(ctx: Ctx, Path((user_id, id)): Path<(UserId, Ulid)>) -> ApiResult<NoContent> {
+    // atomic, no read: use it for counters
+    ctx.table::<Task>()
+        .patch(&Task::key(&user_id, &id))
+        .when(field!(Task::status).eq(&Status::Open)) // else PreconditionFailed
+        .add(field!(Task::views), 1)
+        .await?;
+    Ok(NoContent)
+}
+
+/// Runs after a document changes. Send slow work to a queue.
+#[on_change(Task)]
+pub async fn task_changed(ctx: Ctx, change: Change<Task>) -> Result<()> {
+    if let Change::Upsert(t) = change {
+        if t.status == Status::Done && t.report.is_none() {
+            ctx.send(WriteReport { user_id: t.user_id.clone(), id: t.id }).await?;
+        }
+    }
+    Ok(())
+}
+
+/// An error makes the message retry, then go to the dead-letter queue.
+#[on_message]
+pub async fn write_report(ctx: Ctx, msg: WriteReport) -> Result<()> {
+    let key = Task::key(&msg.user_id, &msg.id);
+    let Some(task) = ctx.table::<Task>().get(&key).await? else { return Ok(()) };
+    if task.report.is_some() {
+        return Ok(()); // delivered twice
+    }
+    let blob = ctx
+        .bucket::<Reports>()
+        .put(format!("{}/{}.txt", msg.user_id.0, msg.id), format!("Done: {}", task.title))
+        .content_type("text/plain; charset=utf-8")
+        .await?;
+    ctx.table::<Task>().update(&key, |t| t.report = Some(blob.clone())).await?;
+    Ok(())
+}
+
+/// UTC cron. `run = once_globally` (default) or `every_region`.
+#[schedule(cron = "0 3 * * *", run = once_globally)]
+pub async fn close_stale(ctx: Ctx, tick: Tick) -> Result<()> {
+    let tasks = ctx.table::<Task>();
+    let mut stale = tasks
+        .query(Task::by_status(&Status::Open))
+        .sort_key(SortKey::lt(&(tick.scheduled_at - 30.days())))
+        .stream();
+    while let Some(t) = stale.try_next().await? {
+        tasks.update(&t.key(), |t| t.status = Status::Done).await?;
+    }
+    Ok(())
+}
+
+pub fn app() -> App {
+    App::new("tasks")
+        .endpoints(endpoints![create_task, list_tasks, get_task, finish_task, view_task])
+        .tables(tables![Task])
+        .bucket::<Reports>()
+        .on_change(task_changed)
+        .on_message(write_report)
+        .schedule(close_stale)
+}
+```
+
+`app/tests/tasks.rs`:
+
+<!-- example:test -->
+```rust
+use rondine::prelude::*;
+use rondine_local::LocalRuntime;
+use tasks::{Status, Task};
+
+#[tokio::test]
+async fn finished_tasks_get_a_report() {
+    let rt = LocalRuntime::builder(tasks::app())
+        .manual_clock(Timestamp::from_millis(1_800_000_000_000))
+        .build()
+        .unwrap();
+
+    let res = rt.call(RawRequest::post("/users/ada/tasks").json(&serde_json::json!({"title": "ship it"}))).await;
+    assert_eq!(res.status, StatusCode::CREATED, "{}", res.body_text());
+    let task: Task = res.body_json().unwrap();
+
+    let url = format!("/users/ada/tasks/{}", task.id);
+    assert_eq!(rt.call(RawRequest::post(&format!("{url}/view"))).await.status, StatusCode::NO_CONTENT);
+    assert_eq!(rt.call(RawRequest::post(&format!("{url}/done"))).await.status, StatusCode::OK);
+
+    rt.drain().await.unwrap(); // deliver changes and messages until nothing is left
+
+    let task: Task = rt.call(RawRequest::get(&url)).await.body_json().unwrap();
+    assert_eq!(task.views, 1);
+    assert!(task.report.is_some());
+}
+
+#[tokio::test]
+async fn stale_tasks_are_closed() {
+    let rt = LocalRuntime::builder(tasks::app())
+        .manual_clock(Timestamp::from_millis(1_800_000_000_000))
+        .build()
+        .unwrap();
+    let res = rt.call(RawRequest::post("/users/ada/tasks").json(&serde_json::json!({"title": "old"}))).await;
+    let task: Task = res.body_json().unwrap();
+
+    rt.advance(31.days());
+    rt.tick("close_stale").await.unwrap(); // the schedule's function name
+
+    let task: Task = rt.call(RawRequest::get(&format!("/users/ada/tasks/{}", task.id))).await.body_json().unwrap();
+    assert_eq!(task.status, Status::Done);
+}
+```
+
+## API reference
+
+**Entity attributes:** `table`, `partition_key`, `sort_key` (optional), `index(name, partition_key,
+sort_key)` (repeatable), `ttl = field`, `replicate = lww | none`. The derive generates
+`T::key(&pk, &sk)`, `T::partition(&pk)` and one function per index, such as `T::by_status(&v)`.
+Key parts: `String`, `Ulid`, `Timestamp`, `bool`, `u32`, `u64`, `i32`, `i64`, and types that derive
+`KeyPart`.
+
+| Table call | Notes |
+|---|---|
+| `get(&key)` | `Option<Doc<T>>`; `.or_not_found()?` turns `None` into a 404 |
+| `get_many(&keys)` | up to 100 keys, results in the same order |
+| `insert(&v)` / `put(&v)` | `insert` fails with `Conflict` if it exists; `put` overwrites |
+| `update(&key, closure)` | read-modify-write with retries; the closure may return `()` or `Result<()>` |
+| `replace(&doc)` | writes only if the document hasn't changed since you read it |
+| `patch(&key)` | `.when(..)`, `.set(field, &v)`, `.add(field, n)`, `.or_insert(&v)`; up to 8 changes |
+| `delete(&key)` | |
+| `query(partition or index)` | `.sort_key(..)`, `.desc()`, `.limit(n)`, `.cursor(c)`, `.page(p)`; `.await` for one page, `.stream()` for all |
+| `batch(T::partition(&pk))` | `.insert`, `.put`, `.replace`, `.delete`, then `.commit()`; atomic, one partition, up to 25 |
+
+Sort key conditions: `SortKey::{eq, lt, le, gt, ge, between, begins_with}`.
+
+**Buckets:** `put(key, bytes)`, `get`, `try_get`, `head`, `get_range`, `get_last`, `list`, `delete`,
+`presign_get(key, 5.minutes())` (a URL) and `presign_put(key, ..)` (method, URL and headers: send
+all of them to the client). Use presigned requests for anything that may exceed 6 MB.
+
+**Queues:** `ctx.send(msg)`, `ctx.send_delayed(msg, 5.minutes())` (up to 15 minutes).
+
+**Outbound HTTP:** `ctx.fetch(Method::POST, url).bearer(&token).json(&body).await?`, then
+`.error_for_status()?` and `.json::<T>()?`. In tests, `LocalRuntime::builder(app).fetch_handler(..)`
+answers instead of the network.
+
+**Configuration:** `.var("NAME")`, `.var_or("NAME", "default")` and `.secret("NAME")` on `App`; read
+them with `ctx.var("NAME")` and `ctx.secret("NAME").await?`. Every environment in the deploy crate
+must provide them: `Env::new().var("NAME", "value").secret("NAME")`. In tests, use `.var(..)` and
+`.secret(..)` on the `LocalRuntime` builder.
+
+**Extractors:** `Ctx`, `Path`, `Query`, `Json`, `HeaderMap`, `LastEventId`, `RawRequest`.
+**Responses:** `Json`, `Created`, `NoContent`, `Redirect`, `Sse`, `RawResponse`.
+**Errors:** endpoints return `ApiResult<T>`, other handlers `Result<T>`; `?` converts one into the
+other. Kinds: `NotFound`, `Conflict`, `PreconditionFailed`, `Invalid`, `LimitExceeded`,
+`Unavailable`, `Internal`.
+
+## Limits, enforced locally too
+
+6 MB bodies, 25 s to start a response, 400 KB documents, 1023-byte keys, 64 KB messages, 15 minutes
+of message delay, 14 minutes for a schedule or stream. All of them:
+[`limits.rs`](https://github.com/aaaristo/rondine/blob/main/crates/rondine/src/limits.rs).
+
+## What doesn't exist, so don't invent it
+
+- **Filters, scans, joins, aggregates and full-text search.** Every query needs a partition key, on
+  the table or on an index. Add an index for each access pattern; keep counts with `patch().add()`.
+- **Transactions across partitions or tables.** Use `batch` within one partition; otherwise use
+  change handlers and queues with idempotent steps.
+- **Old values in change handlers.** You get the latest version, and quick intermediate versions can
+  be skipped. Act on the current state.
+- **WebSockets.** Use `Sse` for server-to-client updates.
+- **Middleware and built-in authentication.** Check credentials in the handler; `examples/orders`
+  has a webhook that does.
+- **Data replication between clouds.** Only local regions replicate today.
+
+## Common mistakes
+
+- An index with few distinct partition values, like a status, concentrates traffic. Fine for
+  moderate volume; otherwise put something more selective in the key.
+- `patch` can't change fields used by a key, an index or the TTL. Use `update`.
+- A new field on a stored entity needs `#[serde(default)]` or `Option`, or old documents won't load.
+- A change handler that writes to its own table triggers itself. Guard it with a condition.
+
+## Changing Rondine itself
+
+- `crates/rondine` must stay free of provider SDKs, web frameworks and async runtimes.
+- Every core feature needs a check in `crates/rondine-conformance` that all adapters pass.
+- Run `cargo test --workspace --all-features`. The conformance suites need emulators; the top of each
+  `crates/rondine-*/tests/conformance.rs` says how to start them.
+- The code isn't formatted with `rustfmt`. Don't reformat files you aren't changing.

@@ -1,0 +1,129 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_call:
+
+permissions:
+  contents: read
+
+# bash with pipefail, so a failure is not hidden by a pipe
+defaults:
+  run:
+    shell: bash
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - run: cargo test --workspace --all-features --locked --no-fail-fast
+
+  msrv:
+    name: minimum Rust version
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - name: Install the rust-version of Cargo.toml
+        run: |
+          v=$(sed -n 's/^rust-version = "\(.*\)"/\1/p' Cargo.toml)
+          rustup toolchain install "$v" --profile minimal && rustup default "$v"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - run: cargo check --workspace --all-features --locked
+
+  package:
+    name: crates can be published
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - run: cargo publish --workspace --dry-run --locked
+
+  # The conformance suite against local emulators. Nothing contacts a real cloud account.
+  conformance:
+    name: conformance (${{ matrix.cloud }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        cloud: [aws, azure, gcp, cloudflare]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with: { key: "${{ matrix.cloud }}" }
+
+      - name: Start LocalStack
+        if: matrix.cloud == 'aws'
+        run: |
+          docker run -d -p 4566:4566 localstack/localstack:3.8
+          echo "RONDINE_TEST_LOCALSTACK=http://localhost:4566" >> "$GITHUB_ENV"
+          echo "WAIT_FOR=http://localhost:4566/_localstack/health" >> "$GITHUB_ENV"
+
+      - name: Start the Azure emulators
+        if: matrix.cloud == 'azure'
+        run: |
+          docker run -d -p 8081:8081 mcr.microsoft.com/cosmosdb/linux/azure-cosmos-emulator:vnext-preview
+          docker run -d -p 10000:10000 -p 10001:10001 mcr.microsoft.com/azure-storage/azurite \
+            azurite --blobHost 0.0.0.0 --queueHost 0.0.0.0 --skipApiVersionCheck --loose
+          docker run -d -p 8443:8443 -p 8080:8080 nagyesta/lowkey-vault:2.7.1
+          echo "RONDINE_TEST_AZURE_EMULATORS=1" >> "$GITHUB_ENV"
+          echo "WAIT_FOR=http://localhost:8081/ http://127.0.0.1:10000/ https://localhost:8443/ping" >> "$GITHUB_ENV"
+
+      - name: Start the GCP emulators
+        if: matrix.cloud == 'gcp'
+        run: |
+          image=gcr.io/google.com/cloudsdktool/google-cloud-cli:emulators
+          docker run -d -p 8090:8090 "$image" gcloud emulators firestore start --host-port=0.0.0.0:8090
+          docker run -d -p 8085:8085 "$image" gcloud beta emulators pubsub start --host-port=0.0.0.0:8085 --project=rn-test
+          docker run -d -p 4443:4443 fsouza/fake-gcs-server:1.56.1 -scheme http -port 4443 \
+            -external-url http://localhost:4443 -public-host localhost:4443
+          {
+            echo "RONDINE_TEST_GCP_EMULATORS=1"
+            echo "FIRESTORE_EMULATOR_HOST=localhost:8090"
+            echo "PUBSUB_EMULATOR_HOST=localhost:8085"
+            echo "STORAGE_EMULATOR_HOST=http://localhost:4443"
+            echo "WAIT_FOR=http://localhost:8090/ http://localhost:8085/ http://localhost:4443/storage/v1/b"
+          } >> "$GITHUB_ENV"
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        if: matrix.cloud == 'cloudflare'
+        with: { node-version: 22 }
+      - name: Prepare for workerd
+        if: matrix.cloud == 'cloudflare'
+        run: |
+          rustup target add wasm32-unknown-unknown
+          echo "RONDINE_TEST_CLOUDFLARE=1" >> "$GITHUB_ENV"
+
+      - name: Wait for the emulators
+        if: matrix.cloud != 'cloudflare'
+        run: |
+          for url in $WAIT_FOR; do
+            for _ in $(seq 120); do
+              curl -sk -m 2 -o /dev/null "$url" && continue 2
+              sleep 1
+            done
+            echo "::error::$url did not start"; docker ps -a; exit 1
+          done
+
+      - name: Run the suite
+        run: |
+          cargo test -p "rondine-${{ matrix.cloud }}" --all-features --locked --test conformance -- --nocapture 2>&1 | tee suite.log
+          # the suites skip themselves without their emulators; that must not pass here
+          if grep -E 'skip(ped|ping): set RONDINE_TEST' suite.log; then exit 1; fi

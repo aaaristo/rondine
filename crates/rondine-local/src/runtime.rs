@@ -1,0 +1,719 @@
+use crate::blobs::{Presigner, SqliteBlobStore};
+use crate::clock::Clock;
+use crate::db::{self, lock, random_bytes, sql, Db};
+use crate::docs::SqliteDocStore;
+use crate::platform::LocalPlatform;
+use crate::queue::SqliteQueue;
+use rondine::app::Manifest;
+use rondine::change::RawChange;
+use rondine::entity::Meta;
+use rondine::http::{ApiError, IntoResponse, RawRequest, RawResponse, StatusCode};
+use rondine::limits::RESPONSE_DEADLINE;
+use rondine::queue::RawMessage;
+use rondine::schedule::{RunPolicy, Tick};
+use rondine::entity::Replicate;
+use rondine::store::{ReplicatedWrite, StoredDoc};
+use rondine::http::Method;
+use rondine::blob::BlobStore;
+use rondine::entity::IndexKey;
+use rondine::{App, Ctx, Error, Result, Timestamp};
+use rusqlite::{params, OptionalExtension};
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use bytes::Bytes;
+
+/// Change deliveries attempted before a change is set aside in `failed_changes`.
+const MAX_CHANGE_ATTEMPTS: u32 = 5;
+
+/// Another local region to replicate with.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Peer {
+    pub region: String,
+    /// Base URL, e.g. `http://127.0.0.1:8701`.
+    pub url: String,
+}
+
+/// Builds a [`LocalRuntime`].
+pub struct LocalBuilder {
+    app: App,
+    data_dir: Option<PathBuf>,
+    region: String,
+    clock: Clock,
+    leader: bool,
+    peers: Vec<Peer>,
+    token: Option<String>,
+    chaos: bool,
+    secrets: HashMap<String, String>,
+    secrets_file: Option<PathBuf>,
+    vars: HashMap<String, String>,
+    fetch_handler: Option<crate::platform::FetchHandler>,
+}
+
+impl LocalBuilder {
+    /// Sets a configuration variable directly (tests); it wins over the process environment.
+    pub fn var(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
+        self.vars.insert(name.into(), value.into());
+        self
+    }
+    /// Answers `ctx.fetch` with `handler` instead of the network, so tests need no outside
+    /// services: `.fetch_handler(|req| async move { Ok(FetchResponse { .. }) })`.
+    pub fn fetch_handler<F, Fut>(mut self, handler: F) -> Self
+    where
+        F: Fn(rondine::fetch::FetchRequest) -> Fut + Send + Sync + 'static,
+        Fut: std::future::Future<Output = Result<rondine::fetch::FetchResponse>> + Send + 'static,
+    {
+        self.fetch_handler = Some(Arc::new(move |req| Box::pin(handler(req))));
+        self
+    }
+    /// Sets a secret directly (tests).
+    pub fn secret(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
+        self.secrets.insert(name.into(), value.into());
+        self
+    }
+    /// Reads secrets from a JSON file of `{ "NAME": "value" }`, on every access.
+    pub fn secrets_file(mut self, path: impl Into<PathBuf>) -> Self {
+        self.secrets_file = Some(path.into());
+        self
+    }
+    /// Keep everything in memory (the default).
+    pub fn in_memory(mut self) -> Self {
+        self.data_dir = None;
+        self
+    }
+    /// Persist to `dir/db.sqlite` and `dir/blobs/`.
+    pub fn data_dir(mut self, dir: impl Into<PathBuf>) -> Self {
+        self.data_dir = Some(dir.into());
+        self
+    }
+    pub fn region(mut self, region: impl Into<String>) -> Self {
+        self.region = region.into();
+        self
+    }
+    /// Use a manual clock starting at `start`; move it with [`LocalRuntime::advance`].
+    pub fn manual_clock(mut self, start: Timestamp) -> Self {
+        self.clock = Clock::manual(start);
+        self
+    }
+    /// Whether `run = once_globally` schedules fire here (default true).
+    pub fn leader(mut self, leader: bool) -> Self {
+        self.leader = leader;
+        self
+    }
+    /// Regions to replicate documents and blobs with (both ways once every region lists the others).
+    pub fn peers(mut self, peers: Vec<Peer>) -> Self {
+        self.peers = peers;
+        self
+    }
+    /// Shared secret that peers present on the replication endpoints.
+    pub fn replication_token(mut self, token: impl Into<String>) -> Self {
+        self.token = Some(token.into());
+        self
+    }
+    /// Duplicate and delayed deliveries plus replication lag, to surface handlers that aren't idempotent.
+    pub fn chaos(mut self, chaos: bool) -> Self {
+        self.chaos = chaos;
+        self
+    }
+
+    pub fn build(self) -> Result<LocalRuntime> {
+        self.app
+            .validate()
+            .map_err(|errs| Error::invalid(format!("app `{}` is invalid:\n  - {}", self.app.name(), errs.join("\n  - "))))?;
+        let db = db::open(self.data_dir.as_ref().map(|d| d.join("db.sqlite")).as_deref())?;
+        let secret = load_or_create_secret(&db)?;
+        let docs = Arc::new(SqliteDocStore::new(db.clone(), self.clock.clone(), self.region.clone()));
+        let blobs = Arc::new(SqliteBlobStore::new(
+            db.clone(),
+            self.data_dir.as_ref().map(|d| d.join("blobs")),
+            self.clock.clone(),
+            Presigner::new(secret, "http://127.0.0.1:8700".to_owned()),
+        ));
+        let queues = Arc::new(SqliteQueue::new(db.clone(), self.clock.clone()));
+        let var_defaults = self
+            .app
+            .var_descriptors()
+            .iter()
+            .filter_map(|v| v.default.map(|d| (v.name.to_owned(), d.to_owned())))
+            .collect();
+        let platform = Arc::new(LocalPlatform {
+            docs,
+            blobs,
+            queues,
+            region: self.region,
+            clock: self.clock,
+            var_defaults,
+            vars: self.vars,
+            secrets: self.secrets,
+            secrets_file: self.secrets_file,
+            fetch_handler: self.fetch_handler,
+        });
+        let ctx = Ctx::new(platform.clone());
+        Ok(LocalRuntime {
+            inner: Arc::new(Inner {
+                app: self.app,
+                ctx,
+                platform,
+                db,
+                change_failures: Mutex::new(HashMap::new()),
+                leader: self.leader,
+                peers: self.peers,
+                token: self.token,
+                chaos: self.chaos,
+            }),
+        })
+    }
+}
+
+fn load_or_create_secret(db: &Db) -> Result<Vec<u8>> {
+    let conn = lock(db);
+    let existing: Option<Vec<u8>> = conn
+        .query_row("SELECT v FROM settings WHERE k = 'presign_secret'", [], |r| r.get(0))
+        .optional()
+        .map_err(sql)?;
+    if let Some(s) = existing {
+        return Ok(s);
+    }
+    let s = random_bytes::<32>().to_vec();
+    conn.execute("INSERT INTO settings (k, v) VALUES ('presign_secret', ?1)", params![s]).map_err(sql)?;
+    Ok(s)
+}
+
+struct Inner {
+    app: App,
+    ctx: Ctx,
+    platform: Arc<LocalPlatform>,
+    db: Db,
+    change_failures: Mutex<HashMap<i64, u32>>,
+    leader: bool,
+    peers: Vec<Peer>,
+    token: Option<String>,
+    chaos: bool,
+}
+
+/// True with probability `p`.
+fn chance(p: f64) -> bool {
+    (u32::from_le_bytes(random_bytes::<4>()) as f64 / u32::MAX as f64) < p
+}
+
+fn random_ms(max: u64) -> u64 {
+    u64::from_le_bytes(random_bytes::<8>()) % max.max(1)
+}
+
+/// What a [`LocalRuntime::drain`] call delivered.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DrainReport {
+    pub changes: usize,
+    pub messages: usize,
+}
+
+/// A message that exhausted its attempts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeadLetter {
+    pub id: String,
+    pub queue: String,
+    pub body: Vec<u8>,
+    pub attempts: u32,
+    pub error: String,
+}
+
+/// Runs an [`App`] in this process: HTTP calls, change feed, queues and schedules.
+#[derive(Clone)]
+pub struct LocalRuntime {
+    inner: Arc<Inner>,
+}
+
+impl LocalRuntime {
+    pub fn builder(app: App) -> LocalBuilder {
+        LocalBuilder {
+            app,
+            data_dir: None,
+            region: "local".to_owned(),
+            clock: Clock::System,
+            leader: true,
+            peers: Vec::new(),
+            token: None,
+            chaos: false,
+            secrets: HashMap::new(),
+            secrets_file: None,
+            vars: HashMap::new(),
+            fetch_handler: None,
+        }
+    }
+
+    /// An in-memory runtime with the system clock.
+    pub fn in_memory(app: App) -> Result<Self> {
+        Self::builder(app).build()
+    }
+
+    pub fn ctx(&self) -> &Ctx {
+        &self.inner.ctx
+    }
+
+    pub fn app(&self) -> &App {
+        &self.inner.app
+    }
+
+    pub fn manifest(&self) -> Manifest {
+        self.inner.app.manifest()
+    }
+
+    pub fn now(&self) -> Timestamp {
+        self.inner.platform.clock.now()
+    }
+
+    /// Moves a manual clock forward (see [`LocalBuilder::manual_clock`]).
+    pub fn advance(&self, d: Duration) {
+        self.inner.platform.clock.advance(d)
+    }
+
+    pub(crate) fn set_base_url(&self, url: String) {
+        self.inner.platform.blobs.presigner.set_base_url(url);
+    }
+
+    /// Handles one HTTP request in-process, with the portable response deadline.
+    pub async fn call(&self, req: RawRequest) -> RawResponse {
+        match tokio::time::timeout(RESPONSE_DEADLINE, self.inner.app.handle_http(&self.inner.ctx, req)).await {
+            Ok(res) => res,
+            Err(_) => ApiError::new(StatusCode::GATEWAY_TIMEOUT, "the handler took longer than the portable 25 s")
+                .into_response(),
+        }
+    }
+
+    /// Delivers pending changes and ready messages until nothing is left.
+    /// Messages waiting for a retry delay stay queued; [`LocalRuntime::advance`] the clock to release them.
+    pub async fn drain(&self) -> Result<DrainReport> {
+        let mut report = DrainReport::default();
+        for _ in 0..10_000 {
+            let c = self.process_changes().await?;
+            let m = self.process_messages().await?;
+            report.changes += c;
+            report.messages += m;
+            if c == 0 && m == 0 {
+                self.inner.platform.docs.purge_expired()?;
+                return Ok(report);
+            }
+        }
+        Err(Error::internal("drain did not settle: handlers keep producing work"))
+    }
+
+    /// Runs a schedule now, regardless of its cron expression.
+    pub async fn tick(&self, schedule: &str) -> Result<()> {
+        let tick = Tick::new(schedule.to_owned(), self.now());
+        self.inner.app.handle_tick(&self.inner.ctx, tick).await
+    }
+
+    /// Messages that exhausted their attempts.
+    pub fn dead_letters(&self) -> Result<Vec<DeadLetter>> {
+        let conn = lock(&self.inner.db);
+        let mut stmt = conn
+            .prepare("SELECT id, queue, body, attempts, error FROM dead_letters ORDER BY failed_at, id")
+            .map_err(sql)?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok(DeadLetter { id: r.get(0)?, queue: r.get(1)?, body: r.get(2)?, attempts: r.get(3)?, error: r.get(4)? })
+            })
+            .map_err(sql)?
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(sql)?;
+        Ok(rows)
+    }
+
+    async fn process_changes(&self) -> Result<usize> {
+        let rows: Vec<(i64, RawChange)> = {
+            let conn = lock(&self.inner.db);
+            let cursor: i64 = conn
+                .query_row("SELECT seq FROM cursors WHERE name = 'changes'", [], |r| r.get(0))
+                .optional()
+                .map_err(sql)?
+                .unwrap_or(0);
+            let mut stmt = conn
+                .prepare("SELECT seq, tbl, pk, sk, body, meta FROM changes WHERE seq > ?1 ORDER BY seq LIMIT 100")
+                .map_err(sql)?;
+            let raw = stmt
+                .query_map(params![cursor], |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                        r.get::<_, Option<String>>(4)?,
+                        r.get::<_, String>(5)?,
+                    ))
+                })
+                .map_err(sql)?
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .map_err(sql)?;
+            let mut out = Vec::with_capacity(raw.len());
+            for (seq, table, pk, sk, body, meta) in raw {
+                let body = body.map(|b| serde_json::from_str(&b)).transpose()?;
+                let meta: Meta = serde_json::from_str(&meta)?;
+                out.push((seq, RawChange { table, doc: StoredDoc { pk, sk, body, meta } }));
+            }
+            out
+        };
+
+        let mut processed = 0;
+        for (seq, change) in rows {
+            let (table, pk, sk) = (change.table.clone(), change.doc.pk.clone(), change.doc.sk.clone());
+            let result = self.inner.app.handle_change(&self.inner.ctx, change).await;
+            processed += 1;
+            match result {
+                Ok(()) => {
+                    self.inner.change_failures.lock().unwrap_or_else(|p| p.into_inner()).remove(&seq);
+                    if self.inner.chaos && chance(0.1) {
+                        // chaos: deliver this change again
+                        break;
+                    }
+                    self.set_change_cursor(seq)?;
+                }
+                Err(e) => {
+                    let attempts = {
+                        let mut f = self.inner.change_failures.lock().unwrap_or_else(|p| p.into_inner());
+                        let n = f.entry(seq).or_insert(0);
+                        *n += 1;
+                        *n
+                    };
+                    if attempts >= MAX_CHANGE_ATTEMPTS {
+                        eprintln!("rondine-local: change {seq} on {table} failed {attempts} times, setting it aside: {e}");
+                        lock(&self.inner.db)
+                            .execute(
+                                "INSERT OR REPLACE INTO failed_changes (seq, tbl, pk, sk, error, failed_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                                params![seq, table, pk, sk, e.to_string(), self.now().as_millis()],
+                            )
+                            .map_err(sql)?;
+                        self.set_change_cursor(seq)?;
+                    } else {
+                        // keep per-partition order: retry this change before later ones
+                        break;
+                    }
+                }
+            }
+        }
+        Ok(processed)
+    }
+
+    fn set_change_cursor(&self, seq: i64) -> Result<()> {
+        lock(&self.inner.db)
+            .execute(
+                "INSERT INTO cursors (name, seq) VALUES ('changes', ?1) ON CONFLICT (name) DO UPDATE SET seq = excluded.seq",
+                params![seq],
+            )
+            .map_err(sql)?;
+        Ok(())
+    }
+
+    async fn process_messages(&self) -> Result<usize> {
+        let now = self.now();
+        let rows: Vec<(String, String, Vec<u8>, u32)> = {
+            let conn = lock(&self.inner.db);
+            let mut stmt = conn
+                .prepare("SELECT id, queue, body, attempts FROM messages WHERE visible_at <= ?1 ORDER BY visible_at, id LIMIT 50")
+                .map_err(sql)?;
+            let rows = stmt
+                .query_map(params![now.as_millis()], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+                .map_err(sql)?
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .map_err(sql)?;
+            rows
+        };
+        let mut processed = 0;
+        for (id, queue, body, attempts) in rows {
+            processed += 1;
+            let attempt = attempts + 1;
+            if !self.inner.app.has_consumer(&queue) {
+                self.dead_letter(&id, &queue, &body, attempt, &format!("no consumer for queue `{queue}`"))?;
+                continue;
+            }
+            if self.inner.chaos && chance(0.1) {
+                // chaos: delay this delivery
+                let later = now + Duration::from_millis(100 + random_ms(2000));
+                lock(&self.inner.db)
+                    .execute("UPDATE messages SET visible_at = ?1 WHERE id = ?2", params![later.as_millis(), id])
+                    .map_err(sql)?;
+                continue;
+            }
+            let msg = RawMessage { queue: queue.clone(), id: id.clone(), body: body.clone().into(), attempt };
+            match self.inner.app.handle_message(&self.inner.ctx, msg).await {
+                Ok(()) if self.inner.chaos && chance(0.1) => {
+                    // chaos: deliver the same message again shortly
+                    let later = self.now() + Duration::from_millis(500);
+                    lock(&self.inner.db)
+                        .execute("UPDATE messages SET visible_at = ?1 WHERE id = ?2", params![later.as_millis(), id])
+                        .map_err(sql)?;
+                }
+                Ok(()) => {
+                    lock(&self.inner.db).execute("DELETE FROM messages WHERE id = ?1", params![id]).map_err(sql)?;
+                }
+                Err(e) if attempt >= self.inner.app.max_attempts(&queue) => {
+                    self.dead_letter(&id, &queue, &body, attempt, &e.to_string())?;
+                }
+                Err(_) => {
+                    // exponential backoff: 1 s, 2 s, 4 s ... capped at 60 s
+                    let backoff = Duration::from_secs((1u64 << (attempt - 1).min(6)).min(60));
+                    lock(&self.inner.db)
+                        .execute(
+                            "UPDATE messages SET attempts = ?1, visible_at = ?2 WHERE id = ?3",
+                            params![attempt, (self.now() + backoff).as_millis(), id],
+                        )
+                        .map_err(sql)?;
+                }
+            }
+        }
+        Ok(processed)
+    }
+
+    fn dead_letter(&self, id: &str, queue: &str, body: &[u8], attempts: u32, error: &str) -> Result<()> {
+        eprintln!("rondine-local: message {id} on `{queue}` moved to dead letters after {attempts} attempt(s): {error}");
+        let mut conn = lock(&self.inner.db);
+        let tx = conn.transaction().map_err(sql)?;
+        tx.execute(
+            "INSERT OR REPLACE INTO dead_letters (id, queue, body, attempts, error, failed_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![id, queue, body, attempts, error, self.now().as_millis()],
+        )
+        .map_err(sql)?;
+        tx.execute("DELETE FROM messages WHERE id = ?1", params![id]).map_err(sql)?;
+        tx.commit().map_err(sql)
+    }
+
+    /// Fires schedules that are due. The first time a schedule is seen it starts counting from now.
+    pub async fn process_schedules(&self) -> Result<usize> {
+        let now = self.now();
+        let mut fired = 0;
+        for s in self.inner.app.schedules() {
+            if s.run == RunPolicy::OnceGlobally && !self.inner.leader {
+                continue;
+            }
+            let Ok(cron) = &s.cron else { continue };
+            let last: Option<i64> = lock(&self.inner.db)
+                .query_row("SELECT last_fired FROM schedule_state WHERE name = ?1", params![s.name], |r| r.get(0))
+                .optional()
+                .map_err(sql)?;
+            let Some(last) = last else {
+                self.set_last_fired(s.name, now)?;
+                continue;
+            };
+            // the latest due time at or before now (missed runs collapse into one)
+            let mut due = None;
+            let mut t = Timestamp::from_millis(last);
+            while let Some(next) = cron.next_after(t) {
+                if next > now {
+                    break;
+                }
+                due = Some(next);
+                t = next;
+            }
+            if let Some(scheduled_at) = due {
+                self.set_last_fired(s.name, scheduled_at)?;
+                let tick = Tick::new(s.name.to_owned(), scheduled_at);
+                if let Err(e) = self.inner.app.handle_tick(&self.inner.ctx, tick).await {
+                    eprintln!("rondine-local: schedule `{}` failed: {e}", s.name);
+                }
+                fired += 1;
+            }
+        }
+        Ok(fired)
+    }
+
+    fn set_last_fired(&self, name: &str, at: Timestamp) -> Result<()> {
+        lock(&self.inner.db)
+            .execute(
+                "INSERT INTO schedule_state (name, last_fired) VALUES (?1, ?2)
+                 ON CONFLICT (name) DO UPDATE SET last_fired = excluded.last_fired",
+                params![name, at.as_millis()],
+            )
+            .map_err(sql)?;
+        Ok(())
+    }
+
+    /// Background loop used by [`LocalRuntime::serve`]: schedules, change feed and queues.
+    pub async fn run_background(&self) {
+        loop {
+            if let Err(e) = self.process_schedules().await {
+                eprintln!("rondine-local: schedules: {e}");
+            }
+            if let Err(e) = self.drain().await {
+                eprintln!("rondine-local: background delivery: {e}");
+            }
+            // chaos: replication lag (skip half of the rounds)
+            let skip = self.inner.peers.is_empty() || (self.inner.chaos && chance(0.5));
+            if !skip {
+                if let Err(e) = self.replicate_once().await {
+                    eprintln!("rondine-local: replication: {e}");
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    }
+
+    pub(crate) fn platform(&self) -> &Arc<LocalPlatform> {
+        &self.inner.platform
+    }
+
+    pub(crate) fn replication_token(&self) -> Option<&str> {
+        self.inner.token.as_deref()
+    }
+
+    fn cursor(&self, name: &str) -> Result<i64> {
+        Ok(lock(&self.inner.db)
+            .query_row("SELECT seq FROM cursors WHERE name = ?1", params![name], |r| r.get(0))
+            .optional()
+            .map_err(sql)?
+            .unwrap_or(0))
+    }
+
+    fn set_cursor(&self, name: &str, seq: i64) -> Result<()> {
+        lock(&self.inner.db)
+            .execute(
+                "INSERT INTO cursors (name, seq) VALUES (?1, ?2) ON CONFLICT (name) DO UPDATE SET seq = excluded.seq",
+                params![name, seq],
+            )
+            .map_err(sql)?;
+        Ok(())
+    }
+
+    fn auth_headers(&self) -> Vec<(&'static str, String)> {
+        let mut h = vec![("x-rondine-origin", self.inner.platform.region.clone())];
+        if let Some(t) = &self.inner.token {
+            h.push(("authorization", format!("Bearer {t}")));
+        }
+        h
+    }
+
+    /// Relays writes made in this region to every peer: documents of `replicate = lww`
+    /// tables and blobs of `replicate = true` buckets. Peers apply them last-writer-wins.
+    pub async fn replicate_once(&self) -> Result<usize> {
+        let region = self.inner.platform.region.clone();
+        let tables: Vec<&str> = self
+            .inner
+            .app
+            .table_descriptors()
+            .iter()
+            .filter(|t| t.replicate == Replicate::Lww)
+            .map(|t| t.name)
+            .collect();
+        let buckets: Vec<&str> =
+            self.inner.app.bucket_descriptors().iter().filter(|b| b.replicate).map(|b| b.name).collect();
+        let mut sent = 0;
+        for peer in &self.inner.peers {
+            sent += self.replicate_docs(peer, &region, &tables).await?;
+            sent += self.replicate_blobs(peer, &buckets).await?;
+        }
+        Ok(sent)
+    }
+
+    async fn replicate_docs(&self, peer: &Peer, region: &str, tables: &[&str]) -> Result<usize> {
+        let cursor_name = format!("replicate:{}", peer.region);
+        let cursor = self.cursor(&cursor_name)?;
+        type Row = (i64, String, String, String, Option<String>, String, Option<String>, Option<i64>);
+        let rows: Vec<Row> = {
+            let conn = lock(&self.inner.db);
+            let mut stmt = conn
+                .prepare(
+                    "SELECT seq, tbl, pk, sk, body, meta, indexes, expires_at FROM changes
+                     WHERE seq > ?1 ORDER BY seq LIMIT 200",
+                )
+                .map_err(sql)?;
+            let rows = stmt
+                .query_map(params![cursor], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?))
+                })
+                .map_err(sql)?
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .map_err(sql)?;
+            rows
+        };
+        let Some(last) = rows.last().map(|r| r.0) else { return Ok(0) };
+        let mut writes = Vec::new();
+        for (_, table, pk, sk, body, meta, indexes, expires_at) in rows {
+            let meta: Meta = serde_json::from_str(&meta)?;
+            if meta.origin != region || !tables.contains(&table.as_str()) {
+                continue;
+            }
+            let indexes: Vec<IndexKey> = indexes.map(|i| serde_json::from_str(&i)).transpose()?.unwrap_or_default();
+            writes.push(ReplicatedWrite {
+                table,
+                pk,
+                sk,
+                body: body.map(|b| serde_json::from_str(&b)).transpose()?,
+                meta,
+                indexes,
+                expires_at: expires_at.map(Timestamp::from_millis),
+            });
+        }
+        let n = writes.len();
+        if n > 0 {
+            let body = serde_json::to_vec(&serde_json::json!({ "writes": writes }))?;
+            let mut headers = self.auth_headers();
+            headers.push(("content-type", "application/json".to_owned()));
+            let (status, resp) = crate::client::request(
+                Method::POST,
+                &format!("{}/_rondine/replicate", peer.url),
+                &headers,
+                body.into(),
+            )
+            .await?;
+            if !status.is_success() {
+                return Err(Error::unavailable(format!(
+                    "peer {} rejected replication: {status} {}",
+                    peer.region,
+                    String::from_utf8_lossy(&resp)
+                )));
+            }
+        }
+        self.set_cursor(&cursor_name, last)?;
+        Ok(n)
+    }
+
+    async fn replicate_blobs(&self, peer: &Peer, buckets: &[&str]) -> Result<usize> {
+        let cursor_name = format!("replicate-blobs:{}", peer.region);
+        let cursor = self.cursor(&cursor_name)?;
+        let rows: Vec<(i64, String, String, bool)> = {
+            let conn = lock(&self.inner.db);
+            let mut stmt = conn
+                .prepare("SELECT seq, bucket, key, deleted FROM blob_changes WHERE seq > ?1 ORDER BY seq LIMIT 50")
+                .map_err(sql)?;
+            let rows = stmt
+                .query_map(params![cursor], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+                .map_err(sql)?
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .map_err(sql)?;
+            rows
+        };
+        let mut sent = 0;
+        for (seq, bucket, key, deleted) in rows {
+            if buckets.contains(&bucket.as_str()) {
+                let query = serde_urlencoded::to_string([("bucket", &bucket), ("key", &key)])
+                    .map_err(|e| Error::internal(e.to_string()))?;
+                let url = format!("{}/_rondine/replicate/blob?{query}", peer.url);
+                let mut headers = self.auth_headers();
+                let result = if deleted {
+                    Some(crate::client::request(Method::DELETE, &url, &headers, Bytes::new()).await?)
+                } else {
+                    match self.inner.platform.blobs.get(&bucket, &key).await? {
+                        Some(blob) => {
+                            if let Some(ct) = blob.content_type {
+                                headers.push(("content-type", ct));
+                            }
+                            Some(crate::client::request(Method::PUT, &url, &headers, blob.bytes).await?)
+                        }
+                        None => None, // deleted since; the delete is a later outbox entry
+                    }
+                };
+                if let Some((status, resp)) = result {
+                    if !status.is_success() {
+                        return Err(Error::unavailable(format!(
+                            "peer {} rejected blob replication: {status} {}",
+                            peer.region,
+                            String::from_utf8_lossy(&resp)
+                        )));
+                    }
+                    sent += 1;
+                }
+            }
+            self.set_cursor(&cursor_name, seq)?;
+        }
+        Ok(sent)
+    }
+}

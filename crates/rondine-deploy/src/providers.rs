@@ -1,0 +1,420 @@
+//! Typed target builders, one module per provider. Provider-specific options live
+//! only on that provider's target, so `azure::Network` cannot end up on an AWS target.
+
+use crate::generator::GeneratorRef;
+use crate::topology::ResourceRef;
+use serde::Serialize;
+use serde_json::{json, Value};
+
+/// "Use this existing resource for that logical one."
+#[derive(Debug, Clone, Serialize)]
+pub struct Binding {
+    pub resource: ResourceRef,
+    pub existing: Value,
+}
+
+macro_rules! common_target_methods {
+    () => {
+        /// Uses a custom generator for this target's infrastructure.
+        pub fn generator(mut self, g: impl crate::Generator + 'static) -> Self {
+            self.generator = Some(crate::generator::GeneratorRef::new(g));
+            self
+        }
+    };
+}
+
+pub mod aws {
+    use super::*;
+    use rondine::{Bucket, Entity, Resource};
+
+    #[derive(Debug, Clone, Serialize)]
+    pub struct AwsTarget {
+        pub name: String,
+        pub region: Option<String>,
+        pub account: Option<String>,
+        /// Named profile from `~/.aws/config` to deploy with.
+        pub profile: Option<String>,
+        /// IAM Identity Center sign-in used by `rondine login`.
+        pub sso: Option<AwsSso>,
+        pub suffix: Option<String>,
+        pub role_arn: Option<String>,
+        pub vpc: Option<Vpc>,
+        pub bindings: Vec<Binding>,
+        /// Secret name → existing Secrets Manager secret (name or ARN).
+        pub secret_refs: std::collections::BTreeMap<String, String>,
+        pub generator: Option<GeneratorRef>,
+    }
+
+    pub fn target(name: &str) -> AwsTarget {
+        AwsTarget {
+            name: name.to_owned(),
+            region: None,
+            account: None,
+            profile: None,
+            sso: None,
+            suffix: None,
+            role_arn: None,
+            vpc: None,
+            bindings: Vec::new(),
+            secret_refs: Default::default(),
+            generator: None,
+        }
+    }
+
+    impl AwsTarget {
+        /// Takes a secret from an existing Secrets Manager secret (name or ARN) instead of the
+        /// one rondine manages. The function gets read access to exactly that secret.
+        pub fn secret_ref(mut self, name: &str, secret: &str) -> Self {
+            self.secret_refs.insert(name.to_owned(), secret.to_owned());
+            self
+        }
+        pub fn region(mut self, region: &str) -> Self {
+            self.region = Some(region.to_owned());
+            self
+        }
+        /// The AWS account this target deploys into (required).
+        pub fn account(mut self, account_id: &str) -> Self {
+            self.account = Some(account_id.to_owned());
+            self
+        }
+        /// Deploy with this named profile from `~/.aws/config`.
+        pub fn profile(mut self, profile: &str) -> Self {
+            self.profile = Some(profile.to_owned());
+            self
+        }
+        /// Sign in through IAM Identity Center: the portal start URL and the role to assume.
+        pub fn sso(mut self, start_url: &str, role: &str) -> Self {
+            self.sso = Some(AwsSso { start_url: start_url.to_owned(), role: role.to_owned() });
+            self
+        }
+        /// Appended to generated resource names, e.g. `stg`.
+        pub fn suffix(mut self, suffix: &str) -> Self {
+            self.suffix = Some(suffix.to_owned());
+            self
+        }
+        /// Runs functions as this existing IAM role instead of a generated one.
+        pub fn role_arn(mut self, arn: &str) -> Self {
+            self.role_arn = Some(arn.to_owned());
+            self
+        }
+        pub fn vpc(mut self, vpc: Vpc) -> Self {
+            self.vpc = Some(vpc);
+            self
+        }
+        /// Uses an existing S3 bucket for bucket `B`.
+        pub fn bind<B: Bucket + Resource>(mut self, b: S3Bucket) -> Self {
+            self.bindings.push(Binding { resource: ResourceRef::of::<B>(), existing: json!({ "bucket": b.0 }) });
+            self
+        }
+        /// Uses an existing DynamoDB table for entity `T`.
+        pub fn bind_table<T: Entity + Resource>(mut self, t: DynamoTable) -> Self {
+            self.bindings.push(Binding { resource: ResourceRef::of::<T>(), existing: json!({ "table": t.0 }) });
+            self
+        }
+        common_target_methods!();
+    }
+
+    #[derive(Debug, Clone, Serialize)]
+    pub struct AwsSso {
+        pub start_url: String,
+        pub role: String,
+    }
+
+    pub struct S3Bucket(String);
+    impl S3Bucket {
+        pub fn existing(name: &str) -> Self {
+            S3Bucket(name.to_owned())
+        }
+    }
+
+    pub struct DynamoTable(String);
+    impl DynamoTable {
+        pub fn existing(name: &str) -> Self {
+            DynamoTable(name.to_owned())
+        }
+    }
+
+    #[derive(Debug, Clone, Serialize)]
+    pub struct Vpc {
+        pub id: String,
+        pub subnets: Vec<String>,
+        pub security_groups: Vec<String>,
+    }
+    impl Vpc {
+        pub fn existing(id: &str) -> Self {
+            Vpc { id: id.to_owned(), subnets: Vec::new(), security_groups: Vec::new() }
+        }
+        pub fn subnets(mut self, ids: &[&str]) -> Self {
+            self.subnets = ids.iter().map(|s| s.to_string()).collect();
+            self
+        }
+        pub fn security_groups(mut self, ids: &[&str]) -> Self {
+            self.security_groups = ids.iter().map(|s| s.to_string()).collect();
+            self
+        }
+    }
+}
+
+pub mod azure {
+    use super::*;
+    use rondine::{Bucket, Entity, Resource};
+
+    #[derive(Debug, Clone, Serialize)]
+    pub struct AzureTarget {
+        pub name: String,
+        pub region: Option<String>,
+        pub tenant: Option<String>,
+        pub subscription: Option<String>,
+        pub resource_group: Option<String>,
+        pub network: Option<Network>,
+        pub identity: Option<String>,
+        pub bindings: Vec<Binding>,
+        /// Secret name → existing Key Vault secret (name in the target's vault, or a secret URI).
+        pub secret_refs: std::collections::BTreeMap<String, String>,
+        pub generator: Option<GeneratorRef>,
+    }
+
+    pub fn target(name: &str) -> AzureTarget {
+        AzureTarget {
+            name: name.to_owned(),
+            region: None,
+            tenant: None,
+            subscription: None,
+            resource_group: None,
+            network: None,
+            identity: None,
+            bindings: Vec::new(),
+            secret_refs: Default::default(),
+            generator: None,
+        }
+    }
+
+    impl AzureTarget {
+        /// Takes a secret from an existing Key Vault secret instead of the one rondine manages.
+        pub fn secret_ref(mut self, name: &str, secret: &str) -> Self {
+            self.secret_refs.insert(name.to_owned(), secret.to_owned());
+            self
+        }
+        pub fn region(mut self, region: &str) -> Self {
+            self.region = Some(region.to_owned());
+            self
+        }
+        /// The Entra ID tenant to sign in to (domain or ID).
+        pub fn tenant(mut self, tenant: &str) -> Self {
+            self.tenant = Some(tenant.to_owned());
+            self
+        }
+        /// The Azure subscription this target deploys into (required).
+        pub fn subscription(mut self, id: &str) -> Self {
+            self.subscription = Some(id.to_owned());
+            self
+        }
+        pub fn resource_group(mut self, name: &str) -> Self {
+            self.resource_group = Some(name.to_owned());
+            self
+        }
+        pub fn network(mut self, n: Network) -> Self {
+            self.network = Some(n);
+            self
+        }
+        pub fn identity(mut self, i: Identity) -> Self {
+            self.identity = Some(i.0);
+            self
+        }
+        /// Uses an existing storage account container for bucket `B`.
+        pub fn bind<B: Bucket + Resource>(mut self, c: Container) -> Self {
+            self.bindings.push(Binding {
+                resource: ResourceRef::of::<B>(),
+                existing: json!({ "account": c.account, "container": c.container }),
+            });
+            self
+        }
+        /// Uses an existing Cosmos DB container for entity `T`.
+        pub fn bind_table<T: Entity + Resource>(mut self, c: CosmosContainer) -> Self {
+            self.bindings.push(Binding {
+                resource: ResourceRef::of::<T>(),
+                existing: json!({ "account": c.account, "database": c.database, "container": c.container }),
+            });
+            self
+        }
+        common_target_methods!();
+    }
+
+    pub struct Container {
+        account: String,
+        container: String,
+    }
+    impl Container {
+        pub fn existing(account: &str, container: &str) -> Self {
+            Container { account: account.to_owned(), container: container.to_owned() }
+        }
+    }
+
+    pub struct CosmosContainer {
+        account: String,
+        database: String,
+        container: String,
+    }
+    impl CosmosContainer {
+        pub fn existing(account: &str, database: &str, container: &str) -> Self {
+            CosmosContainer { account: account.to_owned(), database: database.to_owned(), container: container.to_owned() }
+        }
+    }
+
+    pub struct Identity(String);
+    impl Identity {
+        /// A user-assigned managed identity, by resource ID.
+        pub fn existing(resource_id: &str) -> Self {
+            Identity(resource_id.to_owned())
+        }
+    }
+
+    #[derive(Debug, Clone, Serialize)]
+    pub struct Network {
+        pub subnet_id: String,
+        pub private_endpoints: bool,
+    }
+    impl Network {
+        pub fn existing_subnet(subnet_id: &str) -> Self {
+            Network { subnet_id: subnet_id.to_owned(), private_endpoints: false }
+        }
+        /// Reach storage and databases through private endpoints only.
+        pub fn private_endpoints(mut self) -> Self {
+            self.private_endpoints = true;
+            self
+        }
+    }
+}
+
+pub mod gcp {
+    use super::*;
+    use rondine::{Bucket, Resource};
+
+    #[derive(Debug, Clone, Serialize)]
+    pub struct GcpTarget {
+        pub name: String,
+        pub region: Option<String>,
+        pub project: Option<String>,
+        pub service_account: Option<String>,
+        pub bindings: Vec<Binding>,
+        /// Secret name → existing Secret Manager secret (`name`, `projects/p/secrets/s[/versions/v]`).
+        pub secret_refs: std::collections::BTreeMap<String, String>,
+        pub generator: Option<GeneratorRef>,
+    }
+
+    pub fn target(name: &str) -> GcpTarget {
+        GcpTarget {
+            name: name.to_owned(),
+            region: None,
+            project: None,
+            service_account: None,
+            bindings: Vec::new(),
+            secret_refs: Default::default(),
+            generator: None,
+        }
+    }
+
+    impl GcpTarget {
+        /// Takes a secret from an existing Secret Manager secret instead of the one rondine manages.
+        pub fn secret_ref(mut self, name: &str, secret: &str) -> Self {
+            self.secret_refs.insert(name.to_owned(), secret.to_owned());
+            self
+        }
+        pub fn region(mut self, region: &str) -> Self {
+            self.region = Some(region.to_owned());
+            self
+        }
+        /// The GCP project this target deploys into (required).
+        pub fn project(mut self, project: &str) -> Self {
+            self.project = Some(project.to_owned());
+            self
+        }
+        pub fn service_account(mut self, email: &str) -> Self {
+            self.service_account = Some(email.to_owned());
+            self
+        }
+        /// Uses an existing GCS bucket for bucket `B`.
+        pub fn bind<B: Bucket + Resource>(mut self, b: GcsBucket) -> Self {
+            self.bindings.push(Binding { resource: ResourceRef::of::<B>(), existing: json!({ "bucket": b.0 }) });
+            self
+        }
+        common_target_methods!();
+    }
+
+    pub struct GcsBucket(String);
+    impl GcsBucket {
+        pub fn existing(name: &str) -> Self {
+            GcsBucket(name.to_owned())
+        }
+    }
+}
+
+pub mod cloudflare {
+    use super::*;
+    use rondine::{Bucket, Resource};
+
+    #[derive(Debug, Clone, Serialize)]
+    pub struct CloudflareTarget {
+        pub name: String,
+        pub account: Option<String>,
+        pub bindings: Vec<Binding>,
+        pub generator: Option<GeneratorRef>,
+    }
+
+    pub fn target(name: &str) -> CloudflareTarget {
+        CloudflareTarget { name: name.to_owned(), account: None, bindings: Vec::new(), generator: None }
+    }
+
+    impl CloudflareTarget {
+        pub fn account(mut self, account_id: &str) -> Self {
+            self.account = Some(account_id.to_owned());
+            self
+        }
+        /// Uses an existing R2 bucket for bucket `B`.
+        pub fn bind<B: Bucket + Resource>(mut self, b: R2Bucket) -> Self {
+            self.bindings.push(Binding { resource: ResourceRef::of::<B>(), existing: json!({ "bucket": b.0 }) });
+            self
+        }
+        common_target_methods!();
+    }
+
+    pub struct R2Bucket(String);
+    impl R2Bucket {
+        pub fn existing(name: &str) -> Self {
+            R2Bucket(name.to_owned())
+        }
+    }
+}
+
+pub mod local {
+    use super::*;
+
+    /// The local runtime started by `rondine start`.
+    #[derive(Debug, Clone, Serialize)]
+    pub struct LocalTarget {
+        pub name: String,
+        /// How many local regions to run, replicating with each other.
+        pub regions: u32,
+        /// Port of the first region; the others use the next ports.
+        pub port: u16,
+    }
+
+    pub fn target() -> LocalTarget {
+        LocalTarget { name: "local".to_owned(), regions: 1, port: 8700 }
+    }
+
+    impl LocalTarget {
+        pub fn regions(mut self, n: u32) -> Self {
+            self.regions = n.max(1);
+            self
+        }
+        pub fn port(mut self, port: u16) -> Self {
+            self.port = port;
+            self
+        }
+        pub fn name(mut self, name: &str) -> Self {
+            self.name = name.to_owned();
+            self
+        }
+    }
+}

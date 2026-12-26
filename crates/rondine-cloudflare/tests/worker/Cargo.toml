@@ -1,0 +1,28 @@
+# The conformance suite compiled into a Worker. Built by tests/conformance.rs with
+# worker-build and run in local workerd (wrangler dev); not part of the main workspace.
+[package]
+name = "rondine-cloudflare-test-worker"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+path = "lib.rs"
+
+[dependencies]
+rondine = { path = "../../../rondine" }
+rondine-cloudflare = { path = "../.." }
+rondine-conformance = { path = "../../../rondine-conformance" }
+worker = { version = "0.10.0", features = ["d1", "queue"] }
+async-trait = "0.1.89"
+serde_json = "1.0.145"
+
+[package.metadata.wasm-pack.profile.release]
+wasm-opt = false
+
+[profile.release]
+opt-level = "s"
+lto = true
+
+[workspace]

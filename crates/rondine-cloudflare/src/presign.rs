@@ -1,0 +1,137 @@
+//! Presigned blob URLs, served by the Worker itself.
+//!
+//! R2's S3-compatible presigning needs an S3 API token (an access key pair) inside the
+//! Worker, which is a second credential the provisioner would have to mint, rotate and keep
+//! in sync with the bucket bindings, and the S3 endpoint does not exist in local emulation.
+//! Instead, a presigned URL points at the script's own reserved route
+//! `/_rondine/blobs/<bucket>/<key>?x=<expiry>&s=<signature>`, where the signature is an
+//! HMAC-SHA256 (key: the `RONDINE_SIGNING_KEY` secret) over the method, logical bucket,
+//! key and expiry. The Worker verifies it and streams the object from or to the R2 binding.
+//!
+//! - A presigned GET is a plain GET: no headers, so it works as a redirect target.
+//! - A presigned PUT is `PUT <url>` with no required headers; the client's `content-type`
+//!   is stored with the object. It can be replayed until it expires (the same bytes give
+//!   the same object).
+//! - Trade-off: transfers go through the Worker (Workers request bodies are limited to
+//!   100 MB on the Free and Pro plans), and each one is billed as a request.
+
+use hmac::{Hmac, Mac};
+use sha2::Sha256;
+
+/// Reserved path prefix of presigned blob requests.
+pub const BLOB_ROUTE: &str = "/_rondine/blobs/";
+
+fn mac(key: &[u8], method: &str, bucket: &str, blob_key: &str, expires: i64) -> Hmac<Sha256> {
+    let mut m = Hmac::<Sha256>::new_from_slice(key).expect("HMAC takes any key length");
+    m.update(format!("{method}\n{bucket}\n{blob_key}\n{expires}").as_bytes());
+    m
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn unhex(s: &str) -> Option<Vec<u8>> {
+    if s.len() % 2 != 0 {
+        return None;
+    }
+    (0..s.len()).step_by(2).map(|i| u8::from_str_radix(s.get(i..i + 2)?, 16).ok()).collect()
+}
+
+/// Percent-encodes everything except unreserved characters and `/`.
+pub fn encode_path(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' | b'/' => out.push(b as char),
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
+}
+
+/// The presigned URL of `method` on `bucket/key`, valid until `expires` (Unix seconds).
+pub fn sign_url(base: &str, key: &[u8], method: &str, bucket: &str, blob_key: &str, expires: i64) -> String {
+    let sig = hex(&mac(key, method, bucket, blob_key, expires).finalize().into_bytes());
+    format!("{}{BLOB_ROUTE}{bucket}/{}?x={expires}&s={sig}", base.trim_end_matches('/'), encode_path(blob_key))
+}
+
+/// A verified presigned request: logical bucket and key.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Verified {
+    pub bucket: String,
+    pub key: String,
+}
+
+/// Checks a request on [`BLOB_ROUTE`]. `path` is the raw (still percent-encoded) path,
+/// `now` Unix seconds. Errors are messages for a 403.
+pub fn verify(key: &[u8], method: &str, path: &str, query: Option<&str>, now: i64) -> Result<Verified, &'static str> {
+    let rest = path.strip_prefix(BLOB_ROUTE).ok_or("not a blob URL")?;
+    let (bucket, raw_key) = rest.split_once('/').ok_or("no blob key")?;
+    let blob_key = rondine::app::percent_decode(raw_key).ok_or("bad key encoding")?;
+    let (mut expires, mut sig) = (None, None);
+    for pair in query.unwrap_or("").split('&') {
+        match pair.split_once('=') {
+            Some(("x", v)) => expires = v.parse::<i64>().ok(),
+            Some(("s", v)) => sig = unhex(v),
+            _ => {}
+        }
+    }
+    let (expires, sig) = (expires.ok_or("missing expiry")?, sig.ok_or("missing signature")?);
+    mac(key, method, bucket, &blob_key, expires).verify_slice(&sig).map_err(|_| "bad signature")?;
+    if now > expires {
+        return Err("expired");
+    }
+    Ok(Verified { bucket: bucket.to_owned(), key: blob_key })
+}
+
+/// A single-range `Range` header of a presigned GET: `bytes=0-99`, `bytes=100-` or
+/// `bytes=-512` (the local adapter's rules). `None` for anything else (multiple ranges,
+/// other units, malformed), which the Worker answers with 416.
+pub fn parse_range(h: &str) -> Option<rondine::blob::ByteRange> {
+    use rondine::blob::ByteRange;
+    let spec = h.trim().strip_prefix("bytes=")?;
+    if spec.contains(',') {
+        return None;
+    }
+    let (a, b) = spec.split_once('-')?;
+    match (a.trim(), b.trim()) {
+        ("", n) => n.parse().ok().filter(|n| *n > 0).map(ByteRange::Last),
+        (s, "") => Some(ByteRange::From { start: s.parse().ok()?, end: None }),
+        (s, e) => {
+            let (s, e): (u64, u64) = (s.parse().ok()?, e.parse().ok()?);
+            (e >= s).then_some(ByteRange::From { start: s, end: Some(e.checked_add(1)?) })
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn range_headers() {
+        use rondine::blob::ByteRange;
+        assert_eq!(parse_range("bytes=0-99"), Some(ByteRange::From { start: 0, end: Some(100) }));
+        assert_eq!(parse_range("bytes=100-"), Some(ByteRange::From { start: 100, end: None }));
+        assert_eq!(parse_range("bytes=-512"), Some(ByteRange::Last(512)));
+        for bad in ["bytes=-0", "bytes=5-1", "bytes=0-1,4-5", "items=0-1", "bytes=x-", "bytes=0-18446744073709551615"] {
+            assert_eq!(parse_range(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn signs_and_verifies() {
+        let url = sign_url("https://x.workers.dev/", b"k", "GET", "invoices", "c1/a b+é.pdf", 1000);
+        assert!(url.starts_with("https://x.workers.dev/_rondine/blobs/invoices/c1/a%20b%2B%C3%A9.pdf?x=1000&s="), "{url}");
+        let (path, query) = url.trim_start_matches("https://x.workers.dev").split_once('?').unwrap();
+        let ok = verify(b"k", "GET", path, Some(query), 999).unwrap();
+        assert_eq!(ok, Verified { bucket: "invoices".into(), key: "c1/a b+é.pdf".into() });
+        assert_eq!(verify(b"k", "GET", path, Some(query), 1001), Err("expired"));
+        assert_eq!(verify(b"k", "PUT", path, Some(query), 999), Err("bad signature"));
+        assert_eq!(verify(b"other", "GET", path, Some(query), 999), Err("bad signature"));
+        let tampered = path.replace("invoices", "secrets");
+        assert_eq!(verify(b"k", "GET", &tampered, Some(query), 999), Err("bad signature"));
+        assert_eq!(verify(b"k", "GET", path, Some("x=1000"), 999), Err("missing signature"));
+    }
+}

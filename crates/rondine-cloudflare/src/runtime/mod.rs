@@ -1,0 +1,178 @@
+//! The Workers runtime: entry points for `fetch`, `queue` and `scheduled` events and the
+//! partition Durable Object. Compiled for `wasm32` only.
+
+pub mod blobs;
+pub mod changes;
+mod d1;
+pub mod docs;
+pub mod partition;
+pub mod platform;
+pub mod queues;
+pub mod send;
+
+use crate::bindings::Bindings;
+use crate::cron::{same_cron, to_cloudflare_cron};
+use crate::presign::BLOB_ROUTE;
+use rondine::http::{HeaderName, HeaderValue, Method as HttpMethod, RawRequest, StatusCode};
+use rondine::limits::{MAX_BODY_BYTES, RESPONSE_DEADLINE};
+use rondine::schedule::Tick;
+use rondine::{App, Ctx, Error, Timestamp};
+use futures::future::{select, Either};
+use platform::CloudflarePlatform;
+use std::cell::RefCell;
+use std::rc::Rc;
+use std::sync::Arc;
+use wasm_bindgen::JsValue;
+use worker::{Env, MessageBatch, Request, Response, ScheduledEvent};
+
+/// Turns a `worker` error into a portable one (`Unavailable`: the platform failed).
+pub fn worker_err(what: &str) -> impl Fn(worker::Error) -> Error + '_ {
+    move |e| Error::unavailable(format!("{what}: {e}"))
+}
+
+thread_local! {
+    static RUNTIME: RefCell<Option<Rc<Runtime>>> = const { RefCell::new(None) };
+}
+
+/// What a fetch hook decided: answer itself, or pass the request on to the app.
+pub enum Hooked {
+    Response(Response),
+    Pass(Request),
+}
+
+/// The default fetch hook: everything goes to the app.
+pub async fn no_hook(_: &Rc<Runtime>, req: Request, _: Env) -> worker::Result<Hooked> {
+    Ok(Hooked::Pass(req))
+}
+
+/// One per isolate: the validated app.
+pub struct Runtime {
+    app: Arc<App>,
+}
+
+impl Runtime {
+    /// The isolate's runtime, built (and the app validated) on first use.
+    pub fn get(app: fn() -> App) -> worker::Result<Rc<Runtime>> {
+        if let Some(rt) = RUNTIME.with(|r| r.borrow().clone()) {
+            return Ok(rt);
+        }
+        let app = app();
+        if let Err(errs) = app.validate() {
+            let msg = format!("rondine: app is invalid: {}", errs.join("; "));
+            worker::console_error!("{msg}");
+            return Err(worker::Error::RustError(msg));
+        }
+        let rt = Rc::new(Runtime { app: Arc::new(app) });
+        RUNTIME.with(|r| *r.borrow_mut() = Some(rt.clone()));
+        Ok(rt)
+    }
+
+    pub fn app(&self) -> &Arc<App> {
+        &self.app
+    }
+
+    /// The platform for one invocation.
+    pub fn platform(&self, env: Env) -> rondine::Result<CloudflarePlatform> {
+        CloudflarePlatform::from_env(env, self.app.var_descriptors())
+    }
+
+    /// The `fetch` event: presigned blob requests, then the app's endpoints (25 s deadline).
+    pub async fn fetch(&self, mut req: Request, env: Env) -> worker::Result<Response> {
+        let url = req.url()?;
+        let platform = match self.platform(env) {
+            Ok(p) => p.with_request_origin(&url.origin().ascii_serialization()),
+            Err(e) => {
+                worker::console_error!("rondine: {e}");
+                return Response::error("internal error", 500);
+            }
+        };
+        if url.path().starts_with(BLOB_ROUTE) {
+            return blobs::serve(platform.r2(), req).await;
+        }
+        let too_large = || Response::error("request body is larger than the portable 6 MB", 413);
+        if req.headers().get("content-length")?.and_then(|l| l.parse::<usize>().ok()).is_some_and(|l| l > MAX_BODY_BYTES) {
+            return too_large();
+        }
+        let method = HttpMethod::from_bytes(req.method().to_string().as_bytes())
+            .map_err(|e| worker::Error::RustError(format!("method: {e}")))?;
+        let uri = match url.query() {
+            Some(q) => format!("{}?{q}", url.path()),
+            None => url.path().to_owned(),
+        };
+        let mut raw = RawRequest::new(method, &uri);
+        for (k, v) in req.headers().entries() {
+            if let (Ok(k), Ok(v)) = (HeaderName::from_bytes(k.as_bytes()), HeaderValue::from_str(&v)) {
+                raw.headers.append(k, v);
+            }
+        }
+        let body = req.bytes().await?;
+        if body.len() > MAX_BODY_BYTES {
+            return too_large();
+        }
+        raw.body = body.into();
+        let ctx = Ctx::new(Arc::new(platform));
+        let handled = Box::pin(self.app.handle_http(&ctx, raw));
+        let deadline = worker::Delay::from(RESPONSE_DEADLINE);
+        let res = match select(handled, deadline).await {
+            Either::Left((res, _)) => res,
+            Either::Right(_) => {
+                worker::console_error!("rondine: {} {} exceeded the 25 s deadline", req.method(), url.path());
+                return Response::error("the request took longer than the portable 25 s", StatusCode::GATEWAY_TIMEOUT.as_u16());
+            }
+        };
+        let headers = worker::Headers::new();
+        for (k, v) in res.headers.iter() {
+            if let Ok(v) = v.to_str() {
+                headers.append(k.as_str(), v)?;
+            }
+        }
+        let response = match res.body {
+            rondine::http::Body::Full(b) => Response::from_bytes(b.to_vec())?,
+            // the Workers runtime keeps pulling the stream after this handler returns
+            rondine::http::Body::Stream(s) => {
+                use futures::TryStreamExt;
+                Response::from_stream(s.map_ok(|b| b.to_vec()).map_err(|e| worker::Error::RustError(e.to_string())))?
+            }
+        };
+        Ok(response.with_status(res.status.as_u16()).with_headers(headers))
+    }
+
+    /// The `queue` event: app queues and the internal change-feed queue.
+    pub async fn queue(&self, batch: MessageBatch<JsValue>, env: Env) -> worker::Result<()> {
+        let platform = self.platform(env).map_err(|e| worker::Error::RustError(e.to_string()))?;
+        let physical = batch.queue();
+        let bindings: Arc<Bindings> = platform.bindings().clone();
+        if bindings.changes.as_ref().is_some_and(|c| c.name == physical) {
+            return changes::consume(&self.app, &platform, batch).await;
+        }
+        match bindings.logical_queue(&physical) {
+            Some(logical) => queues::consume(&self.app, &platform, batch, logical).await,
+            None => {
+                worker::console_error!("rondine: no logical queue is bound to `{physical}`; retrying the batch");
+                batch.retry_all();
+                Ok(())
+            }
+        }
+    }
+
+    /// The `scheduled` event: runs every schedule of this target whose cron the trigger matches.
+    pub async fn scheduled(&self, event: ScheduledEvent, env: Env) {
+        let platform = match self.platform(env) {
+            Ok(p) => p,
+            Err(e) => return worker::console_error!("rondine: {e}"),
+        };
+        let cron = event.cron();
+        let scheduled_at = Timestamp::from_millis(event.schedule() as i64);
+        let bindings = platform.bindings().clone();
+        let ctx = Ctx::new(Arc::new(platform));
+        for s in self.app.schedules() {
+            let matches = s.cron.as_ref().ok().and_then(|c| to_cloudflare_cron(c.expr()).ok()).is_some_and(|c| same_cron(&c, &cron));
+            if !matches || !bindings.runs_schedule(s.name) {
+                continue;
+            }
+            if let Err(e) = self.app.handle_tick(&ctx, Tick::new(s.name.to_owned(), scheduled_at)).await {
+                worker::console_error!("rondine: schedule {} failed: {e}", s.name);
+            }
+        }
+    }
+}

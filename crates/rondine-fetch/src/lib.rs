@@ -1,0 +1,49 @@
+//! `ctx.fetch` for adapters that run natively (local, AWS, Azure, GCP): one shared HTTP client
+//! per process, with rustls. Cloudflare uses the Workers runtime's `fetch` instead.
+
+use rondine::fetch::{FetchRequest, FetchResponse};
+use rondine::limits::MAX_FETCH_RESPONSE_BYTES;
+use rondine::{BoxFuture, Error, Result};
+use std::sync::OnceLock;
+
+fn client() -> &'static reqwest::Client {
+    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+    CLIENT.get_or_init(|| {
+        reqwest::Client::builder()
+            .user_agent(concat!("rondine/", env!("CARGO_PKG_VERSION")))
+            .redirect(reqwest::redirect::Policy::limited(10))
+            .build()
+            .expect("the HTTP client builds")
+    })
+}
+
+/// Sends `req`; network failures and timeouts are `Unavailable`.
+pub fn fetch(req: FetchRequest) -> BoxFuture<'static, Result<FetchResponse>> {
+    Box::pin(async move {
+        let url = req.url.clone();
+        let fail = move |e: reqwest::Error| {
+            let what = if e.is_timeout() { "timed out" } else { "failed" };
+            Error::unavailable(format!("request to {url} {what}: {e}"))
+        };
+        let mut res = client()
+            .request(req.method, &req.url)
+            .headers(req.headers)
+            .body(req.body)
+            .timeout(req.timeout)
+            .send()
+            .await
+            .map_err(fail.clone())?;
+        if res.content_length().is_some_and(|n| n as usize > MAX_FETCH_RESPONSE_BYTES) {
+            return Err(Error::limit_exceeded("fetch response is larger than the portable 20 MB"));
+        }
+        let (status, headers) = (res.status(), res.headers().clone());
+        let mut body = Vec::new();
+        while let Some(chunk) = res.chunk().await.map_err(fail.clone())? {
+            body.extend_from_slice(&chunk);
+            if body.len() > MAX_FETCH_RESPONSE_BYTES {
+                return Err(Error::limit_exceeded("fetch response is larger than the portable 20 MB"));
+            }
+        }
+        Ok(FetchResponse { status, headers, body: body.into() })
+    })
+}

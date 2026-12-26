@@ -1,0 +1,16 @@
+[package]
+name = "rondine-conformance"
+description = "Behavior every rondine adapter must show; a feature joins the core only when all adapters pass"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+readme.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+rondine.workspace = true
+async-trait.workspace = true
+futures.workspace = true
+serde.workspace = true
+serde_json.workspace = true

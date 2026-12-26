@@ -1,0 +1,186 @@
+//! What to provision: the app manifest (as the deploy crate describes it) and one target.
+
+use serde::Deserialize;
+use sha2::{Digest, Sha256};
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct IndexSpec {
+    pub name: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct TableSpec {
+    pub name: String,
+    #[serde(default)]
+    pub indexes: Vec<IndexSpec>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct BucketSpec {
+    pub name: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct QueueSpec {
+    pub name: String,
+    pub max_attempts: u32,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct ChangeHandlerSpec {
+    pub table: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct MessageHandlerSpec {
+    pub queue: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct ScheduleSpec {
+    pub name: String,
+    pub cron: String,
+    pub run: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct VarSpec {
+    pub name: String,
+    pub default: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct SecretSpec {
+    pub name: String,
+}
+
+/// The app's logical resources, deserialized from the manifest JSON.
+#[derive(Debug, Clone, Deserialize)]
+pub struct ManifestSpec {
+    pub app: String,
+    pub tables: Vec<TableSpec>,
+    pub buckets: Vec<BucketSpec>,
+    pub queues: Vec<QueueSpec>,
+    pub change_handlers: Vec<ChangeHandlerSpec>,
+    pub message_handlers: Vec<MessageHandlerSpec>,
+    pub schedules: Vec<ScheduleSpec>,
+    #[serde(default)]
+    pub vars: Vec<VarSpec>,
+    #[serde(default)]
+    pub secrets: Vec<SecretSpec>,
+}
+
+impl ManifestSpec {
+    pub fn from_json(v: &serde_json::Value) -> rondine::Result<Self> {
+        serde_json::from_value(v.clone()).map_err(|e| rondine::Error::invalid(format!("unexpected manifest: {e}")))
+    }
+
+    pub fn from_manifest(m: &rondine::app::Manifest) -> rondine::Result<Self> {
+        Self::from_json(&serde_json::to_value(m)?)
+    }
+}
+
+/// One AWS target in one environment.
+#[derive(Debug, Clone)]
+pub struct TargetSpec {
+    pub app: String,
+    pub env: String,
+    pub target: String,
+    pub region: String,
+    /// The account the target declares; the provisioner refuses to touch any other.
+    pub account: Option<String>,
+    pub suffix: Option<String>,
+    /// Whether `run = once_globally` schedules are deployed here.
+    pub leader: bool,
+    /// Variable values the environment sets (defaults fill in the rest).
+    pub vars: std::collections::BTreeMap<String, String>,
+    /// Secrets this target takes from an existing secret instead of a managed one (name or ARN).
+    pub secret_refs: std::collections::BTreeMap<String, String>,
+}
+
+fn hash6(s: &str) -> String {
+    Sha256::digest(s.as_bytes()).iter().take(3).map(|b| format!("{b:02x}")).collect()
+}
+
+/// Shortens `name` to `max` characters, keeping it unique with a hash suffix.
+pub(crate) fn fit(name: &str, max: usize) -> String {
+    if name.len() <= max {
+        return name.to_owned();
+    }
+    format!("{}-{}", name[..max - 7].trim_end_matches('-'), hash6(name))
+}
+
+/// Deterministic physical names. Together with the tags they are the deployment state.
+#[derive(Debug, Clone)]
+pub struct Names {
+    pub base: String,
+}
+
+impl Names {
+    pub fn new(t: &TargetSpec) -> Self {
+        let mut base = format!("{}-{}-{}", t.app, t.env, t.target);
+        if let Some(s) = &t.suffix {
+            base = format!("{base}-{s}");
+        }
+        Names { base }
+    }
+    pub fn table(&self, logical: &str) -> String {
+        fit(&format!("{}-{logical}", self.base), 255)
+    }
+    /// S3 names are global across all accounts, so they also carry a hash of account and region.
+    pub fn bucket(&self, logical: &str, account: &str, region: &str) -> String {
+        let h = hash6(&format!("{account}/{region}/{}/{logical}", self.base));
+        format!("{}-{h}", fit(&format!("{}-{logical}", self.base), 63 - 7))
+    }
+    pub fn queue(&self, logical: &str) -> String {
+        fit(&format!("{}-{logical}", self.base), 80 - 4) // room for "-dlq"
+    }
+    pub fn function(&self) -> String {
+        fit(&self.base, 64)
+    }
+    pub fn role(&self) -> String {
+        fit(&format!("{}-fn", self.base), 64)
+    }
+    pub fn scheduler_role(&self) -> String {
+        fit(&format!("{}-sched", self.base), 64)
+    }
+    pub fn schedule_group(&self) -> String {
+        fit(&self.base, 64)
+    }
+    pub fn schedule(&self, name: &str) -> String {
+        fit(name, 64)
+    }
+    /// The Secrets Manager secret rondine manages for a declared secret.
+    pub fn secret(&self, name: &str) -> String {
+        format!("rondine/{}/{name}", self.base)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn names_fit_limits() {
+        let t = TargetSpec {
+            app: "orders".into(),
+            env: "prod".into(),
+            target: "aws-eu".into(),
+            region: "eu-west-1".into(),
+            account: None,
+            suffix: None,
+            leader: true,
+            vars: Default::default(),
+            secret_refs: Default::default(),
+        };
+        let n = Names::new(&t);
+        assert_eq!(n.secret("WEBHOOK_TOKEN"), "rondine/orders-prod-aws-eu/WEBHOOK_TOKEN");
+        assert_eq!(n.table("orders"), "orders-prod-aws-eu-orders");
+        let b = n.bucket("invoices", "111111111111", "eu-west-1");
+        assert!(b.starts_with("orders-prod-aws-eu-invoices-") && b.len() <= 63, "{b}");
+        assert_eq!(b, n.bucket("invoices", "111111111111", "eu-west-1"), "deterministic");
+        assert_ne!(b, n.bucket("invoices", "222222222222", "eu-west-1"));
+        let long = fit(&"x".repeat(100), 64);
+        assert_eq!(long.len(), 64);
+    }
+}

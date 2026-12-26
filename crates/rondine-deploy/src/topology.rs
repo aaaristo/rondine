@@ -1,0 +1,272 @@
+use crate::providers::{aws::AwsTarget, azure::AzureTarget, cloudflare::CloudflareTarget, gcp::GcpTarget, local::LocalTarget};
+use rondine::{Resource, ResourceKind};
+use serde::Serialize;
+
+/// A logical resource named by its Rust type.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ResourceRef {
+    pub kind: ResourceKind,
+    pub name: &'static str,
+}
+
+impl ResourceRef {
+    pub fn of<R: Resource>() -> Self {
+        ResourceRef { kind: R::KIND, name: R::NAME }
+    }
+}
+
+/// One deployment target. Build them with `aws::target(..)`, `azure::target(..)`, ...
+#[derive(Debug, Clone, Serialize)]
+#[serde(tag = "provider", rename_all = "snake_case")]
+pub enum Target {
+    Aws(AwsTarget),
+    Azure(AzureTarget),
+    Gcp(GcpTarget),
+    Cloudflare(CloudflareTarget),
+    Local(LocalTarget),
+}
+
+impl Target {
+    pub fn name(&self) -> &str {
+        match self {
+            Target::Aws(t) => &t.name,
+            Target::Azure(t) => &t.name,
+            Target::Gcp(t) => &t.name,
+            Target::Cloudflare(t) => &t.name,
+            Target::Local(t) => &t.name,
+        }
+    }
+
+    pub fn provider(&self) -> &'static str {
+        match self {
+            Target::Aws(_) => "aws",
+            Target::Azure(_) => "azure",
+            Target::Gcp(_) => "gcp",
+            Target::Cloudflare(_) => "cloudflare",
+            Target::Local(_) => "local",
+        }
+    }
+
+    /// The AWS account, Azure subscription, GCP project or Cloudflare account it deploys into.
+    pub fn account(&self) -> Option<&str> {
+        match self {
+            Target::Aws(t) => t.account.as_deref(),
+            Target::Azure(t) => t.subscription.as_deref(),
+            Target::Gcp(t) => t.project.as_deref(),
+            Target::Cloudflare(t) => t.account.as_deref(),
+            Target::Local(_) => None,
+        }
+    }
+
+    pub(crate) fn bindings(&self) -> &[crate::providers::Binding] {
+        match self {
+            Target::Aws(t) => &t.bindings,
+            Target::Azure(t) => &t.bindings,
+            Target::Gcp(t) => &t.bindings,
+            Target::Cloudflare(t) => &t.bindings,
+            Target::Local(_) => &[],
+        }
+    }
+
+    /// Secrets this target takes from existing secrets in its store, by name.
+    pub fn secret_refs(&self) -> &std::collections::BTreeMap<String, String> {
+        static EMPTY: std::sync::OnceLock<std::collections::BTreeMap<String, String>> = std::sync::OnceLock::new();
+        match self {
+            Target::Aws(t) => &t.secret_refs,
+            Target::Azure(t) => &t.secret_refs,
+            Target::Gcp(t) => &t.secret_refs,
+            _ => EMPTY.get_or_init(Default::default),
+        }
+    }
+
+    pub(crate) fn generator(&self) -> Option<&crate::generator::GeneratorRef> {
+        match self {
+            Target::Aws(t) => t.generator.as_ref(),
+            Target::Azure(t) => t.generator.as_ref(),
+            Target::Gcp(t) => t.generator.as_ref(),
+            Target::Cloudflare(t) => t.generator.as_ref(),
+            Target::Local(_) => None,
+        }
+    }
+
+    /// `aws-eu (aws eu-west-1)`.
+    pub fn summary(&self) -> String {
+        let place = match self {
+            Target::Aws(t) => t.region.clone(),
+            Target::Azure(t) => t.region.clone(),
+            Target::Gcp(t) => t.region.clone(),
+            Target::Cloudflare(_) => Some("global".to_owned()),
+            Target::Local(t) => Some(format!("{} region(s)", t.regions)),
+        };
+        match place {
+            Some(p) => format!("{} ({} {p})", self.name(), self.provider()),
+            None => format!("{} ({})", self.name(), self.provider()),
+        }
+    }
+}
+
+macro_rules! target_from {
+    ($($t:ident => $v:ident),*) => {$(
+        impl From<$t> for Target {
+            fn from(t: $t) -> Self { Target::$v(t) }
+        }
+        impl From<&$t> for Target {
+            fn from(t: &$t) -> Self { Target::$v(t.clone()) }
+        }
+        impl TargetName for &$t {
+            fn target_name(&self) -> String { self.name.clone() }
+        }
+    )*};
+}
+target_from!(AwsTarget => Aws, AzureTarget => Azure, GcpTarget => Gcp, CloudflareTarget => Cloudflare, LocalTarget => Local);
+
+impl From<&Target> for Target {
+    fn from(t: &Target) -> Self {
+        t.clone()
+    }
+}
+
+/// Anything that names a target: a typed target reference or its name.
+pub trait TargetName {
+    fn target_name(&self) -> String;
+}
+impl TargetName for &str {
+    fn target_name(&self) -> String {
+        (*self).to_owned()
+    }
+}
+impl TargetName for &Target {
+    fn target_name(&self) -> String {
+        self.name().to_owned()
+    }
+}
+
+/// A replication link between two targets.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Link {
+    pub from: String,
+    pub to: String,
+    pub both_ways: bool,
+}
+
+/// `link(&aws_eu, &azure_eu).both_ways()`. Links are one way until `.both_ways()`.
+pub fn link(from: impl TargetName, to: impl TargetName) -> Link {
+    Link { from: from.target_name(), to: to.target_name(), both_ways: false }
+}
+
+impl Link {
+    pub fn both_ways(mut self) -> Self {
+        self.both_ways = true;
+        self
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum Mesh {
+    /// Every target replicates with every other target, both ways.
+    Full,
+    Links { links: Vec<Link> },
+}
+
+/// Which targets replicate with which, and (optionally) which resources.
+/// Merge semantics (`replicate = lww | none`) are declared on the types in the app.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Replication {
+    pub mesh: Mesh,
+    /// `None`: every table with `replicate = lww` and every bucket with `replicate = true`.
+    pub only: Option<Vec<ResourceRef>>,
+}
+
+impl Replication {
+    pub fn full_mesh() -> Self {
+        Replication { mesh: Mesh::Full, only: None }
+    }
+    pub fn links(links: Vec<Link>) -> Self {
+        Replication { mesh: Mesh::Links { links }, only: None }
+    }
+    /// Restricts replication to the listed tables and buckets: `.only::<Order>().only::<Invoices>()`.
+    pub fn only<R: Resource>(mut self) -> Self {
+        self.only.get_or_insert_with(Vec::new).push(ResourceRef::of::<R>());
+        self
+    }
+}
+
+/// One environment: its targets, leaders and replication.
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct Env {
+    /// A production environment may not share an account, subscription or project with any
+    /// other environment (Cloudflare accounts excepted).
+    pub production: bool,
+    pub targets: Vec<Target>,
+    /// Targets where `run = once_globally` schedules fire, in failover order.
+    pub leader: Vec<String>,
+    pub replication: Option<Replication>,
+    /// Values for the variables the app declares.
+    pub vars: std::collections::BTreeMap<String, String>,
+    /// Secrets this environment provides; values live in each target's secret store.
+    pub secrets: std::collections::BTreeSet<String>,
+}
+
+impl Env {
+    pub fn new() -> Self {
+        Self::default()
+    }
+    /// Marks this environment as production: it gets accounts, subscriptions and projects of its own.
+    pub fn production(mut self) -> Self {
+        self.production = true;
+        self
+    }
+    pub fn target(mut self, t: impl Into<Target>) -> Self {
+        self.targets.push(t.into());
+        self
+    }
+    pub fn targets(mut self, ts: Vec<Target>) -> Self {
+        self.targets.extend(ts);
+        self
+    }
+    pub fn leader(mut self, ts: Vec<Target>) -> Self {
+        self.leader = ts.iter().map(|t| t.name().to_owned()).collect();
+        self
+    }
+    pub fn replication(mut self, r: Replication) -> Self {
+        self.replication = Some(r);
+        self
+    }
+    /// Sets a variable the app declares with `.var(..)` or `.var_or(..)`.
+    pub fn var(mut self, name: &str, value: &str) -> Self {
+        self.vars.insert(name.to_owned(), value.to_owned());
+        self
+    }
+    /// Provides a secret the app declares with `.secret(..)`. Its value is stored in each target's
+    /// secret store with `rondine secret set`, or a target points at an existing one with `secret_ref`.
+    pub fn secret(mut self, name: &str) -> Self {
+        self.secrets.insert(name.to_owned());
+        self
+    }
+}
+
+/// All environments of an app, for example `dev`, `staging` and `prod`.
+#[derive(Debug, Clone, Default)]
+pub struct Environments {
+    pub(crate) envs: Vec<(String, Env)>,
+    pub(crate) default_env: Option<String>,
+}
+
+impl Environments {
+    pub fn new() -> Self {
+        Self::default()
+    }
+    pub fn env(mut self, name: impl Into<String>, env: Env) -> Self {
+        self.envs.push((name.into(), env));
+        self
+    }
+    /// The environment the CLI uses when none is given.
+    pub fn default_env(mut self, name: impl Into<String>) -> Self {
+        self.default_env = Some(name.into());
+        self
+    }
+    pub fn get(&self, name: &str) -> Option<&Env> {
+        self.envs.iter().find(|(n, _)| n == name).map(|(_, e)| e)
+    }
+}

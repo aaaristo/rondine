@@ -1,0 +1,61 @@
+//! Macros for rondine. Use them through the `rondine` crate, which re-exports them.
+
+use proc_macro::TokenStream;
+use syn::{parse_macro_input, DeriveInput};
+
+mod derives;
+mod handlers;
+mod util;
+
+fn emit(r: syn::Result<proc_macro2::TokenStream>) -> TokenStream {
+    r.unwrap_or_else(syn::Error::into_compile_error).into()
+}
+
+/// Declares a table on a struct. See `rondine::Entity`.
+#[proc_macro_derive(Entity, attributes(entity))]
+pub fn derive_entity(input: TokenStream) -> TokenStream {
+    emit(derives::entity(parse_macro_input!(input as DeriveInput)))
+}
+
+/// Makes a newtype or a unit enum usable as a key part and a path parameter.
+#[proc_macro_derive(KeyPart)]
+pub fn derive_key_part(input: TokenStream) -> TokenStream {
+    emit(derives::key_part(parse_macro_input!(input as DeriveInput)))
+}
+
+/// Declares a bucket: `#[bucket(name = "invoices", replicate = true)]`.
+#[proc_macro_derive(Bucket, attributes(bucket))]
+pub fn derive_bucket(input: TokenStream) -> TokenStream {
+    emit(derives::bucket(parse_macro_input!(input as DeriveInput)))
+}
+
+/// Declares a queue on its message type: `#[message(queue = "render-invoice", max_attempts = 5)]`.
+#[proc_macro_derive(Message, attributes(message))]
+pub fn derive_message(input: TokenStream) -> TokenStream {
+    emit(derives::message(parse_macro_input!(input as DeriveInput)))
+}
+
+/// Turns an async function into an HTTP endpoint: `#[endpoint(POST "/customers/{id}/orders")]`.
+#[proc_macro_attribute]
+pub fn endpoint(attr: TokenStream, item: TokenStream) -> TokenStream {
+    emit(handlers::endpoint(attr.into(), item.into()))
+}
+
+/// Turns an async function into a change feed handler: `#[on_change(Order)]`,
+/// optionally `origin = any` to also see writes replicated from other regions.
+#[proc_macro_attribute]
+pub fn on_change(attr: TokenStream, item: TokenStream) -> TokenStream {
+    emit(handlers::on_change(attr.into(), item.into()))
+}
+
+/// Turns an async function into the consumer of the queue its message type declares.
+#[proc_macro_attribute]
+pub fn on_message(attr: TokenStream, item: TokenStream) -> TokenStream {
+    emit(handlers::on_message(attr.into(), item.into()))
+}
+
+/// Turns an async function into a cron job: `#[schedule(cron = "0 3 * * *", run = once_globally)]`.
+#[proc_macro_attribute]
+pub fn schedule(attr: TokenStream, item: TokenStream) -> TokenStream {
+    emit(handlers::schedule(attr.into(), item.into()))
+}

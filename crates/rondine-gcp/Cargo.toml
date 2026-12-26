@@ -1,0 +1,47 @@
+[package]
+name = "rondine-gcp"
+description = "GCP adapter for rondine: Cloud Run, Firestore, Cloud Storage, Pub/Sub, Cloud Scheduler, Secret Manager"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+readme.workspace = true
+rust-version.workspace = true
+
+[features]
+default = []
+# The reconciler (plan/apply/down/status/secrets) and the container image builder/pusher.
+provision = ["dep:flate2"]
+# Pulls Pub/Sub messages and outbox entries and feeds them to the event handlers (tests, emulation).
+pump = []
+
+[dependencies]
+rondine.workspace = true
+rondine-fetch.workspace = true
+async-trait.workspace = true
+bytes.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+getrandom.workspace = true
+base64.workspace = true
+sha2.workspace = true
+futures.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
+http-body-util.workspace = true
+# REST clients for every Google API; rustls with the bundled WebPKI roots, so the image
+# needs no CA bundle and there is no OpenSSL.
+reqwest = { version = "0.12.28", default-features = false, features = ["rustls-tls-webpki-roots", "http2"] }
+# RS256 verification of Google-signed OIDC tokens and RSA signing of V4 signed URLs.
+ring = "0.17.14"
+flate2 = { version = "1.1.10", optional = true }
+
+[dev-dependencies]
+rondine-gcp = { path = ".", features = ["provision", "pump"] }
+rondine-conformance.workspace = true
+async-trait.workspace = true
+tokio = { workspace = true, features = ["io-util"] }
+# test-only RSA key generation (ring cannot generate RSA keys)
+rsa = { version = "0.9.8", features = ["sha2"] }
+rand = "0.8.5"

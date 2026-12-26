@@ -1,0 +1,148 @@
+use crate::bindings::Bindings;
+use crate::blobs::GcsBlobs;
+use crate::docs::{now, FirestoreDocs};
+use crate::firestore::Firestore;
+use crate::queue::PubSubQueues;
+use crate::rest::{MetadataServer, Rest, StaticToken, TokenSource};
+use crate::secrets::{SecretManager, SecretSource};
+use crate::sign::{IamSigner, Signer};
+use rondine::app::VarDescriptor;
+use rondine::blob::BlobStore;
+use rondine::queue::QueueStore;
+use rondine::store::DocStore;
+use rondine::{BoxFuture, Error, Platform, Result, Timestamp};
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+/// How long a secret value is reused before it is fetched again.
+const SECRET_TTL: Duration = Duration::from_secs(300);
+
+/// The credentials-bearing pieces of the platform, replaceable for tests.
+pub struct Services {
+    pub auth: Arc<dyn TokenSource>,
+    pub signer: Arc<dyn Signer>,
+    pub secrets: Arc<dyn SecretSource>,
+}
+
+impl Services {
+    /// Cloud Run: tokens from the metadata server, URL signing through IAM `signBlob`,
+    /// Secret Manager. With emulators configured, the `owner` token instead.
+    pub fn production(b: &Bindings) -> Self {
+        let auth: Arc<dyn TokenSource> =
+            if b.endpoints.emulated() { Arc::new(StaticToken("owner".into())) } else { Arc::new(MetadataServer::new()) };
+        let rest = Rest::new(auth.clone());
+        Services {
+            signer: Arc::new(IamSigner::new(rest.clone(), &b.endpoints.iamcredentials, b.service_account.clone())),
+            secrets: Arc::new(SecretManager::new(rest, &b.endpoints.secretmanager)),
+            auth,
+        }
+    }
+}
+
+/// The GCP implementation of [`rondine::Platform`].
+pub struct GcpPlatform {
+    bindings: Arc<Bindings>,
+    rest: Rest,
+    docs: Arc<FirestoreDocs>,
+    blobs: Arc<GcsBlobs>,
+    queues: Arc<PubSubQueues>,
+    secrets: Arc<dyn SecretSource>,
+    secret_cache: Mutex<HashMap<String, (String, Instant)>>,
+    var_defaults: HashMap<String, String>,
+}
+
+impl GcpPlatform {
+    pub fn new(bindings: Bindings, services: Services) -> Self {
+        let bindings = Arc::new(bindings);
+        let rest = Rest::new(services.auth);
+        let fs = Firestore::new(rest.clone(), &bindings.endpoints.firestore, bindings.documents_root());
+        GcpPlatform {
+            docs: Arc::new(FirestoreDocs::new(fs, bindings.clone())),
+            blobs: Arc::new(GcsBlobs::new(rest.clone(), bindings.clone(), services.signer)),
+            queues: Arc::new(PubSubQueues::new(rest.clone(), bindings.clone())),
+            secrets: services.secrets,
+            secret_cache: Mutex::new(HashMap::new()),
+            var_defaults: HashMap::new(),
+            rest,
+            bindings,
+        }
+    }
+
+    /// Defaults for variables the environment does not set (the provisioner sets every
+    /// declared variable, so this matters for tests and hand-made deployments).
+    pub fn with_var_defaults(mut self, vars: &[VarDescriptor]) -> Self {
+        for v in vars {
+            if let Some(d) = v.default {
+                self.var_defaults.insert(v.name.to_owned(), d.to_owned());
+            }
+        }
+        self
+    }
+
+    pub fn bindings(&self) -> &Arc<Bindings> {
+        &self.bindings
+    }
+
+    pub(crate) fn firestore_docs(&self) -> &Arc<FirestoreDocs> {
+        &self.docs
+    }
+
+    pub(crate) fn rest(&self) -> &Rest {
+        &self.rest
+    }
+}
+
+impl Platform for GcpPlatform {
+    fn fetch(&self, req: rondine::fetch::FetchRequest) -> rondine::BoxFuture<'static, rondine::Result<rondine::fetch::FetchResponse>> {
+        rondine_fetch::fetch(req)
+    }
+    fn docs(&self) -> Arc<dyn DocStore> {
+        self.docs.clone()
+    }
+    fn blobs(&self) -> Arc<dyn BlobStore> {
+        self.blobs.clone()
+    }
+    fn queues(&self) -> Arc<dyn QueueStore> {
+        self.queues.clone()
+    }
+    fn region(&self) -> &str {
+        &self.bindings.region
+    }
+    fn target(&self) -> &str {
+        &self.bindings.target
+    }
+    fn now(&self) -> Timestamp {
+        now()
+    }
+    fn random_u128(&self) -> u128 {
+        let mut b = [0u8; 16];
+        getrandom::getrandom(&mut b).expect("OS randomness");
+        u128::from_le_bytes(b)
+    }
+    fn sleep(&self, d: Duration) -> BoxFuture<'static, ()> {
+        Box::pin(tokio::time::sleep(d))
+    }
+    fn var(&self, name: &str) -> Option<String> {
+        std::env::var(name).ok().or_else(|| self.var_defaults.get(name).cloned())
+    }
+    fn secret<'a>(&'a self, name: &'a str) -> BoxFuture<'a, Result<String>> {
+        Box::pin(async move {
+            if let Some((v, at)) = self.secret_cache.lock().unwrap_or_else(|p| p.into_inner()).get(name) {
+                if at.elapsed() < SECRET_TTL {
+                    return Ok(v.clone());
+                }
+            }
+            let version = self
+                .bindings
+                .secrets
+                .get(name)
+                .ok_or_else(|| Error::internal(format!("secret `{name}` is not configured for this target")))?;
+            let value = self.secrets.access(version).await?.ok_or_else(|| {
+                Error::internal(format!("secret `{name}` has no value yet; run `rondine secret set <env> {name}`"))
+            })?;
+            self.secret_cache.lock().unwrap_or_else(|p| p.into_inner()).insert(name.to_owned(), (value.clone(), Instant::now()));
+            Ok(value)
+        })
+    }
+}

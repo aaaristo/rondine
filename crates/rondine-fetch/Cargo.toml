@@ -1,0 +1,16 @@
+[package]
+name = "rondine-fetch"
+description = "Native outbound HTTP for rondine adapters (ctx.fetch outside Workers)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+readme.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+rondine.workspace = true
+reqwest = { version = "0.12.28", default-features = false, features = ["rustls-tls-webpki-roots", "http2"] }
+
+[dev-dependencies]
+tokio.workspace = true

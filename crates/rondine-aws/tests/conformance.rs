@@ -1,0 +1,160 @@
+//! The conformance suite against LocalStack. Run with
+//! `RONDINE_TEST_LOCALSTACK=http://localhost:4566 cargo test -p rondine-aws`.
+//! Without that variable the test is skipped. It never uses real AWS credentials.
+
+use async_trait::async_trait;
+use aws_config::{BehaviorVersion, Region};
+use rondine::schedule::Tick;
+use rondine::{App, Ctx, Result};
+use rondine_aws::provision::{ensure_bucket, ensure_queue, ensure_table, ManifestSpec, Tags};
+use rondine_aws::pump::Pump;
+use rondine_aws::{AwsPlatform, Bindings};
+use rondine::http::RawRequest;
+use rondine_conformance::{Harness, HttpTrace};
+use std::sync::Arc;
+use std::time::Duration;
+
+struct Aws {
+    app: Arc<App>,
+    ctx: Ctx,
+    pump: Pump,
+    /// `GET` answers `{"greeting":"hello"}`, for the outbound fetch check.
+    hello_url: String,
+}
+
+#[async_trait]
+impl Harness for Aws {
+    fn ctx(&self) -> Ctx {
+        self.ctx.clone()
+    }
+    async fn drain(&self) -> Result<()> {
+        self.pump.drain().await
+    }
+    async fn tick(&self, schedule: &str) -> Result<()> {
+        self.app.handle_tick(&self.ctx, Tick::new(schedule.to_owned(), self.ctx.now())).await
+    }
+    fn advance(&self, _: Duration) -> bool {
+        false // real clock
+    }
+    fn fetch_url(&self) -> Option<String> {
+        Some(self.hello_url.clone())
+    }
+    /// A function URL event through the Lambda entry point, answered in streaming mode.
+    async fn http(&self, req: RawRequest) -> Option<Result<HttpTrace>> {
+        Some(function_url(&self.app, &self.ctx, req).await)
+    }
+}
+
+async fn function_url(app: &App, ctx: &Ctx, req: RawRequest) -> Result<HttpTrace> {
+    use futures::StreamExt;
+    let headers: serde_json::Map<String, serde_json::Value> =
+        req.headers.iter().filter_map(|(k, v)| Some((k.as_str().to_owned(), v.to_str().ok()?.into()))).collect();
+    let event = serde_json::json!({
+        "requestContext": { "http": { "method": req.method.as_str() } },
+        "rawPath": req.path,
+        "rawQueryString": req.query.clone().unwrap_or_default(),
+        "headers": headers,
+        "body": String::from_utf8_lossy(&req.body),
+        "isBase64Encoded": false,
+    });
+    let bindings = Bindings::from_env();
+    let started = std::time::Instant::now();
+    let out = rondine_aws::lambda::invoke(app, ctx, &bindings, None, event).await.map_err(|e| rondine::Error::internal(e.to_string()))?;
+    let lambda_runtime::FunctionResponse::StreamingResponse(mut res) = out else {
+        return Err(rondine::Error::internal("a function URL request must be answered in streaming mode"));
+    };
+    let mut chunks = Vec::new();
+    while let Some(chunk) = res.stream.next().await {
+        chunks.push((started.elapsed(), chunk.map_err(|e| rondine::Error::internal(e.to_string()))?));
+    }
+    Ok(HttpTrace { status: res.metadata_prelude.status_code, headers: res.metadata_prelude.headers, chunks })
+}
+
+/// A tiny HTTP server on a free local port that answers every request with
+/// `{"greeting":"hello"}`. It lives as long as the test's runtime.
+async fn hello_server() -> String {
+    use hyper::service::service_fn;
+    use hyper_util::rt::TokioIo;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind the hello server");
+    let addr = listener.local_addr().expect("hello server address");
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let svc = service_fn(|_req: hyper::Request<hyper::body::Incoming>| async {
+                    let body = http_body_util::Full::new(bytes::Bytes::from_static(br#"{"greeting":"hello"}"#));
+                    hyper::Response::builder().header("content-type", "application/json").body(body)
+                });
+                let _ = hyper::server::conn::http1::Builder::new().serve_connection(TokioIo::new(stream), svc).await;
+            });
+        }
+    });
+    format!("http://{addr}/rn/hello")
+}
+
+async fn sdk(endpoint: &str) -> aws_config::SdkConfig {
+    aws_config::defaults(BehaviorVersion::latest())
+        .region(Region::new("us-east-1"))
+        .credentials_provider(aws_sdk_dynamodb::config::Credentials::new("test", "test", None, None, "localstack"))
+        .endpoint_url(endpoint)
+        .load()
+        .await
+}
+
+fn random_prefix() -> String {
+    let mut b = [0u8; 4];
+    getrandom::getrandom(&mut b).unwrap();
+    format!("rn{}-", b.iter().map(|x| format!("{x:02x}")).collect::<String>())
+}
+
+async fn harness(endpoint: String, app: App) -> Aws {
+    let sdk = sdk(&endpoint).await;
+    let prefix = random_prefix();
+    let tags = Tags { app: app.name().to_owned(), env: "test".into(), target: "localstack".into() };
+    let ddb = aws_sdk_dynamodb::Client::new(&sdk);
+    let s3 = aws_sdk_s3::Client::from_conf(aws_sdk_s3::config::Builder::from(&sdk).force_path_style(true).build());
+    let sqs = aws_sdk_sqs::Client::new(&sdk);
+    let spec = ManifestSpec::from_manifest(&app.manifest()).expect("manifest");
+    for t in &spec.tables {
+        ensure_table(&ddb, &format!("{prefix}{}", t.name), t, &tags).await.expect("create table");
+    }
+    for b in app.bucket_descriptors() {
+        ensure_bucket(&s3, &format!("{prefix}{}", b.name), b.name, "us-east-1", &tags).await.expect("create bucket");
+    }
+    let mut queue_urls = Vec::new();
+    for q in app.queue_descriptors() {
+        let url = ensure_queue(&sqs, &format!("{prefix}{}", q.name), q.name, q.max_attempts, &tags).await.expect("create queue");
+        queue_urls.push((q.name, url));
+    }
+    let tables: Vec<&str> = app.table_descriptors().iter().map(|t| t.name).collect();
+    let buckets: Vec<&str> = app.bucket_descriptors().iter().map(|b| b.name).collect();
+    let mut bindings = Bindings::prefixed("localstack", &prefix, &tables, &buckets, &queue_urls);
+    let secret_id = format!("{prefix}{}", rondine_conformance::SECRET_NAME);
+    aws_sdk_secretsmanager::Client::new(&sdk)
+        .create_secret()
+        .name(&secret_id)
+        .secret_string(rondine_conformance::SECRET_VALUE)
+        .send()
+        .await
+        .expect("create secret");
+    bindings.secrets.insert(rondine_conformance::SECRET_NAME.to_owned(), secret_id);
+    let platform = Arc::new(AwsPlatform::with_options(&sdk, bindings, true).with_var_defaults(&app));
+    let bindings = platform.bindings().clone();
+    let ctx = Ctx::new(platform);
+    let app = Arc::new(app);
+    let pump = Pump::new(&sdk, app.clone(), ctx.clone(), bindings);
+    pump.wait_ready().await.expect("streams ready");
+    Aws { app, ctx, pump, hello_url: hello_server().await }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn conformance_localstack() {
+    let Ok(endpoint) = std::env::var("RONDINE_TEST_LOCALSTACK") else {
+        eprintln!("skipping: set RONDINE_TEST_LOCALSTACK=http://localhost:4566 to run against LocalStack");
+        return;
+    };
+    let report = rondine_conformance::run(|app| harness(endpoint.clone(), app)).await;
+    for name in &report.passed {
+        eprintln!("conformance: passed {name}");
+    }
+    report.assert_all_passed();
+}

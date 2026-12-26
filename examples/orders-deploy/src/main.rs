@@ -1,0 +1,73 @@
+//! Where the orders app runs. The `rondine` CLI builds and asks this binary;
+//! the app crate never sees any of it.
+//!
+//! The account, subscription and project IDs below are placeholders.
+
+use rondine_deploy::{aws, azure, cloudflare, gcp, local, prelude::*};
+use orders::model::{Customer, Invoices, Order};
+
+const SSO: &str = "https://acme.awsapps.com/start";
+const AWS_NONPROD: &str = "222222222222";
+const AWS_PROD: &str = "111111111111";
+const AZURE_TENANT: &str = "acme.onmicrosoft.com";
+const AZURE_PROD: &str = "00000000-0000-0000-0000-000000000001";
+
+fn main() {
+    rondine_deploy::run(orders::app(), environments())
+}
+
+fn environments() -> Environments {
+    // non-production environments share one AWS account, kept apart by env tags and names
+    let nonprod = |name: &str| aws::target(name).account(AWS_NONPROD).region("eu-west-1").sso(SSO, "Developer");
+
+    let aws_eu = aws::target("aws-eu")
+        .account(AWS_PROD)
+        .region("eu-west-1")
+        .sso(SSO, "Deployer")
+        // prod reads the webhook token from a secret the payments team already manages
+        .secret_ref("WEBHOOK_TOKEN", "prod/payments/webhook-token");
+    let azure_eu = azure::target("azure-eu")
+        .tenant(AZURE_TENANT)
+        .subscription(AZURE_PROD)
+        .region("westeurope")
+        .network(
+            azure::Network::existing_subnet(
+                "/subscriptions/00000000-0000-0000-0000-000000000001/resourceGroups/net/providers/Microsoft.Network/virtualNetworks/hub/subnets/apps",
+            )
+            .private_endpoints(),
+        )
+        .bind::<Invoices>(azure::Container::existing("corpblobs", "invoices"));
+    let gcp_us = gcp::target("gcp-us").project("acme-orders-prod").region("us-central1");
+
+    // every environment provides the configuration the app declares
+    let base = |support: &str| Env::new().var("SUPPORT_EMAIL", support).secret("WEBHOOK_TOKEN");
+
+    Environments::new()
+        .env("dev", base("dev@example.com").target(local::target()))
+        .env("dev-multi", base("dev@example.com").target(local::target().regions(2)))
+        // LocalStack: `RONDINE_AWS_ENDPOINT=http://localhost:4566 rondine up aws-local`
+        .env("aws-local", base("dev@example.com").target(aws::target("aws-local").account("000000000000").region("us-east-1")))
+        .env("test", base("qa@example.com").target(nonprod("aws-test")))
+        // the edge: Workers, Durable Objects, D1, R2 and Queues
+        .env("edge", base("qa@example.com").target(cloudflare::target("cf-edge").account("0123456789abcdef0123456789abcdef")))
+        .env("staging", base("qa@example.com").target(nonprod("aws-staging")))
+        .env(
+            "prod",
+            base("help@acme.com")
+                .var("INVOICE_FOOTER", "Thank you for shopping with ACME.")
+                .production()
+                .targets(targets![&aws_eu, &azure_eu, &gcp_us])
+                .leader(targets![&aws_eu, &azure_eu])
+                .replication(
+                    Replication::links(vec![
+                        link(&aws_eu, &azure_eu).both_ways(),
+                        link(&aws_eu, &gcp_us).both_ways(),
+                        link(&azure_eu, &gcp_us).both_ways(),
+                    ])
+                    .only::<Order>()
+                    .only::<Customer>()
+                    .only::<Invoices>(),
+                ),
+        )
+        .default_env("dev")
+}

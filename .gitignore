@@ -1,0 +1,6 @@
+/target
+/.rondine
+**/.rondine
+/.claude
+# old name of the local state folder (may hold secrets.local.json)
+**/.cloudmesh

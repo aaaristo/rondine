@@ -1,0 +1,121 @@
+use crate::bindings::Bindings;
+use crate::blobs::S3BlobStore;
+use crate::docs::{now, DynamoDocStore};
+use crate::queue::SqsQueue;
+use rondine::blob::BlobStore;
+use rondine::queue::QueueStore;
+use rondine::store::DocStore;
+use rondine::{BoxFuture, Error, Platform, Result, Timestamp};
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+/// How long a secret value is reused before it is fetched again.
+const SECRET_TTL: Duration = Duration::from_secs(300);
+
+/// The AWS implementation of [`rondine::Platform`].
+pub struct AwsPlatform {
+    bindings: Arc<Bindings>,
+    docs: Arc<DynamoDocStore>,
+    blobs: Arc<S3BlobStore>,
+    queues: Arc<SqsQueue>,
+    secrets: aws_sdk_secretsmanager::Client,
+    secret_cache: Mutex<HashMap<String, (String, Instant)>>,
+    var_defaults: HashMap<String, String>,
+}
+
+impl AwsPlatform {
+    /// Path-style S3 addressing is used when an endpoint override is set (emulators such as
+    /// LocalStack, which sets `AWS_ENDPOINT_URL` inside functions).
+    pub fn new(sdk: &aws_config::SdkConfig, bindings: Bindings) -> Self {
+        let path_style = std::env::var("RONDINE_AWS_ENDPOINT").is_ok() || std::env::var("AWS_ENDPOINT_URL").is_ok();
+        Self::with_options(sdk, bindings, path_style)
+    }
+
+    pub fn with_options(sdk: &aws_config::SdkConfig, bindings: Bindings, s3_path_style: bool) -> Self {
+        let bindings = Arc::new(bindings);
+        let s3 = aws_sdk_s3::config::Builder::from(sdk).force_path_style(s3_path_style).build();
+        AwsPlatform {
+            docs: Arc::new(DynamoDocStore::new(aws_sdk_dynamodb::Client::new(sdk), bindings.clone())),
+            blobs: Arc::new(S3BlobStore::new(aws_sdk_s3::Client::from_conf(s3), bindings.clone())),
+            queues: Arc::new(SqsQueue::new(aws_sdk_sqs::Client::new(sdk), bindings.clone())),
+            secrets: aws_sdk_secretsmanager::Client::new(sdk),
+            secret_cache: Mutex::new(HashMap::new()),
+            var_defaults: HashMap::new(),
+            bindings,
+        }
+    }
+
+    /// Defaults the app declared with `.var_or(..)`, used when the environment does not set a variable.
+    pub fn with_var_defaults(mut self, app: &rondine::App) -> Self {
+        self.var_defaults = app
+            .var_descriptors()
+            .iter()
+            .filter_map(|v| v.default.map(|d| (v.name.to_owned(), d.to_owned())))
+            .collect();
+        self
+    }
+
+    pub fn bindings(&self) -> &Arc<Bindings> {
+        &self.bindings
+    }
+}
+
+impl Platform for AwsPlatform {
+    fn fetch(&self, req: rondine::fetch::FetchRequest) -> rondine::BoxFuture<'static, rondine::Result<rondine::fetch::FetchResponse>> {
+        rondine_fetch::fetch(req)
+    }
+    fn docs(&self) -> Arc<dyn DocStore> {
+        self.docs.clone()
+    }
+    fn blobs(&self) -> Arc<dyn BlobStore> {
+        self.blobs.clone()
+    }
+    fn queues(&self) -> Arc<dyn QueueStore> {
+        self.queues.clone()
+    }
+    fn region(&self) -> &str {
+        &self.bindings.region
+    }
+    fn target(&self) -> &str {
+        &self.bindings.target
+    }
+    fn now(&self) -> Timestamp {
+        now()
+    }
+    fn random_u128(&self) -> u128 {
+        let mut b = [0u8; 16];
+        getrandom::getrandom(&mut b).expect("OS randomness");
+        u128::from_le_bytes(b)
+    }
+    fn sleep(&self, d: Duration) -> BoxFuture<'static, ()> {
+        Box::pin(tokio::time::sleep(d))
+    }
+    fn var(&self, name: &str) -> Option<String> {
+        std::env::var(name).ok().or_else(|| self.var_defaults.get(name).cloned())
+    }
+    fn secret<'a>(&'a self, name: &'a str) -> BoxFuture<'a, Result<String>> {
+        Box::pin(async move {
+            if let Some((v, at)) = self.secret_cache.lock().unwrap_or_else(|p| p.into_inner()).get(name) {
+                if at.elapsed() < SECRET_TTL {
+                    return Ok(v.clone());
+                }
+            }
+            let id = self
+                .bindings
+                .secrets
+                .get(name)
+                .ok_or_else(|| Error::internal(format!("secret `{name}` is not configured for this target")))?;
+            let out = self.secrets.get_secret_value().secret_id(id).send().await.map_err(|e| {
+                if e.as_service_error().is_some_and(|s| s.is_resource_not_found_exception()) {
+                    Error::internal(format!("secret `{name}` has no value yet; run `rondine secret set <env> {name}`"))
+                } else {
+                    Error::unavailable(format!("Secrets Manager: {e:?}"))
+                }
+            })?;
+            let value = out.secret_string().ok_or_else(|| Error::internal(format!("secret `{name}` is not a string")))?.to_owned();
+            self.secret_cache.lock().unwrap_or_else(|p| p.into_inner()).insert(name.to_owned(), (value.clone(), Instant::now()));
+            Ok(value)
+        })
+    }
+}

@@ -1,0 +1,263 @@
+//! What to provision: the app manifest (as the deploy crate describes it), one target, and
+//! the deterministic physical names that, with the ownership tags, are the deployment state.
+
+use crate::util::sha256_hex;
+use serde::Deserialize;
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct IndexSpec {
+    pub name: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct TableSpec {
+    pub name: String,
+    #[serde(default)]
+    pub indexes: Vec<IndexSpec>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct BucketSpec {
+    pub name: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct QueueSpec {
+    pub name: String,
+    pub max_attempts: u32,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct ChangeHandlerSpec {
+    pub table: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct MessageHandlerSpec {
+    pub queue: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct ScheduleSpec {
+    pub name: String,
+    pub cron: String,
+    pub run: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct VarSpec {
+    pub name: String,
+    pub default: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct SecretSpec {
+    pub name: String,
+}
+
+/// The app's logical resources, deserialized from the manifest JSON.
+#[derive(Debug, Clone, Deserialize)]
+pub struct ManifestSpec {
+    pub app: String,
+    pub tables: Vec<TableSpec>,
+    pub buckets: Vec<BucketSpec>,
+    pub queues: Vec<QueueSpec>,
+    pub change_handlers: Vec<ChangeHandlerSpec>,
+    pub message_handlers: Vec<MessageHandlerSpec>,
+    pub schedules: Vec<ScheduleSpec>,
+    #[serde(default)]
+    pub vars: Vec<VarSpec>,
+    #[serde(default)]
+    pub secrets: Vec<SecretSpec>,
+}
+
+impl ManifestSpec {
+    pub fn from_json(v: &serde_json::Value) -> rondine::Result<Self> {
+        serde_json::from_value(v.clone()).map_err(|e| rondine::Error::invalid(format!("unexpected manifest: {e}")))
+    }
+
+    pub fn from_manifest(m: &rondine::app::Manifest) -> rondine::Result<Self> {
+        Self::from_json(&serde_json::to_value(m)?)
+    }
+
+    /// The schedules that run on a target: `every_region` everywhere, `once_globally` on the leader.
+    pub fn schedules_for(&self, t: &TargetSpec) -> Vec<&ScheduleSpec> {
+        self.schedules.iter().filter(|s| s.run == "every_region" || t.leader).collect()
+    }
+}
+
+/// One Azure target in one environment.
+#[derive(Debug, Clone)]
+pub struct TargetSpec {
+    pub app: String,
+    pub env: String,
+    pub target: String,
+    /// Azure region, e.g. `westeurope`.
+    pub region: String,
+    /// The subscription the target declares (required); the provisioner refuses any other.
+    pub account: Option<String>,
+    /// The Entra ID tenant the subscription belongs to, if declared.
+    pub tenant: Option<String>,
+    pub suffix: Option<String>,
+    /// Whether `run = once_globally` schedules are deployed here.
+    pub leader: bool,
+    /// Variable values the environment sets (defaults fill in the rest).
+    pub vars: std::collections::BTreeMap<String, String>,
+    /// Secrets this target takes from an existing Key Vault secret (name in the target's vault,
+    /// or a secret URI) instead of a managed one.
+    pub secret_refs: std::collections::BTreeMap<String, String>,
+}
+
+pub(crate) fn hash(s: &str, chars: usize) -> String {
+    sha256_hex(s.as_bytes())[..chars].to_owned()
+}
+
+/// Shortens `name` to `max` characters, keeping it unique with a hash suffix.
+pub(crate) fn fit(name: &str, max: usize) -> String {
+    if name.len() <= max {
+        return name.to_owned();
+    }
+    format!("{}-{}", name[..max - 7].trim_end_matches('-'), hash(name, 6))
+}
+
+/// Lowercase `[a-z0-9-]` without `--` or edge hyphens (DNS-style names).
+fn dns(s: &str) -> String {
+    let mapped: String = s.to_lowercase().chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect();
+    mapped.split('-').filter(|p| !p.is_empty()).collect::<Vec<_>>().join("-")
+}
+
+fn alnum(s: &str) -> String {
+    s.chars().filter(char::is_ascii_alphanumeric).collect::<String>().to_lowercase()
+}
+
+/// Deterministic physical names within Azure's limits. Names that are global across Azure
+/// (storage accounts, Cosmos DB accounts, key vaults, function apps) carry a hash of the
+/// subscription and target, so two subscriptions never compete for one name.
+#[derive(Debug, Clone)]
+pub struct Names {
+    pub base: String,
+    subscription: String,
+}
+
+/// The blob container Flex Consumption deploys packages from.
+pub const DEPLOYMENT_CONTAINER: &str = "rondine-deployment";
+/// The Cosmos DB container the change feed trigger keeps its leases in.
+pub const LEASE_CONTAINER: &str = "rondine-leases";
+
+impl Names {
+    pub fn new(t: &TargetSpec) -> Self {
+        let mut base = format!("{}-{}-{}", t.app, t.env, t.target);
+        if let Some(s) = &t.suffix {
+            base = format!("{base}-{s}");
+        }
+        Names { base, subscription: t.account.clone().unwrap_or_default() }
+    }
+
+    fn global_hash(&self, kind: &str, chars: usize) -> String {
+        hash(&format!("{}/{}/{kind}", self.subscription, self.base), chars)
+    }
+
+    /// One resource group per app, environment and target (1-90 characters).
+    pub fn resource_group(&self) -> String {
+        fit(&format!("rn-{}", self.base), 90)
+    }
+    /// Storage account: 3-24 lowercase letters and digits, globally unique.
+    pub fn storage_account(&self) -> String {
+        let mut stem = alnum(&self.base);
+        stem.truncate(14);
+        format!("rn{stem}{}", self.global_hash("storage", 8))
+    }
+    /// Cosmos DB account: 3-44 lowercase letters, digits and hyphens, globally unique.
+    pub fn cosmos_account(&self) -> String {
+        format!("{}-{}", fit(&dns(&self.base), 44 - 9), self.global_hash("cosmos", 8))
+    }
+    /// One database per app.
+    pub fn database(&self, app: &str) -> String {
+        app.to_owned()
+    }
+    /// One container per logical table (logical names are valid container ids).
+    pub fn container(&self, logical: &str) -> String {
+        logical.to_owned()
+    }
+    /// Key Vault: 3-24 letters, digits and hyphens, starting with a letter, globally unique.
+    pub fn key_vault(&self) -> String {
+        let mut stem = alnum(&self.base);
+        stem.truncate(14);
+        format!("kv{stem}{}", self.global_hash("vault", 8))
+    }
+    /// Function app: 2-60 letters, digits and hyphens; its host name is global.
+    pub fn function_app(&self) -> String {
+        format!("{}-{}", fit(&dns(&self.base), 60 - 9), self.global_hash("site", 8))
+    }
+    /// Flex Consumption plan (1-40 characters).
+    pub fn plan(&self) -> String {
+        fit(&format!("{}-plan", self.base), 40)
+    }
+    /// A logical bucket's blob container (logical names fit the 3-63 limit).
+    pub fn blob_container(&self, logical: &str) -> String {
+        logical.to_owned()
+    }
+    /// A logical queue's storage queue; its dead letters go to `<queue>-poison`.
+    pub fn queue(&self, logical: &str) -> String {
+        logical.to_owned()
+    }
+    /// A Key Vault secret name for a declared secret (`[0-9a-zA-Z-]`, so `_` becomes `-`).
+    pub fn secret(&self, name: &str) -> String {
+        name.replace('_', "-")
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+
+    pub(crate) fn target() -> TargetSpec {
+        TargetSpec {
+            app: "orders".into(),
+            env: "prod".into(),
+            target: "azure-eu".into(),
+            region: "westeurope".into(),
+            account: Some("00000000-0000-0000-0000-000000000001".into()),
+            tenant: None,
+            suffix: None,
+            leader: true,
+            vars: Default::default(),
+            secret_refs: Default::default(),
+        }
+    }
+
+    fn valid_dns(name: &str, min: usize, max: usize, hyphens: bool) -> bool {
+        (min..=max).contains(&name.len())
+            && name.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || (hyphens && c == '-'))
+            && !name.starts_with('-')
+            && !name.ends_with('-')
+            && !name.contains("--")
+    }
+
+    #[test]
+    fn names_fit_azure_limits() {
+        let mut t = target();
+        for app in ["orders", "a-very-long-application-name-that-is-40c"] {
+            for env in ["prod", "pr-12345-with-a-long-branch-name"] {
+                t.app = app.into();
+                t.env = env.into();
+                let n = Names::new(&t);
+                assert!(n.resource_group().len() <= 90);
+                assert!(valid_dns(&n.storage_account(), 3, 24, false), "{}", n.storage_account());
+                assert!(valid_dns(&n.cosmos_account(), 3, 44, true), "{}", n.cosmos_account());
+                let kv = n.key_vault();
+                assert!(valid_dns(&kv, 3, 24, true) && kv.starts_with(|c: char| c.is_ascii_lowercase()), "{kv}");
+                assert!(valid_dns(&n.function_app(), 2, 60, true), "{}", n.function_app());
+                assert!(n.plan().len() <= 40);
+            }
+        }
+        let n = Names::new(&target());
+        assert_eq!(n.resource_group(), "rn-orders-prod-azure-eu");
+        assert_eq!(n.storage_account(), Names::new(&target()).storage_account(), "deterministic");
+        let mut other = target();
+        other.account = Some("00000000-0000-0000-0000-000000000002".into());
+        assert_ne!(n.storage_account(), Names::new(&other).storage_account(), "global names differ per subscription");
+        assert_eq!(n.secret("WEBHOOK_TOKEN"), "WEBHOOK-TOKEN");
+        assert_eq!(fit(&"x".repeat(100), 64).len(), 64);
+    }
+}

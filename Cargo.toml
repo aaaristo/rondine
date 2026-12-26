@@ -1,0 +1,80 @@
+[workspace]
+# resolver 3 picks dependency versions compatible with rust-version
+resolver = "3"
+members = [
+    "crates/rondine",
+    "crates/rondine-macros",
+    "crates/rondine-local",
+    "crates/rondine-fetch",
+    "crates/rondine-conformance",
+    "crates/rondine-deploy",
+    "crates/rondine-cli",
+    "crates/rondine-aws",
+    "crates/rondine-azure",
+    "crates/rondine-gcp",
+    "crates/rondine-cloudflare",
+    "examples/orders",
+    "examples/orders-deploy",
+]
+
+[workspace.package]
+version = "0.0.1"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/aaaristo/rondine"
+readme = "README.md"
+rust-version = "1.94.1"
+
+[workspace.dependencies]
+rondine = { path = "crates/rondine", version = "0.0.1" }
+rondine-macros = { path = "crates/rondine-macros", version = "0.0.1" }
+rondine-local = { path = "crates/rondine-local", version = "0.0.1" }
+rondine-fetch = { path = "crates/rondine-fetch", version = "0.0.1" }
+rondine-conformance = { path = "crates/rondine-conformance", version = "0.0.1" }
+rondine-deploy = { path = "crates/rondine-deploy", version = "0.0.1" }
+rondine-aws = { path = "crates/rondine-aws", version = "0.0.1" }
+rondine-azure = { path = "crates/rondine-azure", version = "0.0.1" }
+rondine-gcp = { path = "crates/rondine-gcp", version = "0.0.1" }
+rondine-cloudflare = { path = "crates/rondine-cloudflare", version = "0.0.1" }
+orders = { path = "examples/orders" }
+
+# core (runtime-agnostic, provider-agnostic)
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+serde_urlencoded = "0.7"
+http = "1"
+bytes = "1"
+futures = { version = "0.3", default-features = false, features = ["std", "async-await"] }
+async-trait = "0.1"
+
+# macros
+syn = { version = "2", features = ["full"] }
+quote = "1"
+proc-macro2 = "1"
+
+# local adapter only
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "net"] }
+rusqlite = { version = "0.32", features = ["bundled"] }
+hyper = { version = "1", features = ["server", "client", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+http-body-util = "0.1"
+hmac = "0.12"
+sha2 = "0.10"
+getrandom = "0.2"
+
+# AWS adapter only
+aws-config = { version = "1", features = ["behavior-version-latest"] }
+aws-sdk-dynamodb = "1"
+aws-sdk-dynamodbstreams = "1"
+aws-sdk-s3 = "1"
+aws-sdk-sqs = "1"
+aws-sdk-lambda = "1"
+aws-sdk-iam = "1"
+aws-sdk-scheduler = "1"
+aws-sdk-sts = "1"
+aws-sdk-secretsmanager = "1"
+lambda_runtime = "1"
+base64 = "0.22"
+
+# CLI only
+clap = { version = "4", features = ["derive"] }

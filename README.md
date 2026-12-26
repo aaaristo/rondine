@@ -1,0 +1,261 @@
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/logo/rondine-logo-dark.svg">
+  <img src="assets/logo/rondine-logo.svg" alt="Rondine" width="320">
+</picture>
+
+# Rondine
+
+**Write a backend once in Rust. Run it on AWS, Azure, Google Cloud, Cloudflare or your laptop.**
+
+Your app declares HTTP endpoints, JSON documents, files, queues and cron jobs against one API.
+Rondine runs them on each cloud's own serverless services. App code never names a provider,
+and everything runs locally with no cloud account and no containers.
+
+```rust
+use rondine::prelude::*;
+
+#[derive(Debug, Clone, Serialize, Deserialize, Entity)]
+#[entity(table = "notes", partition_key = owner, sort_key = id)]
+pub struct Note {
+    pub owner: String,
+    pub id: Ulid,
+    pub text: String,
+}
+
+#[derive(Deserialize)]
+pub struct NewNote {
+    pub text: String,
+}
+
+#[endpoint(POST "/notes/{owner}")]
+pub async fn add_note(ctx: Ctx, Path(owner): Path<String>, Json(req): Json<NewNote>) -> ApiResult<Created<Note>> {
+    let note = Note { owner, id: ctx.ulid(), text: req.text };
+    ctx.table::<Note>().insert(&note).await?;
+    Ok(Created(note))
+}
+
+pub fn app() -> App {
+    App::new("notes").endpoints(endpoints![add_note]).tables(tables![Note])
+}
+```
+
+> **Status: early.** All four cloud adapters pass the same conformance suite on local emulators,
+> but deploying has not been validated on real cloud accounts yet. An environment can deploy to
+> several clouds, but copying data *between* clouds isn't implemented: replication works only
+> between local regions today. The API can still change.
+
+| You declare | AWS | Azure | Google Cloud | Cloudflare | Local |
+|---|---|---|---|---|---|
+| Endpoints | Lambda | Functions | Cloud Run | Workers | one process |
+| Documents, change feed | DynamoDB | Cosmos DB | Firestore | Durable Objects, D1 | SQLite |
+| Files | S3 | Blob Storage | Cloud Storage | R2 | filesystem |
+| Queues | SQS | Storage Queues | Pub/Sub, Cloud Tasks | Queues | SQLite |
+| Cron | EventBridge Scheduler | timer triggers | Cloud Scheduler | Cron Triggers | built in |
+| Secrets | Secrets Manager | Key Vault | Secret Manager | Workers secrets | JSON file |
+
+## Get started
+
+You need Rust 1.94.1 or newer. The crates aren't on crates.io yet, so install from this repository:
+
+```sh
+cargo install --git https://github.com/aaaristo/rondine rondine-cli
+
+rondine init my-app --rondine-git https://github.com/aaaristo/rondine
+cd my-app
+rondine start          # http://127.0.0.1:8700, rebuilds when files change
+rondine test           # runs in-process, no network
+```
+
+```sh
+curl -X POST localhost:8700/notes/ada -H 'content-type: application/json' -d '{"text":"hello"}'
+curl localhost:8700/notes/ada
+```
+
+`rondine init` creates two crates:
+
+- **`app`** says *what* exists: endpoints, tables, buckets, queues, schedules. It depends only on
+  `rondine` and `serde`.
+- **`deploy`** says *where* it runs: environments, accounts and regions, also in Rust.
+
+## Building with an AI coding agent
+
+[`AGENTS.md`](AGENTS.md) is written for coding agents: the rules, the whole API on one page, a
+tested example, and the mistakes to avoid. Many agents read a file with that name automatically.
+Copy it into your own app, or paste this prompt:
+
+> Build this app with Rondine. First read
+> https://raw.githubusercontent.com/aaaristo/rondine/main/AGENTS.md and follow it. Put all app code
+> in the `app` crate, add tests using `LocalRuntime`, and make `rondine test` and
+> `rondine describe` pass. Don't run `rondine up` or `rondine down`.
+
+It suits agents because wrong keys, routes and field names fail to compile, portable limits are
+enforced locally, and tests need no cloud account.
+
+## Commands
+
+| Command | What it does |
+|---|---|
+| `rondine init <dir>` | Creates an app crate and a deploy crate |
+| `rondine start [--env <env>] [--chaos]` | Runs locally; `--chaos` adds duplicate and delayed deliveries |
+| `rondine test` | Runs the workspace tests |
+| `rondine describe [--json]` | Shows resources, environments and problems |
+| `rondine login <env>` | Signs in to every account the environment uses and verifies them |
+| `rondine secret set <env> <NAME>` | Stores a secret value, read from stdin |
+| `rondine preview <env>` | Builds and shows what would change; changes nothing |
+| `rondine up <env>` | Shows the changes, asks, then applies them |
+| `rondine status <env>` | Shows what is deployed |
+| `rondine down <env> [--delete-data]` | Removes the deployment; data is kept unless you ask |
+
+## Deploying
+
+Add an environment to `deploy/src/main.rs`:
+
+```rust
+use rondine_deploy::{aws, local, prelude::*};
+
+fn environments() -> Environments {
+    Environments::new()
+        .env("dev", Env::new().target(local::target()))
+        .env("test", Env::new().target(aws::target("aws-test").account("123456789012").region("eu-west-1")))
+        .default_env("dev")
+}
+```
+
+Then run `rondine login test`, `rondine preview test` and `rondine up test`.
+`azure::target`, `gcp::target` and `cloudflare::target` work the same way; see
+[`examples/orders-deploy`](examples/orders-deploy/src/main.rs).
+
+Deploying reads the target account and applies only the differences. There is no state
+file: deterministic names and `rondine:*` tags on every resource are the state. The
+binaries are compiled for Linux in a container (arm64 for Lambda, amd64 for Azure
+Functions and Cloud Run), so Docker is needed for `preview` and `up`; Cloudflare Workers
+are built natively to WASM with tools installed under `.rondine/tools`. Sign-in uses
+each provider's own tool (`aws sso login`, `az login`, `gcloud auth login`); Cloudflare
+uses an API token in `CLOUDFLARE_API_TOKEN`.
+
+## Example app
+
+[`examples/orders`](examples/orders) has customers, orders, invoices, a queue consumer, a change
+handler and a cron job. Run `rondine start` in a clone of this repository, then:
+
+```sh
+curl -X POST localhost:8700/customers -H 'content-type: application/json' \
+     -d '{"id":"c1","email":"c1@example.com","name":"Ada"}'
+curl -X POST localhost:8700/customers/c1/orders -H 'content-type: application/json' \
+     -d '{"items":[{"sku":"widget","quantity":2,"unit_price_cents":1250}]}'
+curl -X POST localhost:8700/customers/c1/orders/<id>/pay   # renders the invoice in the background
+curl -L localhost:8700/customers/c1/orders/<id>/invoice    # redirects to a presigned URL
+curl -N localhost:8700/customers/c1/orders/<id>/events     # live status as Server-Sent Events
+```
+
+## Streaming responses
+
+## Streaming
+
+An endpoint can return Server-Sent Events, or any body as a stream of chunks. Each target
+delivers chunks to the client as they're written: Lambda function URLs in streaming mode,
+the Azure Functions host as a reverse proxy, Cloud Run, Workers, and the local server.
+
+```rust
+#[endpoint(GET "/ticks")]
+pub async fn ticks(ctx: Ctx, last: LastEventId) -> Sse<impl Stream<Item = Event>> {
+    let start = last.0.and_then(|id| id.parse().ok()).unwrap_or(0u64);
+    Sse::new(rondine::stream::unfold(start, move |n| {
+        let ctx = ctx.clone();
+        async move {
+            ctx.sleep(std::time::Duration::from_secs(1)).await;
+            Some((Event::data(format!("tick {n}")).id(n.to_string()), n + 1))
+        }
+    }))
+}
+```
+
+The response must start within the 25 s deadline; the body can then keep flowing. A stream
+ends after 14 minutes, and SSE clients reconnect on their own with `Last-Event-ID`. Idle SSE
+streams get a keep-alive comment every 15 s. For raw chunks, return
+`RawResponse::new(StatusCode::OK).with_body(Body::stream(chunks))`.
+
+## Updating fields without a read
+
+`patch` changes fields on the server, atomically, with optional conditions. Counters never
+lose an update, however many writers there are.
+
+```rust
+let doc = ctx.table::<Account>()
+    .patch(&Account::key(&id))
+    .when(field!(Account::status).eq(&Status::Active))   // else PreconditionFailed
+    .add(field!(Account::credits), -5)
+    .set(field!(Account::last_charge_at), &ctx.now())
+    .await?;                                             // the new version
+```
+
+`.or_insert(&value)` creates the document first if it's missing. Fields that are part of a key,
+an index or the TTL can't be patched (use `update` for those).
+
+## More building blocks
+
+- `table.get_many(&keys)`: up to 100 documents in one call, in order.
+- `bucket.head(key)`, `bucket.get_range(key, 0..4096)`, `bucket.get_last(key, 1024)`; presigned
+  GETs honour `Range` too.
+- `ctx.fetch(Method::POST, url).json(&body).await?`: outbound HTTP that also works on Workers.
+  In tests, `LocalRuntime::builder(app).fetch_handler(..)` answers instead of the network.
+- `tick.deadline` / `tick.time_left(ctx.now())`: a scheduled run has 14 minutes on every target.
+
+## Portable limits
+
+The core enforces these on every target, locally too:
+
+- 6 MB request and buffered response bodies
+- 25 s response deadline (until a streaming response starts)
+- streaming responses: 14 minutes, 20 MB, SSE keep-alive every 15 s
+- 400 KB documents
+- 1023-byte keys
+- 25-operation batches within one partition; patches of up to 8 changes; `get_many` of 100 keys
+- 64 KB queue messages, delays up to 15 min
+- 5-field UTC cron; a scheduled run has 14 minutes
+- outbound HTTP: 25 s timeout (10 s default), 20 MB responses
+
+See `crates/rondine/src/limits.rs`.
+
+## How it works
+
+- **App crate:** says *what* exists (endpoints, tables, buckets, queues, schedules) and how
+  conflicts merge (`replicate = lww | none`).
+- **Deploy crate:** says *where* it runs. It's a small binary the CLI builds and queries
+  with `<binary> __rondine describe`.
+- **`rondine start`:** generates a wrapper crate in `.rondine/build/local` that links
+  the app with exactly one adapter, then runs one process per local region. Local data
+  lives in `.rondine/local/<region>`.
+- **Replication:** each region relays its own writes to its peers. Peers apply them
+  last-writer-wins on a hybrid logical clock and never relay them again, so nothing loops.
+  Change handlers only see local writes unless they opt in with `origin = any`.
+
+## Crates
+
+| Crate | What it is |
+|---|---|
+| `crates/rondine` | Core types, traits and limits. The only rondine dependency of app code. No provider SDKs, no web framework, no async runtime. |
+| `crates/rondine-macros` | `#[derive(Entity, KeyPart, Bucket, Message)]`, `#[endpoint]`, `#[on_change]`, `#[on_message]`, `#[schedule]` |
+| `crates/rondine-local` | Local adapter: one process per region, SQLite and the filesystem, replication between local regions, chaos mode. In-memory mode for tests. |
+| `crates/rondine-conformance` | Behaviour every adapter must show. A feature joins the core only when every adapter passes. |
+| `crates/rondine-deploy` | Topology in Rust: targets, bindings to existing infrastructure, replication links, leaders, custom generators |
+| `crates/rondine-cli` | The `rondine` command |
+| `crates/rondine-aws` | AWS adapter: Lambda, DynamoDB with streams, S3, SQS, EventBridge Scheduler, Secrets Manager; plus its provisioner |
+| `crates/rondine-azure` | Azure adapter: Functions Flex Consumption (custom handler), Cosmos DB, Blob Storage, Storage Queues, timer triggers, Key Vault; plus its provisioner |
+| `crates/rondine-cloudflare` | Cloudflare adapter: Workers (WASM), Durable Objects with SQLite (documents and change-feed outbox), D1 (indexes), R2, Queues, Cron Triggers; plus its provisioner |
+| `crates/rondine-gcp` | GCP adapter: Cloud Run, Firestore (with an outbox for the change feed), Cloud Storage, Pub/Sub, Cloud Tasks, Cloud Scheduler, Secret Manager; plus its provisioner |
+| `examples/orders` | Example app: customers, orders, invoices, a queue consumer, a change handler and a cron job |
+| `examples/orders-deploy` | Where the example runs: `dev`, `dev-multi`, `staging` and a three-cloud `prod` |
+
+## Contributing
+
+`cargo test --workspace` needs no setup. The conformance suites skip themselves unless their
+emulators are running; the comment at the top of each `crates/rondine-*/tests/conformance.rs`
+shows how to start them. A feature joins the core only when every adapter passes.
+Releases are described in [`RELEASING.md`](RELEASING.md).
+
+## License
+
+Licensed under either the [Apache License 2.0](LICENSE-APACHE) or the [MIT license](LICENSE-MIT),
+at your option. Unless you state otherwise, any contribution you submit is licensed the same way,
+without additional terms.

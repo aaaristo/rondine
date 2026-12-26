@@ -1,0 +1,119 @@
+use crate::project::Project;
+use serde_json::Value;
+use std::process::{Command, Stdio};
+
+const PROTOCOL: u64 = 1;
+
+/// Builds the deploy crate and asks it to describe the app and its environments.
+pub fn describe(p: &Project) -> Result<Value, String> {
+    let out = Command::new("cargo")
+        .args(["run", "--quiet", "-p", &p.deploy.name, "--", "__rondine", "describe"])
+        .current_dir(&p.root)
+        .stderr(Stdio::inherit())
+        .output()
+        .map_err(|e| format!("cannot run cargo: {e}"))?;
+    if !out.status.success() {
+        return Err(format!("building or running `{}` failed", p.deploy.name));
+    }
+    let d: Value = serde_json::from_slice(&out.stdout)
+        .map_err(|e| format!("`{}` did not answer the describe request: {e}", p.deploy.name))?;
+    match d["protocol"].as_u64() {
+        Some(PROTOCOL) => Ok(d),
+        other => Err(format!(
+            "`{}` speaks protocol {other:?} but this CLI speaks {PROTOCOL}; align the rondine-deploy and CLI versions",
+            p.deploy.name
+        )),
+    }
+}
+
+fn count(v: &Value) -> usize {
+    v.as_array().map_or(0, Vec::len)
+}
+
+pub fn run(p: &Project, json: bool) -> Result<(), String> {
+    let d = describe(p)?;
+    if json {
+        println!("{}", serde_json::to_string_pretty(&d).unwrap_or_default());
+        return Ok(());
+    }
+    let m = &d["manifest"];
+    println!(
+        "app `{}`: {} endpoints, {} tables, {} buckets, {} queues, {} schedules",
+        m["app"].as_str().unwrap_or("?"),
+        count(&m["endpoints"]),
+        count(&m["tables"]),
+        count(&m["buckets"]),
+        count(&m["queues"]),
+        count(&m["schedules"])
+    );
+    println!("  app crate:    {} ({})", p.app.name, p.app.dir.display());
+    println!("  deploy crate: {} ({})", p.deploy.name, p.deploy.dir.display());
+    println!("\nenvironments:");
+    let default = d["default_env"].as_str();
+    for e in d["environments"].as_array().into_iter().flatten() {
+        let name = e["name"].as_str().unwrap_or("?");
+        let targets: Vec<String> = e["targets"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|t| {
+                let place = t["region"].as_str().map(str::to_owned).or_else(|| t["regions"].as_u64().map(|n| format!("{n} region(s)")));
+                let account = ["account", "subscription", "project"].iter().find_map(|k| t[*k].as_str());
+                let place = match (place, account) {
+                    (Some(p), Some(a)) => Some(format!("{p}, {a}")),
+                    (p, a) => p.or(a.map(str::to_owned)),
+                };
+                format!(
+                    "{} ({}{})",
+                    t["name"].as_str().unwrap_or("?"),
+                    t["provider"].as_str().unwrap_or("?"),
+                    place.map(|p| format!(" {p}")).unwrap_or_default()
+                )
+            })
+            .collect();
+        let marker = match (Some(name) == default, e["production"] == true) {
+            (true, _) => " (default)",
+            (false, true) => " (production)",
+            _ => "",
+        };
+        println!("  {name}{marker}: {}", targets.join(", "));
+        if let Some(l) = e["leader"].as_array().filter(|l| !l.is_empty()) {
+            let l: Vec<&str> = l.iter().filter_map(Value::as_str).collect();
+            println!("    leader: {}", l.join(" → "));
+        }
+        if !e["replication"].is_null() {
+            let r = &e["replication"];
+            let mesh = match r["mesh"]["kind"].as_str() {
+                Some("full") => "full mesh".to_owned(),
+                _ => {
+                    let links: Vec<String> = r["mesh"]["links"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .map(|l| {
+                            let arrow = if l["both_ways"] == true { "⇄" } else { "→" };
+                            format!("{} {arrow} {}", l["from"].as_str().unwrap_or("?"), l["to"].as_str().unwrap_or("?"))
+                        })
+                        .collect();
+                    links.join(", ")
+                }
+            };
+            let what = match r["only"].as_array() {
+                Some(list) => list.iter().filter_map(|x| x["name"].as_str()).collect::<Vec<_>>().join(", "),
+                None => "all replicated tables and buckets".to_owned(),
+            };
+            println!("    replication: {mesh} ({what})");
+        }
+    }
+    let errors = d["errors"].as_array().cloned().unwrap_or_default();
+    if errors.is_empty() {
+        println!("\nno problems found");
+        Ok(())
+    } else {
+        println!("\nproblems:");
+        for e in &errors {
+            println!("  - {}", e.as_str().unwrap_or("?"));
+        }
+        Err(format!("{} problem(s) found", errors.len()))
+    }
+}

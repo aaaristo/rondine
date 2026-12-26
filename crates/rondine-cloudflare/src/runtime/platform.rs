@@ -1,0 +1,203 @@
+use super::blobs::R2Blobs;
+use super::docs::PartitionDocs;
+use super::queues::CfQueues;
+use super::send::send;
+use super::worker_err;
+use crate::bindings::{Bindings, BINDINGS_VAR};
+use rondine::app::VarDescriptor;
+use rondine::fetch::{FetchRequest, FetchResponse};
+use rondine::http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
+use rondine::limits::MAX_FETCH_RESPONSE_BYTES;
+use futures::future::{select, Either};
+use futures::StreamExt;
+use rondine::blob::BlobStore;
+use rondine::queue::QueueStore;
+use rondine::store::DocStore;
+use rondine::{BoxFuture, Error, Platform, Result, Timestamp};
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::Duration;
+use worker::Env;
+
+/// Outbound HTTP with the runtime's `fetch`: redirects followed, the whole exchange (headers
+/// and body) bounded by the request's timeout, which aborts it; network failures and timeouts
+/// are `Unavailable`; bodies over [`MAX_FETCH_RESPONSE_BYTES`] are `LimitExceeded`.
+async fn fetch(req: FetchRequest) -> Result<FetchResponse> {
+    let url = req.url.clone();
+    let timeout = req.timeout;
+    let controller = worker::AbortController::default();
+    let signal = controller.signal();
+    let exchange = Box::pin(exchange(req, signal));
+    match select(exchange, worker::Delay::from(timeout)).await {
+        Either::Left((res, _)) => res,
+        Either::Right(_) => {
+            controller.abort();
+            Err(Error::unavailable(format!("fetch {url}: no complete response within {} ms", timeout.as_millis())))
+        }
+    }
+}
+
+async fn exchange(req: FetchRequest, signal: worker::AbortSignal) -> Result<FetchResponse> {
+    let what = format!("fetch {}", req.url);
+    let failed = |e: worker::Error| Error::unavailable(format!("{what}: {e}"));
+    let headers = worker::Headers::new();
+    for (k, v) in req.headers.iter() {
+        let v = v.to_str().map_err(|_| Error::invalid(format!("header `{k}` is not visible ASCII")))?;
+        headers.append(k.as_str(), v).map_err(|e| Error::invalid(format!("header `{k}`: {e}")))?;
+    }
+    let mut init = worker::RequestInit::new();
+    init.with_method(worker::Method::from(req.method.as_str().to_owned()))
+        .with_headers(headers)
+        .with_redirect(worker::RequestRedirect::Follow);
+    if !req.body.is_empty() {
+        init.with_body(Some(js_sys::Uint8Array::from(&req.body[..]).into()));
+    }
+    let request = worker::Request::new_with_init(&req.url, &init).map_err(|e| Error::invalid(format!("{what}: {e}")))?;
+    let mut res = worker::Fetch::Request(request).send_with_signal(&signal).await.map_err(failed)?;
+    let status = StatusCode::from_u16(res.status_code()).map_err(|e| Error::unavailable(format!("{what}: bad status: {e}")))?;
+    let mut out_headers = HeaderMap::new();
+    for (k, v) in res.headers().entries() {
+        if let (Ok(k), Ok(v)) = (HeaderName::from_bytes(k.as_bytes()), HeaderValue::from_str(&v)) {
+            out_headers.append(k, v);
+        }
+    }
+    let too_large = || Error::limit_exceeded(format!("{what}: response is larger than the portable 20 MB"));
+    let declared = out_headers.get("content-length").and_then(|v| v.to_str().ok()).and_then(|v| v.parse::<usize>().ok());
+    if declared.is_some_and(|n| n > MAX_FETCH_RESPONSE_BYTES) {
+        return Err(too_large());
+    }
+    let mut body = Vec::with_capacity(declared.unwrap_or(0));
+    if let Ok(mut stream) = res.stream() {
+        while let Some(chunk) = stream.next().await {
+            let chunk = chunk.map_err(failed)?;
+            if body.len() + chunk.len() > MAX_FETCH_RESPONSE_BYTES {
+                return Err(too_large());
+            }
+            body.extend_from_slice(&chunk);
+        }
+    }
+    Ok(FetchResponse { status, headers: out_headers, body: body.into() })
+}
+
+/// Milliseconds since the epoch from the Workers clock (it advances on I/O).
+pub fn now() -> Timestamp {
+    Timestamp::from_millis(js_sys::Date::now() as i64)
+}
+
+/// The Cloudflare implementation of [`rondine::Platform`]: documents in partition
+/// Durable Objects (+ D1 for indexes), blobs in R2, Cloudflare Queues, Workers secrets and
+/// variables. Built per invocation from the script's `env`.
+pub struct CloudflarePlatform {
+    env: Env,
+    bindings: Arc<Bindings>,
+    docs: Arc<PartitionDocs>,
+    blobs: Arc<R2Blobs>,
+    queues: Arc<CfQueues>,
+    var_defaults: Arc<HashMap<String, String>>,
+}
+
+impl CloudflarePlatform {
+    /// Reads [`Bindings`] from the `RONDINE_BINDINGS` variable.
+    pub fn from_env(env: Env, vars: &[VarDescriptor]) -> Result<Self> {
+        let json = env
+            .var(BINDINGS_VAR)
+            .map_err(|_| Error::internal(format!("the script has no `{BINDINGS_VAR}` binding")))?
+            .to_string();
+        Ok(Self::new(env, Bindings::from_json(&json)?, vars))
+    }
+
+    pub fn new(env: Env, bindings: Bindings, vars: &[VarDescriptor]) -> Self {
+        let defaults = vars.iter().filter_map(|v| Some((v.name.to_owned(), v.default?.to_owned()))).collect();
+        Self::build(env, Arc::new(bindings), Arc::new(defaults))
+    }
+
+    fn build(env: Env, bindings: Arc<Bindings>, var_defaults: Arc<HashMap<String, String>>) -> Self {
+        CloudflarePlatform {
+            docs: Arc::new(PartitionDocs::new(env.clone(), bindings.clone())),
+            blobs: Arc::new(R2Blobs::new(env.clone(), bindings.clone())),
+            queues: Arc::new(CfQueues::new(env.clone(), bindings.clone())),
+            env,
+            bindings,
+            var_defaults,
+        }
+    }
+
+    /// The same platform with physical tables in another namespace (see [`Bindings::namespace`]).
+    pub fn with_namespace(&self, namespace: &str) -> Self {
+        let p = Self::build(self.env.clone(), Arc::new(self.bindings.with_namespace(namespace)), self.var_defaults.clone());
+        if let Some(origin) = self.blobs.fallback_origin() {
+            p.blobs.set_fallback_origin(&origin);
+        }
+        p
+    }
+
+    /// The same platform, with presigned URLs based at `url` when no `public_url` is bound.
+    pub fn with_request_origin(self, url: &str) -> Self {
+        self.blobs.set_fallback_origin(url);
+        self
+    }
+
+    pub fn bindings(&self) -> &Arc<Bindings> {
+        &self.bindings
+    }
+
+    pub fn env(&self) -> &Env {
+        &self.env
+    }
+
+    pub fn partition_docs(&self) -> &Arc<PartitionDocs> {
+        &self.docs
+    }
+
+    pub fn r2(&self) -> &Arc<R2Blobs> {
+        &self.blobs
+    }
+}
+
+impl Platform for CloudflarePlatform {
+    fn fetch(&self, req: FetchRequest) -> BoxFuture<'static, Result<FetchResponse>> {
+        Box::pin(send(fetch(req)))
+    }
+    fn docs(&self) -> Arc<dyn DocStore> {
+        self.docs.clone()
+    }
+    fn blobs(&self) -> Arc<dyn BlobStore> {
+        self.blobs.clone()
+    }
+    fn queues(&self) -> Arc<dyn QueueStore> {
+        self.queues.clone()
+    }
+    fn region(&self) -> &str {
+        &self.bindings.region
+    }
+    fn target(&self) -> &str {
+        &self.bindings.target
+    }
+    fn now(&self) -> Timestamp {
+        now()
+    }
+    fn random_u128(&self) -> u128 {
+        let mut b = [0u8; 16];
+        getrandom::getrandom(&mut b).expect("crypto.getRandomValues");
+        u128::from_le_bytes(b)
+    }
+    fn sleep(&self, d: Duration) -> BoxFuture<'static, ()> {
+        Box::pin(send(worker::Delay::from(d)))
+    }
+    fn var(&self, name: &str) -> Option<String> {
+        match self.env.var(name) {
+            Ok(v) => Some(v.to_string()),
+            Err(_) => self.var_defaults.get(name).cloned(),
+        }
+    }
+    fn secret<'a>(&'a self, name: &'a str) -> BoxFuture<'a, Result<String>> {
+        // Workers secrets are bindings: read synchronously, nothing to cache
+        let value = self.env.secret(name).map(|s| s.to_string()).map_err(|e| {
+            Error::internal(format!(
+                "secret `{name}` is not configured for this target ({}); run `rondine secret set <env> {name}`",
+                worker_err("env")(e).message()
+            ))
+        });
+        Box::pin(async move { value })
+    }
+}

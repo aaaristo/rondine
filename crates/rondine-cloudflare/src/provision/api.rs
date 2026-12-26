@@ -1,0 +1,141 @@
+//! A thin client for the Cloudflare REST API (v4), authenticated with an API token.
+
+use rondine::{Error, Result};
+use serde_json::Value;
+
+/// Production API base.
+pub const API_BASE: &str = "https://api.cloudflare.com/client/v4";
+
+/// An API token plus the base URL.
+#[derive(Clone)]
+pub struct Api {
+    http: reqwest::Client,
+    base: String,
+    token: String,
+}
+
+impl std::fmt::Debug for Api {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Api").field("base", &self.base).finish_non_exhaustive()
+    }
+}
+
+/// One file of a multipart script upload.
+#[derive(Debug, Clone)]
+pub struct Part {
+    pub name: String,
+    pub content_type: String,
+    pub bytes: Vec<u8>,
+}
+
+impl Api {
+    pub fn new(token: impl Into<String>) -> Self {
+        Self::with_base(token, API_BASE)
+    }
+
+    /// For a proxy or a test server.
+    pub fn with_base(token: impl Into<String>, base: &str) -> Self {
+        Api { http: reqwest::Client::new(), base: base.trim_end_matches('/').to_owned(), token: token.into() }
+    }
+
+    /// The token from `CLOUDFLARE_API_TOKEN`.
+    pub fn from_env() -> Result<Self> {
+        let token = std::env::var("CLOUDFLARE_API_TOKEN")
+            .ok()
+            .filter(|t| !t.is_empty())
+            .ok_or_else(|| Error::invalid("CLOUDFLARE_API_TOKEN is not set; create an API token and run `rondine login`"))?;
+        Ok(Self::new(token))
+    }
+
+    fn url(&self, path: &str) -> String {
+        format!("{}{path}", self.base)
+    }
+
+    async fn send(&self, what: &str, req: reqwest::RequestBuilder) -> Result<Option<Value>> {
+        let res = req.bearer_auth(&self.token).send().await.map_err(|e| Error::unavailable(format!("Cloudflare API {what}: {e}")))?;
+        let status = res.status();
+        if status == reqwest::StatusCode::NOT_FOUND {
+            return Ok(None);
+        }
+        let text = res.text().await.map_err(|e| Error::unavailable(format!("Cloudflare API {what}: {e}")))?;
+        let body: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
+        if !status.is_success() || body["success"] == Value::Bool(false) {
+            let errors: Vec<String> = body["errors"]
+                .as_array()
+                .map(|a| a.iter().map(|e| format!("{} ({})", e["message"].as_str().unwrap_or("?"), e["code"])).collect())
+                .unwrap_or_default();
+            let detail = if errors.is_empty() { text.chars().take(300).collect() } else { errors.join("; ") };
+            let msg = format!("Cloudflare API {what}: {status}: {detail}");
+            return Err(match status.as_u16() {
+                400 | 422 => Error::invalid(msg),
+                401 | 403 => Error::invalid(format!("{msg} (check the API token's permissions)")),
+                409 => Error::conflict(msg),
+                _ => Error::unavailable(msg),
+            });
+        }
+        Ok(Some(body))
+    }
+
+    /// `result` of a GET, `None` on 404.
+    pub async fn get(&self, path: &str) -> Result<Option<Value>> {
+        Ok(self.send(&format!("GET {path}"), self.http.get(self.url(path))).await?.map(|b| b["result"].clone()))
+    }
+
+    /// Every `result` item of a paginated list endpoint (`page`/`per_page`).
+    pub async fn list(&self, path: &str) -> Result<Vec<Value>> {
+        let mut out = Vec::new();
+        let sep = if path.contains('?') { '&' } else { '?' };
+        for page in 1.. {
+            let body = self.send(&format!("GET {path}"), self.http.get(self.url(&format!("{path}{sep}page={page}&per_page=100")))).await?;
+            let Some(body) = body else { break };
+            let items = body["result"].as_array().cloned().unwrap_or_default();
+            let n = items.len();
+            out.extend(items);
+            let total_pages = body["result_info"]["total_pages"].as_u64().unwrap_or(1);
+            if n == 0 || page as u64 >= total_pages {
+                break;
+            }
+        }
+        Ok(out)
+    }
+
+    pub async fn post(&self, path: &str, body: &Value) -> Result<Value> {
+        self.send(&format!("POST {path}"), self.http.post(self.url(path)).json(body))
+            .await?
+            .map(|b| b["result"].clone())
+            .ok_or_else(|| Error::not_found(format!("Cloudflare API POST {path}: not found")))
+    }
+
+    pub async fn put(&self, path: &str, body: &Value) -> Result<Value> {
+        self.send(&format!("PUT {path}"), self.http.put(self.url(path)).json(body))
+            .await?
+            .map(|b| b["result"].clone())
+            .ok_or_else(|| Error::not_found(format!("Cloudflare API PUT {path}: not found")))
+    }
+
+    /// DELETE; a missing resource is not an error (idempotent).
+    pub async fn delete(&self, path: &str) -> Result<()> {
+        self.send(&format!("DELETE {path}"), self.http.delete(self.url(path))).await.map(|_| ())
+    }
+
+    /// A multipart PUT (Worker script uploads): a `metadata` JSON part plus file parts.
+    pub async fn put_multipart(&self, path: &str, metadata: &Value, parts: &[Part]) -> Result<Value> {
+        let mut form = reqwest::multipart::Form::new().part(
+            "metadata",
+            reqwest::multipart::Part::text(metadata.to_string())
+                .mime_str("application/json")
+                .map_err(|e| Error::internal(e.to_string()))?,
+        );
+        for p in parts {
+            let part = reqwest::multipart::Part::bytes(p.bytes.clone())
+                .file_name(p.name.clone())
+                .mime_str(&p.content_type)
+                .map_err(|e| Error::internal(e.to_string()))?;
+            form = form.part(p.name.clone(), part);
+        }
+        self.send(&format!("PUT {path}"), self.http.put(self.url(path)).multipart(form))
+            .await?
+            .map(|b| b["result"].clone())
+            .ok_or_else(|| Error::not_found(format!("Cloudflare API PUT {path}: not found")))
+    }
+}

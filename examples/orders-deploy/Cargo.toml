@@ -1,0 +1,11 @@
+[package]
+name = "orders-deploy"
+description = "Where the orders app runs: topology in Rust, read by the rondine CLI"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+orders.workspace = true
+rondine-deploy.workspace = true

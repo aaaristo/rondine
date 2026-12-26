@@ -1,0 +1,1102 @@
+//! The reconciler for one Azure target: read what exists (ARM and data-plane reads), compare
+//! with what the app needs, and apply idempotent steps. Deterministic names plus `rondine:*`
+//! tags are the only state; nothing is stored anywhere else.
+//!
+//! Inventory: one resource group per app, environment and target holding a storage account
+//! (blob containers per bucket, queues per queue plus `-poison`, the deployment container), a
+//! Cosmos DB account (serverless, strong consistency, local auth off) with one database and a
+//! container per table plus the lease container, a Key Vault (RBAC) and a Flex Consumption plan
+//! and function app with a system-assigned managed identity. The identity gets data-plane roles
+//! on exactly these resources.
+
+use super::arm::Arm;
+use super::package::{functions, Artifact, COSMOS_CONNECTION, STORAGE_CONNECTION};
+use super::spec::{hash, ManifestSpec, Names, TargetSpec, DEPLOYMENT_CONTAINER, LEASE_CONTAINER};
+use crate::auth::{Credential, DefaultCredential, ARM_SCOPE};
+use crate::bindings::env_key;
+use crate::keyvault::{secret_url, KeyVault};
+use crate::util::transport;
+use base64::Engine;
+use rondine::{Error, Result};
+use serde_json::{json, Map, Value};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::fmt;
+use std::sync::Arc;
+use std::time::Duration;
+
+const API_RG: &str = "2021-04-01";
+const API_SUB: &str = "2022-12-01";
+const API_STORAGE: &str = "2023-05-01";
+const API_COSMOS: &str = "2024-11-15";
+const API_VAULT: &str = "2023-07-01";
+const API_WEB: &str = "2024-04-01";
+const API_AUTH: &str = "2022-04-01";
+
+/// Built-in role definition ids.
+pub mod roles {
+    pub const STORAGE_BLOB_DATA_OWNER: &str = "b7e6dc6d-f1e8-4753-8033-0f276bb0955b";
+    pub const STORAGE_QUEUE_DATA_CONTRIBUTOR: &str = "974c5e8b-45b9-4653-ba55-5f855dd0fb88";
+    pub const KEY_VAULT_SECRETS_USER: &str = "4633458b-17de-408a-b874-0445c86b69e6";
+    pub const KEY_VAULT_SECRETS_OFFICER: &str = "b86a8fe4-44ce-4948-aee5-eccb2c155cd7";
+    /// Cosmos DB Built-in Data Contributor (a Cosmos DB SQL role, not an Azure RBAC role).
+    pub const COSMOS_DATA_CONTRIBUTOR: &str = "00000000-0000-0000-0000-000000000002";
+}
+
+/// ARM access for one target, plus the credential for data-plane calls (Key Vault secrets).
+pub struct Clients {
+    pub arm: Arm,
+    pub http: reqwest::Client,
+    pub credential: Credential,
+}
+
+impl Clients {
+    pub fn new(http: reqwest::Client, credential: Credential) -> Self {
+        Clients { arm: Arm::new(http.clone(), credential.clone()), http, credential }
+    }
+
+    /// Credentials for a developer machine or CI: a service principal / workload identity from
+    /// `AZURE_*` variables, else the Azure CLI signed in to `tenant`.
+    pub fn developer(tenant: Option<&str>) -> Self {
+        let http = crate::platform::http_client();
+        Self::new(http.clone(), Arc::new(DefaultCredential::developer(http, tenant)))
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Change {
+    Create,
+    Update(String),
+    Keep,
+    Delete,
+    /// Exists and is ours, but the app no longer declares it. Kept; `down --delete-data` removes it.
+    Orphan,
+    /// Nothing to apply, but something needs a person (a secret without a value, for example).
+    Attention(String),
+}
+
+impl fmt::Display for Change {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Change::Create => write!(f, "create"),
+            Change::Update(why) => write!(f, "update ({why})"),
+            Change::Keep => write!(f, "no change"),
+            Change::Delete => write!(f, "delete"),
+            Change::Orphan => write!(f, "orphaned (kept)"),
+            Change::Attention(what) => write!(f, "attention: {what}"),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct Step {
+    pub kind: &'static str,
+    pub logical: String,
+    pub physical: String,
+    pub change: Change,
+}
+
+#[derive(Debug, Clone)]
+pub struct Plan {
+    /// The subscription id.
+    pub account: String,
+    pub steps: Vec<Step>,
+}
+
+impl Plan {
+    pub fn has_changes(&self) -> bool {
+        self.steps.iter().any(|s| !matches!(s.change, Change::Keep | Change::Orphan | Change::Attention(_)))
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct Outputs {
+    pub url: Option<String>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct Status {
+    pub account: String,
+    pub deployed: bool,
+    pub code: Option<String>,
+    pub last_modified: Option<String>,
+    pub url: Option<String>,
+}
+
+/// Whether a secret exists and holds a value; never reads the value.
+pub enum SecretStatus {
+    Set,
+    Missing,
+}
+
+fn step(kind: &'static str, logical: &str, physical: &str, change: Change) -> Step {
+    Step { kind, logical: logical.to_owned(), physical: physical.to_owned(), change }
+}
+
+// ------------------------------------------------------------------ helpers
+
+/// Ownership tags: `rondine:app`, `rondine:env`, `rondine:target`, `rondine:resource`.
+pub fn tags(t: &TargetSpec, resource: &str) -> Value {
+    json!({
+        "rondine:app": t.app,
+        "rondine:env": t.env,
+        "rondine:target": t.target,
+        "rondine:resource": resource,
+    })
+}
+
+fn tag_map(resource: &Value) -> HashMap<String, String> {
+    resource["tags"]
+        .as_object()
+        .map(|m| m.iter().filter_map(|(k, v)| Some((k.clone(), v.as_str()?.to_owned()))).collect())
+        .unwrap_or_default()
+}
+
+/// Errors if a resource with our name exists but is not ours (other env, other app, untagged).
+pub fn check_owner(kind: &str, physical: &str, tags: &HashMap<String, String>, t: &TargetSpec) -> Result<()> {
+    let get = |k: &str| tags.get(k).map(String::as_str);
+    match (get("rondine:app"), get("rondine:env"), get("rondine:target")) {
+        (None, _, _) => Err(Error::conflict(format!("{kind} `{physical}` exists but is not managed by rondine; refusing to touch it"))),
+        (Some(app), Some(env), Some(target)) if app == t.app && env == t.env && target == t.target => Ok(()),
+        (Some(app), env, target) => Err(Error::conflict(format!(
+            "{kind} `{physical}` belongs to app `{app}`, env `{}`, target `{}`; refusing to touch it",
+            env.unwrap_or("?"),
+            target.unwrap_or("?")
+        ))),
+    }
+}
+
+/// Signed-in identity check: the target's declared subscription must be the one the
+/// credential reaches (and belong to the declared tenant). Returns the subscription id.
+async fn identity(c: &Clients, t: &TargetSpec) -> Result<String> {
+    let want = t.account.clone().ok_or_else(|| {
+        Error::invalid(format!("target `{}` declares no Azure subscription; add `.subscription(\"<id>\")`", t.target))
+    })?;
+    let sub = c
+        .arm
+        .get(&format!("/subscriptions/{want}"), API_SUB)
+        .await
+        .map_err(|e| Error::unavailable(format!("cannot verify the Azure identity; run `rondine login`: {}", e.message())))?
+        .ok_or_else(|| {
+            Error::invalid(format!(
+                "the signed-in Azure identity cannot see subscription {want}, which target `{}` deploys to; refusing to continue",
+                t.target
+            ))
+        })?;
+    let got = sub["subscriptionId"].as_str().unwrap_or_default();
+    if !got.eq_ignore_ascii_case(&want) {
+        return Err(Error::invalid(format!("signed in to subscription {got}, but target `{}` deploys to {want}; refusing to continue", t.target)));
+    }
+    if let Some(tenant) = &t.tenant {
+        let tid = sub["tenantId"].as_str().unwrap_or_default();
+        // a tenant may be declared by domain; only compare ids
+        if tenant.len() == 36 && tenant.contains('-') && !tid.eq_ignore_ascii_case(tenant) {
+            return Err(Error::invalid(format!("subscription {want} belongs to tenant {tid}, not {tenant}; refusing to continue")));
+        }
+    }
+    if sub["state"].as_str().is_some_and(|s| s != "Enabled") {
+        return Err(Error::invalid(format!("subscription {want} is {}", sub["state"])));
+    }
+    Ok(want)
+}
+
+/// The tenant of the subscription (Key Vault needs it).
+async fn tenant_of(c: &Clients, sub: &str) -> Result<String> {
+    let s = c.arm.get(&format!("/subscriptions/{sub}"), API_SUB).await?.unwrap_or(Value::Null);
+    s["tenantId"].as_str().map(str::to_owned).ok_or_else(|| Error::unavailable("subscription has no tenant id"))
+}
+
+/// App setting names the platform reserves; declared variables must not use them.
+fn reserved_setting(name: &str) -> bool {
+    let up = name.to_uppercase();
+    ["WEBSITE_", "SCM_", "APPSETTING_", "AZUREWEBJOBS", "FUNCTIONS_", "APPLICATIONINSIGHTS_", "IDENTITY_", "MSI_"]
+        .iter()
+        .any(|p| up.starts_with(p))
+}
+
+/// Checks Azure-specific naming rules the portable rules do not cover.
+pub fn check_manifest(m: &ManifestSpec) -> Result<()> {
+    let mut errs = Vec::new();
+    for v in &m.vars {
+        if reserved_setting(&v.name) {
+            errs.push(format!("variable `{}` uses a name App Service reserves", v.name));
+        }
+    }
+    for b in &m.buckets {
+        if b.name == DEPLOYMENT_CONTAINER || b.name.starts_with("azure-webjobs") {
+            errs.push(format!("bucket `{}` uses a name the Functions host needs", b.name));
+        }
+    }
+    for q in &m.queues {
+        if q.name.starts_with("azure-webjobs") {
+            errs.push(format!("queue `{}` uses a name the Functions host needs", q.name));
+        }
+        if let Some(base) = q.name.strip_suffix("-poison") {
+            if m.queues.iter().any(|o| o.name == base) {
+                errs.push(format!("queue `{}` collides with the dead-letter queue of `{base}`", q.name));
+            }
+        }
+    }
+    for tb in &m.tables {
+        if tb.name == LEASE_CONTAINER {
+            errs.push(format!("table `{}` uses the name of the change feed lease container", tb.name));
+        }
+    }
+    if errs.is_empty() {
+        Ok(())
+    } else {
+        Err(Error::invalid(errs.join("; ")))
+    }
+}
+
+/// ARM resource ids of the target.
+struct Ids {
+    sub: String,
+    rg: String,
+}
+
+impl Ids {
+    fn new(sub: &str, n: &Names) -> Self {
+        Ids { sub: sub.to_owned(), rg: n.resource_group() }
+    }
+    fn group(&self) -> String {
+        format!("/subscriptions/{}/resourceGroups/{}", self.sub, self.rg)
+    }
+    fn resource(&self, kind: &str, name: &str) -> String {
+        format!("{}/providers/{kind}/{name}", self.group())
+    }
+    fn storage(&self, n: &Names) -> String {
+        self.resource("Microsoft.Storage/storageAccounts", &n.storage_account())
+    }
+    fn cosmos(&self, n: &Names) -> String {
+        self.resource("Microsoft.DocumentDB/databaseAccounts", &n.cosmos_account())
+    }
+    fn vault(&self, n: &Names) -> String {
+        self.resource("Microsoft.KeyVault/vaults", &n.key_vault())
+    }
+    fn plan(&self, n: &Names) -> String {
+        self.resource("Microsoft.Web/serverfarms", &n.plan())
+    }
+    fn site(&self, n: &Names) -> String {
+        self.resource("Microsoft.Web/sites", &n.function_app())
+    }
+    fn role_definition(&self, role: &str) -> String {
+        format!("/subscriptions/{}/providers/Microsoft.Authorization/roleDefinitions/{role}", self.sub)
+    }
+}
+
+fn cosmos_endpoint(n: &Names) -> String {
+    format!("https://{}.documents.azure.com:443/", n.cosmos_account())
+}
+fn vault_uri(n: &Names) -> String {
+    format!("https://{}.vault.azure.net", n.key_vault())
+}
+fn blob_endpoint(n: &Names) -> String {
+    format!("https://{}.blob.core.windows.net", n.storage_account())
+}
+fn queue_endpoint(n: &Names) -> String {
+    format!("https://{}.queue.core.windows.net", n.storage_account())
+}
+
+/// The Key Vault secret a declared secret resolves to on this target (name or URI).
+fn secret_ref(t: &TargetSpec, n: &Names, name: &str) -> String {
+    t.secret_refs.get(name).cloned().unwrap_or_else(|| n.secret(name))
+}
+
+/// The app settings of the function app: the bindings contract, variables, secret references
+/// and the identity-based connections of the host and the triggers.
+pub fn app_settings(t: &TargetSpec, n: &Names, m: &ManifestSpec) -> BTreeMap<String, String> {
+    let mut s = BTreeMap::new();
+    let mut set = |k: &str, v: String| {
+        s.insert(k.to_owned(), v);
+    };
+    set("RONDINE_REGION", t.target.clone());
+    set("RONDINE_TARGET", t.target.clone());
+    set("RONDINE_COSMOS_ENDPOINT", cosmos_endpoint(n));
+    set("RONDINE_COSMOS_DATABASE", n.database(&m.app));
+    set("RONDINE_STORAGE_ACCOUNT", n.storage_account());
+    set("RONDINE_KEYVAULT_URI", vault_uri(n));
+    for tb in &m.tables {
+        set(&format!("RONDINE_TABLE_{}", env_key(&tb.name)), n.container(&tb.name));
+    }
+    for b in &m.buckets {
+        set(&format!("RONDINE_BUCKET_{}", env_key(&b.name)), n.blob_container(&b.name));
+    }
+    for q in &m.queues {
+        set(&format!("RONDINE_QUEUE_{}", env_key(&q.name)), n.queue(&q.name));
+    }
+    for sec in &m.secrets {
+        set(&format!("RONDINE_SECRET_{}", sec.name), secret_ref(t, n, &sec.name));
+    }
+    for v in &m.vars {
+        if let Some(value) = t.vars.get(&v.name).or(v.default.as_ref()) {
+            set(&v.name, value.clone());
+        }
+    }
+    // identity-based connections (system-assigned identity: the endpoint is enough)
+    set("AzureWebJobsStorage__accountName", n.storage_account());
+    set(&format!("{COSMOS_CONNECTION}__accountEndpoint"), cosmos_endpoint(n));
+    set(&format!("{STORAGE_CONNECTION}__queueServiceUri"), queue_endpoint(n));
+    s
+}
+
+/// A deterministic role assignment name (a GUID) for scope + role + principal, so assigning
+/// is idempotent and `down` can find what `up` created.
+pub fn assignment_name(scope: &str, role: &str, principal: &str) -> String {
+    let h = hash(&format!("{}|{role}|{principal}", scope.to_lowercase()), 32);
+    format!("{}-{}-{}-{}-{}", &h[..8], &h[8..12], &h[12..16], &h[16..20], &h[20..32])
+}
+
+/// The Azure RBAC role assignments of the function app's identity: (scope, role).
+fn function_roles(ids: &Ids, n: &Names) -> Vec<(String, &'static str)> {
+    vec![
+        // the host (AzureWebJobsStorage, deployments) and the app's buckets live in this account
+        (ids.storage(n), roles::STORAGE_BLOB_DATA_OWNER),
+        (ids.storage(n), roles::STORAGE_QUEUE_DATA_CONTRIBUTOR),
+        (ids.vault(n), roles::KEY_VAULT_SECRETS_USER),
+    ]
+}
+
+fn role_assignment_body(ids: &Ids, role: &str, principal: &str, kind: &str) -> Value {
+    json!({ "properties": { "roleDefinitionId": ids.role_definition(role), "principalId": principal, "principalType": kind } })
+}
+
+async fn assign_role(c: &Clients, ids: &Ids, scope: &str, role: &str, principal: &str, kind: &str) -> Result<()> {
+    let path = format!("{scope}/providers/Microsoft.Authorization/roleAssignments/{}", assignment_name(scope, role, principal));
+    // a new identity takes a moment to replicate to Entra ID
+    for attempt in 0..12 {
+        let r = c.arm.put_raw(&path, API_AUTH, &role_assignment_body(ids, role, principal, kind)).await?;
+        match r.status {
+            200 | 201 => return Ok(()),
+            409 if r.error_code() == "RoleAssignmentExists" => return Ok(()),
+            400 if r.error_code() == "PrincipalNotFound" && attempt < 11 => tokio::time::sleep(Duration::from_secs(5)).await,
+            _ => return Err(Error::unavailable(format!("role assignment on {scope}: HTTP {}: {}", r.status, r.error_text()))),
+        }
+    }
+    Err(Error::unavailable("role assignment: the principal did not appear"))
+}
+
+fn cosmos_assignment_path(ids: &Ids, n: &Names, principal: &str, db: &str) -> String {
+    let scope = format!("{}/dbs/{db}", ids.cosmos(n));
+    format!("{}/sqlRoleAssignments/{}", ids.cosmos(n), assignment_name(&scope, roles::COSMOS_DATA_CONTRIBUTOR, principal))
+}
+
+fn cosmos_assignment_body(ids: &Ids, n: &Names, principal: &str, db: &str) -> Value {
+    json!({ "properties": {
+        "roleDefinitionId": format!("{}/sqlRoleDefinitions/{}", ids.cosmos(n), roles::COSMOS_DATA_CONTRIBUTOR),
+        "scope": format!("{}/dbs/{db}", ids.cosmos(n)),
+        "principalId": principal,
+    }})
+}
+
+/// The object id (`oid`) of the identity a token belongs to.
+fn token_object_id(token: &str) -> Option<String> {
+    let payload = token.split('.').nth(1)?;
+    let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(payload.trim_end_matches('=')).ok()?;
+    let v: Value = serde_json::from_slice(&bytes).ok()?;
+    v["oid"].as_str().map(str::to_owned)
+}
+
+async fn deployer(c: &Clients) -> Result<(String, &'static str)> {
+    let token = c.credential.token(ARM_SCOPE).await?.token;
+    let payload = token.split('.').nth(1).unwrap_or_default();
+    let claims: Value = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(payload.trim_end_matches('='))
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or(Value::Null);
+    let oid = token_object_id(&token).ok_or_else(|| Error::unavailable("cannot tell who is signed in (no `oid` in the token)"))?;
+    // app-only tokens (service principals, managed identities) carry `idtyp: app`
+    let kind = if claims["idtyp"] == "app" { "ServicePrincipal" } else { "User" };
+    Ok((oid, kind))
+}
+
+fn desired_containers(m: &ManifestSpec, n: &Names) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = m.buckets.iter().map(|b| (b.name.clone(), n.blob_container(&b.name))).collect();
+    out.push(("deployments".into(), DEPLOYMENT_CONTAINER.into()));
+    out
+}
+
+fn desired_queues(m: &ManifestSpec, n: &Names) -> Vec<(String, String)> {
+    m.queues
+        .iter()
+        .flat_map(|q| [(q.name.clone(), n.queue(&q.name)), (format!("{}-poison", q.name), crate::queues::poison_queue(&n.queue(&q.name)))])
+        .collect()
+}
+
+fn names_of(items: &[Value]) -> BTreeSet<String> {
+    items.iter().filter_map(|v| v["name"].as_str().map(str::to_owned)).collect()
+}
+
+/// Host-managed storage entities that are neither declared nor orphans.
+fn host_owned(name: &str) -> bool {
+    name.starts_with("azure-webjobs") || name.starts_with("scm-") || name.starts_with("app-package-")
+}
+
+// --------------------------------------------------------------------- plan
+
+/// Reads the target's subscription and compares it with what the app needs. Read-only.
+pub async fn plan(c: &Clients, t: &TargetSpec, m: &ManifestSpec, artifact_hash: Option<&str>) -> Result<Plan> {
+    let account = identity(c, t).await?;
+    check_manifest(m)?;
+    let n = Names::new(t);
+    let ids = Ids::new(&account, &n);
+    let mut steps = Vec::new();
+
+    let group = c.arm.get(&ids.group(), API_RG).await?;
+    if let Some(g) = &group {
+        check_owner("resource group", &ids.rg, &tag_map(g), t)?;
+    }
+    steps.push(step("resource group", "target", &ids.rg, if group.is_some() { Change::Keep } else { Change::Create }));
+    let inventory = if group.is_some() { c.arm.list(&format!("{}/resources", ids.group()), API_RG).await? } else { Vec::new() };
+    let find = |kind: &str, name: &str| {
+        inventory.iter().find(|r| r["type"].as_str().is_some_and(|k| k.eq_ignore_ascii_case(kind)) && r["name"] == name).cloned()
+    };
+    let mut top = |kind: &'static str, arm_type: &str, logical: &str, name: String| -> Result<bool> {
+        match find(arm_type, &name) {
+            Some(r) => {
+                check_owner(kind, &name, &tag_map(&r), t)?;
+                steps.push(step(kind, logical, &name, Change::Keep));
+                Ok(true)
+            }
+            None => {
+                steps.push(step(kind, logical, &name, Change::Create));
+                Ok(false)
+            }
+        }
+    };
+    let have_storage = top("storage account", "Microsoft.Storage/storageAccounts", "blobs and queues", n.storage_account())?;
+    let have_cosmos = top("cosmos account", "Microsoft.DocumentDB/databaseAccounts", "documents", n.cosmos_account())?;
+    let have_vault = top("key vault", "Microsoft.KeyVault/vaults", "secrets", n.key_vault())?;
+    let _ = top("plan", "Microsoft.Web/serverfarms", "flex consumption", n.plan())?;
+
+    // data
+    let db = n.database(&m.app);
+    let containers = if have_cosmos {
+        c.arm.list(&format!("{}/sqlDatabases/{db}/containers", ids.cosmos(&n)), API_COSMOS).await?
+    } else {
+        Vec::new()
+    };
+    let have_containers = names_of(&containers);
+    for tb in &m.tables {
+        let physical = n.container(&tb.name);
+        let change = if have_containers.contains(&physical) { Change::Keep } else { Change::Create };
+        steps.push(step("table", &tb.name, &format!("{db}/{physical}"), change));
+    }
+    let lease = if have_containers.contains(LEASE_CONTAINER) { Change::Keep } else { Change::Create };
+    steps.push(step("table", "change feed leases", &format!("{db}/{LEASE_CONTAINER}"), lease));
+    for name in &have_containers {
+        if name != LEASE_CONTAINER && !m.tables.iter().any(|tb| &n.container(&tb.name) == name) {
+            steps.push(step("table", "no longer declared", &format!("{db}/{name}"), Change::Orphan));
+        }
+    }
+
+    let (blobs, queues) = if have_storage {
+        let sa = ids.storage(&n);
+        (
+            c.arm.list(&format!("{sa}/blobServices/default/containers"), API_STORAGE).await?,
+            c.arm.list(&format!("{sa}/queueServices/default/queues"), API_STORAGE).await?,
+        )
+    } else {
+        (Vec::new(), Vec::new())
+    };
+    let (have_blobs, have_queues) = (names_of(&blobs), names_of(&queues));
+    let want_blobs = desired_containers(m, &n);
+    for (logical, physical) in &want_blobs {
+        steps.push(step("bucket", logical, physical, if have_blobs.contains(physical) { Change::Keep } else { Change::Create }));
+    }
+    for name in have_blobs.iter().filter(|b| !host_owned(b) && !want_blobs.iter().any(|(_, p)| p == *b)) {
+        steps.push(step("bucket", "no longer declared", name, Change::Orphan));
+    }
+    let want_queues = desired_queues(m, &n);
+    for (logical, physical) in &want_queues {
+        steps.push(step("queue", logical, physical, if have_queues.contains(physical) { Change::Keep } else { Change::Create }));
+    }
+    for name in have_queues.iter().filter(|q| !host_owned(q) && !want_queues.iter().any(|(_, p)| p == *q)) {
+        steps.push(step("queue", "no longer declared", name, Change::Orphan));
+    }
+
+    // secrets: values are never read, only whether they exist
+    for sec in &m.secrets {
+        let reference = secret_ref(t, &n, &sec.name);
+        let status = if have_vault { secret_status(c, t, &sec.name).await? } else { SecretStatus::Missing };
+        let change = match status {
+            SecretStatus::Set => Change::Keep,
+            SecretStatus::Missing if t.secret_refs.contains_key(&sec.name) => Change::Attention("the referenced secret does not exist".into()),
+            SecretStatus::Missing => Change::Attention(format!("no value yet: rondine secret set {} {}", t.env, sec.name)),
+        };
+        steps.push(step("secret", &sec.name, &reference, change));
+    }
+
+    // compute
+    let site_name = n.function_app();
+    let site = match find("Microsoft.Web/sites", &site_name) {
+        Some(_) => c.arm.get(&ids.site(&n), API_WEB).await?,
+        None => None,
+    };
+    let want_functions = functions(m, t)?;
+    match &site {
+        None => {
+            steps.push(step("function app", "app", &site_name, Change::Create));
+            steps.push(step("permissions", "managed identity", &site_name, Change::Create));
+            for (name, _) in &want_functions {
+                steps.push(step("function", name, &site_name, Change::Create));
+            }
+        }
+        Some(s) => {
+            let site_tags = tag_map(s);
+            check_owner("function app", &site_name, &site_tags, t)?;
+            let deployed = site_tags.get("rondine:code").cloned();
+            let settings = c.arm.post(&format!("{}/config/appsettings/list", ids.site(&n)), API_WEB, None).await?;
+            let have: BTreeMap<String, String> = settings["properties"]
+                .as_object()
+                .map(|m| m.iter().filter_map(|(k, v)| Some((k.clone(), v.as_str()?.to_owned()))).collect())
+                .unwrap_or_default();
+            let want = app_settings(t, &n, m);
+            let change = if artifact_hash.is_some_and(|h| Some(h) != deployed.as_deref()) {
+                Change::Update("new code".into())
+            } else if want.iter().any(|(k, v)| have.get(k) != Some(v)) || have.keys().any(|k| !want.contains_key(k) && k.starts_with("RONDINE_")) {
+                Change::Update("configuration".into())
+            } else if s["properties"]["state"].as_str().is_some_and(|st| st != "Running") {
+                Change::Update(format!("the app is {}", s["properties"]["state"]))
+            } else {
+                Change::Keep
+            };
+            steps.push(step("function app", "app", &site_name, change));
+
+            let principal = s["identity"]["principalId"].as_str().unwrap_or_default();
+            let mut missing = 0;
+            for (scope, role) in function_roles(&ids, &n) {
+                let path = format!("{scope}/providers/Microsoft.Authorization/roleAssignments/{}", assignment_name(&scope, role, principal));
+                if c.arm.get(&path, API_AUTH).await?.is_none() {
+                    missing += 1;
+                }
+            }
+            if have_cosmos && c.arm.get(&cosmos_assignment_path(&ids, &n, principal, &db), API_COSMOS).await?.is_none() {
+                missing += 1;
+            }
+            let change = if missing == 0 { Change::Keep } else { Change::Update(format!("{missing} role assignment(s) missing")) };
+            steps.push(step("permissions", "managed identity", &site_name, change));
+
+            let deployed_fns = c.arm.list(&format!("{}/functions", ids.site(&n)), API_WEB).await?;
+            let have_fns: BTreeMap<String, Value> = deployed_fns
+                .iter()
+                .filter_map(|f| {
+                    let name = f["name"].as_str()?.rsplit('/').next()?.to_owned();
+                    Some((name, f["properties"]["config"].clone()))
+                })
+                .collect();
+            for (name, def) in &want_functions {
+                let change = match have_fns.get(name) {
+                    None => Change::Create,
+                    Some(cfg) => {
+                        let want_schedule = def["bindings"][0]["schedule"].as_str();
+                        let have_schedule = cfg["bindings"][0]["schedule"].as_str();
+                        match (want_schedule, have_schedule) {
+                            (Some(w), Some(h)) if w != h => Change::Update(format!("{h} → {w}")),
+                            _ => Change::Keep,
+                        }
+                    }
+                };
+                steps.push(step("function", name, &site_name, change));
+            }
+            for name in have_fns.keys().filter(|h| !want_functions.iter().any(|(w, _)| w == *h)) {
+                steps.push(step("function", name, &site_name, Change::Delete));
+            }
+        }
+    }
+    Ok(Plan { account, steps })
+}
+
+// -------------------------------------------------------------------- apply
+
+fn storage_body(t: &TargetSpec) -> Value {
+    json!({
+        "location": t.region,
+        "kind": "StorageV2",
+        "sku": { "name": "Standard_LRS" },
+        "tags": tags(t, "storage"),
+        "properties": {
+            "allowSharedKeyAccess": false,
+            "allowBlobPublicAccess": false,
+            "minimumTlsVersion": "TLS1_2",
+            "supportsHttpsTrafficOnly": true,
+            "defaultToOAuthAuthentication": true
+        }
+    })
+}
+
+fn cosmos_body(t: &TargetSpec) -> Value {
+    json!({
+        "location": t.region,
+        "kind": "GlobalDocumentDB",
+        "tags": tags(t, "documents"),
+        "properties": {
+            "databaseAccountOfferType": "Standard",
+            "locations": [{ "locationName": t.region, "failoverPriority": 0, "isZoneRedundant": false }],
+            "capabilities": [{ "name": "EnableServerless" }],
+            // reads see every acknowledged write, like DynamoDB consistent reads; the REST
+            // client keeps no session tokens, so weaker levels could read stale versions
+            "consistencyPolicy": { "defaultConsistencyLevel": "Strong" },
+            "disableLocalAuth": true,
+            "minimalTlsVersion": "Tls12"
+        }
+    })
+}
+
+fn container_body(id: &str, pk_path: &str) -> Value {
+    json!({ "properties": { "resource": {
+        "id": id,
+        "partitionKey": { "paths": [pk_path], "kind": "Hash", "version": 2 },
+        "defaultTtl": -1
+    }}})
+}
+
+fn vault_body(t: &TargetSpec, tenant: &str, recover: bool) -> Value {
+    let mut props = json!({
+        "tenantId": tenant,
+        "sku": { "family": "A", "name": "standard" },
+        "enableRbacAuthorization": true,
+        "enableSoftDelete": true,
+        "softDeleteRetentionInDays": 7,
+        "publicNetworkAccess": "Enabled"
+    });
+    if recover {
+        props["createMode"] = json!("recover");
+    }
+    json!({ "location": t.region, "tags": tags(t, "secrets"), "properties": props })
+}
+
+fn plan_body(t: &TargetSpec) -> Value {
+    json!({
+        "location": t.region,
+        "kind": "functionapp",
+        "sku": { "tier": "FlexConsumption", "name": "FC1" },
+        "tags": tags(t, "plan"),
+        "properties": { "reserved": true }
+    })
+}
+
+fn site_body(t: &TargetSpec, n: &Names, ids: &Ids, settings: &BTreeMap<String, String>, code: Option<&str>) -> Value {
+    let mut site_tags = tags(t, "function");
+    if let Some(h) = code {
+        site_tags["rondine:code"] = json!(h);
+    }
+    json!({
+        "location": t.region,
+        "kind": "functionapp,linux",
+        "identity": { "type": "SystemAssigned" },
+        "tags": site_tags,
+        "properties": {
+            "serverFarmId": ids.plan(n),
+            "httpsOnly": true,
+            "siteConfig": {
+                "minTlsVersion": "1.2",
+                "appSettings": settings.iter().map(|(k, v)| json!({ "name": k, "value": v })).collect::<Vec<_>>()
+            },
+            "functionAppConfig": {
+                "deployment": { "storage": {
+                    "type": "blobContainer",
+                    "value": format!("{}/{DEPLOYMENT_CONTAINER}", blob_endpoint(n)),
+                    "authentication": { "type": "SystemAssignedIdentity" }
+                }},
+                "scaleAndConcurrency": { "maximumInstanceCount": 100, "instanceMemoryMB": 2048 },
+                "runtime": { "name": "custom", "version": "1.0" }
+            }
+        }
+    })
+}
+
+async fn ensure_group(c: &Clients, t: &TargetSpec, ids: &Ids) -> Result<()> {
+    if let Some(g) = c.arm.get(&ids.group(), API_RG).await? {
+        check_owner("resource group", &ids.rg, &tag_map(&g), t)?;
+    }
+    c.arm.put(&ids.group(), API_RG, &json!({ "location": t.region, "tags": tags(t, "target") })).await?;
+    Ok(())
+}
+
+async fn ensure_owned(c: &Clients, t: &TargetSpec, kind: &str, path: &str, api: &str, name: &str) -> Result<Option<Value>> {
+    let existing = c.arm.get(path, api).await?;
+    if let Some(r) = &existing {
+        check_owner(kind, name, &tag_map(r), t)?;
+    }
+    Ok(existing)
+}
+
+async fn ensure_vault(c: &Clients, t: &TargetSpec, ids: &Ids, n: &Names, tenant: &str) -> Result<()> {
+    let path = ids.vault(n);
+    let existing = ensure_owned(c, t, "key vault", &path, API_VAULT, &n.key_vault()).await?;
+    let recover = existing.is_none()
+        && c.arm
+            .get(&format!("/subscriptions/{}/providers/Microsoft.KeyVault/locations/{}/deletedVaults/{}", ids.sub, t.region, n.key_vault()), API_VAULT)
+            .await?
+            .is_some();
+    c.arm.put(&path, API_VAULT, &vault_body(t, tenant, recover)).await?;
+    Ok(())
+}
+
+/// Deploys the package through the app's deployment endpoint (OneDeploy) and waits.
+async fn deploy(c: &Clients, scm_host: &str, artifact: &Artifact) -> Result<()> {
+    let token = c.credential.token(ARM_SCOPE).await?.token;
+    let base = format!("https://{scm_host}");
+    let res = c
+        .http
+        .post(format!("{base}/api/publish?RemoteBuild=false&Deployer=rondine"))
+        .bearer_auth(&token)
+        .header("content-type", "application/zip")
+        .body(artifact.zip.clone())
+        .timeout(Duration::from_secs(600))
+        .send()
+        .await
+        .map_err(transport("deployment"))?;
+    let status = res.status().as_u16();
+    if !(200..300).contains(&status) {
+        return Err(Error::unavailable(format!("deployment: HTTP {status}: {}", res.text().await.unwrap_or_default())));
+    }
+    for _ in 0..120 {
+        let r = c.http.get(format!("{base}/api/deployments/latest")).bearer_auth(&token).send().await.map_err(transport("deployment status"))?;
+        let v: Value = r.bytes().await.ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or(Value::Null);
+        match v["status"].as_i64() {
+            Some(4) => return Ok(()),
+            Some(3) => return Err(Error::unavailable(format!("deployment failed: {}", v["status_text"]))),
+            _ => tokio::time::sleep(Duration::from_secs(5)).await,
+        }
+    }
+    Err(Error::unavailable("deployment did not finish within 10 minutes"))
+}
+
+/// Creates or updates everything the app needs on this target and deploys `artifact`
+/// (from [`super::package`]). Never deletes data.
+pub async fn apply(c: &Clients, t: &TargetSpec, m: &ManifestSpec, artifact: &Artifact, log: &(dyn Fn(String) + Sync)) -> Result<Outputs> {
+    let account = identity(c, t).await?;
+    check_manifest(m)?;
+    let n = Names::new(t);
+    let ids = Ids::new(&account, &n);
+    let tenant = tenant_of(c, &account).await?;
+
+    ensure_group(c, t, &ids).await?;
+    log(format!("resource group {}", ids.rg));
+
+    // blobs and queues
+    let sa = ids.storage(&n);
+    ensure_owned(c, t, "storage account", &sa, API_STORAGE, &n.storage_account()).await?;
+    c.arm.put(&sa, API_STORAGE, &storage_body(t)).await?;
+    log(format!("storage account {}", n.storage_account()));
+    for (_, container) in desired_containers(m, &n) {
+        c.arm.put(&format!("{sa}/blobServices/default/containers/{container}"), API_STORAGE, &json!({ "properties": { "publicAccess": "None" } })).await?;
+        log(format!("blob container {container}"));
+    }
+    for (_, queue) in desired_queues(m, &n) {
+        c.arm.put(&format!("{sa}/queueServices/default/queues/{queue}"), API_STORAGE, &json!({ "properties": {} })).await?;
+        log(format!("queue {queue}"));
+    }
+
+    // documents
+    let cosmos = ids.cosmos(&n);
+    ensure_owned(c, t, "cosmos account", &cosmos, API_COSMOS, &n.cosmos_account()).await?;
+    c.arm.put(&cosmos, API_COSMOS, &cosmos_body(t)).await?;
+    log(format!("cosmos account {}", n.cosmos_account()));
+    let db = n.database(&m.app);
+    c.arm.put(&format!("{cosmos}/sqlDatabases/{db}"), API_COSMOS, &json!({ "properties": { "resource": { "id": db } } })).await?;
+    for tb in &m.tables {
+        let container = n.container(&tb.name);
+        c.arm.put(&format!("{cosmos}/sqlDatabases/{db}/containers/{container}"), API_COSMOS, &container_body(&container, crate::docs::PK_PATH)).await?;
+        log(format!("table {db}/{container}"));
+    }
+    c.arm.put(&format!("{cosmos}/sqlDatabases/{db}/containers/{LEASE_CONTAINER}"), API_COSMOS, &container_body(LEASE_CONTAINER, "/id")).await?;
+
+    // secrets
+    ensure_vault(c, t, &ids, &n, &tenant).await?;
+    log(format!("key vault {}", n.key_vault()));
+    if let Ok((oid, kind)) = deployer(c).await {
+        // so `rondine secret set` works for whoever deploys
+        assign_role(c, &ids, &ids.vault(&n), roles::KEY_VAULT_SECRETS_OFFICER, &oid, kind).await?;
+    }
+
+    // compute
+    let settings = app_settings(t, &n, m);
+    ensure_owned(c, t, "plan", &ids.plan(&n), API_WEB, &n.plan()).await?;
+    c.arm.put(&ids.plan(&n), API_WEB, &plan_body(t)).await?;
+    let site_name = n.function_app();
+    let existing = ensure_owned(c, t, "function app", &ids.site(&n), API_WEB, &site_name).await?;
+    let deployed = existing.as_ref().and_then(|s| tag_map(s).get("rondine:code").cloned());
+    let site = c.arm.put(&ids.site(&n), API_WEB, &site_body(t, &n, &ids, &settings, deployed.as_deref())).await?;
+    log(format!("function app {site_name}"));
+    let principal = site["identity"]["principalId"].as_str().ok_or_else(|| Error::unavailable("the function app has no managed identity"))?.to_owned();
+
+    // permissions: data-plane roles on exactly this target's resources
+    for (scope, role) in function_roles(&ids, &n) {
+        assign_role(c, &ids, &scope, role, &principal, "ServicePrincipal").await?;
+    }
+    c.arm.put(&cosmos_assignment_path(&ids, &n, &principal, &db), API_COSMOS, &cosmos_assignment_body(&ids, &n, &principal, &db)).await?;
+    log("permissions".to_owned());
+
+    // configuration (replaces every setting, so removed variables disappear)
+    c.arm.put_plain(&format!("{}/config/appsettings", ids.site(&n)), API_WEB, &json!({ "properties": settings })).await?;
+
+    // code
+    if deployed.as_deref() != Some(artifact.hash.as_str()) {
+        let scm = site["properties"]["enabledHostNames"]
+            .as_array()
+            .and_then(|h| h.iter().filter_map(Value::as_str).find(|h| h.contains(".scm.")))
+            .map(str::to_owned)
+            .unwrap_or_else(|| format!("{site_name}.scm.azurewebsites.net"));
+        deploy(c, &scm, artifact).await?;
+        let mut site_tags = tags(t, "function");
+        site_tags["rondine:code"] = json!(artifact.hash);
+        c.arm.send(reqwest::Method::PATCH, &ids.site(&n), API_WEB, Some(&json!({ "tags": site_tags }))).await?;
+        log(format!("function app {site_name} (new code {})", artifact.hash));
+    }
+    let host = site["properties"]["defaultHostName"].as_str().map(|h| format!("https://{h}/"));
+    if let Some(u) = &host {
+        log(format!("url {u}"));
+    }
+    Ok(Outputs { url: host })
+}
+
+// --------------------------------------------------------------- status/down
+
+pub async fn status(c: &Clients, t: &TargetSpec) -> Result<Status> {
+    let account = identity(c, t).await?;
+    let n = Names::new(t);
+    let ids = Ids::new(&account, &n);
+    let Some(site) = c.arm.get(&ids.site(&n), API_WEB).await? else {
+        return Ok(Status { account, ..Default::default() });
+    };
+    check_owner("function app", &n.function_app(), &tag_map(&site), t)?;
+    Ok(Status {
+        account,
+        deployed: true,
+        code: tag_map(&site).get("rondine:code").cloned(),
+        last_modified: site["properties"]["lastModifiedTimeUtc"].as_str().map(str::to_owned),
+        url: site["properties"]["defaultHostName"].as_str().map(|h| format!("https://{h}/")),
+    })
+}
+
+/// Removes the function app, its plan and its role assignments. The storage account, the
+/// Cosmos DB account and the Key Vault are kept unless `delete_data` is set; then the whole
+/// resource group is deleted, but only if everything in it is tagged for this target.
+/// Re-runnable: what is already gone counts as removed.
+pub async fn down(c: &Clients, t: &TargetSpec, m: &ManifestSpec, delete_data: bool, log: &(dyn Fn(String) + Sync)) -> Result<()> {
+    let account = identity(c, t).await?;
+    let n = Names::new(t);
+    let ids = Ids::new(&account, &n);
+    let Some(group) = c.arm.get(&ids.group(), API_RG).await? else { return Ok(()) };
+    check_owner("resource group", &ids.rg, &tag_map(&group), t)?;
+
+    if let Some(site) = c.arm.get(&ids.site(&n), API_WEB).await? {
+        check_owner("function app", &n.function_app(), &tag_map(&site), t)?;
+        if let Some(principal) = site["identity"]["principalId"].as_str() {
+            for (scope, role) in function_roles(&ids, &n) {
+                let path = format!("{scope}/providers/Microsoft.Authorization/roleAssignments/{}", assignment_name(&scope, role, principal));
+                c.arm.delete(&path, API_AUTH).await?;
+            }
+            if c.arm.get(&ids.cosmos(&n), API_COSMOS).await?.is_some() {
+                c.arm.delete(&cosmos_assignment_path(&ids, &n, principal, &n.database(&m.app)), API_COSMOS).await?;
+            }
+        }
+        c.arm.delete(&ids.site(&n), API_WEB).await?;
+        log(format!("function app {}", n.function_app()));
+    }
+    if let Some(p) = c.arm.get(&ids.plan(&n), API_WEB).await? {
+        check_owner("plan", &n.plan(), &tag_map(&p), t)?;
+        c.arm.delete(&ids.plan(&n), API_WEB).await?;
+        log(format!("plan {}", n.plan()));
+    }
+    if !delete_data {
+        return Ok(());
+    }
+    let inventory = c.arm.list(&format!("{}/resources", ids.group()), API_RG).await?;
+    for r in &inventory {
+        let name = r["name"].as_str().unwrap_or_default();
+        check_owner(r["type"].as_str().unwrap_or("resource"), name, &tag_map(r), t)?;
+    }
+    c.arm.delete(&ids.group(), API_RG).await?;
+    log(format!("resource group {} (data deleted; the key vault stays soft-deleted for 7 days and is recovered by the next `up`)", ids.rg));
+    Ok(())
+}
+
+// ------------------------------------------------------------------ secrets
+
+fn vault_client(c: &Clients) -> KeyVault {
+    KeyVault::new(c.http.clone(), c.credential.clone())
+}
+
+pub async fn secret_status(c: &Clients, t: &TargetSpec, name: &str) -> Result<SecretStatus> {
+    let n = Names::new(t);
+    let url = secret_url(&vault_uri(&n), &secret_ref(t, &n, name));
+    match vault_client(c).describe(&url).await {
+        Ok(Some(_)) => Ok(SecretStatus::Set),
+        Ok(None) => Ok(SecretStatus::Missing),
+        Err(e) => Err(e),
+    }
+}
+
+/// Stores a secret's value in the target's Key Vault (the vault must exist: run `up` first).
+/// Secrets that a target references (`secret_ref`) are managed outside rondine.
+pub async fn secret_set(c: &Clients, t: &TargetSpec, name: &str, value: &str) -> Result<String> {
+    let account = identity(c, t).await?;
+    if let Some(r) = t.secret_refs.get(name) {
+        return Err(Error::invalid(format!("target `{}` takes `{name}` from the existing secret `{r}`; set it there", t.target)));
+    }
+    let n = Names::new(t);
+    let ids = Ids::new(&account, &n);
+    let vault = c
+        .arm
+        .get(&ids.vault(&n), API_VAULT)
+        .await?
+        .ok_or_else(|| Error::invalid(format!("target `{}` has no key vault yet; run `rondine up` first", t.target)))?;
+    check_owner("key vault", &n.key_vault(), &tag_map(&vault), t)?;
+    let (oid, kind) = deployer(c).await?;
+    assign_role(c, &ids, &ids.vault(&n), roles::KEY_VAULT_SECRETS_OFFICER, &oid, kind).await?;
+    let url = secret_url(&vault_uri(&n), &n.secret(name));
+    let kv = vault_client(c);
+    let pairs: Vec<(String, String)> = tags(t, name)
+        .as_object()
+        .map(|m: &Map<String, Value>| m.iter().map(|(k, v)| (k.clone(), v.as_str().unwrap_or_default().to_owned())).collect())
+        .unwrap_or_default();
+    // a new role assignment takes up to a few minutes to apply to the data plane
+    let mut last = None;
+    for _ in 0..24 {
+        match kv.describe(&url).await {
+            Ok(Some(existing)) => {
+                let tags: HashMap<String, String> =
+                    existing.iter().filter_map(|(k, v)| Some((k.clone(), v.as_str()?.to_owned()))).collect();
+                check_owner("secret", &n.secret(name), &tags, t)?;
+            }
+            Ok(None) => {}
+            Err(e) if e.message().contains("access denied") || e.message().contains("HTTP 403") => {
+                last = Some(e);
+                tokio::time::sleep(Duration::from_secs(10)).await;
+                continue;
+            }
+            Err(e) => return Err(e),
+        }
+        return kv.set(&url, value, &pairs).await;
+    }
+    Err(last.unwrap_or_else(|| Error::unavailable("Key Vault did not accept the secret")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::spec::{BucketSpec, QueueSpec, SecretSpec, TableSpec, VarSpec};
+    use super::*;
+
+    fn spec(env: &str) -> TargetSpec {
+        let mut t = super::super::spec::tests::target();
+        t.env = env.into();
+        t
+    }
+
+    fn manifest() -> ManifestSpec {
+        ManifestSpec {
+            app: "orders".into(),
+            tables: vec![TableSpec { name: "orders".into(), indexes: vec![] }],
+            buckets: vec![BucketSpec { name: "invoices".into() }],
+            queues: vec![QueueSpec { name: "render-invoice".into(), max_attempts: 5 }],
+            change_handlers: vec![],
+            message_handlers: vec![],
+            schedules: vec![],
+            vars: vec![VarSpec { name: "SUPPORT_EMAIL".into(), default: None }, VarSpec { name: "FOOTER".into(), default: Some("thanks".into()) }],
+            secrets: vec![SecretSpec { name: "WEBHOOK_TOKEN".into() }, SecretSpec { name: "STRIPE_KEY".into() }],
+        }
+    }
+
+    #[test]
+    fn only_our_resources_are_touched() {
+        let ours: HashMap<String, String> = tag_map(&json!({ "tags": tags(&spec("prod"), "orders") }));
+        assert!(check_owner("table", "x", &ours, &spec("prod")).is_ok());
+        let err = check_owner("table", "x", &ours, &spec("test")).unwrap_err();
+        assert!(err.message().contains("belongs to app `orders`, env `prod`"), "{err}");
+        assert!(check_owner("table", "x", &HashMap::new(), &spec("prod")).unwrap_err().message().contains("not managed by rondine"));
+    }
+
+    #[test]
+    fn settings_carry_the_bindings_contract() {
+        let mut t = spec("prod");
+        t.vars.insert("SUPPORT_EMAIL".into(), "help@acme.com".into());
+        t.secret_refs.insert("STRIPE_KEY".into(), "https://corp.vault.azure.net/secrets/stripe".into());
+        let m = manifest();
+        let n = Names::new(&t);
+        let s = app_settings(&t, &n, &m);
+        assert_eq!(s["SUPPORT_EMAIL"], "help@acme.com");
+        assert_eq!(s["FOOTER"], "thanks");
+        assert_eq!(s["RONDINE_SECRET_WEBHOOK_TOKEN"], "WEBHOOK-TOKEN");
+        assert_eq!(s["RONDINE_SECRET_STRIPE_KEY"], "https://corp.vault.azure.net/secrets/stripe");
+        assert_eq!(s["RONDINE_TABLE_ORDERS"], "orders");
+        assert_eq!(s["RONDINE_QUEUE_RENDER_INVOICE"], "render-invoice");
+        assert_eq!(s["RONDINE_COSMOS_DATABASE"], "orders");
+        assert_eq!(s["AzureWebJobsStorage__accountName"], n.storage_account());
+        assert!(s["RONDINE_COSMOS__accountEndpoint"].starts_with("https://orders-prod-azure-eu-"));
+        // the runtime reads back exactly what the provisioner writes
+        let b = crate::Bindings::from_vars(s.clone());
+        assert_eq!(b.container("orders").unwrap(), "orders");
+        assert_eq!(b.queue_endpoint, format!("https://{}.queue.core.windows.net", n.storage_account()));
+        assert!(!s.values().any(|v| v.contains("help@acme.com") && v.starts_with("https")), "no values leak into refs");
+    }
+
+    #[test]
+    fn arm_bodies() {
+        let t = spec("prod");
+        let n = Names::new(&t);
+        let ids = Ids::new("sub-1", &n);
+        let storage = storage_body(&t);
+        assert_eq!(storage["properties"]["allowSharedKeyAccess"], false);
+        assert_eq!(storage["tags"]["rondine:env"], "prod");
+        let cosmos = cosmos_body(&t);
+        assert_eq!(cosmos["properties"]["disableLocalAuth"], true);
+        assert_eq!(cosmos["properties"]["capabilities"][0]["name"], "EnableServerless");
+        assert_eq!(cosmos["properties"]["consistencyPolicy"]["defaultConsistencyLevel"], "Strong");
+        let c = container_body("orders", "/pk");
+        assert_eq!(c["properties"]["resource"]["defaultTtl"], -1);
+        assert_eq!(c["properties"]["resource"]["partitionKey"]["paths"][0], "/pk");
+        assert_eq!(vault_body(&t, "tid", false)["properties"]["enableRbacAuthorization"], true);
+        assert_eq!(vault_body(&t, "tid", true)["properties"]["createMode"], "recover");
+        assert_eq!(plan_body(&t)["sku"]["tier"], "FlexConsumption");
+        let site = site_body(&t, &n, &ids, &BTreeMap::from([("A".to_owned(), "1".to_owned())]), Some("abc"));
+        assert_eq!(site["identity"]["type"], "SystemAssigned");
+        assert_eq!(site["tags"]["rondine:code"], "abc");
+        assert_eq!(site["properties"]["functionAppConfig"]["runtime"]["name"], "custom");
+        assert_eq!(site["properties"]["functionAppConfig"]["deployment"]["storage"]["authentication"]["type"], "SystemAssignedIdentity");
+        assert!(site["properties"]["serverFarmId"].as_str().unwrap().ends_with(&format!("/serverfarms/{}", n.plan())));
+        assert_eq!(site["properties"]["siteConfig"]["appSettings"][0], json!({ "name": "A", "value": "1" }));
+    }
+
+    #[test]
+    fn role_scopes_are_exactly_the_targets_resources() {
+        let t = spec("prod");
+        let n = Names::new(&t);
+        let ids = Ids::new("sub-1", &n);
+        let rg = format!("/subscriptions/sub-1/resourceGroups/{}", n.resource_group());
+        for (scope, _) in function_roles(&ids, &n) {
+            assert!(scope.starts_with(&format!("{rg}/providers/")), "{scope} is narrower than the resource group");
+        }
+        let roles: Vec<&str> = function_roles(&ids, &n).iter().map(|(_, r)| *r).collect();
+        assert!(roles.contains(&roles::KEY_VAULT_SECRETS_USER) && !roles.contains(&roles::KEY_VAULT_SECRETS_OFFICER), "read-only secrets");
+        let cosmos = cosmos_assignment_body(&ids, &n, "p", "orders");
+        assert_eq!(cosmos["properties"]["scope"], format!("{}/dbs/orders", ids.cosmos(&n)));
+        let a = assignment_name("/x", "r", "p");
+        assert_eq!(a, assignment_name("/X", "r", "p"), "scopes are case-insensitive");
+        assert_ne!(a, assignment_name("/x", "r", "q"));
+        assert_eq!(a.len(), 36);
+        let body = role_assignment_body(&ids, roles::STORAGE_QUEUE_DATA_CONTRIBUTOR, "p", "ServicePrincipal");
+        assert_eq!(body["properties"]["roleDefinitionId"], format!("/subscriptions/sub-1/providers/Microsoft.Authorization/roleDefinitions/{}", roles::STORAGE_QUEUE_DATA_CONTRIBUTOR));
+    }
+
+    #[test]
+    fn manifest_checks() {
+        let mut m = manifest();
+        assert!(check_manifest(&m).is_ok());
+        m.vars.push(VarSpec { name: "WEBSITE_X".into(), default: None });
+        m.queues.push(QueueSpec { name: "render-invoice-poison".into(), max_attempts: 1 });
+        let err = check_manifest(&m).unwrap_err().message().to_owned();
+        assert!(err.contains("WEBSITE_X") && err.contains("dead-letter queue of `render-invoice`"), "{err}");
+        assert!(host_owned("azure-webjobs-hosts") && !host_owned("invoices"));
+    }
+
+    #[test]
+    fn reads_the_object_id_from_a_token() {
+        let payload = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(br#"{"oid":"abc","idtyp":"app"}"#);
+        assert_eq!(token_object_id(&format!("h.{payload}.s")).as_deref(), Some("abc"));
+        assert_eq!(token_object_id("garbage"), None);
+    }
+}
