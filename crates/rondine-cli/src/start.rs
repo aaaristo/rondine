@@ -73,10 +73,7 @@ fn write_wrapper(p: &Project) -> Result<PathBuf, String> {
     write_if_changed(&dir.join("Cargo.toml"), &cargo_toml)?;
     write_if_changed(&dir.join("src").join("main.rs"), main_rs)?;
     // start from the workspace lockfile so the wrapper builds the exact same dependency versions
-    let lock = dir.join("Cargo.lock");
-    if !lock.exists() {
-        let _ = std::fs::copy(p.root.join("Cargo.lock"), &lock);
-    }
+    crate::project::seed_lockfile(&p.root, &dir);
     Ok(dir)
 }
 

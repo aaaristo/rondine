@@ -15,11 +15,26 @@ pub struct Package {
 pub enum Source {
     /// Directory of the `rondine` crate in a checkout.
     Path(PathBuf),
-    Git { url: String, rev: Option<String> },
+    /// `reference` is what the app asked for, if anything: `("branch" | "tag" | "rev", value)`.
+    /// Wrappers must ask for the same thing: cargo treats `git = url` and `git = url, rev = ..` as
+    /// two sources, even at the same commit. The exact commit comes from the copied `Cargo.lock`.
+    Git { url: String, reference: Option<(String, String)> },
     Registry(String),
 }
 
 impl Source {
+    /// From cargo's form: `<url>[?branch=..|?tag=..|?rev=..]#<commit>`.
+    fn from_git(source: &str) -> Source {
+        let spec = source.split('#').next().unwrap_or(source);
+        let (url, query) = spec.split_once('?').unwrap_or((spec, ""));
+        let reference = query
+            .split('&')
+            .filter_map(|q| q.split_once('='))
+            .find(|(k, _)| matches!(*k, "branch" | "tag" | "rev"))
+            .map(|(k, v)| (k.to_owned(), v.replace("%2F", "/")));
+        Source::Git { url: url.to_owned(), reference }
+    }
+
     /// Cargo dependency spec for another crate of the rondine workspace.
     pub fn dependency(&self, crate_name: &str) -> Result<String, String> {
         Ok(match self {
@@ -30,8 +45,8 @@ impl Source {
                 }
                 format!("{{ path = {:?} }}", dir.display().to_string())
             }
-            Source::Git { url, rev: Some(rev) } => format!("{{ git = {url:?}, rev = {rev:?} }}"),
-            Source::Git { url, rev: None } => format!("{{ git = {url:?} }}"),
+            Source::Git { url, reference: Some((kind, value)) } => format!("{{ git = {url:?}, {kind} = {value:?} }}"),
+            Source::Git { url, reference: None } => format!("{{ git = {url:?} }}"),
             Source::Registry(v) => format!("\"={v}\""),
         })
     }
@@ -124,16 +139,34 @@ pub fn discover(deploy_override: Option<&str>) -> Result<Project, String> {
     let rondine = match core["source"].as_str() {
         None => Source::Path(dir_of(core["manifest_path"].as_str().unwrap_or_default())),
         Some(s) if s.starts_with("git+") => {
-            let rest = &s[4..];
-            let (url_part, rev) = match rest.split_once('#') {
-                Some((u, r)) => (u, Some(r.to_owned())),
-                None => (rest, None),
-            };
-            let url = url_part.split('?').next().unwrap_or(url_part).to_owned();
-            Source::Git { url, rev }
+            Source::from_git(&s[4..])
         }
         Some(_) => Source::Registry(core["version"].as_str().unwrap_or("*").to_owned()),
     };
 
     Ok(Project { root, target_dir, app: app_pkg, deploy: deploy_pkg, rondine })
+}
+
+/// Starts a wrapper from the workspace lockfile, so it builds the exact same dependency versions;
+/// again whenever the workspace lockfile is newer (after `cargo update`, for example).
+pub fn seed_lockfile(root: &Path, wrapper: &Path) {
+    let (from, to) = (root.join("Cargo.lock"), wrapper.join("Cargo.lock"));
+    let modified = |p: &Path| std::fs::metadata(p).and_then(|m| m.modified()).ok();
+    if modified(&to).is_none() || modified(&from) > modified(&to) {
+        let _ = std::fs::copy(from, to);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn git_dependencies_keep_the_reference_the_app_uses() {
+        let dep = |s: &str| Source::from_git(s).dependency("rondine-local").unwrap();
+        assert_eq!(dep("https://x.dev/r#abc"), r#"{ git = "https://x.dev/r" }"#);
+        assert_eq!(dep("https://x.dev/r?tag=v1#abc"), r#"{ git = "https://x.dev/r", tag = "v1" }"#);
+        assert_eq!(dep("https://x.dev/r?rev=abc#abc"), r#"{ git = "https://x.dev/r", rev = "abc" }"#);
+        assert_eq!(dep("https://x.dev/r?branch=a%2Fb#abc"), r#"{ git = "https://x.dev/r", branch = "a/b" }"#);
+    }
 }

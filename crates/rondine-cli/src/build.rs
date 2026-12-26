@@ -40,10 +40,7 @@ fn wrapper(p: &Project, provider: &str) -> Result<PathBuf, String> {
             adapter.replace('-', "_")
         ),
     )?;
-    let lock = dir.join("Cargo.lock");
-    if !lock.exists() {
-        let _ = std::fs::copy(p.root.join("Cargo.lock"), &lock);
-    }
+    crate::project::seed_lockfile(&p.root, &dir);
     Ok(dir)
 }
 
@@ -179,10 +176,7 @@ pub fn cloudflare_bundle(p: &Project) -> Result<rondine_cloudflare::provision::B
     for (rel, contents) in build::wrapper_crate(&p.app.name, &p.app.dir, &p.rondine.dependency("rondine-cloudflare")?) {
         write_if_changed(&dir.join(rel), &contents)?;
     }
-    let lock = dir.join("Cargo.lock");
-    if !lock.exists() {
-        let _ = std::fs::copy(p.root.join("Cargo.lock"), &lock);
-    }
+    crate::project::seed_lockfile(&p.root, &dir);
     eprintln!("rondine: building the Cloudflare Worker (wasm32)…");
     build::build(&dir, &p.target_dir.join("rondine-cloudflare"), &Tools::for_project(&p.root)).map_err(|e| e.to_string())
 }

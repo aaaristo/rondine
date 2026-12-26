@@ -7,7 +7,7 @@ use aws_sdk_dynamodbstreams::types::{AttributeValue as Sav, ShardIteratorType};
 use base64::Engine;
 use rondine::{App, Ctx, Error, Result};
 use serde_json::{json, Map, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use tokio::sync::Mutex;
 
@@ -19,6 +19,9 @@ pub struct Pump {
     streams: aws_sdk_dynamodbstreams::Client,
     sqs: aws_sdk_sqs::Client,
     iterators: Mutex<HashMap<String, Option<String>>>,
+    /// Stream records already handled, as `<stream>/<shard>/<sequence number>`. LocalStack sometimes
+    /// returns a next iterator that doesn't advance; Lambda keeps its own checkpoint, and so does this.
+    handled: Mutex<HashSet<String>>,
 }
 
 fn e<E: std::fmt::Debug>(what: &'static str) -> impl Fn(E) -> Error {
@@ -53,6 +56,7 @@ impl Pump {
             streams: aws_sdk_dynamodbstreams::Client::new(sdk),
             sqs: aws_sdk_sqs::Client::new(sdk),
             iterators: Mutex::new(HashMap::new()),
+            handled: Mutex::new(HashSet::new()),
         }
     }
 
@@ -73,11 +77,17 @@ impl Pump {
     pub async fn wait_ready(&self) -> Result<()> {
         for physical in self.bindings.tables.values() {
             let mut ready = false;
-            for _ in 0..100 {
+            let started = std::time::Instant::now();
+            while started.elapsed() < std::time::Duration::from_secs(60) {
                 let desc = self.ddb.describe_table().table_name(physical).send().await.map_err(e("DescribeTable"))?;
                 if let Some(arn) = desc.table().and_then(|t| t.latest_stream_arn()) {
-                    let s = self.streams.describe_stream().stream_arn(arn).send().await.map_err(e("DescribeStream"))?;
-                    let d = s.stream_description();
+                    // a slow emulator reports the stream's ARN before the stream exists
+                    let s = match self.streams.describe_stream().stream_arn(arn).send().await {
+                        Ok(s) => Some(s),
+                        Err(err) if err.as_service_error().is_some_and(|x| x.is_resource_not_found_exception()) => None,
+                        Err(err) => return Err(e("DescribeStream")(err)),
+                    };
+                    let d = s.as_ref().and_then(|s| s.stream_description());
                     let enabled = d.and_then(|d| d.stream_status()).is_some_and(|st| st.as_str() == "ENABLED");
                     if enabled && d.is_some_and(|d| !d.shards().is_empty()) {
                         ready = true;
@@ -123,9 +133,14 @@ impl Pump {
                         .unwrap_or_default(),
                 };
                 let out = self.streams.get_records().shard_iterator(&iterator).send().await.map_err(e("GetRecords"))?;
-                let records: Vec<Value> = out
-                    .records()
-                    .iter()
+                let mut handled = self.handled.lock().await;
+                let sequence = |r: &aws_sdk_dynamodbstreams::types::Record| {
+                    format!("{key}/{}", r.dynamodb().and_then(|s| s.sequence_number()).unwrap_or_default())
+                };
+                let fresh: Vec<_> = out.records().iter().filter(|r| !handled.contains(&sequence(r))).collect();
+                let sequences: Vec<String> = fresh.iter().map(|r| sequence(r)).collect();
+                let records: Vec<Value> = fresh
+                    .into_iter()
                     .map(|r| {
                         let sr = r.dynamodb();
                         json!({
@@ -148,6 +163,7 @@ impl Pump {
                 let n = records.len();
                 let failed = self.deliver(json!({ "Records": records })).await?;
                 if failed.is_empty() {
+                    handled.extend(sequences);
                     its.insert(key, out.next_shard_iterator);
                     delivered += n;
                 } else {
@@ -217,9 +233,11 @@ impl Pump {
         let quiet = std::time::Duration::from_millis(2500);
         let started = std::time::Instant::now();
         let mut last_activity = std::time::Instant::now();
+        let (mut records, mut messages, mut polls) = (0, 0, 0);
         while started.elapsed() < std::time::Duration::from_secs(120) {
-            let n = self.poll_streams().await? + self.poll_queues().await?;
-            if n > 0 {
+            let (r, m) = (self.poll_streams().await?, self.poll_queues().await?);
+            (records, messages, polls) = (records + r, messages + m, polls + 1);
+            if r + m > 0 {
                 last_activity = std::time::Instant::now();
             } else if last_activity.elapsed() >= quiet {
                 return Ok(());
@@ -227,6 +245,8 @@ impl Pump {
                 tokio::time::sleep(std::time::Duration::from_millis(200)).await;
             }
         }
-        Err(Error::internal("drain did not settle within 2 minutes"))
+        Err(Error::internal(format!(
+            "drain did not settle within 2 minutes ({polls} polls delivered {records} stream records and {messages} messages)"
+        )))
     }
 }

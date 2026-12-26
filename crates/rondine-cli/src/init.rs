@@ -36,7 +36,7 @@ pub fn init(dir: &Path, name: Option<String>, path: Option<PathBuf>, git: Option
         return Err(format!("{} already exists and is not empty", dir.display()));
     }
     let source = match (path, git) {
-        (_, Some(url)) => Source::Git { url, rev: None },
+        (_, Some(url)) => Source::Git { url, reference: None },
         (Some(p), None) => {
             let p = std::fs::canonicalize(&p).map_err(|e| format!("{}: {e}", p.display()))?;
             Source::Path(p.join("crates").join("rondine"))
