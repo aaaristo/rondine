@@ -690,6 +690,61 @@ fn run_tool(program: &str, args: &[&str]) -> Result<(), String> {
     }
 }
 
+/// The two browser sign-ins of the AWS CLI.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AwsSignIn {
+    /// `aws login`: console credentials.
+    Login,
+    /// `aws sso login`: IAM Identity Center.
+    Sso,
+}
+
+/// How an AWS profile signs in, or `None` if neither the target nor the profile says.
+fn aws_sign_in(sso_declared: bool, setting: impl Fn(&str) -> Option<String>) -> Option<AwsSignIn> {
+    if sso_declared {
+        Some(AwsSignIn::Sso)
+    } else if setting("login_session").is_some() {
+        Some(AwsSignIn::Login)
+    } else if setting("sso_session").or_else(|| setting("sso_start_url")).is_some() {
+        Some(AwsSignIn::Sso)
+    } else {
+        None
+    }
+}
+
+/// One setting of an AWS CLI profile; `None` if it is unset or the profile does not exist.
+fn aws_profile_setting(profile: &str, key: &str) -> Option<String> {
+    let out = std::process::Command::new("aws").args(["configure", "get", key, "--profile", profile]).output().ok()?;
+    let value = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+    (out.status.success() && !value.is_empty()).then_some(value)
+}
+
+fn parse_aws_sign_in(answer: &str) -> Option<AwsSignIn> {
+    match answer.trim() {
+        "1" => Some(AwsSignIn::Login),
+        "2" => Some(AwsSignIn::Sso),
+        _ => None,
+    }
+}
+
+fn ask_aws_sign_in(target: &str, profile: &str) -> Result<AwsSignIn, String> {
+    use std::io::IsTerminal;
+    if !std::io::stdin().is_terminal() {
+        return Err(format!(
+            "{target}: AWS profile `{profile}` does not say how it signs in; run `aws login --profile {profile}` or \
+             `aws sso login --profile {profile}`, then retry"
+        ));
+    }
+    println!("{target}: how do you sign in to AWS profile `{profile}`?");
+    println!("  1) aws login      (AWS console sign-in)");
+    println!("  2) aws sso login  (IAM Identity Center)");
+    print!("Choose 1 or 2: ");
+    let _ = std::io::stdout().flush();
+    let mut line = String::new();
+    std::io::stdin().lock().read_line(&mut line).map_err(s)?;
+    parse_aws_sign_in(&line).ok_or_else(|| "cancelled".to_owned())
+}
+
 /// Checks that the signed-in identity reaches the declared account (each provisioner's status
 /// performs that identity check), signing in with the provider's own tool when it does not.
 async fn login(app: &str, env: &Env<'_>, t: &Value) -> Result<(), String> {
@@ -714,8 +769,15 @@ async fn login(app: &str, env: &Env<'_>, t: &Value) -> Result<(), String> {
             if t["sso"].is_object() {
                 ensure_sso_profile(&profile, t)?;
             }
+            let method = match aws_sign_in(t["sso"].is_object(), |key| aws_profile_setting(&profile, key)) {
+                Some(m) => m,
+                None => ask_aws_sign_in(&name, &profile)?,
+            };
             println!("{name}: signing in with AWS profile `{profile}`…");
-            run_tool("aws", &["sso", "login", "--profile", &profile])?;
+            match method {
+                AwsSignIn::Login => run_tool("aws", &["login", "--profile", &profile])?,
+                AwsSignIn::Sso => run_tool("aws", &["sso", "login", "--profile", &profile])?,
+            }
         }
         Provider::Azure => {
             println!("{name}: signing in with the Azure CLI…");
@@ -739,4 +801,22 @@ async fn login(app: &str, env: &Env<'_>, t: &Value) -> Result<(), String> {
         .map_err(|e| format!("{name}: still not signed in to the declared account: {e}"))?;
     println!("{name}: ✓ signed in, account {}", st.account);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn aws_sign_in_follows_the_profile() {
+        let with = |key: &'static str| move |k: &str| (k == key).then(|| "x".to_owned());
+        assert_eq!(aws_sign_in(false, with("login_session")), Some(AwsSignIn::Login));
+        assert_eq!(aws_sign_in(false, with("sso_session")), Some(AwsSignIn::Sso));
+        assert_eq!(aws_sign_in(false, with("sso_start_url")), Some(AwsSignIn::Sso));
+        assert_eq!(aws_sign_in(true, |_| None), Some(AwsSignIn::Sso), "declared on the target");
+        assert_eq!(aws_sign_in(false, |_| None), None, "ask");
+        assert_eq!(parse_aws_sign_in("1\n"), Some(AwsSignIn::Login));
+        assert_eq!(parse_aws_sign_in("2"), Some(AwsSignIn::Sso));
+        assert_eq!(parse_aws_sign_in(""), None);
+    }
 }
