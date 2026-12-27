@@ -8,6 +8,7 @@ mod cloud;
 mod describe;
 mod init;
 mod project;
+mod release;
 mod start;
 
 use clap::{Parser, Subcommand};
@@ -72,11 +73,19 @@ enum Cmd {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,
     },
+    /// Build a release that `preview` and `up` can use with --artifact, without touching any cloud.
+    Build {
+        /// Build for this environment's providers (default: every provider any environment uses).
+        env: Option<String>,
+    },
     /// Show what `up` would change in an environment (reads the cloud, changes nothing).
     Preview {
         env: Option<String>,
         #[arg(long)]
         target: Option<String>,
+        /// Use this saved release (id, unique id prefix, or folder) instead of building.
+        #[arg(long)]
+        artifact: Option<String>,
     },
     /// Deploy an environment: build, show the plan, ask, apply.
     Up {
@@ -86,6 +95,9 @@ enum Cmd {
         /// Apply without asking.
         #[arg(long)]
         yes: bool,
+        /// Use this saved release (id, unique id prefix, or folder) instead of building.
+        #[arg(long)]
+        artifact: Option<String>,
     },
     /// Show what is deployed in an environment.
     Status {
@@ -160,8 +172,9 @@ fn main() -> ExitCode {
                 Err("tests failed".to_owned())
             }
         }),
-        Cmd::Preview { env, target } => cloud_cmd(cli.deploy, cloud::Command::Preview, env, target),
-        Cmd::Up { env, target, yes } => cloud_cmd(cli.deploy, cloud::Command::Up { yes }, env, target),
+        Cmd::Build { env } => project::discover(cli.deploy.as_deref()).and_then(|p| cloud::build(&p, env)),
+        Cmd::Preview { env, target, artifact } => cloud_cmd(cli.deploy, cloud::Command::Preview { artifact }, env, target),
+        Cmd::Up { env, target, yes, artifact } => cloud_cmd(cli.deploy, cloud::Command::Up { yes, artifact }, env, target),
         Cmd::Status { env, target } => cloud_cmd(cli.deploy, cloud::Command::Status, env, target),
         Cmd::Down { env, target, delete_data, yes } => {
             cloud_cmd(cli.deploy, cloud::Command::Down { yes, delete_data }, Some(env), target)

@@ -4,13 +4,15 @@
 
 use crate::describe::describe;
 use crate::project::Project;
+use crate::release::{self, Files, Release};
 use serde_json::Value;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{BufRead, Write};
 
 pub enum Command {
-    Preview,
-    Up { yes: bool },
+    /// `artifact`: use this saved release instead of building.
+    Preview { artifact: Option<String> },
+    Up { yes: bool, artifact: Option<String> },
     Status,
     Down { yes: bool, delete_data: bool },
     Login,
@@ -23,7 +25,7 @@ pub struct Selection {
     pub target: Option<String>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Provider {
     Aws,
     Azure,
@@ -32,6 +34,15 @@ enum Provider {
 }
 
 impl Provider {
+    fn name(self) -> &'static str {
+        match self {
+            Provider::Aws => "aws",
+            Provider::Azure => "azure",
+            Provider::Gcp => "gcp",
+            Provider::Cloudflare => "cloudflare",
+        }
+    }
+
     fn of(t: &Value) -> Result<Self, String> {
         match t["provider"].as_str() {
             Some("aws") => Ok(Provider::Aws),
@@ -54,6 +65,12 @@ struct Env<'a> {
     leader: Option<String>,
     json: &'a Value,
     local: bool,
+}
+
+impl Env<'_> {
+    fn providers(&self) -> BTreeSet<Provider> {
+        self.targets.iter().filter_map(|t| Provider::of(t).ok()).collect()
+    }
 }
 
 fn strings(v: &Value) -> BTreeMap<String, String> {
@@ -299,25 +316,89 @@ struct Built {
     cloudflare: Option<rondine_cloudflare::provision::Artifact>,
 }
 
-fn build_all(p: &Project, env: &Env<'_>) -> Result<Built, String> {
+/// Compiles the app once for each provider and saves the result as a release.
+fn build_release(p: &Project, manifest: &Value, providers: &BTreeSet<Provider>) -> Result<Release, String> {
+    let mut out = BTreeMap::new();
+    for provider in providers {
+        let name = provider.name();
+        let files = match provider {
+            Provider::Cloudflare => crate::build::cloudflare_bundle(p)?.modules.into_iter().map(|m| (m.name, m.bytes)).collect(),
+            _ => Files::from([(PROGRAM.to_owned(), crate::build::binary(p, name)?)]),
+        };
+        out.insert(name.to_owned(), files);
+    }
+    let release = Release::new(manifest.clone(), out);
+    let dir = release.save(&release::store(&p.root))?;
+    println!("rondine: release {} saved in {}", release.id, dir.display());
+    Ok(release)
+}
+
+/// The executable's file name inside a release.
+const PROGRAM: &str = "app";
+
+/// Turns a release into what the environment's provisioners upload.
+fn load_built(release: &Release, dir: &std::path::Path, env: &Env<'_>) -> Result<Built, String> {
     let mut built = Built::default();
-    let providers: std::collections::HashSet<Provider> = env.targets.iter().filter_map(|t| Provider::of(t).ok()).collect();
-    if providers.contains(&Provider::Aws) {
-        built.aws = Some(crate::build::aws_artifact(&crate::build::binary(p, "aws")?));
-    }
-    if providers.contains(&Provider::Azure) {
-        let bin = crate::build::binary(p, "azure")?;
-        rondine_azure::provision::check_binary(&bin).map_err(s)?;
-        built.azure_binary = Some(bin);
-    }
-    if providers.contains(&Provider::Gcp) {
-        let bin = crate::build::binary(p, "gcp")?;
-        built.gcp = Some(rondine_gcp::provision::Artifact::from_binary(&bin).map_err(s)?);
-    }
-    if providers.contains(&Provider::Cloudflare) {
-        built.cloudflare = Some(crate::build::cloudflare_bundle(p)?);
+    for provider in env.providers() {
+        let name = provider.name();
+        let missing = || format!("release {} has no {name} build; run `rondine build {}`", release.id, env.name);
+        let files = release.providers.get(name).ok_or_else(missing)?;
+        let program = || files.get(PROGRAM).ok_or_else(missing);
+        match provider {
+            Provider::Aws => built.aws = Some(crate::build::aws_artifact(program()?)),
+            Provider::Azure => {
+                rondine_azure::provision::check_binary(program()?).map_err(s)?;
+                built.azure_binary = Some(program()?.clone());
+            }
+            Provider::Gcp => built.gcp = Some(rondine_gcp::provision::Artifact::from_binary(program()?).map_err(s)?),
+            Provider::Cloudflare => {
+                built.cloudflare = Some(rondine_cloudflare::provision::Bundle::from_dir(&dir.join(name)).map_err(s)?)
+            }
+        }
     }
     Ok(built)
+}
+
+/// A release may be older than the deploy crate, whose checks only cover the current app.
+fn check_release(release: &Release, app: &str, env: &Env<'_>) -> Result<(), String> {
+    let id = &release.id;
+    let theirs = release.manifest["app"].as_str().unwrap_or_default();
+    if theirs != app {
+        return Err(format!("release {id} is for app `{theirs}`, not `{app}`"));
+    }
+    let list = |k: &str| release.manifest[k].as_array().cloned().unwrap_or_default();
+    for v in list("vars") {
+        let name = v["name"].as_str().unwrap_or_default();
+        if v["default"].is_null() && env.json["vars"][name].is_null() {
+            return Err(format!("release {id} needs the variable `{name}`, which environment `{}` does not set", env.name));
+        }
+    }
+    let provided = env.json["secrets"].as_array().cloned().unwrap_or_default();
+    for v in list("secrets") {
+        if !provided.contains(&v["name"]) {
+            return Err(format!("release {id} needs the secret {}, which environment `{}` does not provide", v["name"], env.name));
+        }
+    }
+    Ok(())
+}
+
+/// `rondine build`: one release for the providers of `env`, or of every environment.
+pub fn build(p: &Project, env: Option<String>) -> Result<(), String> {
+    let d = describe(p)?;
+    let names: Vec<String> = match env {
+        Some(e) => vec![e],
+        None => d["environments"].as_array().into_iter().flatten().filter_map(|e| e["name"].as_str().map(str::to_owned)).collect(),
+    };
+    let mut providers = BTreeSet::new();
+    for name in names {
+        providers.extend(select(&d, &Selection { env: Some(name), target: None })?.providers());
+    }
+    if providers.is_empty() {
+        return Err("nothing to build: only local targets".to_owned());
+    }
+    let release = build_release(p, &d["manifest"], &providers)?;
+    println!("deploy it with: rondine up <env> --artifact {}", release.id);
+    Ok(())
 }
 
 struct Manifests {
@@ -548,11 +629,21 @@ pub fn run(p: &Project, cmd: Command, sel: Selection) -> Result<(), String> {
         };
     }
 
-    let manifests = Manifests::from_json(manifest)?;
     let rt = runtime()?;
     match cmd {
-        Command::Preview | Command::Up { .. } => {
-            let built = build_all(p, &env)?;
+        Command::Preview { ref artifact } | Command::Up { ref artifact, .. } => {
+            let (release, dir) = match artifact {
+                Some(a) => release::load(&p.root, a)?,
+                None => {
+                    let r = build_release(p, manifest, &env.providers())?;
+                    release::load(&p.root, &r.id)?
+                }
+            };
+            check_release(&release, &app, &env)?;
+            // code and resources always come from the same release
+            let manifests = Manifests::from_json(&release.manifest)?;
+            let built = load_built(&release, &dir, &env)?;
+            println!("rondine: release {}", release.id);
             rt.block_on(async {
                 let mut plans = Vec::new();
                 for t in &env.targets {
@@ -561,7 +652,10 @@ pub fn run(p: &Project, cmd: Command, sel: Selection) -> Result<(), String> {
                     print_plan(ctx.target(), &plan);
                     plans.push((ctx, plan));
                 }
-                let Command::Up { yes } = cmd else { return Ok(()) };
+                let Command::Up { yes, .. } = cmd else {
+                    println!("\napply exactly this with: rondine up {} --artifact {}", env.name, release.id);
+                    return Ok(());
+                };
                 if !plans.iter().any(|(_, p)| p.changes) {
                     println!("\nenvironment `{}` is up to date", env.name);
                     return Ok(());
@@ -602,6 +696,7 @@ pub fn run(p: &Project, cmd: Command, sel: Selection) -> Result<(), String> {
             Ok(())
         }),
         Command::Down { yes, delete_data } => rt.block_on(async {
+            let manifests = Manifests::from_json(manifest)?;
             let what = if delete_data {
                 "the app, its triggers AND ALL DATA (tables, buckets, queues)"
             } else {
@@ -818,5 +913,24 @@ mod tests {
         assert_eq!(parse_aws_sign_in("1\n"), Some(AwsSignIn::Login));
         assert_eq!(parse_aws_sign_in("2"), Some(AwsSignIn::Sso));
         assert_eq!(parse_aws_sign_in(""), None);
+    }
+
+    #[test]
+    fn a_release_must_fit_the_environment() {
+        let release = |app: &str| {
+            Release::new(
+                serde_json::json!({ "app": app, "vars": [{ "name": "A", "default": null }, { "name": "B", "default": "b" }], "secrets": [{ "name": "S" }] }),
+                BTreeMap::new(),
+            )
+        };
+        let check = |app: &str, json: Value| {
+            let env = Env { name: "e".into(), production: false, targets: vec![], leader: None, json: &json, local: false };
+            check_release(&release(app), "x", &env)
+        };
+        let full = serde_json::json!({ "vars": { "A": "1" }, "secrets": ["S"] });
+        assert_eq!(check("x", full.clone()), Ok(()));
+        assert!(check("other", full).is_err());
+        assert!(check("x", serde_json::json!({ "vars": {}, "secrets": ["S"] })).unwrap_err().contains("variable `A`"));
+        assert!(check("x", serde_json::json!({ "vars": { "A": "1" }, "secrets": [] })).unwrap_err().contains("secret"));
     }
 }
