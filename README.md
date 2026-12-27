@@ -203,19 +203,35 @@ an index or the TTL can't be patched (use `update` for those).
 
 ## Portable limits
 
-The core enforces these on every target, locally too:
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/aaaristo/rondine/main/assets/limits-dark.svg">
+    <img src="https://raw.githubusercontent.com/aaaristo/rondine/main/assets/limits.svg" width="520" alt="Five overlapping circles for AWS, Google Cloud, Cloudflare, Azure and local, with Rondine in the middle where they all overlap">
+  </picture>
+</p>
 
-- 6 MB request and buffered response bodies
-- 25 s response deadline (until a streaming response starts)
-- streaming responses: 14 minutes, 20 MB, SSE keep-alive every 15 s
-- 400 KB documents
-- 1023-byte keys
-- 25-operation batches within one partition; patches of up to 8 changes; `get_many` of 100 keys
-- 64 KB queue messages, delays up to 15 min
-- 5-field UTC cron; a scheduled run has 14 minutes
-- outbound HTTP: 25 s timeout (10 s default), 20 MB responses
+Every cloud has its own limits. Rondine works in the area they share: for each limit it takes the
+strictest value, and the core enforces it on every target. Your own machine has no such limits, but
+`rondine start` applies them too, so you find out while developing and not after deploying.
 
-See `crates/rondine/src/limits.rs`.
+| What | Limit | Set by |
+|---|---|---|
+| Request and buffered response bodies | 6 MB | AWS Lambda |
+| Time to start a response | 25 s | AWS API Gateway and Cloudflare Workers, with margin |
+| Streaming response | 14 minutes, 20 MB | AWS Lambda |
+| Scheduled run | 14 minutes | AWS Lambda, with margin |
+| Document, including its keys | 400 KB | AWS DynamoDB |
+| Partition or sort key | 1023 bytes | Azure Cosmos DB |
+| Changes in one patch | 8 | Azure Cosmos DB, with margin |
+| Keys in one `get_many` | 100 | AWS DynamoDB |
+| Operations in one batch | 25, within one partition | Rondine |
+| Queue message | 64 KB | Azure Storage Queues |
+| Queue delivery delay | 15 minutes | AWS SQS |
+| Presigned URL validity | 7 days | AWS S3 |
+| Outbound HTTP | 25 s timeout (10 s default), 20 MB responses | Rondine |
+
+Schedules use 5-field cron in UTC, and idle SSE streams get a keep-alive every 15 s. All values are in
+`crates/rondine/src/limits.rs`.
 
 ## How it works
 
