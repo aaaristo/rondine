@@ -1,29 +1,41 @@
 # Releasing
 
-All crates share one version and are released together. Pushing a tag such as `v0.1.0` runs
-`.github/workflows/release.yml`: it checks that the tag matches the version, runs the whole CI
-(including the four conformance suites) and then publishes to crates.io.
+All crates share one version and are released together. Commit messages decide the next version.
 
-A published version can't be deleted or replaced, only yanked.
+## Commit messages
 
-## Every release
+They follow [Conventional Commits](https://www.conventionalcommits.org): `fix(aws): retry throttled
+writes`. Pull requests are squash-merged, so the pull request title is what counts; CI checks it.
 
-1. Set the new version in `Cargo.toml`: `[workspace.package]` and the `rondine*` entries of
-   `[workspace.dependencies]`. `cargo set-version --workspace 0.1.0` (from `cargo-edit`) does both.
-2. Run `cargo check --workspace` to update `Cargo.lock`, commit, and merge to `main`.
-3. `git tag v0.1.0 && git push origin v0.1.0`
+| Message | From 0.0.x | From 0.y.z | From 1.y.z |
+|---|---|---|---|
+| `fix: ...` | 0.0.(x+1) | 0.y.(z+1) | 1.y.(z+1) |
+| `feat: ...` | 0.0.(x+1) | 0.y.(z+1) | 1.(y+1).0 |
+| `feat!: ...`, or `BREAKING CHANGE:` in the body | 0.0.(x+1) | 0.(y+1).0 | 2.0.0 |
 
-If publishing stops halfway, re-run the failed job: versions already published are skipped.
+Other types: `perf`, `refactor`, `docs`, `test`, `build`, `ci`, `chore`, `revert`.
 
-## Once, before the first automated release
+## A release
 
-crates.io allows Trusted Publishing only for crates that already exist, so the first version is
-published by hand:
+1. Every push to `main` updates a pull request named `chore: release v...`, with the new version and
+   the changelog. Edit the changelog there if you like.
+2. Merge it when you want to release. `.github/workflows/release.yml` sees a version without a tag and
+   runs the whole CI, including the four conformance suites.
+3. Approve the `crates-io` deployment when GitHub asks. The crates are published, then the tag and the
+   GitHub release are created.
 
-1. `cargo login`, then `cargo publish --workspace --dry-run --locked`, then `scripts/publish.sh`.
-   crates.io accepts 5 new crates at once and then one every 10 minutes; the script waits, so
-   allow about an hour.
-2. On crates.io, for each crate: Settings → Trusted Publishing → add this GitHub repository, with
-   workflow `release.yml` and environment `crates-io`.
-3. In the GitHub repository: Settings → Environments → create `crates-io`. Adding yourself as a
-   required reviewer makes every release wait for your approval.
+If publishing stops halfway, re-run the failed job: versions already published are skipped. A published
+version can't be deleted or replaced, only yanked.
+
+GitHub doesn't run CI on the release pull request itself, because a workflow opened it. CI runs after
+the merge and before anything is published.
+
+To choose the version yourself, change it in the release pull request: `[workspace.package]` and the
+`rondine*` entries of `[workspace.dependencies]` in `Cargo.toml`, then `cargo check` for `Cargo.lock`.
+
+## Adding a crate
+
+crates.io allows Trusted Publishing only for crates that already exist, so a new crate's first version
+is published by hand: add it to `CRATES` in `scripts/publish.sh` and to `release-plz.toml`, then run
+`cargo login` and `scripts/publish.sh`. On crates.io, open the crate's Settings → Trusted Publishing and
+add owner `aaaristo`, repository `rondine`, workflow `release.yml`, environment `crates-io`.

@@ -1,9 +1,10 @@
-# Publishes all crates to crates.io when a version tag is pushed. See RELEASING.md.
+# Every push to main keeps a release pull request up to date (next version and changelog, from the
+# commit messages). Merging it publishes that version, after CI and an approval. See RELEASING.md.
 name: Release
 
 on:
   push:
-    tags: ["v*"]
+    branches: [main]
 
 permissions:
   contents: read
@@ -13,33 +14,62 @@ defaults:
   run:
     shell: bash
 
-concurrency:
-  group: release
-  cancel-in-progress: false
-
 jobs:
-  version:
+  check:
+    name: is there a new version?
+    if: github.repository == 'aaaristo/rondine'
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      release: ${{ steps.version.outputs.release }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with: { persist-credentials: false }
-      - name: The tag must match the workspace version
+      - id: version
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
-          v=$(cargo metadata --no-deps --format-version 1 --locked | jq -r '.packages[] | select(.name == "rondine") | .version')
-          if [ "$GITHUB_REF_NAME" != "v$v" ]; then
-            echo "::error::tag $GITHUB_REF_NAME does not match version $v in Cargo.toml"; exit 1
-          fi
+          version=$(cargo metadata --no-deps --format-version 1 --locked | jq -r '.packages[] | select(.name == "rondine") | .version')
+          tags=$(gh api "repos/$GITHUB_REPOSITORY/git/matching-refs/tags/v$version" -q '.[].ref')
+          if grep -qxF "refs/tags/v$version" <<<"$tags"; then release=false; else release=true; fi
+          echo "version $version, release: $release"
+          { echo "version=$version"; echo "release=$release"; } >> "$GITHUB_OUTPUT"
+
+  release-pr:
+    name: update the release pull request
+    needs: check
+    if: needs.check.outputs.release == 'false'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    concurrency:
+      group: release-pr
+      cancel-in-progress: false
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { fetch-depth: 0, persist-credentials: false }
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - uses: release-plz/action@657f8e1af14ddd2a742c9aa156dcf4074329f273 # v0.5.150
+        with: { command: release-pr }
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
 
   ci:
-    needs: version
+    needs: check
+    if: needs.check.outputs.release == 'true'
     uses: ./.github/workflows/ci.yml
 
   publish:
-    needs: ci
+    needs: [check, ci]
     runs-on: ubuntu-latest
     timeout-minutes: 30
-    # add required reviewers to this environment to approve each release by hand
+    concurrency:
+      group: publish
+      cancel-in-progress: false
+    # this environment has a required reviewer, who approves each release
     environment: crates-io
     permissions:
       contents: read
@@ -53,3 +83,22 @@ jobs:
       - run: scripts/publish.sh
         env:
           CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
+
+  tag:
+    name: tag and GitHub release
+    needs: [check, publish]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.check.outputs.version }}
+        run: |
+          # this version's section of the changelog
+          awk -v v="$VERSION" 'index($0, "## [" v "]") == 1 {on = 1; next} /^## \[/ {on = 0} on' CHANGELOG.md > notes.md
+          gh release view "v$VERSION" >/dev/null 2>&1 ||
+            gh release create "v$VERSION" --target "$GITHUB_SHA" --title "v$VERSION" --notes-file notes.md

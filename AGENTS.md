@@ -315,3 +315,5 @@ of message delay, 14 minutes for a schedule or stream. All of them:
 - Run `cargo test --workspace --all-features`. The conformance suites need emulators; the top of each
   `crates/rondine-*/tests/conformance.rs` says how to start them.
 - The code isn't formatted with `rustfmt`. Don't reformat files you aren't changing.
+- Commit messages and pull request titles follow Conventional Commits, such as `fix(aws): retry throttled
+  writes`. They decide the next version; see `RELEASING.md`. Don't change versions or `CHANGELOG.md`.

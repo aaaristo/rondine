@@ -1,0 +1,18 @@
+# One version, one changelog and one tag for all crates. Publishing and tagging are done by
+# .github/workflows/release.yml; release-plz only prepares the release pull request.
+[workspace]
+changelog_update = false
+git_release_enable = false
+git_tag_enable = false
+pr_name = "chore: release v{{ version }}"
+
+[[package]]
+name = "rondine"
+changelog_update = true
+changelog_path = "./CHANGELOG.md"
+git_tag_enable = true
+git_tag_name = "v{{ version }}"
+changelog_include = [
+  "rondine-macros", "rondine-fetch", "rondine-conformance", "rondine-deploy", "rondine-local",
+  "rondine-aws", "rondine-azure", "rondine-gcp", "rondine-cloudflare", "rondine-cli",
+]
