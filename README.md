@@ -40,7 +40,7 @@ pub fn app() -> App {
 ```
 
 > **Status: early.** All four cloud adapters pass the same conformance suite on local emulators,
-> but deploying has not been validated on real cloud accounts yet. An environment can deploy to
+> but on real accounts only AWS has been tried so far, with the example app. An environment can deploy to
 > several clouds, but copying data *between* clouds isn't implemented: replication works only
 > between local regions today. The API can still change.
 
@@ -130,7 +130,7 @@ file: deterministic names and `rondine:*` tags on every resource are the state. 
 binaries are compiled for Linux in a container (arm64 for Lambda, amd64 for Azure
 Functions and Cloud Run), so Docker is needed for `preview` and `up`; Cloudflare Workers
 are built natively to WASM with tools installed under `.rondine/tools`. Sign-in uses
-each provider's own tool (`aws sso login`, `az login`, `gcloud auth login`); Cloudflare
+each provider's own tool (`aws login` or `aws sso login`, `az login`, `gcloud auth login`); Cloudflare
 uses an API token in `CLOUDFLARE_API_TOKEN`.
 
 ## Example app

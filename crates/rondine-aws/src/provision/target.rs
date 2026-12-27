@@ -626,7 +626,7 @@ fn function_policy(t: &TargetSpec, n: &Names, m: &ManifestSpec, account: &str) -
         }
     };
     add(
-        &["dynamodb:GetItem", "dynamodb:PutItem", "dynamodb:Query", "dynamodb:TransactWriteItems", "dynamodb:ConditionCheckItem", "dynamodb:DescribeTable"],
+        &["dynamodb:GetItem", "dynamodb:BatchGetItem", "dynamodb:PutItem", "dynamodb:UpdateItem", "dynamodb:Query", "dynamodb:TransactWriteItems", "dynamodb:ConditionCheckItem", "dynamodb:DescribeTable"],
         tables.iter().chain(&indexes).cloned().collect(),
     );
     add(&["dynamodb:DescribeStream", "dynamodb:GetRecords", "dynamodb:GetShardIterator", "dynamodb:ListStreams"], streams);
@@ -869,6 +869,13 @@ pub async fn apply(c: &Clients, t: &TargetSpec, m: &ManifestSpec, artifact: &Art
     Ok(Outputs { url: Some(url) })
 }
 
+/// EventBridge Scheduler's answer while a new role is not assumable yet; other validation errors
+/// are permanent.
+fn role_not_ready(e: &aws_sdk_scheduler::operation::create_schedule::CreateScheduleError) -> bool {
+    use aws_sdk_scheduler::operation::create_schedule::CreateScheduleError::ValidationException;
+    matches!(e, ValidationException(v) if v.message().contains("assume the role"))
+}
+
 async fn apply_schedules(
     c: &Clients,
     t: &TargetSpec,
@@ -913,17 +920,31 @@ async fn apply_schedules(
         let window = build(FlexibleTimeWindow::builder().mode(FlexibleTimeWindowMode::Off).build())?;
         match have.get(&name) {
             None => {
-                c.scheduler
-                    .create_schedule()
-                    .name(&name)
-                    .group_name(&group)
-                    .schedule_expression(&expr)
-                    .schedule_expression_timezone("UTC")
-                    .flexible_time_window(window)
-                    .target(target)
-                    .send()
-                    .await
-                    .map_err(err("CreateSchedule"))?;
+                // IAM is eventually consistent: a new role may not be assumable for a few seconds
+                let mut attempt = 0;
+                loop {
+                    let res = c
+                        .scheduler
+                        .create_schedule()
+                        .name(&name)
+                        .group_name(&group)
+                        .schedule_expression(&expr)
+                        .schedule_expression_timezone("UTC")
+                        .flexible_time_window(window.clone())
+                        .target(target.clone())
+                        .send()
+                        .await;
+                    match res {
+                        Ok(_) => break,
+                        // created by an earlier attempt whose response was lost: fine
+                        Err(e) if attempt > 0 && e.as_service_error().is_some_and(|s| s.is_conflict_exception()) => break,
+                        Err(e) if attempt < 20 && e.as_service_error().is_some_and(role_not_ready) => {
+                            attempt += 1;
+                            tokio::time::sleep(Duration::from_secs(3)).await;
+                        }
+                        Err(e) => return Err(err("CreateSchedule")(e)),
+                    }
+                }
                 log(format!("schedule {name} {expr}"));
             }
             Some(e) if e != &expr => {
@@ -1108,6 +1129,15 @@ mod tests {
     }
 
     #[test]
+    fn only_an_unready_role_is_retried() {
+        use aws_sdk_scheduler::operation::create_schedule::CreateScheduleError;
+        use aws_sdk_scheduler::types::error::ValidationException;
+        let e = |m: &str| CreateScheduleError::ValidationException(ValidationException::builder().message(m).build().unwrap());
+        assert!(role_not_ready(&e("The execution role you provide must allow AWS EventBridge Scheduler to assume the role.")));
+        assert!(!role_not_ready(&e("Invalid Schedule Expression")));
+    }
+
+    #[test]
     fn only_our_resources_are_touched() {
         let ours: HashMap<String, String> =
             tags_of(&spec("prod")).pairs("orders").into_iter().collect();
@@ -1148,7 +1178,7 @@ mod tests {
         t.secret_refs.insert("STRIPE_KEY".into(), "arn:aws:secretsmanager:eu-west-1:1:secret:stripe-AbCdEf".into());
         let m = ManifestSpec {
             app: "orders".into(),
-            tables: vec![],
+            tables: vec![super::super::TableSpec { name: "orders".into(), indexes: vec![] }],
             buckets: vec![],
             queues: vec![],
             change_handlers: vec![],
@@ -1168,6 +1198,10 @@ mod tests {
         assert!(env["RONDINE_SECRET_STRIPE_KEY"].starts_with("arn:"));
         assert!(!env.values().any(|v| v.contains("help@acme.com") && v.starts_with("arn")), "no values leak into refs");
         let policy = function_policy(&t, &n, &m, "111");
+        // every DynamoDB call the runtime makes; emulators don't enforce IAM, so only this catches a gap
+        for action in ["GetItem", "BatchGetItem", "PutItem", "UpdateItem", "Query"] {
+            assert!(policy.contains(&format!("\"dynamodb:{action}\"")), "missing {action}: {policy}");
+        }
         assert!(policy.contains("secret:rondine/orders-prod-aws-eu/WEBHOOK_TOKEN-??????"), "{policy}");
     }
 }

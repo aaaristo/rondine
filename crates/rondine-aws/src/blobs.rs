@@ -159,7 +159,8 @@ impl BlobStore for S3BlobStore {
         };
         let headers = req
             .headers()
-            .filter(|(k, _)| !k.eq_ignore_ascii_case("host"))
+            // inside Lambda the SDK adds a trace header; it is never signed, so the caller doesn't need it
+            .filter(|(k, _)| !k.eq_ignore_ascii_case("host") && !k.eq_ignore_ascii_case("x-amzn-trace-id"))
             .map(|(k, v)| (k.to_owned(), v.to_owned()))
             .collect();
         Ok(PresignedRequest {
@@ -168,5 +169,29 @@ impl BlobStore for S3BlobStore {
             headers,
             expires_at: crate::docs::now() + expires_in,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Presigning needs no network. A redirect cannot carry headers, so a GET must not need any.
+    #[tokio::test]
+    async fn presigned_get_needs_no_headers() {
+        use aws_sdk_s3::config::{BehaviorVersion, Credentials, Region};
+        let config = aws_sdk_s3::Config::builder()
+            .behavior_version(BehaviorVersion::latest())
+            .region(Region::new("eu-north-1"))
+            .credentials_provider(Credentials::new("a", "b", Some("token".into()), None, "test"))
+            .build();
+        // what Lambda sets for every invocation; the SDK then adds a trace header to its requests
+        std::env::set_var("AWS_LAMBDA_FUNCTION_NAME", "f");
+        std::env::set_var("_X_AMZN_TRACE_ID", "Root=1-5759e988-bd862e3fe1be46a994272793");
+        let bindings = Bindings { buckets: [("INVOICES".to_owned(), "b".to_owned())].into(), ..Default::default() };
+        let store = S3BlobStore::new(Client::from_conf(config), Arc::new(bindings));
+        let r = store.presign("invoices", "c/1.txt", PresignMethod::Get, Duration::from_secs(60)).await.unwrap();
+        assert!(r.url.contains("X-Amz-SignedHeaders=host&"), "{}", r.url);
+        assert!(r.headers.is_empty(), "{:?}", r.headers);
     }
 }

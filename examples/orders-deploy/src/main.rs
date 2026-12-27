@@ -42,7 +42,7 @@ fn environments() -> Environments {
     // every environment provides the configuration the app declares
     let base = |support: &str| Env::new().var("SUPPORT_EMAIL", support).secret("WEBHOOK_TOKEN");
 
-    Environments::new()
+    let envs = Environments::new()
         .env("dev", base("dev@example.com").target(local::target()))
         .env("dev-multi", base("dev@example.com").target(local::target().regions(2)))
         // LocalStack: `RONDINE_AWS_ENDPOINT=http://localhost:4566 rondine up aws-local`
@@ -69,5 +69,15 @@ fn environments() -> Environments {
                     .only::<Invoices>(),
                 ),
         )
-        .default_env("dev")
+        .default_env("dev");
+
+    // your own AWS account, kept out of the source:
+    // `ORDERS_AWS_ACCOUNT=... ORDERS_AWS_REGION=... ORDERS_AWS_PROFILE=... rondine preview demo`
+    let var = |name: &str| std::env::var(name).ok();
+    match (var("ORDERS_AWS_ACCOUNT"), var("ORDERS_AWS_REGION"), var("ORDERS_AWS_PROFILE")) {
+        (Some(account), Some(region), Some(profile)) => {
+            envs.env("demo", base("demo@example.com").target(aws::target("aws").account(&account).region(&region).profile(&profile)))
+        }
+        _ => envs,
+    }
 }
