@@ -101,8 +101,9 @@ enforced locally, and tests need no cloud account.
 | `rondine describe [--json]` | Shows resources, environments and problems |
 | `rondine login <env>` | Signs in to every account the environment uses and verifies them |
 | `rondine secret set <env> <NAME>` | Stores a secret value, read from stdin |
-| `rondine preview <env>` | Builds and shows what would change; changes nothing |
-| `rondine up <env>` | Shows the changes, asks, then applies them |
+| `rondine build [env]` | Builds a release to deploy later; touches no cloud |
+| `rondine preview <env> [--artifact <id>]` | Builds and shows what would change; changes nothing |
+| `rondine up <env> [--artifact <id>]` | Shows the changes, asks, then applies them |
 | `rondine status <env>` | Shows what is deployed |
 | `rondine down <env> [--delete-data]` | Removes the deployment; data is kept unless you ask |
 
@@ -132,6 +133,22 @@ Functions and Cloud Run), so Docker is needed for `preview` and `up`; Cloudflare
 are built natively to WASM with tools installed under `.rondine/tools`. Sign-in uses
 each provider's own tool (`aws login` or `aws sso login`, `az login`, `gcloud auth login`); Cloudflare
 uses an API token in `CLOUDFLARE_API_TOKEN`.
+
+### Build once, deploy the same release everywhere
+
+Every build is saved as a release in `.rondine/releases/<id>`: the programs, plus the tables,
+queues and other resources described with them. `--artifact` deploys a saved release without
+building, so production gets exactly what you tested:
+
+```sh
+rondine build                          # prints the release id
+rondine up staging --artifact <id>
+rondine up prod --artifact <id>
+```
+
+`preview` prints the id too, to apply exactly what you reviewed. A release is a plain folder, so
+CI can pass it between jobs and use `--artifact path/to/folder`; changed files are refused.
+Accounts, regions and variables always come from the current deploy crate.
 
 ## Example app
 

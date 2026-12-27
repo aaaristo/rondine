@@ -4,10 +4,13 @@
 
 use crate::project::{Project, Source};
 use sha2::{Digest, Sha256};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-const IMAGE: &str = "rust:1-alpine";
+/// Pinned, so the same code gives the same program until this line changes. `RONDINE_BUILD_IMAGE`
+/// overrides it, for apps that need a newer Rust.
+const IMAGE: &str = "rust:1.100.1-alpine";
 
 fn write_if_changed(path: &Path, contents: &str) -> Result<(), String> {
     if std::fs::read_to_string(path).ok().as_deref() == Some(contents) {
@@ -62,6 +65,45 @@ fn mounts(p: &Project) -> Vec<PathBuf> {
     out
 }
 
+/// The builder image: `base` plus the C toolchain some dependencies need. It is made once per
+/// base image and platform and then reused, so builds don't download the toolchain each time.
+fn dockerfile(base: &str) -> String {
+    format!("FROM {base}\nRUN apk add --no-cache build-base cmake perl\n")
+}
+
+/// The tag changes with the contents, so a new base image or package list makes a new builder.
+fn builder_tag(base: &str, platform: &str) -> String {
+    let hash: String = Sha256::digest(dockerfile(base).as_bytes()).iter().take(6).map(|b| format!("{b:02x}")).collect();
+    format!("rondine-build:{hash}-{}", platform.rsplit('/').next().unwrap_or(platform))
+}
+
+fn builder_image(base: &str, platform: &str) -> Result<String, String> {
+    let tag = builder_tag(base, platform);
+    let exists = Command::new("docker")
+        .args(["image", "inspect", &tag])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success());
+    if exists {
+        return Ok(tag);
+    }
+    eprintln!("rondine: preparing the builder image for {platform} from {base} (once; downloads a C toolchain)…");
+    let mut child = Command::new("docker")
+        .args(["build", "--platform", platform, "-t", &tag, "-"])
+        .stdin(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("cannot run docker: {e}"))?;
+    // stdin is closed at the end of this statement, which starts the build
+    let sent = child.stdin.take().map_or(Ok(()), |mut i| i.write_all(dockerfile(base).as_bytes()));
+    let status = child.wait().map_err(|e| format!("cannot run docker: {e}"))?;
+    sent.map_err(|e| format!("cannot send the Dockerfile to docker: {e}"))?;
+    if !status.success() {
+        return Err(format!("could not prepare the builder image from {base}"));
+    }
+    Ok(tag)
+}
+
 /// Compiles the app for `provider` (`aws`, `azure` or `gcp`) and returns the static executable.
 pub fn binary(p: &Project, provider: &str) -> Result<Vec<u8>, String> {
     let platform = if provider == "aws" { "linux/arm64" } else { "linux/amd64" };
@@ -70,6 +112,8 @@ pub fn binary(p: &Project, provider: &str) -> Result<Vec<u8>, String> {
     if !docker_ok {
         return Err(format!("building for {provider} needs Docker (to compile for {platform}); start Docker and retry"));
     }
+    let base = std::env::var("RONDINE_BUILD_IMAGE").unwrap_or_else(|_| IMAGE.to_owned());
+    let image = builder_image(&base, platform)?;
     let target_dir = p.target_dir.join(format!("rondine-{provider}"));
     let mut cmd = Command::new("docker");
     cmd.args(["run", "--rm", "--platform", platform]);
@@ -81,9 +125,9 @@ pub fn binary(p: &Project, provider: &str) -> Result<Vec<u8>, String> {
         .arg(format!("CARGO_TARGET_DIR={}", target_dir.display()))
         .arg("-w")
         .arg(&dir)
-        .arg(IMAGE)
-        .args(["sh", "-c", "apk add --no-cache build-base cmake perl >/dev/null 2>&1 && cargo build --release"]);
-    eprintln!("rondine: building for {provider} ({platform}, in {IMAGE})…");
+        .arg(&image)
+        .args(["cargo", "build", "--release"]);
+    eprintln!("rondine: building for {provider} ({platform}, in {base})…");
     let status = cmd.status().map_err(|e| format!("cannot run docker: {e}"))?;
     if !status.success() {
         return Err(format!("the {provider} build failed"));
@@ -184,6 +228,15 @@ pub fn cloudflare_bundle(p: &Project) -> Result<rondine_cloudflare::provision::B
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn builder_tag_follows_base_and_platform() {
+        let t = builder_tag("rust:1", "linux/arm64");
+        assert!(t.starts_with("rondine-build:") && t.ends_with("-arm64"), "{t}");
+        assert_eq!(t, builder_tag("rust:1", "linux/arm64"));
+        assert_ne!(t, builder_tag("rust:2", "linux/arm64"));
+        assert_ne!(t, builder_tag("rust:1", "linux/amd64"));
+    }
 
     #[test]
     fn crc_and_zip() {
