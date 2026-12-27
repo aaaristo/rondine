@@ -30,8 +30,8 @@ rondine start          # http://127.0.0.1:8700 (runs until stopped; use --no-wat
 
 `rondine describe --json` always exits 0; check that its `errors` array is empty.
 
-Install the command with `cargo install --git https://github.com/aaaristo/rondine rondine-cli`.
-Create an app with `rondine init my-app --rondine-git https://github.com/aaaristo/rondine`.
+Install the command with `cargo install rondine-cli --locked`.
+Create an app with `rondine init my-app`.
 
 ## A complete app
 

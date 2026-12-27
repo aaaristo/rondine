@@ -1,6 +1,6 @@
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="assets/logo/rondine-logo-dark.svg">
-  <img src="assets/logo/rondine-logo.svg" alt="Rondine" width="320">
+  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/aaaristo/rondine/main/assets/logo/rondine-logo-dark.svg">
+  <img src="https://raw.githubusercontent.com/aaaristo/rondine/main/assets/logo/rondine-logo.svg" alt="Rondine" width="320">
 </picture>
 
 # Rondine
@@ -55,12 +55,12 @@ pub fn app() -> App {
 
 ## Get started
 
-You need Rust 1.94.1 or newer. The crates aren't on crates.io yet, so install from this repository:
+You need Rust 1.94.1 or newer.
 
 ```sh
-cargo install --git https://github.com/aaaristo/rondine rondine-cli
+cargo install rondine-cli --locked
 
-rondine init my-app --rondine-git https://github.com/aaaristo/rondine
+rondine init my-app
 cd my-app
 rondine start          # http://127.0.0.1:8700, rebuilds when files change
 rondine test           # runs in-process, no network
@@ -79,7 +79,7 @@ curl localhost:8700/notes/ada
 
 ## Building with an AI coding agent
 
-[`AGENTS.md`](AGENTS.md) is written for coding agents: the rules, the whole API on one page, a
+[`AGENTS.md`](https://github.com/aaaristo/rondine/blob/main/AGENTS.md) is written for coding agents: the rules, the whole API on one page, a
 tested example, and the mistakes to avoid. Many agents read a file with that name automatically.
 Copy it into your own app, or paste this prompt:
 
@@ -123,7 +123,7 @@ fn environments() -> Environments {
 
 Then run `rondine login test`, `rondine preview test` and `rondine up test`.
 `azure::target`, `gcp::target` and `cloudflare::target` work the same way; see
-[`examples/orders-deploy`](examples/orders-deploy/src/main.rs).
+[`examples/orders-deploy`](https://github.com/aaaristo/rondine/blob/main/examples/orders-deploy/src/main.rs).
 
 Deploying reads the target account and applies only the differences. There is no state
 file: deterministic names and `rondine:*` tags on every resource are the state. The
@@ -135,7 +135,7 @@ uses an API token in `CLOUDFLARE_API_TOKEN`.
 
 ## Example app
 
-[`examples/orders`](examples/orders) has customers, orders, invoices, a queue consumer, a change
+[`examples/orders`](https://github.com/aaaristo/rondine/blob/main/examples/orders) has customers, orders, invoices, a queue consumer, a change
 handler and a cron job. Run `rondine start` in a clone of this repository, then:
 
 ```sh
@@ -252,10 +252,10 @@ See `crates/rondine/src/limits.rs`.
 `cargo test --workspace` needs no setup. The conformance suites skip themselves unless their
 emulators are running; the comment at the top of each `crates/rondine-*/tests/conformance.rs`
 shows how to start them. A feature joins the core only when every adapter passes.
-Releases are described in [`RELEASING.md`](RELEASING.md).
+Releases are described in [`RELEASING.md`](https://github.com/aaaristo/rondine/blob/main/RELEASING.md).
 
 ## License
 
-Licensed under either the [Apache License 2.0](LICENSE-APACHE) or the [MIT license](LICENSE-MIT),
+Licensed under either the [Apache License 2.0](https://github.com/aaaristo/rondine/blob/main/LICENSE-APACHE) or the [MIT license](https://github.com/aaaristo/rondine/blob/main/LICENSE-MIT),
 at your option. Unless you state otherwise, any contribution you submit is licensed the same way,
 without additional terms.
