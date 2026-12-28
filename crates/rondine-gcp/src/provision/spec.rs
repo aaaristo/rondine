@@ -115,6 +115,9 @@ pub struct TargetSpec {
     pub secret_refs: BTreeMap<String, String>,
     /// Websites that may call the API from a browser and use presigned URLs (CORS).
     pub allowed_origins: Vec<String>,
+    /// The data lock, which makes `down` refuse to delete data: `Some(true)` puts it on,
+    /// `Some(false)` takes it off, `None` leaves it as it is.
+    pub lock_data: Option<bool>,
 }
 
 impl TargetSpec {
@@ -230,6 +233,7 @@ pub(crate) fn test_target(app: &str, env: &str, name: &str) -> TargetSpec {
         vars: Default::default(),
         secret_refs: Default::default(),
         allowed_origins: Default::default(),
+        lock_data: None,
     }
 }
 

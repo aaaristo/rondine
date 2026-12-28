@@ -69,6 +69,15 @@ struct Env<'a> {
 }
 
 impl Env<'_> {
+    /// What to do with the data lock: on for production, off if the code allows it, else as it is.
+    fn lock_data(&self) -> Option<bool> {
+        if self.json["allow_data_deletion"] == true {
+            Some(false)
+        } else {
+            self.production.then_some(true)
+        }
+    }
+
     fn providers(&self) -> BTreeSet<Provider> {
         self.targets.iter().filter_map(|t| Provider::of(t).ok()).collect()
     }
@@ -249,6 +258,7 @@ async fn target_ctx(app: &str, env: &Env<'_>, t: &Value) -> Result<TargetCtx, St
     let secret_refs = strings(&t["secret_refs"]);
     let allowed_origins: Vec<String> = string_list(&env.json["allowed_origins"]);
     let suffix = t["suffix"].as_str().map(str::to_owned);
+    let lock_data = env.lock_data();
     Ok(match Provider::of(t)? {
         Provider::Aws => {
             let spec = rondine_aws::provision::TargetSpec {
@@ -262,6 +272,7 @@ async fn target_ctx(app: &str, env: &Env<'_>, t: &Value) -> Result<TargetCtx, St
                 vars,
                 secret_refs,
                 allowed_origins,
+                lock_data,
             };
             let sdk = aws_sdk(app, t).await;
             TargetCtx::Aws(spec, rondine_aws::provision::Clients::new(&sdk, std::env::var("RONDINE_AWS_ENDPOINT").is_ok()))
@@ -280,6 +291,7 @@ async fn target_ctx(app: &str, env: &Env<'_>, t: &Value) -> Result<TargetCtx, St
                 vars,
                 secret_refs,
                 allowed_origins,
+                lock_data,
             };
             TargetCtx::Azure(spec, rondine_azure::provision::Clients::developer(tenant.as_deref()))
         }
@@ -295,6 +307,7 @@ async fn target_ctx(app: &str, env: &Env<'_>, t: &Value) -> Result<TargetCtx, St
                 vars,
                 secret_refs,
                 allowed_origins,
+                lock_data,
             };
             TargetCtx::Gcp(spec, rondine_gcp::provision::Clients::new(gcp_token()))
         }
@@ -309,6 +322,7 @@ async fn target_ctx(app: &str, env: &Env<'_>, t: &Value) -> Result<TargetCtx, St
                 vars,
                 secret_refs,
                 allowed_origins,
+                lock_data,
                 public_url: None,
             };
             let clients = rondine_cloudflare::provision::Clients::from_env()
@@ -516,6 +530,15 @@ impl TargetCtx {
             TargetCtx::Azure(t, c) => rondine_azure::provision::down(c, t, &m.azure, delete_data, log).await.map_err(s),
             TargetCtx::Gcp(t, c) => rondine_gcp::provision::down(c, t, &m.gcp, delete_data, log).await.map_err(s),
             TargetCtx::Cloudflare(t, c) => rondine_cloudflare::provision::down(c, t, &m.cloudflare, delete_data, log).await.map_err(s),
+        }
+    }
+
+    async fn data_locked(&self, m: &Manifests) -> Result<bool, String> {
+        match self {
+            TargetCtx::Aws(t, c) => rondine_aws::provision::data_locked(c, t, &m.aws).await.map_err(s),
+            TargetCtx::Azure(t, c) => rondine_azure::provision::data_locked(c, t, &m.azure).await.map_err(s),
+            TargetCtx::Gcp(t, c) => rondine_gcp::provision::data_locked(c, t, &m.gcp).await.map_err(s),
+            TargetCtx::Cloudflare(t, c) => rondine_cloudflare::provision::data_locked(c, t, &m.cloudflare).await.map_err(s),
         }
     }
 
@@ -815,8 +838,25 @@ pub fn run(p: &Project, cmd: Command, sel: Selection) -> Result<(), String> {
             } else {
                 "the app, its triggers and its extensions (data is kept)"
             };
+            // every target is checked before anything is removed from any of them
+            if delete_data {
+                let mut locked = env.lock_data() == Some(true);
+                for t in &env.targets {
+                    locked = locked || target_ctx(&app, &env, t).await?.data_locked(&manifests).await?;
+                }
+                if locked {
+                    return Err(format!(
+                        "the data of environment `{0}` is locked, because it is or was production; nothing was removed.\n\
+                         To delete the data anyway: add `.allow_data_deletion()` to the environment, run `rondine up {0}`, then \
+                         try again. To remove only the app: `rondine down {0}`",
+                        env.name
+                    ));
+                }
+            }
             println!("This removes {what} of environment `{}`.", env.name);
-            if !yes && !confirm(&format!("Type `{}` to continue:", env.name), &env.name) {
+            // `--yes` is not enough to delete the data of a production environment
+            let must_ask = !yes || (delete_data && env.production);
+            if must_ask && !confirm(&format!("Type `{}` to continue:", env.name), &env.name) {
                 return Err("cancelled".to_owned());
             }
             for t in &env.targets {

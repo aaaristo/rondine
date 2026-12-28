@@ -30,6 +30,7 @@ pub struct EnvDescribe {
     pub vars: std::collections::BTreeMap<String, String>,
     pub secrets: std::collections::BTreeSet<String>,
     pub allowed_origins: std::collections::BTreeSet<String>,
+    pub allow_data_deletion: bool,
     /// Target → variables its extensions provide.
     pub extension_vars: BTreeMap<String, BTreeMap<String, String>>,
 }
@@ -41,7 +42,7 @@ impl EnvDescribe {
             .iter()
             .map(|t| (t.name().to_owned(), vars_of(app, name, e, t).into_iter().map(|(_, k, v)| (k, v)).collect()))
             .collect();
-        EnvDescribe { name: name.to_owned(), production: e.production, targets: e.targets.clone(), leader: e.leader.clone(), replication: e.replication.clone(), vars: e.vars.clone(), secrets: e.secrets.clone(), allowed_origins: e.allowed_origins.clone(), extension_vars }
+        EnvDescribe { name: name.to_owned(), production: e.production, targets: e.targets.clone(), leader: e.leader.clone(), replication: e.replication.clone(), vars: e.vars.clone(), secrets: e.secrets.clone(), allowed_origins: e.allowed_origins.clone(), allow_data_deletion: e.allow_data_deletion, extension_vars }
     }
 }
 

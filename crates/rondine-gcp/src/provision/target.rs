@@ -18,7 +18,7 @@ use rondine::cors::{ALLOWED_ORIGINS_VAR, PREFLIGHT_MAX_AGE_SECS};
 use rondine::{Error, Result};
 use reqwest::Method;
 use serde_json::{json, Value};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
 use std::sync::Arc;
 use std::time::Duration;
@@ -175,6 +175,28 @@ pub struct Status {
 pub enum SecretStatus {
     Set,
     Missing,
+}
+
+/// The preview line of the data lock, if it matters.
+fn lock_change(want: Option<bool>, have: bool) -> Option<Change> {
+    match (want, have) {
+        (Some(true), true) => Some(Change::Keep),
+        (Some(true), false) => Some(Change::Create),
+        (Some(false), true) => Some(Change::Delete),
+        (None, true) => Some(Change::Attention("still on; `.allow_data_deletion()` on the environment takes it off".into())),
+        (_, false) => None,
+    }
+}
+
+/// Fails if the data of this target may not be deleted.
+fn check_unlocked(t: &TargetSpec, locked: bool) -> Result<()> {
+    if locked || t.lock_data == Some(true) {
+        return Err(Error::conflict(format!(
+            "the data of `{}` in env `{}` is locked; to delete it, add `.allow_data_deletion()` to the environment and run `rondine up {}` first",
+            t.target, t.env, t.env
+        )));
+    }
+    Ok(())
 }
 
 fn step(kind: &'static str, logical: &str, physical: &str, change: Change) -> Step {
@@ -846,6 +868,9 @@ pub async fn plan(c: &Clients, t: &TargetSpec, m: &ManifestSpec, artifact_hash: 
         }
     }
 
+    if let Some(change) = lock_change(t.lock_data, is_locked(repository_labels(c, &x).await?.as_ref())) {
+        steps.push(step("lock", "data", &x.n.base, change));
+    }
     Ok(Plan { account: x.project.clone(), steps })
 }
 
@@ -962,6 +987,40 @@ async fn ensure_secret(c: &Clients, x: &Target<'_>, name: &str) -> Result<()> {
             Ok(())
         }
     }
+}
+
+/// The data lock is a label on the image repository, which a plain `down` leaves behind
+/// (Firestore collections have no labels).
+const LOCK_LABEL: &str = "rondine-data-lock";
+
+async fn repository_labels(c: &Clients, x: &Target<'_>) -> Result<Option<HashMap<String, String>>> {
+    let url = format!("{}/v1/{}", c.apis.artifactregistry, x.repository());
+    Ok(get_opt(c, &url, "get repository").await?.map(|v| labels_of(&v)))
+}
+
+fn is_locked(labels: Option<&HashMap<String, String>>) -> bool {
+    labels.is_some_and(|l| l.get(LOCK_LABEL).is_some_and(|v| v == "true"))
+}
+
+/// Whether the data lock is on in the cloud, whatever the deploy crate says now.
+pub async fn data_locked(c: &Clients, t: &TargetSpec, _: &ManifestSpec) -> Result<bool> {
+    let x = identity(c, t).await?;
+    Ok(is_locked(repository_labels(c, &x).await?.as_ref()))
+}
+
+async fn set_data_lock(c: &Clients, x: &Target<'_>, on: bool, log: &(dyn Fn(String) + Sync)) -> Result<()> {
+    let mut labels = repository_labels(c, x).await?.unwrap_or_default();
+    if is_locked(Some(&labels)) == on {
+        return Ok(());
+    }
+    labels.remove(LOCK_LABEL);
+    if on {
+        labels.insert(LOCK_LABEL.to_owned(), "true".to_owned());
+    }
+    let url = format!("{}/v1/{}?updateMask=labels", c.apis.artifactregistry, x.repository());
+    c.rest.json(Method::PATCH, &url, Some(&json!({ "labels": labels }))).await.map_err(api_err("set the data lock"))?;
+    log(format!("data lock {}", if on { "on" } else { "off" }));
+    Ok(())
 }
 
 async fn ensure_repository(c: &Clients, x: &Target<'_>) -> Result<()> {
@@ -1084,6 +1143,9 @@ pub async fn apply(c: &Clients, t: &TargetSpec, m: &ManifestSpec, artifact: &Art
 
     // code
     ensure_repository(c, &x).await?;
+    if let Some(on) = t.lock_data {
+        set_data_lock(c, &x, on, log).await?;
+    }
     let path = image::repository_path(&t.region, &x.project, &x.n.repository());
     let image_ref = image::push(&c.rest, &path, &artifact.image, &code_label(&artifact.hash)).await?;
     log(format!("image {image_ref}"));
@@ -1251,6 +1313,9 @@ async fn empty_collection(c: &Clients, x: &Target<'_>, collection: &str) -> Resu
 /// re-running after a partial failure is safe.
 pub async fn down(c: &Clients, t: &TargetSpec, m: &ManifestSpec, delete_data: bool, log: &(dyn Fn(String) + Sync)) -> Result<()> {
     let x = identity(c, t).await?;
+    if delete_data {
+        check_unlocked(t, is_locked(repository_labels(c, &x).await?.as_ref()))?;
+    }
 
     // schedules
     let base = format!("{}/v1", c.apis.scheduler);

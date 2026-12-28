@@ -3,7 +3,7 @@
 //! state; nothing is stored anywhere else.
 
 use super::spec::{ManifestSpec, Names, ScheduleSpec, TargetSpec};
-use super::{bucket_cors, build, ensure_bucket, ensure_bucket_cors, wanted_cors, ensure_queue, ensure_table, err, to_aws_cron, Tags, FUNCTION_TIMEOUT_SECS, QUEUE_VISIBILITY_SECS};
+use super::{bucket_cors, build, ensure_bucket, ensure_bucket_cors, ensure_queue, ensure_table, err, read_bucket_tags, to_aws_cron, wanted_cors, write_bucket_tags, Tags, FUNCTION_TIMEOUT_SECS, QUEUE_VISIBILITY_SECS};
 use crate::attr::gsi_name;
 use crate::bindings::env_key;
 use rondine::cors::ALLOWED_ORIGINS_VAR;
@@ -127,6 +127,9 @@ async fn identity(c: &Clients, t: &TargetSpec) -> Result<String> {
     }
     Ok(account)
 }
+
+/// The data lock (see [`data_locked`]).
+const LOCK_TAG: &str = "rondine:data-lock";
 
 fn tags_of(t: &TargetSpec) -> Tags {
     Tags { app: t.app.clone(), env: t.env.clone(), target: t.target.clone() }
@@ -286,10 +289,110 @@ async fn table_tags(c: &Clients, arn: &str) -> Result<HashMap<String, String>> {
 }
 
 async fn bucket_tags(c: &Clients, name: &str) -> Result<HashMap<String, String>> {
-    match c.s3.get_bucket_tagging().bucket(name).send().await {
-        Ok(o) => Ok(o.tag_set().iter().map(|t| (t.key().to_owned(), t.value().to_owned())).collect()),
-        Err(_) => Ok(HashMap::new()), // no tags at all
+    read_bucket_tags(&c.s3, name).await
+}
+
+/// One resource that holds data, with its tags.
+struct DataResource {
+    id: DataId,
+    physical: String,
+    tags: HashMap<String, String>,
+}
+
+enum DataId {
+    /// By ARN.
+    Table(String),
+    Bucket,
+    /// By URL.
+    Queue(String),
+}
+
+impl DataResource {
+    fn locked(&self) -> bool {
+        self.tags.get(LOCK_TAG).is_some_and(|v| v == "true")
     }
+}
+
+/// The app's tables, buckets and queues that exist. The data lock is a tag on each of them,
+/// because they are what a plain `down` leaves behind.
+async fn data_resources(c: &Clients, t: &TargetSpec, m: &ManifestSpec, account: &str) -> Result<Vec<DataResource>> {
+    let n = Names::new(t);
+    let mut out = Vec::new();
+    for tb in &m.tables {
+        let physical = n.table(&tb.name);
+        match c.ddb.describe_table().table_name(&physical).send().await {
+            Ok(d) => {
+                let arn = d.table().and_then(|t| t.table_arn()).unwrap_or_default().to_owned();
+                let tags = table_tags(c, &arn).await?;
+                out.push(DataResource { id: DataId::Table(arn), physical, tags });
+            }
+            Err(e) if e.as_service_error().is_some_and(|s| s.is_resource_not_found_exception()) => {}
+            Err(e) => return Err(err("DescribeTable")(e)),
+        }
+    }
+    for b in &m.buckets {
+        let physical = n.bucket(&b.name, account, &t.region);
+        match c.s3.head_bucket().bucket(&physical).send().await {
+            Ok(_) => {
+                let tags = bucket_tags(c, &physical).await?;
+                out.push(DataResource { id: DataId::Bucket, physical, tags });
+            }
+            Err(e) if e.as_service_error().is_some_and(|s| s.is_not_found()) => {}
+            Err(e) => return Err(err("HeadBucket")(e)),
+        }
+    }
+    for q in &m.queues {
+        let physical = n.queue(&q.name);
+        if let Some(url) = existing_queue_url(c, &physical).await? {
+            let tags = queue_tags(c, &url).await?;
+            out.push(DataResource { id: DataId::Queue(url), physical, tags });
+        }
+    }
+    Ok(out)
+}
+
+/// Whether the data lock is on in the cloud, whatever the deploy crate says now.
+pub async fn data_locked(c: &Clients, t: &TargetSpec, m: &ManifestSpec) -> Result<bool> {
+    let account = identity(c, t).await?;
+    Ok(data_resources(c, t, m, &account).await?.iter().any(DataResource::locked))
+}
+
+async fn set_data_lock(c: &Clients, t: &TargetSpec, m: &ManifestSpec, account: &str, on: bool, log: &(dyn Fn(String) + Sync)) -> Result<()> {
+    let mut changed = false;
+    for r in data_resources(c, t, m, account).await? {
+        if r.locked() == on {
+            continue;
+        }
+        check_owner("data resource", &r.physical, &r.tags, t)?;
+        changed = true;
+        match (&r.id, on) {
+            (DataId::Table(arn), true) => {
+                let tag = build(aws_sdk_dynamodb::types::Tag::builder().key(LOCK_TAG).value("true").build())?;
+                c.ddb.tag_resource().resource_arn(arn).tags(tag).send().await.map_err(err("TagResource"))?;
+            }
+            (DataId::Table(arn), false) => {
+                c.ddb.untag_resource().resource_arn(arn).tag_keys(LOCK_TAG).send().await.map_err(err("UntagResource"))?;
+            }
+            (DataId::Bucket, _) => {
+                let mut tags = r.tags.clone();
+                tags.remove(LOCK_TAG);
+                if on {
+                    tags.insert(LOCK_TAG.to_owned(), "true".to_owned());
+                }
+                write_bucket_tags(&c.s3, &r.physical, &tags).await?;
+            }
+            (DataId::Queue(url), true) => {
+                c.sqs.tag_queue().queue_url(url).tags(LOCK_TAG, "true").send().await.map_err(err("TagQueue"))?;
+            }
+            (DataId::Queue(url), false) => {
+                c.sqs.untag_queue().queue_url(url).tag_keys(LOCK_TAG).send().await.map_err(err("UntagQueue"))?;
+            }
+        }
+    }
+    if changed {
+        log(format!("data lock {}", if on { "on" } else { "off" }));
+    }
+    Ok(())
 }
 
 async fn role_arn(c: &Clients, name: &str) -> Result<Option<(String, HashMap<String, String>)>> {
@@ -381,6 +484,28 @@ async fn group_schedules(c: &Clients, group: &str) -> Result<Option<HashMap<Stri
             None => return Ok(Some(out)),
         }
     }
+}
+
+/// The preview line of the data lock, if it matters.
+fn lock_change(want: Option<bool>, have: bool) -> Option<Change> {
+    match (want, have) {
+        (Some(true), true) => Some(Change::Keep),
+        (Some(true), false) => Some(Change::Create),
+        (Some(false), true) => Some(Change::Delete),
+        (None, true) => Some(Change::Attention("still on; `.allow_data_deletion()` on the environment takes it off".into())),
+        (_, false) => None,
+    }
+}
+
+/// Fails if the data of this target may not be deleted.
+fn check_unlocked(t: &TargetSpec, locked: bool) -> Result<()> {
+    if locked || t.lock_data == Some(true) {
+        return Err(Error::conflict(format!(
+            "the data of `{}` in env `{}` is locked; to delete it, add `.allow_data_deletion()` to the environment and run `rondine up {}` first",
+            t.target, t.env, t.env
+        )));
+    }
+    Ok(())
 }
 
 fn step(kind: &'static str, logical: &str, physical: &str, change: Change) -> Step {
@@ -576,6 +701,16 @@ pub async fn plan(c: &Clients, t: &TargetSpec, m: &ManifestSpec, artifact_hash: 
         }
     }
 
+    let data = data_resources(c, t, m, &account).await?;
+    let expected = m.tables.len() + m.buckets.len() + m.queues.len();
+    let locked = match t.lock_data {
+        // on only if nothing is left out, such as a table added since
+        Some(true) => data.len() == expected && data.iter().all(DataResource::locked),
+        _ => data.iter().any(DataResource::locked),
+    };
+    if let Some(change) = lock_change(t.lock_data, locked).filter(|_| expected > 0) {
+        steps.push(step("lock", "data", &n.base, change));
+    }
     Ok(Plan { account, steps })
 }
 
@@ -692,6 +827,9 @@ pub async fn apply(c: &Clients, t: &TargetSpec, m: &ManifestSpec, artifact: &Art
         let url = ensure_queue(&c.sqs, &n.queue(&q.name), &q.name, q.max_attempts, &tags).await?;
         log(format!("queue {}", n.queue(&q.name)));
         queue_urls.insert(q.name.clone(), url);
+    }
+    if let Some(on) = t.lock_data {
+        set_data_lock(c, t, m, &account, on, log).await?;
     }
 
     // function
@@ -1023,6 +1161,10 @@ async fn delete_role(c: &Clients, name: &str, t: &TargetSpec) -> Result<bool> {
 /// unless `delete_data` is set. Only resources tagged for this app, env and target are touched.
 pub async fn down(c: &Clients, t: &TargetSpec, m: &ManifestSpec, delete_data: bool, log: &(dyn Fn(String) + Sync)) -> Result<()> {
     let account = identity(c, t).await?;
+    if delete_data {
+        let locked = data_resources(c, t, m, &account).await?.iter().any(DataResource::locked);
+        check_unlocked(t, locked)?;
+    }
     let n = Names::new(t);
 
     let group = n.schedule_group();
@@ -1133,6 +1275,7 @@ mod tests {
             vars: Default::default(),
             secret_refs: Default::default(),
             allowed_origins: Default::default(),
+            lock_data: None,
         }
     }
 

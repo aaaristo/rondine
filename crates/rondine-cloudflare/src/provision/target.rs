@@ -6,7 +6,7 @@ use super::api::{Api, Part};
 use super::build::Bundle;
 use super::script::{
     check_owner, config_bindings, config_hash, consumers, crons, delete_migration, marker, metadata, migrations_for, queue_names,
-    workers_dev_url, ConsumerSpec, ScriptBinding, DEPLOYMENT_VAR, EMPTY_SCRIPT, MIGRATION_TAG, PARKED_SCRIPT,
+    workers_dev_url, ConsumerSpec, Deployment, ScriptBinding, DEPLOYMENT_VAR, EMPTY_SCRIPT, MIGRATION_TAG, PARKED_SCRIPT,
 };
 use super::spec::{ManifestSpec, Names, TargetSpec};
 use crate::bindings::{DOCS_BINDING, PARTITION_CLASS, SIGNING_KEY_BINDING};
@@ -101,6 +101,28 @@ pub struct Status {
 pub enum SecretStatus {
     Set,
     Missing,
+}
+
+/// The preview line of the data lock, if it matters.
+fn lock_change(want: Option<bool>, have: bool) -> Option<Change> {
+    match (want, have) {
+        (Some(true), true) => Some(Change::Keep),
+        (Some(true), false) => Some(Change::Create),
+        (Some(false), true) => Some(Change::Delete),
+        (None, true) => Some(Change::Attention("still on; `.allow_data_deletion()` on the environment takes it off".into())),
+        (_, false) => None,
+    }
+}
+
+/// Fails if the data of this target may not be deleted.
+fn check_unlocked(t: &TargetSpec, locked: bool) -> Result<()> {
+    if locked || t.lock_data == Some(true) {
+        return Err(Error::conflict(format!(
+            "the data of `{}` in env `{}` is locked; to delete it, add `.allow_data_deletion()` to the environment and run `rondine up {}` first",
+            t.target, t.env, t.env
+        )));
+    }
+    Ok(())
 }
 
 fn step(kind: &'static str, logical: &str, physical: &str, change: Change) -> Step {
@@ -269,6 +291,10 @@ pub async fn plan(c: &Clients, t: &TargetSpec, m: &ManifestSpec, artifact_hash: 
     let subdomain = account_subdomain(c, &account).await?;
     let url = public_url(t, &script_name, subdomain.as_deref());
     let state = script(c, &account, &script_name).await?;
+    let locked = state.as_ref().and_then(|s| s.deployment.as_deref()).and_then(Deployment::parse).is_some_and(|d| d.locked);
+    if let Some(change) = lock_change(t.lock_data, locked) {
+        steps.push(step("lock", "data", &script_name, change));
+    }
     match &state {
         None => steps.push(step("worker", "app", &script_name, Change::Create)),
         Some(s) => {
@@ -395,9 +421,10 @@ pub async fn apply(c: &Clients, t: &TargetSpec, m: &ManifestSpec, artifact: &Art
 
     // ownership first, before creating anything
     let state = script(c, &account, &script_name).await?;
-    if let Some(s) = &state {
-        check_owner(t, &script_name, s.deployment.as_deref())?;
-    }
+    let was_locked = match &state {
+        Some(s) => check_owner(t, &script_name, s.deployment.as_deref())?.locked,
+        None => false,
+    };
     let migrations = migrations_for(state.as_ref().and_then(|s| s.migration_tag.as_deref()))?;
 
     let db = if m.has_indexes() { Some(ensure_d1(c, &account, &n.index_db(), log).await?) } else { None };
@@ -420,7 +447,7 @@ pub async fn apply(c: &Clients, t: &TargetSpec, m: &ManifestSpec, artifact: &Art
     let url = public_url(t, &script_name, subdomain.as_deref());
     let mut bindings = config_bindings(t, m, db.as_deref(), url.clone())?;
     let config = config_hash(&bindings);
-    bindings.push(marker(t, &artifact.hash, &config));
+    bindings.push(marker(t, &artifact.hash, &config, t.lock_data.unwrap_or(was_locked)));
     upload(c, &account, &script_name, &metadata(&artifact.main_module, &bindings, migrations), &artifact.modules).await?;
     log(format!("worker {script_name} (code {})", artifact.hash));
 
@@ -534,6 +561,13 @@ async fn empty_bucket(c: &Clients, account: &str, bucket: &str) -> Result<()> {
     }
 }
 
+/// Whether the data lock is on in the cloud, whatever the deploy crate says now.
+pub async fn data_locked(c: &Clients, t: &TargetSpec, _: &ManifestSpec) -> Result<bool> {
+    let account = identity(c, t).await?;
+    let state = script(c, &account, &Names::new(t).script()).await?;
+    Ok(state.and_then(|s| s.deployment).as_deref().and_then(Deployment::parse).is_some_and(|d| d.locked))
+}
+
 /// Stops the app. Without `delete_data` the Worker is replaced by a parked script that keeps
 /// the partition class (so every document stays), its queue consumers, cron triggers and
 /// workers.dev route are removed, and D1, R2 and the queues are kept. With `delete_data`,
@@ -547,15 +581,21 @@ pub async fn down(c: &Clients, t: &TargetSpec, m: &ManifestSpec, delete_data: bo
     let script_name = n.script();
     let all_queues = queue_names(t, m);
     let have_queues = queues(c, &account).await?;
+    if delete_data {
+        check_unlocked(t, false)?;
+    }
 
     if let Some(s) = script(c, &account, &script_name).await? {
-        check_owner(t, &script_name, s.deployment.as_deref())?;
+        let deployed = check_owner(t, &script_name, s.deployment.as_deref())?;
+        if delete_data {
+            check_unlocked(t, deployed.locked)?;
+        }
         delete_consumers(c, &account, &script_name, &have_queues, &all_queues, log).await?;
         c.api.put(&format!("/accounts/{account}/workers/scripts/{script_name}/schedules"), &json!([])).await?;
         if delete_data {
             if s.migration_tag.as_deref() == Some(MIGRATION_TAG) {
                 let parts = [Part { name: "index.js".into(), content_type: "application/javascript+module".into(), bytes: EMPTY_SCRIPT.into() }];
-                let bindings = vec![marker(t, "deleted", "")];
+                let bindings = vec![marker(t, "deleted", "", false)];
                 upload(c, &account, &script_name, &metadata("index.js", &bindings, Some(delete_migration())), &parts).await?;
                 log(format!("documents of {script_name} (data deleted)"));
             }
@@ -566,7 +606,7 @@ pub async fn down(c: &Clients, t: &TargetSpec, m: &ManifestSpec, delete_data: bo
             let parts = [Part { name: "index.js".into(), content_type: "application/javascript+module".into(), bytes: PARKED_SCRIPT.into() }];
             let bindings = vec![
                 ScriptBinding::DurableObjectNamespace { name: DOCS_BINDING.into(), class_name: PARTITION_CLASS.into() },
-                marker(t, "parked", ""),
+                marker(t, "parked", "", deployed.locked),
             ];
             let migrations = migrations_for(s.migration_tag.as_deref())?;
             upload(c, &account, &script_name, &metadata("index.js", &bindings, migrations), &parts).await?;
@@ -625,7 +665,7 @@ mod tests {
     fn reported_bindings_compare_with_uploaded() {
         let t = sample_target();
         let mut b = config_bindings(&t, &sample_manifest(), Some("db"), None).unwrap();
-        b.push(marker(&t, "code", "cfg"));
+        b.push(marker(&t, "code", "cfg", false));
         let reported: Vec<Value> = serde_json::to_value(&b).unwrap().as_array().unwrap().clone();
         assert_eq!(reported_config(&reported).len(), b.len() - 1, "marker excluded");
         assert!(public_url(&t, "s", Some("acme")).unwrap().ends_with("s.acme.workers.dev"));

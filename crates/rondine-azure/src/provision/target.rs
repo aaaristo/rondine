@@ -129,6 +129,28 @@ pub enum SecretStatus {
     Missing,
 }
 
+/// The preview line of the data lock, if it matters.
+fn lock_change(want: Option<bool>, have: bool) -> Option<Change> {
+    match (want, have) {
+        (Some(true), true) => Some(Change::Keep),
+        (Some(true), false) => Some(Change::Create),
+        (Some(false), true) => Some(Change::Delete),
+        (None, true) => Some(Change::Attention("still on; `.allow_data_deletion()` on the environment takes it off".into())),
+        (_, false) => None,
+    }
+}
+
+/// Fails if the data of this target may not be deleted.
+fn check_unlocked(t: &TargetSpec, locked: bool) -> Result<()> {
+    if locked || t.lock_data == Some(true) {
+        return Err(Error::conflict(format!(
+            "the data of `{}` in env `{}` is locked; to delete it, add `.allow_data_deletion()` to the environment and run `rondine up {}` first",
+            t.target, t.env, t.env
+        )));
+    }
+    Ok(())
+}
+
 fn step(kind: &'static str, logical: &str, physical: &str, change: Change) -> Step {
     Step { kind, logical: logical.to_owned(), physical: physical.to_owned(), change }
 }
@@ -495,6 +517,9 @@ pub async fn plan(c: &Clients, t: &TargetSpec, m: &ManifestSpec, artifact_hash: 
         check_owner("resource group", &ids.rg, &tag_map(g), t)?;
     }
     steps.push(step("resource group", "target", &ids.rg, if group.is_some() { Change::Keep } else { Change::Create }));
+    if let Some(change) = lock_change(t.lock_data, group.as_ref().is_some_and(is_locked)) {
+        steps.push(step("lock", "data", &ids.rg, change));
+    }
     let inventory = if group.is_some() { c.arm.list(&format!("{}/resources", ids.group()), API_RG).await? } else { Vec::new() };
     for provider in unregistered(c, &account, &inventory).await? {
         steps.push(step("service", "used by the app", provider, Change::Update("register in this subscription".into())));
@@ -789,12 +814,39 @@ fn site_body(t: &TargetSpec, n: &Names, ids: &Ids, settings: &BTreeMap<String, S
     })
 }
 
-async fn ensure_group(c: &Clients, t: &TargetSpec, ids: &Ids) -> Result<()> {
-    if let Some(g) = c.arm.get(&ids.group(), API_RG).await? {
-        check_owner("resource group", &ids.rg, &tag_map(&g), t)?;
+/// The data lock is a tag on the resource group, which a plain `down` leaves behind.
+const LOCK_TAG: &str = "rondine:data-lock";
+
+fn is_locked(group: &Value) -> bool {
+    group["tags"][LOCK_TAG] == "true"
+}
+
+/// The group's tags after `up`: a PUT replaces them all, so what others added is sent back.
+fn group_tags(t: &TargetSpec, group: Option<&Value>) -> Value {
+    let mut all = group.and_then(|g| g["tags"].as_object()).cloned().unwrap_or_default();
+    all.extend(tags(t, "target").as_object().cloned().unwrap_or_default());
+    match t.lock_data {
+        Some(true) => drop(all.insert(LOCK_TAG.into(), "true".into())),
+        Some(false) => drop(all.remove(LOCK_TAG)),
+        None => {}
     }
-    c.arm.put(&ids.group(), API_RG, &json!({ "location": t.region, "tags": tags(t, "target") })).await?;
+    Value::Object(all)
+}
+
+async fn ensure_group(c: &Clients, t: &TargetSpec, ids: &Ids) -> Result<()> {
+    let have = c.arm.get(&ids.group(), API_RG).await?;
+    if let Some(g) = &have {
+        check_owner("resource group", &ids.rg, &tag_map(g), t)?;
+    }
+    c.arm.put(&ids.group(), API_RG, &json!({ "location": t.region, "tags": group_tags(t, have.as_ref()) })).await?;
     Ok(())
+}
+
+/// Whether the data lock is on in the cloud, whatever the deploy crate says now.
+pub async fn data_locked(c: &Clients, t: &TargetSpec, _: &ManifestSpec) -> Result<bool> {
+    let account = identity(c, t).await?;
+    let ids = Ids::new(&account, &Names::new(t));
+    Ok(c.arm.get(&ids.group(), API_RG).await?.is_some_and(|g| is_locked(&g)))
 }
 
 async fn ensure_owned(c: &Clients, t: &TargetSpec, kind: &str, path: &str, api: &str, name: &str) -> Result<Option<Value>> {
@@ -997,6 +1049,9 @@ pub async fn down(c: &Clients, t: &TargetSpec, m: &ManifestSpec, delete_data: bo
     let ids = Ids::new(&account, &n);
     let Some(group) = c.arm.get(&ids.group(), API_RG).await? else { return Ok(()) };
     check_owner("resource group", &ids.rg, &tag_map(&group), t)?;
+    if delete_data {
+        check_unlocked(t, is_locked(&group))?;
+    }
 
     if let Some(site) = c.arm.get(&ids.site(&n), API_WEB).await? {
         check_owner("function app", &n.function_app(), &tag_map(&site), t)?;
@@ -1095,6 +1150,29 @@ pub async fn secret_set(c: &Clients, t: &TargetSpec, name: &str, value: &str) ->
 mod tests {
     use super::super::spec::{BucketSpec, QueueSpec, SecretSpec, TableSpec, VarSpec};
     use super::*;
+
+    #[test]
+    fn the_data_lock_stays_until_it_is_taken_off() {
+        let mut t = super::super::spec::tests::target();
+        t.lock_data = Some(true);
+        let mut group = json!({ "tags": { "cost-center": "42" } });
+        group["tags"] = group_tags(&t, Some(&group));
+        assert!(is_locked(&group));
+        assert_eq!(group["tags"]["cost-center"], "42", "other people's tags are kept");
+        // no longer marked as production: still locked
+        t.lock_data = None;
+        group["tags"] = group_tags(&t, Some(&group));
+        assert!(is_locked(&group) && check_unlocked(&t, is_locked(&group)).is_err());
+        assert!(matches!(lock_change(t.lock_data, true), Some(Change::Attention(_))));
+        // allowed in code, but not deployed yet: still locked
+        t.lock_data = Some(false);
+        assert!(check_unlocked(&t, is_locked(&group)).is_err());
+        group["tags"] = group_tags(&t, Some(&group));
+        assert!(!is_locked(&group) && check_unlocked(&t, false).is_ok());
+        // never deployed with the lock, but marked as production
+        t.lock_data = Some(true);
+        assert!(check_unlocked(&t, false).is_err());
+    }
 
     #[test]
     fn browser_access_keeps_the_other_blob_settings() {

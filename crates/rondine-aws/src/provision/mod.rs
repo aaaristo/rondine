@@ -14,6 +14,7 @@ use aws_sdk_dynamodb::types::{
     TableStatus, TimeToLiveSpecification,
 };
 use rondine::{Error, Result};
+use std::collections::HashMap;
 use std::time::Duration;
 
 mod cron;
@@ -22,7 +23,7 @@ mod target;
 
 pub use cron::to_aws_cron;
 pub use spec::{ManifestSpec, Names, TableSpec, TargetSpec};
-pub use target::{apply, down, plan, secret_set, secret_status, status, Artifact, Change, Clients, Outputs, Plan, SecretStatus, Status, Step};
+pub use target::{apply, data_locked, down, plan, secret_set, secret_status, status, Artifact, Change, Clients, Outputs, Plan, SecretStatus, Status, Step};
 
 /// Ownership tags: `rondine:app`, `rondine:env`, `rondine:target`, `rondine:resource`.
 #[derive(Debug, Clone)]
@@ -164,7 +165,7 @@ pub async fn ensure_table(client: &aws_sdk_dynamodb::Client, physical: &str, des
 
 /// An S3 bucket for a logical bucket, tagged.
 pub async fn ensure_bucket(client: &aws_sdk_s3::Client, physical: &str, logical: &str, region: &str, tags: &Tags) -> Result<()> {
-    use aws_sdk_s3::types::{BucketLocationConstraint, CreateBucketConfiguration, Tag as S3Tag, Tagging};
+    use aws_sdk_s3::types::{BucketLocationConstraint, CreateBucketConfiguration};
     let exists = client.head_bucket().bucket(physical).send().await.is_ok();
     if !exists {
         let mut req = client.create_bucket().bucket(physical);
@@ -175,17 +176,34 @@ pub async fn ensure_bucket(client: &aws_sdk_s3::Client, physical: &str, logical:
         }
         req.send().await.map_err(err("CreateBucket"))?;
     }
+    // the call replaces all tags, so what others added is sent back
+    let have = read_bucket_tags(client, physical).await?;
+    let mut want = have.clone();
+    want.extend(tags.pairs(logical));
+    if want != have {
+        write_bucket_tags(client, physical, &want).await?;
+    }
+    Ok(())
+}
+
+/// A bucket's tags; empty if it has none.
+pub(crate) async fn read_bucket_tags(client: &aws_sdk_s3::Client, physical: &str) -> Result<HashMap<String, String>> {
+    use aws_sdk_s3::error::ProvideErrorMetadata;
+    match client.get_bucket_tagging().bucket(physical).send().await {
+        Ok(o) => Ok(o.tag_set().iter().map(|t| (t.key().to_owned(), t.value().to_owned())).collect()),
+        Err(e) if e.code() == Some("NoSuchTagSet") => Ok(HashMap::new()),
+        Err(e) => Err(err("GetBucketTagging")(e)),
+    }
+}
+
+/// Replaces a bucket's tags.
+pub(crate) async fn write_bucket_tags(client: &aws_sdk_s3::Client, physical: &str, tags: &HashMap<String, String>) -> Result<()> {
+    use aws_sdk_s3::types::{Tag as S3Tag, Tagging};
     let mut tagging = Tagging::builder();
-    for (k, v) in tags.pairs(logical) {
+    for (k, v) in tags {
         tagging = tagging.tag_set(build(S3Tag::builder().key(k).value(v).build())?);
     }
-    client
-        .put_bucket_tagging()
-        .bucket(physical)
-        .tagging(build(tagging.build())?)
-        .send()
-        .await
-        .map_err(err("PutBucketTagging"))?;
+    client.put_bucket_tagging().bucket(physical).tagging(build(tagging.build())?).send().await.map_err(err("PutBucketTagging"))?;
     Ok(())
 }
 

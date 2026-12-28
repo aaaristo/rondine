@@ -208,15 +208,25 @@ pub struct Env {
     pub secrets: std::collections::BTreeSet<String>,
     /// Websites that may call the API from a browser and use presigned URLs (CORS).
     pub allowed_origins: std::collections::BTreeSet<String>,
+    /// Takes the data lock off (see [`Env::allow_data_deletion`]).
+    pub allow_data_deletion: bool,
 }
 
 impl Env {
     pub fn new() -> Self {
         Self::default()
     }
-    /// Marks this environment as production: it gets accounts, subscriptions and projects of its own.
+    /// Marks this environment as production: it gets accounts, subscriptions and projects of its own,
+    /// and `rondine down --delete-data` refuses to delete its data. `rondine up` records that lock in
+    /// the cloud too, so it holds even if this mark is removed later.
     pub fn production(mut self) -> Self {
         self.production = true;
+        self
+    }
+    /// Lets `rondine down --delete-data` delete this environment's data although it is, or was,
+    /// production. Takes effect with the next `rondine up`. Remove it again to put the lock back.
+    pub fn allow_data_deletion(mut self) -> Self {
+        self.allow_data_deletion = true;
         self
     }
     pub fn target(mut self, t: impl Into<Target>) -> Self {

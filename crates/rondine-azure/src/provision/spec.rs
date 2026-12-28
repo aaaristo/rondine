@@ -108,6 +108,9 @@ pub struct TargetSpec {
     pub secret_refs: std::collections::BTreeMap<String, String>,
     /// Websites that may call the API from a browser and use presigned URLs (CORS).
     pub allowed_origins: Vec<String>,
+    /// The data lock, which makes `down` refuse to delete data: `Some(true)` puts it on,
+    /// `Some(false)` takes it off, `None` leaves it as it is.
+    pub lock_data: Option<bool>,
 }
 
 pub(crate) fn hash(s: &str, chars: usize) -> String {
@@ -226,6 +229,7 @@ pub(crate) mod tests {
             vars: Default::default(),
             secret_refs: Default::default(),
             allowed_origins: Default::default(),
+            lock_data: None,
         }
     }
 

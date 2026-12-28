@@ -64,6 +64,9 @@ pub struct Deployment {
     /// Hash of the other bindings, to notice configuration drift.
     #[serde(default)]
     pub config: String,
+    /// The data lock: `down` refuses to delete data. Survives a plain `down`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub locked: bool,
 }
 
 impl Deployment {
@@ -178,8 +181,8 @@ pub fn config_hash(bindings: &[ScriptBinding]) -> String {
 }
 
 /// The marker binding for a deployment.
-pub fn marker(t: &TargetSpec, code: &str, config: &str) -> ScriptBinding {
-    let d = Deployment { app: t.app.clone(), env: t.env.clone(), target: t.target.clone(), code: code.to_owned(), config: config.to_owned() };
+pub fn marker(t: &TargetSpec, code: &str, config: &str, locked: bool) -> ScriptBinding {
+    let d = Deployment { app: t.app.clone(), env: t.env.clone(), target: t.target.clone(), code: code.to_owned(), config: config.to_owned(), locked };
     ScriptBinding::PlainText { name: DEPLOYMENT_VAR.into(), text: serde_json::to_string(&d).expect("marker serializes") }
 }
 
@@ -395,6 +398,19 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_marker_carries_the_data_lock() {
+        let t = super::super::spec::sample_target();
+        let read = |locked| {
+            let ScriptBinding::PlainText { text, .. } = marker(&t, "parked", "", locked) else { panic!() };
+            (Deployment::parse(&text).unwrap().locked, text.contains("locked"))
+        };
+        assert_eq!(read(true), (true, true));
+        assert_eq!(read(false), (false, false));
+        // markers written by older versions
+        assert!(!Deployment::parse(r#"{"app":"a","env":"e","target":"t","code":"c"}"#).unwrap().locked);
+    }
+
+    #[test]
     fn bindings_and_metadata() {
         let (t, m) = (sample_target(), sample_manifest());
         let b = config_bindings(&t, &m, Some("db-uuid"), Some("https://orders-prod-edge.acme.workers.dev".into())).unwrap();
@@ -461,7 +477,7 @@ mod tests {
     fn ownership() {
         let t = sample_target();
         let b = config_bindings(&t, &sample_manifest(), Some("x"), None).unwrap();
-        let ScriptBinding::PlainText { text, .. } = marker(&t, "abc", &config_hash(&b)) else { panic!() };
+        let ScriptBinding::PlainText { text, .. } = marker(&t, "abc", &config_hash(&b), false) else { panic!() };
         let d = check_owner(&t, "orders-prod-edge", Some(&text)).unwrap();
         assert_eq!(d.code, "abc");
         let mut other = t.clone();
