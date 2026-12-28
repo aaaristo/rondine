@@ -4,6 +4,27 @@ All notable changes to this project are documented in this file. All crates shar
 
 ## [Unreleased]
 
+## [0.0.3](https://github.com/aaaristo/rondine/compare/v0.0.2...v0.0.3) - 2026-12-28
+
+### Added
+
+- *(cli)* add a guide for coding agents to new apps
+
+### Fixed
+
+- *(azure)* deploy to a new subscription and over an unsteady connection
+- *(azure)* deliver table changes and queue messages
+- *(gcp)* deploy to a real project, and keep other apps' indexes on down
+- *(gcp)* accept change events from Eventarc
+- *(cloudflare)* say when R2 is not enabled
+
+### Other
+
+- Google Cloud works on a real account
+- Azure works on a real account
+- Cloudflare works on a real account
+- add keywords and categories for crates.io
+
 ## [0.0.2](https://github.com/aaaristo/rondine/compare/v0.0.1...v0.0.2) - 2026-12-27
 
 ### Added
