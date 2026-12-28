@@ -107,6 +107,9 @@ enforced locally, and tests need no cloud account.
 | `rondine preview <env> [--artifact <id>]` | Builds and shows what would change; changes nothing |
 | `rondine up <env> [--artifact <id>]` | Shows the changes, asks, then applies them |
 | `rondine status <env>` | Shows what is deployed |
+| `rondine restore <env> --to "2026-12-28 14:00"` | Restores the tables, as they were then (UTC), into a new copy |
+| `rondine repoint <env> --data <copy>` | Makes the app use a restored copy; `--data original` goes back |
+| `rondine rollback <env> --to "2026-12-28 14:00"` | Cloudflare: takes the live tables back in place; `--undo` reverses it |
 | `rondine down <env> [--delete-data]` | Removes the deployment; data is kept unless you ask |
 
 ## Deploying
@@ -151,6 +154,46 @@ rondine up prod --artifact <id>
 `preview` prints the id too, to apply exactly what you reviewed. A release is a plain folder, so
 CI can pass it between jobs and use `--artifact path/to/folder`; changed files are refused.
 Accounts, regions and variables always come from the current deploy crate.
+
+### Production data
+
+Mark an environment with `Env::new().production()` and Rondine protects its data:
+
+- `rondine down --delete-data` refuses, even with `--yes`. The lock is stored in the cloud, so removing
+  the mark doesn't take it off. To delete the data after all, add `.allow_data_deletion()`, run
+  `rondine up`, then type the environment's name when `down` asks.
+- The cloud's own deletion protection is on for tables on AWS, for the Cosmos DB and storage accounts on
+  Azure, and for the Firestore database on Google Cloud.
+- Tables can be restored to any minute of the last 7 days, and deleted or overwritten files are kept as
+  long. `.backups(35.days())` changes that, also outside production, and `.no_backups()` turns it off.
+  AWS offers 1 to 35 days, Azure 7 or 30, Google Cloud 7.
+
+Restoring takes two steps, so you can look at the copy before users see it:
+
+```sh
+rondine restore prod --to "2026-12-28 14:00"   # new copy: r2612281400; the app doesn't notice
+rondine repoint prod --data r2612281400        # the app uses the copy
+rondine repoint prod --data original           # and back
+```
+
+What is written between the two steps stays in the tables the app used before. No data is merged, and
+change handlers don't run again for restored rows. Later `rondine up`s keep using the copy. Files aren't
+part of a restore: bring single ones back with the cloud's own tools.
+
+**Cloudflare** can't restore into a copy, so there it is one command that changes the live tables:
+
+```sh
+rondine rollback prod --to "2026-12-28 14:00"  # up to 30 days back
+rondine rollback prod --undo                   # as it was before
+```
+
+The app is paused while it runs: requests get a 503, queue messages wait, and schedules are skipped. If
+it stops halfway the app stays paused; run the same command again to continue, or `--undo`. Cloudflare
+always keeps this history, whatever `.backups()` says, but has no backups of files.
+
+**On Azure**, continuous
+backups can't be turned off again. **On Google Cloud** the apps of a project share one database, so a
+copy has the tables of all of them, and Rondine never turns its protection off.
 
 ## Example app
 

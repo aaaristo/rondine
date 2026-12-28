@@ -203,6 +203,9 @@ impl Replication {
     }
 }
 
+/// How long production keeps backups by default: the longest that every cloud offers.
+pub const DEFAULT_BACKUP_DAYS: u32 = 7;
+
 /// One environment: its targets, leaders and replication.
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct Env {
@@ -221,6 +224,8 @@ pub struct Env {
     pub allowed_origins: std::collections::BTreeSet<String>,
     /// Takes the data lock off (see [`Env::allow_data_deletion`]).
     pub allow_data_deletion: bool,
+    /// Days of backups: 0 for none, `None` for the default ([`DEFAULT_BACKUP_DAYS`] in production).
+    pub backup_days: Option<u32>,
     /// Only apps that declare a call to this one can reach it (see [`Env::private`]).
     pub private: bool,
     /// Where the apps this one calls run.
@@ -233,7 +238,8 @@ impl Env {
     }
     /// Marks this environment as production: it gets accounts, subscriptions and projects of its own,
     /// and `rondine down --delete-data` refuses to delete its data. `rondine up` records that lock in
-    /// the cloud too, so it holds even if this mark is removed later.
+    /// the cloud too, so it holds even if this mark is removed later. The cloud's own deletion
+    /// protection is turned on, and backups are kept for 7 days (see [`Env::backups`]).
     pub fn production(mut self) -> Self {
         self.production = true;
         self
@@ -244,9 +250,25 @@ impl Env {
         self.allow_data_deletion = true;
         self
     }
+    /// How long to keep backups, in whole days: `.backups(35.days())`. Tables can be restored to any
+    /// moment in that time, and overwritten or deleted files are kept as long, except on Cloudflare,
+    /// which has no backups of files. Google Cloud offers 7 days, Azure 7 or 30, AWS 1 to 35 and
+    /// Cloudflare always keeps what the account's plan includes. Longer periods cost more.
+    pub fn backups(mut self, keep: std::time::Duration) -> Self {
+        self.backup_days = Some((keep.as_secs() / 86_400) as u32);
+        self
+    }
+    /// Turns backups off, also in production.
+    pub fn no_backups(mut self) -> Self {
+        self.backup_days = Some(0);
+        self
+    }
+    /// The days of backups to set up; `None` leaves the cloud as it is.
+    pub fn wanted_backup_days(&self) -> Option<u32> {
+        self.backup_days.or(self.production.then_some(DEFAULT_BACKUP_DAYS))
+    }
     /// Takes the app off the internet: only apps that declare a call to it, in the same account,
-    /// reach its endpoints. Queues, schedules, change handlers and presigned URLs keep working. Not
-    /// available on Azure yet.
+    /// reach its endpoints. Queues, schedules, change handlers and presigned URLs keep working.
     pub fn private(mut self) -> Self {
         self.private = true;
         self

@@ -6,6 +6,7 @@ use super::platform::now;
 use super::send::send;
 use super::worker_err;
 use crate::bindings::Bindings;
+use crate::rollback::PAUSED;
 use crate::wire::{
     encode_cursor, index_query, unexpected, IndexQuery, PartitionId, PartitionRequest, PartitionResponse, WireCondition, WireDoc, WireOp,
     WirePatch, WireSort,
@@ -19,6 +20,9 @@ use serde::Deserialize;
 use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 use worker::{Env, Method, Request, RequestInit};
+
+/// How often a request is repeated for an object that has not noticed yet that a rollback is over.
+const RESUME_TRIES: usize = 10;
 
 /// Documents in partition Durable Objects. See the crate docs for the layout.
 pub struct PartitionDocs {
@@ -50,6 +54,22 @@ impl PartitionDocs {
 
     /// Sends one request to the partition object it names.
     pub async fn call(&self, req: PartitionRequest) -> Result<PartitionResponse> {
+        for _ in 0..RESUME_TRIES {
+            match self.call_once(req.clone()).await {
+                Err(e) if e.message() == PAUSED => {
+                    send(async {
+                        worker::Delay::from(std::time::Duration::from_millis(400)).await;
+                        Ok::<_, Error>(())
+                    })
+                    .await?;
+                }
+                r => return r,
+            }
+        }
+        self.call_once(req).await
+    }
+
+    async fn call_once(&self, req: PartitionRequest) -> Result<PartitionResponse> {
         let (env, docs) = (self.env.clone(), self.bindings.docs.clone());
         send(async move {
             let ns = env.durable_object(&docs).map_err(worker_err("Durable Object namespace"))?;

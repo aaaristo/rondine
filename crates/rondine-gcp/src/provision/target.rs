@@ -1,6 +1,7 @@
 //! The reconciler for one GCP target: read what exists, compare with what the app needs,
 //! and apply idempotent steps in dependency order (re-run to finish after a failure).
 
+use super::restore;
 use super::iam::{self, has_member, grant, revoke, Member, PolicyApi};
 use super::image::{self, ContainerImage};
 use super::spec::{ManifestSpec, Names, ScheduleSpec, TargetSpec};
@@ -215,7 +216,7 @@ pub(crate) struct Target<'a> {
 
 impl Target<'_> {
     /// Another app in the same project, for its names and address.
-    fn beside<'t>(&self, t: &'t TargetSpec) -> Target<'t> {
+    pub(super) fn beside<'t>(&self, t: &'t TargetSpec) -> Target<'t> {
         Target { t, n: Names::new(t), project: self.project.clone(), number: self.number.clone() }
     }
 
@@ -265,8 +266,8 @@ impl Target<'_> {
     pub fn bucket(&self, logical: &str) -> String {
         self.n.bucket(logical, &self.project, &self.t.region)
     }
-    fn database(&self) -> String {
-        format!("projects/{}/databases/(default)", self.project)
+    pub(super) fn database(&self) -> String {
+        format!("projects/{}/databases/{}", self.project, self.n.database())
     }
     /// The secret (`projects/p/secrets/s`) and version a declared secret resolves to.
     pub fn secret(&self, name: &str) -> (String, String) {
@@ -288,7 +289,7 @@ impl Target<'_> {
 }
 
 /// Resolves the project and checks that the credentials can use it. Refuses otherwise.
-async fn identity<'a>(c: &Clients, t: &'a TargetSpec) -> Result<Target<'a>> {
+pub(super) async fn identity<'a>(c: &Clients, t: &'a TargetSpec) -> Result<Target<'a>> {
     let project = t.project()?.to_owned();
     let url = format!("{}/v1/projects/{}", c.apis.resourcemanager, enc(&project));
     let p = match c.rest.get(&url).await {
@@ -329,7 +330,7 @@ pub(crate) fn service_env(x: &Target<'_>, m: &ManifestSpec) -> BTreeMap<String, 
     set("RONDINE_REGION".into(), t.target.clone());
     set("RONDINE_TARGET".into(), t.target.clone());
     set("RONDINE_GCP_PROJECT".into(), x.project.clone());
-    set("RONDINE_FIRESTORE_DATABASE".into(), "(default)".into());
+    set("RONDINE_FIRESTORE_DATABASE".into(), x.n.database());
     for tb in &m.tables {
         set(format!("RONDINE_TABLE_{}", env_key(&tb.name)), x.n.collection(&tb.name));
     }
@@ -547,7 +548,7 @@ fn trigger_body(x: &Target<'_>, location: &str) -> Value {
         "name": format!("projects/{}/locations/{location}/triggers/{}", x.project, x.n.trigger()),
         "eventFilters": [
             { "attribute": "type", "value": "google.cloud.firestore.document.v1.created" },
-            { "attribute": "database", "value": "(default)" },
+            { "attribute": "database", "value": x.n.database() },
             { "attribute": "document", "value": format!("{}/{{id}}", x.n.outbox()), "operator": "match-path-pattern" },
         ],
         "destination": { "cloudRun": { "service": x.n.service(), "region": x.t.region, "path": CHANGE_PATH } },
@@ -578,7 +579,7 @@ fn check_cron(expr: &str) -> Result<()> {
 
 /// The resource, or `None` if it does not exist. In a new project most APIs are still disabled,
 /// so nothing of theirs can exist.
-async fn get_opt(c: &Clients, url: &str, what: &str) -> Result<Option<Value>> {
+pub(super) async fn get_opt(c: &Clients, url: &str, what: &str) -> Result<Option<Value>> {
     match c.rest.get_opt(url).await {
         Err(e) if e.is_api_disabled() => Ok(None),
         r => r.map_err(api_err(what)),
@@ -595,7 +596,7 @@ async fn service_account(c: &Clients, x: &Target<'_>, email: &str) -> Result<Opt
     get_opt(c, &format!("{}/v1/projects/{}/serviceAccounts/{email}", c.apis.iam, x.project), "get service account").await
 }
 
-async fn database(c: &Clients, x: &Target<'_>) -> Result<Option<Value>> {
+pub(super) async fn database(c: &Clients, x: &Target<'_>) -> Result<Option<Value>> {
     get_opt(c, &format!("{}/v1/{}", c.apis.firestore, x.database()), "get Firestore database").await
 }
 
@@ -668,6 +669,12 @@ async fn our_jobs(c: &Clients, x: &Target<'_>) -> Result<BTreeMap<String, Value>
     Ok(list.into_iter().filter_map(|j| Some((j["name"].as_str()?.to_owned(), j.clone()))).filter(|(n, _)| n.starts_with(&prefix)).collect())
 }
 
+/// Whether the trigger watches the database in use.
+fn watches(trigger: &Value, x: &Target<'_>) -> bool {
+    let filters = trigger["eventFilters"].as_array().cloned().unwrap_or_default();
+    filters.iter().any(|f| f["attribute"] == "database" && f["value"] == x.n.database())
+}
+
 async fn trigger_location(c: &Clients, x: &Target<'_>) -> Result<String> {
     // Firestore triggers live where the database is (a region or a multi-region like nam5)
     Ok(database(c, x).await?.and_then(|d| d["locationId"].as_str().map(str::to_owned)).unwrap_or_else(|| x.t.region.clone()))
@@ -716,8 +723,13 @@ pub async fn plan(c: &Clients, t: &TargetSpec, m: &ManifestSpec, artifact_hash: 
         Some(d) if d["type"] != "FIRESTORE_NATIVE" => {
             return Err(Error::invalid(format!("project `{}` has a Firestore database in {} mode; rondine needs Native mode", x.project, d["type"])))
         }
-        Some(_) => steps.push(step("database", "documents", "(default)", Change::Keep)),
-        None => steps.push(step("database", "documents", "(default)", Change::Create)),
+        Some(d) => {
+            steps.push(step("database", "documents", &x.n.database(), Change::Keep));
+            if !missing_protection(t, d).is_empty() {
+                steps.push(step("backups", "documents", &x.n.database(), Change::Update("backups and deletion protection".into())));
+            }
+        }
+        None => steps.push(step("database", "documents", &x.n.database(), Change::Create)),
     }
     // indexes and field configs per collection group
     let indexes = desired_indexes(m, &x.n);
@@ -847,7 +859,7 @@ pub async fn plan(c: &Clients, t: &TargetSpec, m: &ManifestSpec, artifact_hash: 
         let change = match get_opt(c, &url, "get Eventarc trigger").await? {
             Some(v) => {
                 check_owner("trigger", &x.n.trigger(), &labels_of(&v), t)?;
-                Change::Keep
+                if watches(&v, &x) { Change::Keep } else { Change::Update("watch the other database".into()) }
             }
             None => Change::Create,
         };
@@ -944,6 +956,42 @@ async fn ensure_service_account(c: &Clients, x: &Target<'_>, role: &str, display
     Ok(email)
 }
 
+/// What is missing on the database: backups (always 7 days here) and deletion protection. Both are
+/// only ever turned on, because other apps in the project share the database.
+fn missing_protection(t: &TargetSpec, db: &Value) -> Vec<(&'static str, &'static str)> {
+    let mut out = Vec::new();
+    if t.backup_days.is_some_and(|d| d > 0) && db["pointInTimeRecoveryEnablement"] != "POINT_IN_TIME_RECOVERY_ENABLED" {
+        out.push(("pointInTimeRecoveryEnablement", "POINT_IN_TIME_RECOVERY_ENABLED"));
+    }
+    if t.lock_data == Some(true) && db["deleteProtectionState"] != "DELETE_PROTECTION_ENABLED" {
+        out.push(("deleteProtectionState", "DELETE_PROTECTION_ENABLED"));
+    }
+    out
+}
+
+async fn protect_database(c: &Clients, x: &Target<'_>, log: &(dyn Fn(String) + Sync)) -> Result<()> {
+    let db = database(c, x).await?.unwrap_or(Value::Null);
+    let missing = missing_protection(x.t, &db);
+    if missing.is_empty() {
+        return Ok(());
+    }
+    let mask = missing.iter().map(|(k, _)| *k).collect::<Vec<_>>().join(",");
+    let body: serde_json::Map<String, Value> = missing.iter().map(|(k, v)| ((*k).to_owned(), json!(v))).collect();
+    let url = format!("{}/v1/{}?updateMask={mask}", c.apis.firestore, x.database());
+    let op = c.rest.json(Method::PATCH, &url, Some(&Value::Object(body))).await.map_err(api_err("protect the Firestore database"))?;
+    wait_op(&c.rest, &format!("{}/v1", c.apis.firestore), op, "protect the Firestore database").await?;
+    log("backups and deletion protection".into());
+    Ok(())
+}
+
+/// How many seconds a bucket keeps deleted and overwritten files, if that is too short.
+fn longer_soft_delete(t: &TargetSpec, bucket: &Value) -> Option<u64> {
+    let want = t.backup_days.filter(|d| *d > 0)? as u64 * 86_400;
+    let have = &bucket["softDeletePolicy"]["retentionDurationSeconds"];
+    let have = have.as_u64().or_else(|| have.as_str().and_then(|s| s.parse().ok())).unwrap_or(0);
+    (have < want).then_some(want)
+}
+
 async fn ensure_database(c: &Clients, x: &Target<'_>) -> Result<()> {
     if database(c, x).await?.is_some() {
         return Ok(());
@@ -1037,7 +1085,7 @@ async fn ensure_secret(c: &Clients, x: &Target<'_>, name: &str) -> Result<()> {
 /// (Firestore collections have no labels).
 const LOCK_LABEL: &str = "rondine-data-lock";
 
-async fn repository_labels(c: &Clients, x: &Target<'_>) -> Result<Option<HashMap<String, String>>> {
+pub(super) async fn repository_labels(c: &Clients, x: &Target<'_>) -> Result<Option<HashMap<String, String>>> {
     let url = format!("{}/v1/{}", c.apis.artifactregistry, x.repository());
     Ok(get_opt(c, &url, "get repository").await?.map(|v| labels_of(&v)))
 }
@@ -1164,6 +1212,7 @@ pub async fn apply(c: &Clients, t: &TargetSpec, m: &ManifestSpec, artifact: &Art
 
     // data
     ensure_database(c, &x).await?;
+    protect_database(c, &x, log).await?;
     ensure_collections(c, &x, m, log).await?;
     for b in &m.buckets {
         let physical = x.bucket(&b.name);
@@ -1172,7 +1221,12 @@ pub async fn apply(c: &Clients, t: &TargetSpec, m: &ManifestSpec, artifact: &Art
         }
         ensure_bucket(&c.rest, &c.apis.storage, &x.project, &physical, &b.name, &t.region, &labels).await?;
         let url = format!("{}/storage/v1/b/{physical}", c.apis.storage);
-        let have = get_opt(c, &url, "get bucket").await?.map(|v| cors_of(&v)).unwrap_or_else(|| json!([]));
+        let bucket = get_opt(c, &url, "get bucket").await?.unwrap_or(Value::Null);
+        if let Some(seconds) = longer_soft_delete(t, &bucket) {
+            let body = json!({ "softDeletePolicy": { "retentionDurationSeconds": seconds.to_string() } });
+            c.rest.json(Method::PATCH, &url, Some(&body)).await.map_err(api_err("keep deleted files"))?;
+        }
+        let have = cors_of(&bucket);
         let want = wanted_cors(t);
         if have != want {
             c.rest.json(reqwest::Method::PATCH, &url, Some(&json!({ "cors": want }))).await.map_err(api_err("set bucket CORS"))?;
@@ -1216,6 +1270,9 @@ pub async fn apply(c: &Clients, t: &TargetSpec, m: &ManifestSpec, artifact: &Art
     let path = image::repository_path(&t.region, &x.project, &x.n.repository());
     let image_ref = image::push(&c.rest, &path, &artifact.image, &code_label(&artifact.hash)).await?;
     log(format!("image {image_ref}"));
+
+    // before the app switches: if this stops halfway, the next `up` finishes it
+    restore::set_in_use(c, &x, log).await?;
 
     // the service (before the grants and event sources that point at it)
     let body = service_body(&x, m, &image_ref, &artifact.hash);
@@ -1261,8 +1318,20 @@ pub async fn apply(c: &Clients, t: &TargetSpec, m: &ManifestSpec, artifact: &Art
     if !m.change_handlers.is_empty() {
         let location = trigger_location(c, &x).await?;
         let url = trigger_url(c, &x, &location);
-        match get_opt(c, &url, "get Eventarc trigger").await? {
-            Some(v) => check_owner("trigger", &x.n.trigger(), &labels_of(&v), t)?,
+        let mut trigger = get_opt(c, &url, "get Eventarc trigger").await?;
+        if let Some(v) = &trigger {
+            check_owner("trigger", &x.n.trigger(), &labels_of(v), t)?;
+            // the database of a trigger can't be changed
+            if !watches(v, &x) {
+                // wait: while it is being deleted, a new one with its name is refused as a duplicate
+                let what = "replace Eventarc trigger";
+                let op = c.rest.json(Method::DELETE, &url, None).await.map_err(api_err(what))?;
+                wait_op(&c.rest, &format!("{}/v1", c.apis.eventarc), op, what).await?;
+                trigger = None;
+            }
+        }
+        match trigger {
+            Some(_) => {}
             None => {
                 let create_url = format!("{}/v1/projects/{}/locations/{location}/triggers?triggerId={}", c.apis.eventarc, x.project, x.n.trigger());
                 let started = std::time::Instant::now();
@@ -1456,6 +1525,10 @@ pub async fn down(c: &Clients, t: &TargetSpec, m: &ManifestSpec, delete_data: bo
         return Ok(());
     }
 
+    restore::delete_copies(c, &x, log).await?;
+    // the original tables
+    let original = TargetSpec { data: None, ..t.clone() };
+    let x = x.beside(&original);
     let mut collections: Vec<String> = m.tables.iter().map(|tb| x.n.collection(&tb.name)).collect();
     collections.push(x.n.outbox());
     collections.push(lease_collection(&x.n.outbox()));

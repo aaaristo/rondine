@@ -2,6 +2,8 @@
 //! and apply idempotent steps. Deterministic names plus `rondine:*` tags are the only
 //! state; nothing is stored anywhere else.
 
+use super::backup::{self, Protection};
+use super::restore;
 use super::spec::{ManifestSpec, Names, ScheduleSpec, TargetSpec};
 use super::{bucket_cors, build, ensure_bucket, ensure_bucket_cors, ensure_queue, ensure_table, err, read_bucket_tags, to_aws_cron, wanted_cors, write_bucket_tags, Tags, FUNCTION_TIMEOUT_SECS, QUEUE_VISIBILITY_SECS};
 use crate::attr::gsi_name;
@@ -109,7 +111,7 @@ pub struct Status {
 
 // ------------------------------------------------------------------ helpers
 
-async fn identity(c: &Clients, t: &TargetSpec) -> Result<String> {
+pub(super) async fn identity(c: &Clients, t: &TargetSpec) -> Result<String> {
     let id = c
         .sts
         .get_caller_identity()
@@ -131,12 +133,12 @@ async fn identity(c: &Clients, t: &TargetSpec) -> Result<String> {
 /// The data lock (see [`data_locked`]).
 const LOCK_TAG: &str = "rondine:data-lock";
 
-fn tags_of(t: &TargetSpec) -> Tags {
+pub(super) fn tags_of(t: &TargetSpec) -> Tags {
     Tags { app: t.app.clone(), env: t.env.clone(), target: t.target.clone() }
 }
 
 /// Errors if a resource with our name exists but is not ours (other env, other app, untagged).
-fn check_owner(kind: &str, physical: &str, tags: &HashMap<String, String>, t: &TargetSpec) -> Result<()> {
+pub(super) fn check_owner(kind: &str, physical: &str, tags: &HashMap<String, String>, t: &TargetSpec) -> Result<()> {
     let get = |k: &str| tags.get(k).map(String::as_str);
     match (get("rondine:app"), get("rondine:env"), get("rondine:target")) {
         (None, _, _) => Err(Error::conflict(format!(
@@ -289,7 +291,7 @@ async fn queue_tags(c: &Clients, url: &str) -> Result<HashMap<String, String>> {
     Ok(c.sqs.list_queue_tags().queue_url(url).send().await.map_err(err("ListQueueTags"))?.tags.unwrap_or_default())
 }
 
-async fn table_tags(c: &Clients, arn: &str) -> Result<HashMap<String, String>> {
+pub(super) async fn table_tags(c: &Clients, arn: &str) -> Result<HashMap<String, String>> {
     let out = c.ddb.list_tags_of_resource().resource_arn(arn).send().await.map_err(err("ListTagsOfResource"))?;
     Ok(out.tags().iter().map(|t| (t.key().to_owned(), t.value().to_owned())).collect())
 }
@@ -316,6 +318,10 @@ enum DataId {
 impl DataResource {
     fn locked(&self) -> bool {
         self.tags.get(LOCK_TAG).is_some_and(|v| v == "true")
+    }
+    /// Static files come from the release, so they need no backups.
+    fn is_assets(&self, n: &Names, account: &str, t: &TargetSpec) -> bool {
+        self.physical == n.bucket(rondine::assets::BUCKET, account, &t.region)
     }
 }
 
@@ -700,7 +706,9 @@ pub async fn plan(c: &Clients, t: &TargetSpec, m: &ManifestSpec, artifact_hash: 
     loop {
         let page = c.ddb.list_tables().set_exclusive_start_table_name(start).send().await.map_err(err("ListTables"))?;
         for name in page.table_names() {
-            if name.starts_with(&prefix) && !declared_tables.contains(name) {
+            if name.starts_with(&n.copies()) && !declared_tables.contains(name) {
+                steps.push(step("table", "not in use", name, Change::Orphan));
+            } else if name.starts_with(&prefix) && !declared_tables.contains(name) {
                 steps.push(step("table", "no longer declared", name, Change::Orphan));
             }
         }
@@ -728,6 +736,23 @@ pub async fn plan(c: &Clients, t: &TargetSpec, m: &ManifestSpec, artifact_hash: 
     };
     if let Some(change) = lock_change(t.lock_data, locked).filter(|_| expected > 0) {
         steps.push(step("lock", "data", &n.base, change));
+    }
+    let want = Protection { days: t.backup_days, lock: t.lock_data };
+    if want.days.is_some() || want.lock.is_some() {
+        let mut differs = data.iter().filter(|r| !matches!(r.id, DataId::Queue(_))).count() < m.tables.len() + m.buckets.len();
+        for r in &data {
+            differs |= match (&r.id, want.days) {
+                (DataId::Table(_), _) => backup::table(&c.ddb, &r.physical, want, true).await?,
+                (DataId::Bucket, Some(days)) if !r.is_assets(&n, &account, t) => backup::bucket(&c.s3, &r.physical, days, true).await?,
+                _ => false,
+            };
+        }
+        let what = match want.days {
+            Some(0) => "none".to_owned(),
+            Some(d) => format!("{d} days"),
+            None => "deletion protection".to_owned(),
+        };
+        steps.push(step("backups", &what, &n.base, if differs { Change::Update("backups and deletion protection".into()) } else { Change::Keep }));
     }
     Ok(Plan { account, steps })
 }
@@ -937,6 +962,22 @@ pub async fn apply(c: &Clients, t: &TargetSpec, m: &ManifestSpec, artifact: &Art
     if let Some(on) = t.lock_data {
         set_data_lock(c, t, m, &account, on, log).await?;
     }
+    let mut protected = false;
+    for tb in &m.tables {
+        protected |= backup::table(&c.ddb, &n.table(&tb.name), Protection { days: t.backup_days, lock: t.lock_data }, false).await?;
+    }
+    for b in m.buckets.iter().filter(|b| b.name != rondine::assets::BUCKET) {
+        if let Some(days) = t.backup_days {
+            protected |= backup::bucket(&c.s3, &n.bucket(&b.name, &account, &t.region), days, false).await?;
+        }
+    }
+    if protected {
+        log("backups and deletion protection".to_owned());
+    }
+
+    // before the app switches: if this stops halfway, the next `up` finishes it
+    restore::new_streams(c, t, m).await?;
+    restore::set_in_use(c, t, log).await?;
 
     // function
     let function = n.function();
@@ -1264,8 +1305,10 @@ pub async fn down(c: &Clients, t: &TargetSpec, m: &ManifestSpec, delete_data: bo
     if !delete_data {
         return Ok(());
     }
-    for tb in &m.tables {
-        let physical = n.table(&tb.name);
+    // the original tables and every restored copy
+    let original = Names::new(&TargetSpec { data: None, ..t.clone() });
+    let copies = restore::copy_tables(c, t).await?.into_iter().map(|(_, name, _)| name);
+    for physical in m.tables.iter().map(|tb| original.table(&tb.name)).chain(copies) {
         if let Ok(d) = c.ddb.describe_table().table_name(&physical).send().await {
             let arn = d.table().and_then(|t| t.table_arn()).unwrap_or_default().to_owned();
             check_owner("table", &physical, &table_tags(c, &arn).await?, t)?;
@@ -1298,6 +1341,7 @@ pub async fn down(c: &Clients, t: &TargetSpec, m: &ManifestSpec, delete_data: bo
             let delete = build(aws_sdk_s3::types::Delete::builder().set_objects(Some(keys)).build())?;
             c.s3.delete_objects().bucket(&physical).delete(delete).send().await.map_err(err("DeleteObjects"))?;
         }
+        backup::empty_versions(&c.s3, &physical).await?;
         c.s3.delete_bucket().bucket(&physical).send().await.map_err(err("DeleteBucket"))?;
         log(format!("bucket {physical} (data deleted)"));
     }
@@ -1329,7 +1373,9 @@ mod tests {
             vars: Default::default(),
             secret_refs: Default::default(),
             allowed_origins: Default::default(),
+            data: None,
             lock_data: None,
+            backup_days: None,
             assets: None,
             private: false,
             callees: Default::default(),

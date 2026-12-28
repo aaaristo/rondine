@@ -8,6 +8,7 @@ pub mod docs;
 pub mod partition;
 pub mod platform;
 pub mod queues;
+mod rollback;
 pub mod send;
 
 use crate::bindings::Bindings;
@@ -80,6 +81,12 @@ impl Runtime {
     /// The `fetch` event: presigned blob requests, then the app's endpoints (25 s deadline).
     pub async fn fetch(&self, mut req: Request, env: Env) -> worker::Result<Response> {
         let url = req.url()?;
+        if let Some(key) = rollback::key(&env) {
+            if url.path() == crate::rollback::ROUTE && rollback::allowed(&req, &key) {
+                return rollback::serve(req, &env).await;
+            }
+            return Response::error("the app is paused for a moment", 503);
+        }
         let platform = match self.platform(env) {
             Ok(p) => p.with_request_origin(&url.origin().ascii_serialization()),
             Err(e) => {
@@ -160,6 +167,10 @@ impl Runtime {
 
     /// The `queue` event: app queues and the internal change-feed queue.
     pub async fn queue(&self, batch: MessageBatch<JsValue>, env: Env) -> worker::Result<()> {
+        if rollback::key(&env).is_some() {
+            batch.retry_all_with_options(&worker::QueueRetryOptionsBuilder::new().with_delay_seconds(60).build());
+            return Ok(());
+        }
         let platform = self.platform(env).map_err(|e| worker::Error::RustError(e.to_string()))?;
         let physical = batch.queue();
         let bindings: Arc<Bindings> = platform.bindings().clone();
@@ -178,6 +189,9 @@ impl Runtime {
 
     /// The `scheduled` event: runs every schedule of this target whose cron the trigger matches.
     pub async fn scheduled(&self, event: ScheduledEvent, env: Env) {
+        if rollback::key(&env).is_some() {
+            return worker::console_warn!("rondine: a schedule was skipped, because the app is paused for a rollback");
+        }
         let platform = match self.platform(env) {
             Ok(p) => p,
             Err(e) => return worker::console_error!("rondine: {e}"),

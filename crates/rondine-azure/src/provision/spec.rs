@@ -111,9 +111,16 @@ pub struct TargetSpec {
     pub secret_refs: std::collections::BTreeMap<String, String>,
     /// Websites that may call the API from a browser and use presigned URLs (CORS).
     pub allowed_origins: Vec<String>,
+    /// The restored copy of the tables in use, as [`rondine::restore::copy_name`]; `None` for the
+    /// original ones.
+    pub data: Option<String>,
+    /// When that copy was ready (RFC 3339): its change feed is read from then on.
+    pub data_since: Option<String>,
     /// The data lock, which makes `down` refuse to delete data: `Some(true)` puts it on,
     /// `Some(false)` takes it off, `None` leaves it as it is.
     pub lock_data: Option<bool>,
+    /// Days of backups to keep: 0 turns them off, `None` leaves them as they are.
+    pub backup_days: Option<u32>,
     /// The web app's static files; uploaded before the app switches to them.
     pub assets: Option<std::sync::Arc<rondine::assets::AssetSet>>,
     /// Only apps that declare a call to this one can reach it.
@@ -160,6 +167,8 @@ impl TargetSpec {
             env: at.env.clone().unwrap_or_else(|| self.env.clone()),
             target: at.target.clone().unwrap_or_else(|| self.target.clone()),
             suffix: at.suffix.clone(),
+            data: None,
+            data_since: None,
             ..self.clone()
         }
     }
@@ -172,6 +181,7 @@ impl TargetSpec {
 pub struct Names {
     pub base: String,
     subscription: String,
+    data: Option<String>,
 }
 
 /// The blob container Flex Consumption deploys packages from.
@@ -185,7 +195,7 @@ impl Names {
         if let Some(s) = &t.suffix {
             base = format!("{base}-{s}");
         }
-        Names { base, subscription: t.account.clone().unwrap_or_default() }
+        Names { base, data: t.data.clone(), subscription: t.account.clone().unwrap_or_default() }
     }
 
     fn global_hash(&self, kind: &str, chars: usize) -> String {
@@ -204,7 +214,8 @@ impl Names {
     }
     /// Cosmos DB account: 3-44 lowercase letters, digits and hyphens, globally unique.
     pub fn cosmos_account(&self) -> String {
-        format!("{}-{}", fit(&dns(&self.base), 44 - 9), self.global_hash("cosmos", 8))
+        let kind = self.data.as_ref().map_or("cosmos".to_owned(), |d| format!("cosmos/{d}"));
+        format!("{}-{}", fit(&dns(&self.base), 44 - 9), self.global_hash(&kind, 8))
     }
     /// One database per app.
     pub fn database(&self, app: &str) -> String {
@@ -259,7 +270,10 @@ pub(crate) mod tests {
             vars: Default::default(),
             secret_refs: Default::default(),
             allowed_origins: Default::default(),
+            data: None,
+            data_since: None,
             lock_data: None,
+            backup_days: None,
             assets: None,
             private: false,
             app_registration: None,

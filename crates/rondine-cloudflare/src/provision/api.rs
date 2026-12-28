@@ -114,6 +114,36 @@ impl Api {
         Ok(out)
     }
 
+    /// Every `result` item of a list endpoint that pages with a cursor.
+    pub async fn list_by_cursor(&self, path: &str, limit: usize) -> Result<Vec<Value>> {
+        let mut out = Vec::new();
+        let mut cursor = String::new();
+        loop {
+            let mut at = format!("{path}?limit={limit}");
+            if !cursor.is_empty() {
+                at.push_str(&format!("&cursor={}", crate::presign::encode_path(&cursor)));
+            }
+            let Some(body) = self.send(&format!("GET {path}"), self.http.get(self.url(&at))).await? else { break };
+            let items = body["result"].as_array().cloned().unwrap_or_default();
+            let next = body["result_info"]["cursor"].as_str().unwrap_or_default().to_owned();
+            if items.is_empty() || next.is_empty() || next == cursor {
+                out.extend(items);
+                break;
+            }
+            out.extend(items);
+            cursor = next;
+        }
+        Ok(out)
+    }
+
+    /// Asks the deployed Worker, not Cloudflare's API: no API token is sent.
+    pub(crate) async fn ask_worker(&self, url: &str, key: (&str, &str), body: &impl serde::Serialize) -> Result<(u16, String)> {
+        let failed = |e: reqwest::Error| Error::unavailable(format!("the app at {url}: {}", e.without_url()));
+        let timeout = std::time::Duration::from_secs(120);
+        let res = self.http.post(url).header(key.0, key.1).json(body).timeout(timeout).send().await.map_err(failed)?;
+        Ok((res.status().as_u16(), res.text().await.map_err(failed)?))
+    }
+
     pub async fn post(&self, path: &str, body: &Value) -> Result<Value> {
         self.send(&format!("POST {path}"), self.http.post(self.url(path)).json(body))
             .await?

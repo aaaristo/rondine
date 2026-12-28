@@ -1,5 +1,5 @@
 use rondine::prelude::*;
-use rondine_deploy::{aws, azure, check, describe, local, prelude::*};
+use rondine_deploy::{gcp, aws, azure, check, describe, local, prelude::*};
 
 #[derive(Debug, Clone, Serialize, Deserialize, Entity)]
 #[entity(table = "orders", partition_key = id)]
@@ -192,4 +192,22 @@ fn calls_private_apps_and_assets_are_checked() {
     ] {
         assert!(errs.contains(expected), "missing problem `{expected}` in:\n{errs}");
     }
+}
+
+#[test]
+fn backups_fit_the_cloud() {
+    use rondine::prelude::*;
+    let app = App::new("shop");
+    let gcp = || gcp::target("gcp-us").project("p").region("us-central1");
+    let aws = || aws::target("aws-eu").account("1").region("eu-west-1");
+    let ok = Environments::new()
+        .env("prod", Env::new().production().target(gcp()))
+        .env("test", Env::new().backups(35.days()).target(aws()));
+    assert_eq!(check(&app.manifest(), &ok), Vec::<String>::new());
+    assert_eq!(Env::new().production().wanted_backup_days(), Some(7));
+    assert_eq!(Env::new().production().no_backups().wanted_backup_days(), Some(0));
+    assert_eq!(Env::new().wanted_backup_days(), None);
+    let bad = Environments::new().env("prod", Env::new().production().backups(35.days()).target(aws()).target(gcp()));
+    let errs = check(&app.manifest(), &bad).join("\n");
+    assert!(errs.contains("asks for 35 days of backups, but target `gcp-us` (gcp) offers 7 days") && !errs.contains("`aws-eu` (aws) offers"), "{errs}");
 }

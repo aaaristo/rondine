@@ -137,6 +137,20 @@ pub fn check(manifest: &Manifest, envs: &Environments) -> Vec<String> {
                 errs.push(p(format!("does not provide the secret `{}` (add `.secret(\"{}\")`)", s.name, s.name)));
             }
         }
+        if let Some(days) = env.wanted_backup_days().filter(|d| *d > 0) {
+            for t in &env.targets {
+                let (ok, offers) = match t.provider() {
+                    "aws" => ((1..=35).contains(&days), "1 to 35 days"),
+                    "azure" => (days == 7 || days == 30, "7 or 30 days"),
+                    "gcp" => (days == 7, "7 days"),
+                    "cloudflare" => (days <= 30, "up to 30 days"),
+                    _ => (true, ""),
+                };
+                if !ok {
+                    errs.push(p(format!("asks for {days} days of backups, but target `{}` ({}) offers {offers}", t.name(), t.provider())));
+                }
+            }
+        }
         for t in &env.targets {
             let crate::Target::Azure(a) = t else { continue };
             let Some(name) = &a.app_registration else { continue };

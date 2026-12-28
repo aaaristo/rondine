@@ -29,6 +29,7 @@ pub mod names;
 pub mod patch;
 pub mod queue;
 pub mod resource;
+pub mod restore;
 pub mod schedule;
 pub mod store;
 pub mod stream;

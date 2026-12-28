@@ -13,7 +13,9 @@
 //!   applied to D1 right after the commit (before the write returns) and retried by the
 //!   alarm until D1 accepts them. D1 rows carry the document version and only newer versions
 //!   replace them, so retries and races converge.
-//! - `kv`: the object's identity (for the alarm), its HLC, the change-feed lease and the
+//! - `marks`: for rollbacks, the bookmark from just before the first write of a minute, for every
+//!   minute with writes. Cloudflare's own search by time is approximate, and wrong for young objects.
+//! - `kv`: the object's identity (for the alarm), when it was made, its HLC, the change-feed lease and the
 //!   wake-up backoff.
 //!
 //! ## Guarantees
@@ -42,6 +44,7 @@ use crate::wire::{
     index_statements, sort_sql, version_key, IndexUpdate, OutboxEntry, Param, PartitionId, PartitionRequest, PartitionResponse,
     WireCondition, WireDoc, WireOp, WirePatch, Stmt,
 };
+use crate::rollback::{Job, ObjectAnswer, ObjectStep, Plan, HISTORY_DAYS, PAUSED};
 use rondine::entity::{Hlc, IndexKey, Meta};
 use rondine::limits::{MAX_DOC_BYTES, TOMBSTONE_TTL};
 use rondine::store::ReplicatedWrite;
@@ -49,6 +52,7 @@ use rondine::{Error, Result, Timestamp};
 use serde::de::DeserializeOwned;
 use serde::Deserialize;
 use std::cell::RefCell;
+use wasm_bindgen::{JsCast, JsValue};
 use worker::{Env, Request, Response, SqlStorage, SqlStorageValue, State};
 
 const SCHEMA: &[&str] = &[
@@ -58,6 +62,7 @@ const SCHEMA: &[&str] = &[
     "CREATE INDEX IF NOT EXISTS docs_exp ON docs (exp) WHERE exp IS NOT NULL",
     "CREATE TABLE IF NOT EXISTS outbox (seq INTEGER PRIMARY KEY AUTOINCREMENT, doc TEXT NOT NULL)",
     "CREATE TABLE IF NOT EXISTS index_sync (sk TEXT PRIMARY KEY, ver TEXT NOT NULL, upd TEXT NOT NULL)",
+    "CREATE TABLE IF NOT EXISTS marks (minute INTEGER PRIMARY KEY, bookmark TEXT NOT NULL)",
     "CREATE TABLE IF NOT EXISTS kv (k TEXT PRIMARY KEY, v TEXT NOT NULL)",
 ];
 
@@ -68,6 +73,9 @@ const WAKE_RETRY_MS: i64 = 30_000;
 const WAKE_RETRY_MAX_MS: i64 = 10 * 60 * 1000;
 /// Wait before retrying index updates D1 refused.
 const INDEX_RETRY_MS: i64 = 10_000;
+
+/// In Cloudflare's error for a moment before the object was made.
+const NOT_YET_THERE: &str = "before this database existed";
 
 const DOC_COLUMNS: &str = "sk, body, etag, hlc_ms, hlc_c, origin, updated, deleted, exp, idx, ix";
 
@@ -485,8 +493,21 @@ impl Partition {
 
     async fn handle(&self, req: PartitionRequest) -> Result<PartitionResponse> {
         let id = req.id().clone();
-        self.exec("INSERT OR IGNORE INTO kv (k, v) VALUES ('id', ?)", vec![serde_json::to_string(&id)?.into()])?;
         let now = now().as_millis();
+        if self.kv("id")?.is_none() {
+            self.set_kv("born", &now.to_string())?;
+            self.set_kv("marks_since", &now.to_string())?;
+            self.set_kv("id", &serde_json::to_string(&id)?)?;
+        }
+        let writes = matches!(req, PartitionRequest::Write { .. } | PartitionRequest::Patch { .. } | PartitionRequest::Replicate { .. });
+        if writes && self.kv("registered")?.is_none() {
+            // before the first write, so a rollback can't miss this partition
+            super::rollback::register(&self.env, &self.state.id().to_string()).await?;
+            self.set_kv("registered", "1")?;
+        }
+        if writes {
+            self.mark(now).await?;
+        }
         match req {
             PartitionRequest::Get { sk, .. } => {
                 let doc = self.current(&sk)?.filter(|r| r.live(now)).map(|r| r.to_wire(&id.pk)).transpose()?;
@@ -587,9 +608,231 @@ impl Partition {
         }
     }
 
+    // ---------------------------------------------------------------- rollback
+
+    /// Before a write: keeps the bookmark of the state so far, once per minute. The insert and the
+    /// write that follows are in one go, so a write that came in meanwhile can't get in between.
+    async fn mark(&self, now: i64) -> Result<()> {
+        let minute = now.div_euclid(60_000);
+        if self.marked(minute)? {
+            return Ok(());
+        }
+        let storage = self.state.storage();
+        // the local runtime has no bookmarks
+        let Ok(bookmark) = Self::js(storage.as_raw().as_ref(), "getCurrentBookmark", &[]).await else { return Ok(()) };
+        if self.kv("marks_since")?.is_none() {
+            self.set_kv("marks_since", &now.to_string())?;
+        }
+        self.exec("INSERT OR IGNORE INTO marks (minute, bookmark) VALUES (?, ?)", vec![minute.into(), bookmark.into()])?;
+        self.exec("DELETE FROM marks WHERE minute < ?", vec![(minute - (HISTORY_DAYS + 1) * 1440).into()]).map(|_| ())
+    }
+
+    fn marked(&self, minute: i64) -> Result<bool> {
+        #[derive(Deserialize)]
+        struct N {
+            n: i64,
+        }
+        Ok(self.rows::<N>("SELECT count(*) AS n FROM marks WHERE minute = ?", vec![minute.into()])?.pop().is_some_and(|r| r.n > 0))
+    }
+
+    /// The bookmark from before the first write at or after `to`; `None` if there was none.
+    fn mark_before(&self, to: i64) -> Result<Option<String>> {
+        #[derive(Deserialize)]
+        struct B {
+            bookmark: String,
+        }
+        let sql = "SELECT bookmark FROM marks WHERE minute >= ? ORDER BY minute LIMIT 1";
+        Ok(self.rows::<B>(sql, vec![to.div_euclid(60_000).into()])?.pop().map(|b| b.bookmark))
+    }
+
+    /// Calls a method of the object's state or storage that the `worker` crate doesn't have.
+    async fn js(target: &JsValue, method: &str, args: &[JsValue]) -> Result<String> {
+        let failed = |e: JsValue| Error::unavailable(format!("{method}: {e:?}"));
+        let f: js_sys::Function = js_sys::Reflect::get(target, &method.into()).map_err(failed)?.dyn_into().map_err(|_| Error::unavailable(format!("no `{method}` here")))?;
+        let out = f.apply(target, &args.iter().collect()).map_err(failed)?;
+        let out = wasm_bindgen_futures::JsFuture::from(js_sys::Promise::resolve(&out)).await.map_err(failed)?;
+        Ok(out.as_string().unwrap_or_default())
+    }
+
+    /// Restarts the object after the current answer. A timer calls `abort` straight from JavaScript:
+    /// called from here it would stop Rust halfway, and every other object in this isolate, which
+    /// shares the WASM instance, would hang.
+    fn restart_soon(&self) -> Result<()> {
+        let failed = |e: JsValue| Error::unavailable(format!("restart: {e:?}"));
+        let state: &JsValue = self.state.as_raw().as_ref();
+        let abort: js_sys::Function = js_sys::Reflect::get(state, &"abort".into()).map_err(failed)?.dyn_into().map_err(failed)?;
+        let global = js_sys::global();
+        let timer: js_sys::Function = js_sys::Reflect::get(&global, &"setTimeout".into()).map_err(failed)?.dyn_into().map_err(failed)?;
+        let call = abort.bind1(state, &"rondine: going back in time".into());
+        timer.call2(&JsValue::UNDEFINED, &call, &JsValue::from_f64(50.0)).map(|_| ()).map_err(failed)
+    }
+
+    /// One step of a rollback; see [`crate::rollback`].
+    async fn rollback(&self, step: ObjectStep) -> Result<ObjectAnswer> {
+        if let ObjectStep::Register { id } = &step {
+            self.exec("INSERT OR IGNORE INTO kv (k, v) VALUES (?, '')", vec![format!("partition:{id}").into()])?;
+            return Ok(ObjectAnswer::Done);
+        }
+        // an object that still runs the version from before the pause could take writes in between
+        if super::rollback::key(&self.env).is_none() {
+            return Err(Error::unavailable("the app is not paused yet"));
+        }
+        let storage = self.state.storage();
+        let raw: &JsValue = storage.as_raw().as_ref();
+        let done = |job: &Job| Ok::<_, Error>(self.kv("rolled_back")?.as_deref() == Some(job.name().as_str()));
+        match step {
+            ObjectStep::Register { .. } => Ok(ObjectAnswer::Done),
+            ObjectStep::Known { after } => {
+                #[derive(Deserialize)]
+                struct K {
+                    k: String,
+                }
+                let sql = "SELECT k FROM kv WHERE k > ? AND k < 'partition;' ORDER BY k LIMIT 1000";
+                let rows: Vec<K> = self.rows(sql, vec![format!("partition:{after}").into()])?;
+                Ok(ObjectAnswer::Known(rows.into_iter().filter_map(|r| r.k.strip_prefix("partition:").map(str::to_owned)).collect()))
+            }
+            ObjectStep::Last => Ok(ObjectAnswer::Job(self.kv("job")?.map(|j| serde_json::from_str(&j)).transpose()?)),
+            ObjectStep::Record(job) => {
+                let last: Option<Job> = self.kv("job")?.map(|j| serde_json::from_str(&j)).transpose()?;
+                self.transaction(|| {
+                    if last.is_none_or(|l| l.started != job.started) {
+                        self.exec("DELETE FROM kv WHERE k LIKE 'bookmark:%'", vec![])?;
+                    }
+                    self.set_kv("job", &serde_json::to_string(&job)?)
+                })?;
+                Ok(ObjectAnswer::Done)
+            }
+            ObjectStep::Keep { id, bookmark } => {
+                let k = format!("bookmark:{id}");
+                self.exec("INSERT OR IGNORE INTO kv (k, v) VALUES (?, ?)", vec![k.as_str().into(), bookmark.into()])?;
+                Ok(ObjectAnswer::Bookmark(self.kv(&k)?))
+            }
+            ObjectStep::Kept { id } => Ok(ObjectAnswer::Bookmark(self.kv(&format!("bookmark:{id}"))?)),
+            ObjectStep::Bookmark { job } if done(&job)? => Ok(ObjectAnswer::Bookmark(None)),
+            ObjectStep::Bookmark { .. } => Ok(ObjectAnswer::Bookmark(Some(Self::js(raw, "getCurrentBookmark", &[]).await?))),
+            ObjectStep::Rewind { job, .. } if done(&job)? => Ok(ObjectAnswer::Done),
+            ObjectStep::Rewind { job, bookmark } => {
+                let born = self.kv("born")?.and_then(|b| b.parse::<i64>().ok());
+                let to = match job.plan(bookmark, born) {
+                    Plan::Nothing => return Ok(ObjectAnswer::Done),
+                    Plan::Empty => None,
+                    Plan::Bookmark(b) => Some(b),
+                    Plan::Moment if self.kv("marks_since")?.and_then(|s| s.parse::<i64>().ok()).is_some_and(|s| s <= job.to) => {
+                        let Some(b) = self.mark_before(job.to)? else {
+                            // nothing was written since
+                            self.set_kv("unchanged", &job.name())?;
+                            return Ok(ObjectAnswer::Done);
+                        };
+                        Some(b)
+                    }
+                    Plan::Moment => match Self::js(raw, "getBookmarkForTime", &[JsValue::from_f64(job.to as f64)]).await {
+                        Ok(b) => Some(b),
+                        // made after that moment, by a version that didn't note when
+                        Err(e) if born.is_none() && e.message().contains(NOT_YET_THERE) => None,
+                        Err(e) => return Err(e),
+                    },
+                };
+                let Some(to) = to else {
+                    self.transaction(|| {
+                        for table in ["docs", "outbox", "index_sync"] {
+                            self.exec(&format!("DELETE FROM {table}"), vec![])?;
+                        }
+                        Ok(())
+                    })?;
+                    return Ok(ObjectAnswer::Done);
+                };
+                // gone once the object is back in its past
+                self.set_kv("rewinding", &job.name())?;
+                Self::js(raw, "onNextSessionRestoreBookmark", &[to.into()]).await?;
+                storage.sync().await.map_err(worker_err("sync"))?;
+                self.restart_soon()?;
+                Ok(ObjectAnswer::Done)
+            }
+            ObjectStep::Settle { job } => {
+                if self.kv("rewinding")?.as_deref() == Some(job.name().as_str()) {
+                    return Err(Error::unavailable("a partition object did not go back; run the rollback again"));
+                }
+                if !done(&job)? {
+                    let id: Option<PartitionId> = self.kv("id")?.map(|s| serde_json::from_str(&s)).transpose()?;
+                    let unchanged = self.kv("unchanged")?.as_deref() == Some(job.name().as_str());
+                    self.transaction(|| {
+                        self.exec("DELETE FROM kv WHERE k IN ('lease', 'wake_backoff')", vec![])?;
+                        if !job.undo && !unchanged {
+                            // the marks from here to the moment of the rollback went with the rows
+                            self.set_kv("marks_since", &now().as_millis().to_string())?;
+                            // the change handlers had these, unless they came in that very moment
+                            self.exec("DELETE FROM outbox", vec![])?;
+                        }
+                        self.exec("DELETE FROM index_sync", vec![])?;
+                        if let Some(id) = &id {
+                            self.index_again(id)?;
+                        }
+                        self.set_kv("rolled_back", &job.name())
+                    })?;
+                }
+                for _ in 0..20 {
+                    if self.count("index_sync")? == 0 {
+                        break;
+                    }
+                    self.flush_index().await?;
+                }
+                self.reschedule().await?;
+                Ok(ObjectAnswer::More(self.count("index_sync")? > 0))
+            }
+        }
+    }
+
+    /// Queues the index rows of every live document.
+    fn index_again(&self, id: &PartitionId) -> Result<()> {
+        let mut after: Option<String> = None;
+        loop {
+            let (sql, params) = match &after {
+                None => ("", vec![]),
+                Some(sk) => ("AND sk > ? ", vec![sk.as_str().into()]),
+            };
+            let rows: Vec<DocRow> =
+                self.rows(&format!("SELECT {DOC_COLUMNS} FROM docs WHERE ix != 0 AND deleted = 0 {sql}ORDER BY sk LIMIT 200"), params)?;
+            for r in &rows {
+                let entries: Vec<IndexKey> = serde_json::from_str(&r.idx)?;
+                if entries.is_empty() {
+                    continue;
+                }
+                self.queue_index(&IndexUpdate {
+                    tbl: id.physical_table(),
+                    pk: id.pk.clone(),
+                    sk: r.sk.clone(),
+                    ver: version_key(&r.meta()),
+                    entries,
+                    exp: r.exp,
+                    doc: Some(r.to_wire(&id.pk)?),
+                    purge: false,
+                })?;
+            }
+            match rows.last() {
+                Some(r) => after = Some(r.sk.clone()),
+                None => return Ok(()),
+            }
+        }
+    }
+
     /// The Durable Object `fetch` handler: one JSON request, one JSON response.
     pub async fn fetch(&self, mut req: Request) -> worker::Result<Response> {
         let text = req.text().await?;
+        if req.url()?.path() == "/rollback" {
+            let res = match serde_json::from_str::<ObjectStep>(&text) {
+                Ok(s) => self.rollback(s).await.unwrap_or_else(|e| ObjectAnswer::Error(e.message().to_owned())),
+                Err(e) => ObjectAnswer::Error(format!("bad rollback step: {e}")),
+            };
+            return Response::from_json(&res);
+        }
+        if super::rollback::key(&self.env).is_some() {
+            // the Worker answers 503 itself while the app is paused, so it runs again and this object
+            // is behind: restarted, it gets the current version
+            if let Err(e) = self.restart_soon() {
+                worker::console_error!("rondine: {e}");
+            }
+            return Response::from_json(&PartitionResponse::error(&Error::unavailable(PAUSED)));
+        }
         let res = match serde_json::from_str::<PartitionRequest>(&text) {
             Ok(r) => self.handle(r).await.unwrap_or_else(|e| PartitionResponse::error(&e)),
             Err(e) => PartitionResponse::error(&Error::invalid(format!("bad partition request: {e}"))),
@@ -609,6 +852,9 @@ impl Partition {
 
     async fn run_alarm(&self) -> Result<()> {
         let now = now().as_millis();
+        if super::rollback::key(&self.env).is_some() {
+            return self.state.storage().set_alarm(now + 60_000).await.map_err(worker_err("set alarm"));
+        }
         let id: Option<PartitionId> = self.kv("id")?.map(|s| serde_json::from_str(&s)).transpose()?;
         let expired: Vec<DocRow> = self.rows(&format!("SELECT {DOC_COLUMNS} FROM docs WHERE exp IS NOT NULL AND exp <= ?"), vec![now.into()])?;
         if !expired.is_empty() {

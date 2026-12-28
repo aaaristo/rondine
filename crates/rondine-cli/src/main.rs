@@ -101,6 +101,47 @@ enum Cmd {
         #[arg(long)]
         artifact: Option<String>,
     },
+    /// Restore the tables, as they were at some moment, into a new copy. The app keeps using the
+    /// tables it has until `repoint`.
+    Restore {
+        env: String,
+        /// The moment in UTC, to the minute: "2026-12-28 14:00".
+        #[arg(long)]
+        to: String,
+        #[arg(long)]
+        target: Option<String>,
+        #[arg(long)]
+        yes: bool,
+    },
+    /// Make the app use a restored copy of its tables, or the original ones again. What was written
+    /// since stays in the tables it used before.
+    Repoint {
+        env: String,
+        /// The copy's name, which `restore` printed, or `original`.
+        #[arg(long)]
+        data: String,
+        #[arg(long)]
+        target: Option<String>,
+        #[arg(long)]
+        yes: bool,
+        /// Use this saved release (id, unique id prefix, or folder) instead of building.
+        #[arg(long)]
+        artifact: Option<String>,
+    },
+    /// Cloudflare: take the live tables back to how they were at some moment, in place. The app is
+    /// paused meanwhile. `--undo` takes back the last rollback.
+    Rollback {
+        env: String,
+        /// The moment in UTC, to the minute: "2026-12-28 14:00".
+        #[arg(long, required_unless_present = "undo", conflicts_with = "undo")]
+        to: Option<String>,
+        #[arg(long)]
+        undo: bool,
+        #[arg(long)]
+        target: Option<String>,
+        #[arg(long)]
+        yes: bool,
+    },
     /// Show what is deployed in an environment.
     Status {
         env: Option<String>,
@@ -176,7 +217,12 @@ fn main() -> ExitCode {
         }),
         Cmd::Build { env } => project::discover(cli.deploy.as_deref()).and_then(|p| cloud::build(&p, env)),
         Cmd::Preview { env, target, artifact } => cloud_cmd(cli.deploy, cloud::Command::Preview { artifact }, env, target),
-        Cmd::Up { env, target, yes, artifact } => cloud_cmd(cli.deploy, cloud::Command::Up { yes, artifact }, env, target),
+        Cmd::Up { env, target, yes, artifact } => cloud_cmd(cli.deploy, cloud::Command::Up { yes, artifact, data: None }, env, target),
+        Cmd::Restore { env, to, target, yes } => cloud_cmd(cli.deploy, cloud::Command::Restore { to, yes }, Some(env), target),
+        Cmd::Rollback { env, to, undo: _, target, yes } => cloud_cmd(cli.deploy, cloud::Command::Rollback { to, yes }, Some(env), target),
+        Cmd::Repoint { env, data, target, yes, artifact } => {
+            cloud_cmd(cli.deploy, cloud::Command::Up { yes, artifact, data: Some(data) }, Some(env), target)
+        }
         Cmd::Status { env, target } => cloud_cmd(cli.deploy, cloud::Command::Status, env, target),
         Cmd::Down { env, target, delete_data, yes } => {
             cloud_cmd(cli.deploy, cloud::Command::Down { yes, delete_data }, Some(env), target)

@@ -15,7 +15,10 @@ use std::io::{BufRead, Write};
 pub enum Command {
     /// `artifact`: use this saved release instead of building.
     Preview { artifact: Option<String> },
-    Up { yes: bool, artifact: Option<String> },
+    Up { yes: bool, artifact: Option<String>, data: Option<String> },
+    Restore { to: String, yes: bool },
+    /// `None` undoes the last one.
+    Rollback { to: Option<String>, yes: bool },
     Status,
     Down { yes: bool, delete_data: bool },
     Login,
@@ -261,6 +264,7 @@ async fn target_ctx(app: &str, env: &Env<'_>, t: &Value, assets: Option<Arc<Asse
     let allowed_origins: Vec<String> = string_list(&env.json["allowed_origins"]);
     let suffix = t["suffix"].as_str().map(str::to_owned);
     let lock_data = env.lock_data();
+    let backup_days = env.json["backup_days"].as_u64().map(|d| d as u32);
     let private = env.json["private"] == true;
     let callees: BTreeMap<String, rondine::calls::Callee> = serde_json::from_value(env.json["callees"].clone()).unwrap_or_default();
     Ok(match Provider::of(t)? {
@@ -276,7 +280,9 @@ async fn target_ctx(app: &str, env: &Env<'_>, t: &Value, assets: Option<Arc<Asse
                 vars,
                 secret_refs,
                 allowed_origins,
+                data: None,
                 lock_data,
+                backup_days,
                 assets,
                 private,
                 callees,
@@ -298,7 +304,10 @@ async fn target_ctx(app: &str, env: &Env<'_>, t: &Value, assets: Option<Arc<Asse
                 vars,
                 secret_refs,
                 allowed_origins,
+                data: None,
+                data_since: None,
                 lock_data,
+                backup_days,
                 assets,
                 private,
                 app_registration: t["app_registration"].as_str().map(str::to_owned),
@@ -318,7 +327,9 @@ async fn target_ctx(app: &str, env: &Env<'_>, t: &Value, assets: Option<Arc<Asse
                 vars,
                 secret_refs,
                 allowed_origins,
+                data: None,
                 lock_data,
+                backup_days,
                 assets,
                 private,
                 callees,
@@ -337,6 +348,7 @@ async fn target_ctx(app: &str, env: &Env<'_>, t: &Value, assets: Option<Arc<Asse
                 secret_refs,
                 allowed_origins,
                 lock_data,
+                backup_days,
                 assets,
                 private,
                 callees,
@@ -495,6 +507,48 @@ impl TargetCtx {
         match (self, &built.azure_binary) {
             (TargetCtx::Azure(t, _), Some(bin)) => Ok(Some(rondine_azure::provision::package(&m.azure, t, bin).map_err(s)?)),
             _ => Ok(None),
+        }
+    }
+
+    /// Uses the copy of the tables that the cloud says is in use, or `want` (`original` or a copy).
+    async fn use_data(&mut self, m: &Manifests, want: Option<&str>) -> Result<(), String> {
+        let copy = match want {
+            None => None,
+            Some("original") => Some(None),
+            Some(v) if rondine::restore::is_copy_name(v) => Some(Some(v.to_owned())),
+            Some(v) => return Err(format!("`{v}` is not a copy of the tables; use a name that `rondine restore` printed, or `original`")),
+        };
+        macro_rules! use_data {
+            ($t:expr, $c:expr, $adapter:ident, $manifest:expr) => {{
+                $t.data = match copy {
+                    Some(c) => c,
+                    None => $adapter::provision::data_in_use($c, $t).await.map_err(s)?,
+                };
+                // never point an app at tables that aren't there: `up` would create empty ones
+                if want.is_some() || $t.data.is_some() {
+                    $adapter::provision::check_data($c, $t, $manifest).await.map_err(s)?;
+                }
+            }};
+        }
+        match self {
+            TargetCtx::Aws(t, c) => use_data!(t, c, rondine_aws, &m.aws),
+            TargetCtx::Azure(t, c) => {
+                use_data!(t, c, rondine_azure, &m.azure);
+                t.data_since = rondine_azure::provision::data_since(c, t).await.map_err(s)?;
+            }
+            TargetCtx::Gcp(t, c) => use_data!(t, c, rondine_gcp, &m.gcp),
+            TargetCtx::Cloudflare(..) if want.is_some() => return Err(NO_COPIES.to_owned()),
+            TargetCtx::Cloudflare(..) => {}
+        }
+        Ok(())
+    }
+
+    async fn restore(&self, m: &Manifests, to: rondine::Timestamp, log: &(dyn Fn(String) + Sync)) -> Result<(), String> {
+        match self {
+            TargetCtx::Aws(t, c) => rondine_aws::provision::restore(c, t, &m.aws, to, log).await.map_err(s),
+            TargetCtx::Azure(t, c) => rondine_azure::provision::restore(c, t, &m.azure, to, log).await.map_err(s),
+            TargetCtx::Gcp(t, c) => rondine_gcp::provision::restore(c, t, &m.gcp, to, log).await.map_err(s),
+            TargetCtx::Cloudflare(..) => Err(NO_COPIES.to_owned()),
         }
     }
 
@@ -739,6 +793,8 @@ fn check_secret(declared: &[String], env: &Env<'_>, name: &str) -> Result<(), St
     Ok(())
 }
 
+const NO_COPIES: &str = "Cloudflare can't restore tables into a copy; `rondine rollback` takes the live ones back in place";
+
 // ---------------------------------------------------------------------- run
 
 pub fn run(p: &Project, cmd: Command, sel: Selection) -> Result<(), String> {
@@ -800,10 +856,15 @@ pub fn run(p: &Project, cmd: Command, sel: Selection) -> Result<(), String> {
             let manifests = Manifests::from_json(&release.manifest)?;
             let built = load_built(&release, &dir, &env)?;
             println!("rondine: release {}", release.id);
+            let data = match &cmd {
+                Command::Up { data, .. } => data.clone(),
+                _ => None,
+            };
             rt.block_on(async {
                 let mut plans = Vec::new();
                 for t in &env.targets {
-                    let ctx = target_ctx(&app, &env, t, built.assets.clone()).await?;
+                    let mut ctx = target_ctx(&app, &env, t, built.assets.clone()).await?;
+                    ctx.use_data(&manifests, data.as_deref()).await?;
                     let mut plan = ctx.plan(&manifests, &built).await?;
                     let steps = ctx.extensions(p, &app, &env, t, &manifests, Phase::Plan).await?;
                     let extend = add_extension_steps(&mut plan, &steps);
@@ -823,6 +884,9 @@ pub fn run(p: &Project, cmd: Command, sel: Selection) -> Result<(), String> {
                 } else {
                     ("\nApply these changes? [y/N]".to_owned(), "y".to_owned())
                 };
+                if let Some(d) = &data {
+                    println!("\nThe app will use the tables of `{d}`. What was written to the ones it uses now stays there.");
+                }
                 if !yes && !confirm(&prompt, &expected) {
                     return Err("cancelled".to_owned());
                 }
@@ -842,6 +906,52 @@ pub fn run(p: &Project, cmd: Command, sel: Selection) -> Result<(), String> {
                 Ok(())
             })
         }
+        Command::Rollback { to, yes } => rt.block_on(async {
+            let to = to.map(|t| rondine::restore::parse_time(&t)).transpose().map_err(s)?;
+            let mut targets = Vec::new();
+            for t in &env.targets {
+                match target_ctx(&app, &env, t, None).await? {
+                    TargetCtx::Cloudflare(t, c) => targets.push((t, c)),
+                    ctx => {
+                        return Err(format!("{} can't go back in place; use `rondine restore` and `rondine repoint`, or choose a target with `--target`", ctx.target()))
+                    }
+                }
+            }
+            match to {
+                Some(to) => println!("This takes the live tables of `{}` back to {to}. Everything written since is lost, unless you undo it.", env.name),
+                None => println!("This takes back the last rollback of `{}`. Everything written since that rollback is lost.", env.name),
+            }
+            println!("The app is paused meanwhile: requests get a 503, queue messages wait, and schedules are skipped. Files stay as they are.");
+            if (!yes || env.production) && !confirm(&format!("Type `{}` to continue:", env.name), &env.name) {
+                return Err("cancelled".to_owned());
+            }
+            for (t, c) in &targets {
+                println!("{}:", t.target);
+                rondine_cloudflare::provision::rollback(c, t, to, &log).await.map_err(s)?;
+            }
+            if to.is_some() {
+                println!("\nto take this back: rondine rollback {} --undo", env.name);
+            }
+            Ok(())
+        }),
+        Command::Restore { to, yes } => rt.block_on(async {
+            let to = rondine::restore::parse_time(&to).map_err(s)?;
+            let manifests = Manifests::from_json(manifest)?;
+            let name = rondine::restore::copy_name(to);
+            println!("This restores the tables of `{}`, as they were at {to}, into the new copy `{name}`.", env.name);
+            println!("The app keeps using the tables it has. The copy costs money until you delete it. Files aren't restored.");
+            if !yes && !confirm("Continue? [y/N]", "y") {
+                return Err("cancelled".to_owned());
+            }
+            for t in &env.targets {
+                let mut ctx = target_ctx(&app, &env, t, None).await?;
+                ctx.use_data(&manifests, None).await?;
+                println!("{}:", ctx.target());
+                ctx.restore(&manifests, to, &log).await?;
+            }
+            println!("\nlet the app use it with: rondine repoint {} --data {name}", env.name);
+            Ok(())
+        }),
         Command::Status => rt.block_on(async {
             for t in &env.targets {
                 let ctx = target_ctx(&app, &env, t, None).await?;
@@ -886,7 +996,9 @@ pub fn run(p: &Project, cmd: Command, sel: Selection) -> Result<(), String> {
                 return Err("cancelled".to_owned());
             }
             for t in &env.targets {
-                let ctx = target_ctx(&app, &env, t, None).await?;
+                let mut ctx = target_ctx(&app, &env, t, None).await?;
+                // a copy that is incomplete must not stop `down`
+                let _ = ctx.use_data(&manifests, None).await;
                 println!("{}:", ctx.target());
                 ctx.extensions(p, &app, &env, t, &manifests, Phase::Down { delete_data }).await?;
                 ctx.down(&manifests, delete_data, &log).await?;

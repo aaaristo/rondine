@@ -18,10 +18,13 @@ use std::collections::HashMap;
 use std::time::Duration;
 
 mod cron;
+mod backup;
+mod restore;
 mod spec;
 mod target;
 
 pub use cron::to_aws_cron;
+pub use restore::{check_data, data_in_use, restore};
 pub use spec::{ManifestSpec, Names, TableSpec, TargetSpec};
 pub use target::{apply, data_locked, down, plan, secret_set, secret_status, status, Artifact, Change, Clients, Outputs, Plan, SecretStatus, Status, Step};
 
@@ -125,6 +128,12 @@ pub async fn ensure_table(client: &aws_sdk_dynamodb::Client, physical: &str, des
             wait_active(client, physical).await?;
         }
         Some(t) => {
+            // a restored table has no stream
+            if !t.stream_specification().is_some_and(|s| s.stream_enabled()) {
+                let stream = build(StreamSpecification::builder().stream_enabled(true).stream_view_type(StreamViewType::NewImage).build())?;
+                client.update_table().table_name(physical).stream_specification(stream).send().await.map_err(err("UpdateTable"))?;
+                wait_active(client, physical).await?;
+            }
             let have: Vec<String> = t.global_secondary_indexes().iter().filter_map(|g| g.index_name().map(str::to_owned)).collect();
             for ix in desc.indexes.iter().filter(|ix| !have.contains(&gsi_name(&ix.name))) {
                 // DynamoDB adds one GSI per update

@@ -11,6 +11,7 @@
 
 use super::access::{self, Access};
 use super::arm::Arm;
+use super::restore;
 use super::package::{functions, Artifact, COSMOS_CONNECTION, STORAGE_CONNECTION};
 use super::spec::{hash, ManifestSpec, Names, TargetSpec, DEPLOYMENT_CONTAINER, LEASE_CONTAINER};
 use crate::auth::{Credential, DefaultCredential, ARM_SCOPE};
@@ -26,10 +27,10 @@ use std::fmt;
 use std::sync::Arc;
 use std::time::Duration;
 
-const API_RG: &str = "2021-04-01";
+pub(super) const API_RG: &str = "2021-04-01";
 const API_SUB: &str = "2022-12-01";
 const API_STORAGE: &str = "2023-05-01";
-const API_COSMOS: &str = "2024-11-15";
+pub(super) const API_COSMOS: &str = "2024-11-15";
 const API_VAULT: &str = "2023-07-01";
 pub(super) const API_WEB: &str = "2024-04-01";
 const API_AUTH: &str = "2022-04-01";
@@ -192,7 +193,7 @@ pub fn check_owner(kind: &str, physical: &str, tags: &HashMap<String, String>, t
 
 /// Signed-in identity check: the target's declared subscription must be the one the
 /// credential reaches (and belong to the declared tenant). Returns the subscription id.
-async fn identity(c: &Clients, t: &TargetSpec) -> Result<String> {
+pub(super) async fn identity(c: &Clients, t: &TargetSpec) -> Result<String> {
     let want = t.account.clone().ok_or_else(|| {
         Error::invalid(format!("target `{}` declares no Azure subscription; add `.subscription(\"<id>\")`", t.target))
     })?;
@@ -275,15 +276,15 @@ pub fn check_manifest(m: &ManifestSpec) -> Result<()> {
 
 /// ARM resource ids of the target.
 pub(super) struct Ids {
-    sub: String,
-    rg: String,
+    pub(super) sub: String,
+    pub(super) rg: String,
 }
 
 impl Ids {
     pub(super) fn new(sub: &str, n: &Names) -> Self {
         Ids { sub: sub.to_owned(), rg: n.resource_group() }
     }
-    fn group(&self) -> String {
+    pub(super) fn group(&self) -> String {
         format!("/subscriptions/{}/resourceGroups/{}", self.sub, self.rg)
     }
     fn resource(&self, kind: &str, name: &str) -> String {
@@ -292,7 +293,7 @@ impl Ids {
     fn storage(&self, n: &Names) -> String {
         self.resource("Microsoft.Storage/storageAccounts", &n.storage_account())
     }
-    fn cosmos(&self, n: &Names) -> String {
+    pub(super) fn cosmos(&self, n: &Names) -> String {
         self.resource("Microsoft.DocumentDB/databaseAccounts", &n.cosmos_account())
     }
     fn vault(&self, n: &Names) -> String {
@@ -557,6 +558,24 @@ pub async fn plan(c: &Clients, t: &TargetSpec, m: &ManifestSpec, artifact_hash: 
     let have_vault = top("key vault", "Microsoft.KeyVault/vaults", "secrets", n.key_vault())?;
     let _ = top("plan", "Microsoft.Web/serverfarms", "flex consumption", n.plan())?;
 
+    if t.backup_days.is_some_and(|d| d > 0) {
+        let account = if have_cosmos { c.arm.get(&ids.cosmos(&n), API_COSMOS).await?.unwrap_or(Value::Null) } else { Value::Null };
+        let change = if !have_cosmos {
+            Change::Create
+        } else if has_backups(&account, t.backup_days) {
+            Change::Keep
+        } else {
+            Change::Update("continuous backups; this can't be undone".into())
+        };
+        steps.push(step("backups", "documents", &n.cosmos_account(), change));
+    }
+    if let (Some(on), true) = (t.lock_data, have_cosmos && have_storage) {
+        let have = c.arm.get(&lock_path(&ids.cosmos(&n)), API_LOCK).await?.is_some() && c.arm.get(&lock_path(&ids.storage(&n)), API_LOCK).await?.is_some();
+        if have != on {
+            steps.push(step("lock", "accounts", &ids.rg, if on { Change::Create } else { Change::Delete }));
+        }
+    }
+
     // data
     let db = n.database(&m.app);
     let containers = if have_cosmos {
@@ -581,6 +600,9 @@ pub async fn plan(c: &Clients, t: &TargetSpec, m: &ManifestSpec, artifact_hash: 
     let (blobs, queues) = if have_storage {
         let sa = ids.storage(&n);
         let blob_service = c.arm.get(&format!("{sa}/blobServices/default"), API_STORAGE).await?.unwrap_or(Value::Null);
+        if !keeps_files(&blob_service, t.backup_days) {
+            steps.push(step("backups", "files", &n.storage_account(), Change::Update("how long deleted files are kept".into())));
+        }
         if cors_of(&blob_service) != wanted_cors(t) {
             steps.push(step("blob service", "browser access", &n.storage_account(), Change::Update("websites that may use presigned URLs".into())));
         }
@@ -749,11 +771,69 @@ fn cors_of(blob_service: &Value) -> Value {
     if rules.is_array() { rules.clone() } else { json!([]) }
 }
 
+/// Whether deleted and overwritten files are kept as long as wanted.
+fn keeps_files(blob_service: &Value, days: Option<u32>) -> bool {
+    let kept = |k: &str| {
+        let p = &blob_service["properties"][k];
+        if p["enabled"] == true { p["days"].as_u64().unwrap_or(0) as u32 } else { 0 }
+    };
+    days.is_none_or(|d| kept("deleteRetentionPolicy") == d && kept("containerDeleteRetentionPolicy") == d)
+}
+
+/// Point-in-time backups of the documents. An account never goes back from continuous backups.
+fn backup_policy(days: u32) -> Value {
+    json!({ "type": "Continuous", "continuousModeProperties": { "tier": if days > 7 { "Continuous30Days" } else { "Continuous7Days" } } })
+}
+
+fn has_backups(cosmos: &Value, days: Option<u32>) -> bool {
+    let Some(days) = days.filter(|d| *d > 0) else { return true };
+    let (have, want) = (&cosmos["properties"]["backupPolicy"], backup_policy(days));
+    have["type"] == want["type"] && have["continuousModeProperties"]["tier"] == want["continuousModeProperties"]["tier"]
+}
+
+const API_LOCK: &str = "2020-05-01";
+
+/// The management lock on an account that holds data: nobody can delete the account before it is
+/// taken off. It doesn't cover single documents and files.
+fn lock_path(account: &str) -> String {
+    format!("{account}/providers/Microsoft.Authorization/locks/rondine-data")
+}
+
+async fn set_locks(c: &Clients, ids: &Ids, n: &Names, on: bool) -> Result<bool> {
+    let mut changed = false;
+    let mut accounts = vec![(ids.storage(n), API_STORAGE)];
+    // with every restored copy
+    for r in c.arm.list(&format!("{}/resources", ids.group()), API_RG).await? {
+        if r["type"].as_str().is_some_and(|v| v.eq_ignore_ascii_case("Microsoft.DocumentDB/databaseAccounts")) {
+            accounts.extend(r["id"].as_str().map(|id| (id.to_owned(), API_COSMOS)));
+        }
+    }
+    for (account, api) in accounts {
+        let path = lock_path(&account);
+        if c.arm.get(&account, api).await?.is_none() || c.arm.get(&path, API_LOCK).await?.is_some() == on {
+            continue;
+        }
+        if on {
+            let body = json!({ "properties": { "level": "CanNotDelete", "notes": "Production data. Taken off by rondine when the environment allows deleting its data." } });
+            c.arm.put_plain(&path, API_LOCK, &body).await?;
+        } else {
+            c.arm.delete(&path, API_LOCK).await?;
+        }
+        changed = true;
+    }
+    Ok(changed)
+}
+
 /// The blob service settings with other CORS rules: a PUT replaces all of them, so what someone
 /// else set (soft delete, versioning) is sent back unchanged.
-fn with_cors(blob_service: &Value, rules: Value) -> Value {
+fn with_cors(blob_service: &Value, rules: Value, backup_days: Option<u32>) -> Value {
     let mut properties = blob_service["properties"].as_object().cloned().unwrap_or_default();
     properties.insert("cors".into(), json!({ "corsRules": rules }));
+    if let Some(days) = backup_days {
+        let keep = if days > 0 { json!({ "enabled": true, "days": days }) } else { json!({ "enabled": false }) };
+        properties.insert("deleteRetentionPolicy".into(), keep.clone());
+        properties.insert("containerDeleteRetentionPolicy".into(), keep);
+    }
     json!({ "properties": properties })
 }
 
@@ -773,8 +853,8 @@ fn storage_body(t: &TargetSpec) -> Value {
     })
 }
 
-fn cosmos_body(t: &TargetSpec) -> Value {
-    json!({
+pub(super) fn cosmos_body(t: &TargetSpec) -> Value {
+    let mut body = json!({
         "location": t.region,
         "kind": "GlobalDocumentDB",
         "tags": tags(t, "documents"),
@@ -788,7 +868,11 @@ fn cosmos_body(t: &TargetSpec) -> Value {
             "disableLocalAuth": true,
             "minimalTlsVersion": "Tls12"
         }
-    })
+    });
+    if let Some(days) = t.backup_days.filter(|d| *d > 0) {
+        body["properties"]["backupPolicy"] = backup_policy(days);
+    }
+    body
 }
 
 fn container_body(id: &str, pk_path: &str) -> Value {
@@ -1010,9 +1094,9 @@ pub async fn apply(c: &Clients, t: &TargetSpec, m: &ManifestSpec, artifact: &Art
     log(format!("storage account {}", n.storage_account()));
     let blob_service = format!("{sa}/blobServices/default");
     let have = c.arm.get(&blob_service, API_STORAGE).await?.unwrap_or(Value::Null);
-    if cors_of(&have) != wanted_cors(t) {
-        c.arm.put_plain(&blob_service, API_STORAGE, &with_cors(&have, wanted_cors(t))).await?;
-        log("browser access to blobs".to_owned());
+    if cors_of(&have) != wanted_cors(t) || !keeps_files(&have, t.backup_days) {
+        c.arm.put_plain(&blob_service, API_STORAGE, &with_cors(&have, wanted_cors(t), t.backup_days)).await?;
+        log("browser access to blobs, and how long deleted files are kept".to_owned());
     }
     for (_, container) in desired_containers(m, &n) {
         c.arm.put(&format!("{sa}/blobServices/default/containers/{container}"), API_STORAGE, &json!({ "properties": { "publicAccess": "None" } })).await?;
@@ -1063,6 +1147,12 @@ pub async fn apply(c: &Clients, t: &TargetSpec, m: &ManifestSpec, artifact: &Art
     }
     c.arm.put(&format!("{cosmos}/sqlDatabases/{db}/containers/{LEASE_CONTAINER}"), API_COSMOS, &container_body(LEASE_CONTAINER, "/id")).await?;
 
+    if let Some(on) = t.lock_data {
+        if set_locks(c, &ids, &n, on).await? {
+            log(format!("deletion locks {}", if on { "on" } else { "off" }));
+        }
+    }
+
     // secrets
     ensure_vault(c, t, &ids, &n, &tenant).await?;
     log(format!("key vault {}", n.key_vault()));
@@ -1104,6 +1194,15 @@ pub async fn apply(c: &Clients, t: &TargetSpec, m: &ManifestSpec, artifact: &Art
     if registration.is_some() {
         access::protect(c, &ids.site(&n), &principal, &tenant, registration.as_ref()).await?;
         log("only its callers may call it".to_owned());
+    }
+
+    // before the app switches: if this stops halfway, the next `up` finishes it
+    if restore::data_in_use(c, t).await? != t.data {
+        let g = c.arm.get(&ids.group(), API_RG).await?.unwrap_or(Value::Null);
+        let mut tags = g["tags"].as_object().cloned().unwrap_or_default();
+        restore::mark_in_use(t, &mut tags);
+        c.arm.put(&ids.group(), API_RG, &json!({ "location": t.region, "tags": tags })).await?;
+        log(format!("tables in use: {}", t.data.as_deref().unwrap_or("original")));
     }
 
     // configuration (replaces every setting, so removed variables disappear)
@@ -1164,28 +1263,13 @@ pub async fn down(c: &Clients, t: &TargetSpec, m: &ManifestSpec, delete_data: bo
         check_unlocked(t, is_locked(&group))?;
     }
 
-    if let Some(site) = c.arm.get(&ids.site(&n), API_WEB).await? {
-        check_owner("function app", &n.function_app(), &tag_map(&site), t)?;
-        for a in access::called_apps(c, t, m, &account).await?.into_iter().filter_map(|(_, _, a)| a) {
-            access::revoke(c, &a, &n, site["identity"]["principalId"].as_str()).await?;
-        }
-        if let Some(principal) = site["identity"]["principalId"].as_str() {
-            for (scope, role) in function_roles(&ids, &n) {
-                let path = format!("{scope}/providers/Microsoft.Authorization/roleAssignments/{}", assignment_name(&scope, role, principal));
-                c.arm.delete(&path, API_AUTH).await?;
-            }
-            if c.arm.get(&ids.cosmos(&n), API_COSMOS).await?.is_some() {
-                c.arm.delete(&cosmos_assignment_path(&ids, &n, principal, &n.database(&m.app)), API_COSMOS).await?;
-            }
-        }
-        c.arm.delete(&ids.site(&n), API_WEB).await?;
-        log(format!("function app {}", n.function_app()));
+    // the locks also keep permissions on the locked accounts from being removed
+    let relock = set_locks(c, &ids, &n, false).await?;
+    let removed = remove_compute(c, t, m, &account, &ids, &n, log).await;
+    if relock && !delete_data {
+        set_locks(c, &ids, &n, true).await?;
     }
-    if let Some(p) = c.arm.get(&ids.plan(&n), API_WEB).await? {
-        check_owner("plan", &n.plan(), &tag_map(&p), t)?;
-        c.arm.delete(&ids.plan(&n), API_WEB).await?;
-        log(format!("plan {}", n.plan()));
-    }
+    removed?;
     if !delete_data {
         return Ok(());
     }
@@ -1201,6 +1285,32 @@ pub async fn down(c: &Clients, t: &TargetSpec, m: &ManifestSpec, delete_data: bo
     }
     c.arm.delete(&ids.group(), API_RG).await?;
     log(format!("resource group {} (data deleted; the key vault stays soft-deleted for 7 days and is recovered by the next `up`)", ids.rg));
+    Ok(())
+}
+
+async fn remove_compute(c: &Clients, t: &TargetSpec, m: &ManifestSpec, account: &str, ids: &Ids, n: &Names, log: &(dyn Fn(String) + Sync)) -> Result<()> {
+    if let Some(site) = c.arm.get(&ids.site(n), API_WEB).await? {
+        check_owner("function app", &n.function_app(), &tag_map(&site), t)?;
+        for a in access::called_apps(c, t, m, account).await?.into_iter().filter_map(|(_, _, a)| a) {
+            access::revoke(c, &a, n, site["identity"]["principalId"].as_str()).await?;
+        }
+        if let Some(principal) = site["identity"]["principalId"].as_str() {
+            for (scope, role) in function_roles(ids, n) {
+                let path = format!("{scope}/providers/Microsoft.Authorization/roleAssignments/{}", assignment_name(&scope, role, principal));
+                c.arm.delete(&path, API_AUTH).await?;
+            }
+            if c.arm.get(&ids.cosmos(n), API_COSMOS).await?.is_some() {
+                c.arm.delete(&cosmos_assignment_path(ids, n, principal, &n.database(&m.app)), API_COSMOS).await?;
+            }
+        }
+        c.arm.delete(&ids.site(n), API_WEB).await?;
+        log(format!("function app {}", n.function_app()));
+    }
+    if let Some(p) = c.arm.get(&ids.plan(n), API_WEB).await? {
+        check_owner("plan", &n.plan(), &tag_map(&p), t)?;
+        c.arm.delete(&ids.plan(n), API_WEB).await?;
+        log(format!("plan {}", n.plan()));
+    }
     Ok(())
 }
 
@@ -1307,7 +1417,7 @@ mod tests {
         assert_eq!(cors_of(&Value::Null), wanted_cors(&t), "nothing to do without allowed websites");
         t.allowed_origins = vec!["https://app.acme.com".into()];
         let have = json!({ "properties": { "deleteRetentionPolicy": { "enabled": true, "days": 7 }, "cors": { "corsRules": [] } } });
-        let body = with_cors(&have, wanted_cors(&t));
+        let body = with_cors(&have, wanted_cors(&t), None);
         assert_eq!(body["properties"]["deleteRetentionPolicy"]["days"], 7);
         assert_eq!(cors_of(&body), wanted_cors(&t));
         assert_eq!(cors_of(&body)[0]["allowedOrigins"], json!(["https://app.acme.com"]));
@@ -1365,6 +1475,19 @@ mod tests {
         assert_eq!(b.container("orders").unwrap(), "orders");
         assert_eq!(b.queue_endpoint, format!("https://{}.queue.core.windows.net", n.storage_account()));
         assert!(!s.values().any(|v| v.contains("help@acme.com") && v.starts_with("https")), "no values leak into refs");
+    }
+
+    #[test]
+    fn backups_of_documents_and_files() {
+        let mut t = spec("prod");
+        assert!(cosmos_body(&t)["properties"].get("backupPolicy").is_none(), "left as it is");
+        t.backup_days = Some(7);
+        let body = cosmos_body(&t);
+        assert_eq!(body["properties"]["backupPolicy"]["continuousModeProperties"]["tier"], "Continuous7Days");
+        assert!(has_backups(&body, Some(7)) && !has_backups(&body, Some(30)) && has_backups(&body, Some(0)));
+        let blobs = with_cors(&json!({}), json!([]), Some(7));
+        assert!(keeps_files(&blobs, Some(7)) && !keeps_files(&blobs, Some(30)) && keeps_files(&blobs, None));
+        assert!(!keeps_files(&blobs, Some(0)) && keeps_files(&json!({}), Some(0)));
     }
 
     #[test]

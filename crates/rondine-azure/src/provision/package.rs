@@ -85,9 +85,7 @@ pub fn functions(m: &ManifestSpec, t: &TargetSpec) -> Result<Vec<(String, Value)
         ]}),
     )];
     for table in m.change_handlers.iter().map(|h| h.table.clone()).collect::<BTreeSet<_>>() {
-        out.push((
-            function_name(&Trigger::Change(table.clone())),
-            json!({
+        let mut def = json!({
                 "bindings": [{
                     "type": "cosmosDBTrigger", "direction": "in", "name": "documents",
                     "connection": COSMOS_CONNECTION,
@@ -102,8 +100,15 @@ pub fn functions(m: &ManifestSpec, t: &TargetSpec) -> Result<Vec<(String, Value)
                 // a failed batch is retried (at least once, in order) before the lease moves on
                 "retry": { "strategy": "exponentialBackoff", "maxRetryCount": 5,
                            "minimumInterval": "00:00:02", "maximumInterval": "00:01:00" }
-            }),
-        ));
+            });
+        // a restored copy: not everything in it again, and not the progress restored with it
+        if let (Some(copy), Some(since)) = (&t.data, &t.data_since) {
+            let b = &mut def["bindings"][0];
+            b["leaseContainerPrefix"] = json!(format!("{copy}-{table}-"));
+            b["startFromBeginning"] = json!(false);
+            b["startFromTime"] = json!(since);
+        }
+        out.push((function_name(&Trigger::Change(table.clone())), def));
     }
     for queue in m.message_handlers.iter().map(|h| h.queue.clone()).collect::<BTreeSet<_>>() {
         out.push((

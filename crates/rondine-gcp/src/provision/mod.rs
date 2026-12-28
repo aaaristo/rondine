@@ -54,11 +54,13 @@ use std::collections::HashMap;
 
 pub mod image;
 mod iam;
+mod restore;
 mod spec;
 mod target;
 mod token;
 
 pub use iam::Member;
+pub use restore::{check_data, data_in_use, restore};
 pub use spec::{IndexSpec, ManifestSpec, Names, QueueSpec, ScheduleSpec, TableSpec, TargetSpec};
 pub use target::{
     apply, data_locked, desired_indexes, down, plan, secret_set, secret_status, status, Apis, Artifact, Change, Clients, IndexDef, Outputs, Plan,

@@ -41,6 +41,7 @@ mod access;
 mod arm;
 mod cron;
 mod package;
+mod restore;
 mod spec;
 mod target;
 
@@ -48,6 +49,7 @@ pub use access::Access;
 pub use arm::{Arm, ARM_ENDPOINT};
 pub use cron::to_ncrontab;
 pub use package::{check_binary, functions, host_json, package, Artifact, HANDLER_EXECUTABLE};
+pub use restore::{check_data, data_in_use, data_since, restore};
 pub use spec::{ManifestSpec, Names, ScheduleSpec, TableSpec, TargetSpec, DEPLOYMENT_CONTAINER, LEASE_CONTAINER};
 pub use target::{
     app_settings, apply, data_locked, assignment_name, check_manifest, check_owner, down, plan, roles, secret_set, secret_status, status, tags,

@@ -277,6 +277,12 @@ answers instead of the network.
 they win over files, and unknown pages show `index.html`. Build the web app before `rondine up`.
 Everything in the folder except hidden files becomes public. The bucket name `web-assets` is reserved.
 
+**Backups and restore:** `.production()` turns on 7 days of backups; `.backups(30.days())` changes it.
+`rondine restore <env> --to "<UTC time>"` makes a copy of the tables and changes nothing else;
+`rondine repoint <env> --data <copy>` makes the app use it. Never run either for production unless the
+user asked for exactly that. Cloudflare has `rondine rollback <env> --to "<UTC time>"` instead: it changes
+the live tables in place and pauses the app, so the same rule applies.
+
 **Calling another Rondine app:** declare it with `App::new("orders").calls("billing")`, then
 `ctx.app("billing").post("/invoices").json(&x).await?` waits for the answer (an error status is still
 `Ok`; use `.error_for_status()?`), and `.send_later().await?` queues it with retries. A call sent later

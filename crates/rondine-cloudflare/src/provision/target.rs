@@ -132,7 +132,7 @@ fn step(kind: &'static str, logical: &str, physical: &str, change: Change) -> St
 // ------------------------------------------------------------------ reading
 
 /// Verifies the token and that it can reach the target's declared account.
-async fn identity(c: &Clients, t: &TargetSpec) -> Result<String> {
+pub(super) async fn identity(c: &Clients, t: &TargetSpec) -> Result<String> {
     let account = t.account()?.to_owned();
     let active = |v: &Option<Value>| v.as_ref().is_some_and(|v| v["status"] == "active");
     let user = c.api.get("/user/tokens/verify").await;
@@ -191,14 +191,14 @@ fn consumer_matches(have: &Value, want: &ConsumerSpec) -> bool {
 
 /// What the account says about the script.
 #[derive(Debug, Clone, Default)]
-struct ScriptState {
+pub(super) struct ScriptState {
     migration_tag: Option<String>,
     modified_on: Option<String>,
-    deployment: Option<String>,
+    pub(super) deployment: Option<String>,
     bindings: Vec<Value>,
 }
 
-async fn script(c: &Clients, account: &str, name: &str) -> Result<Option<ScriptState>> {
+pub(super) async fn script(c: &Clients, account: &str, name: &str) -> Result<Option<ScriptState>> {
     let scripts = c.api.get(&format!("/accounts/{account}/workers/scripts")).await?.unwrap_or(Value::Null);
     let Some(s) = scripts.as_array().and_then(|a| a.iter().find(|s| s["id"] == name)).cloned() else { return Ok(None) };
     let settings = c.api.get(&format!("/accounts/{account}/workers/scripts/{name}/settings")).await?.unwrap_or(Value::Null);
@@ -212,7 +212,7 @@ async fn script(c: &Clients, account: &str, name: &str) -> Result<Option<ScriptS
     }))
 }
 
-async fn secrets(c: &Clients, account: &str, script: &str) -> Result<BTreeSet<String>> {
+pub(super) async fn secrets(c: &Clients, account: &str, script: &str) -> Result<BTreeSet<String>> {
     let v = c.api.get(&format!("/accounts/{account}/workers/scripts/{script}/secrets")).await?.unwrap_or(Value::Null);
     Ok(v.as_array().map(|a| a.iter().filter_map(|s| s["name"].as_str().map(str::to_owned)).collect()).unwrap_or_default())
 }
@@ -225,7 +225,7 @@ async fn schedules(c: &Clients, account: &str, script: &str) -> Result<Vec<Strin
     Ok(out)
 }
 
-async fn account_subdomain(c: &Clients, account: &str) -> Result<Option<String>> {
+pub(super) async fn account_subdomain(c: &Clients, account: &str) -> Result<Option<String>> {
     Ok(c.api
         .get(&format!("/accounts/{account}/workers/subdomain"))
         .await?
@@ -237,7 +237,7 @@ async fn workers_dev_enabled(c: &Clients, account: &str, script: &str) -> Result
 }
 
 /// The public URL presigned blob URLs use.
-fn public_url(t: &TargetSpec, script: &str, subdomain: Option<&str>) -> Option<String> {
+pub(super) fn public_url(t: &TargetSpec, script: &str, subdomain: Option<&str>) -> Option<String> {
     t.public_url.clone().or_else(|| subdomain.map(|s| workers_dev_url(script, s)))
 }
 
@@ -282,6 +282,9 @@ pub async fn plan(c: &Clients, t: &TargetSpec, m: &ManifestSpec, artifact_hash: 
         let physical = n.bucket(&b.name);
         let change = if bucket_exists(c, &account, &physical).await? { Change::Keep } else { Change::Create };
         steps.push(step("bucket", &b.name, &physical, change));
+        if t.backup_days.is_some_and(|d| d > 0) && b.name != rondine::assets::BUCKET {
+            steps.push(step("backups", &b.name, &physical, Change::Attention("Cloudflare keeps no backups of files; tables are covered".into())));
+        }
     }
     let have_queues = queues(c, &account).await?;
     for q in queue_names(t, m) {
@@ -378,7 +381,7 @@ pub async fn plan(c: &Clients, t: &TargetSpec, m: &ManifestSpec, artifact_hash: 
 
 // ------------------------------------------------------------------ apply
 
-fn random_hex(bytes: usize) -> String {
+pub(super) fn random_hex(bytes: usize) -> String {
     let mut b = vec![0u8; bytes];
     getrandom::getrandom(&mut b).expect("OS randomness");
     b.iter().map(|x| format!("{x:02x}")).collect()
