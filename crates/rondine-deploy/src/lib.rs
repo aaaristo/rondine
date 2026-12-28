@@ -26,19 +26,20 @@
 
 mod check;
 mod describe;
-mod generator;
+pub mod extension;
 pub mod providers;
 mod topology;
 
 pub use check::check;
 pub use describe::{describe, Describe, PROTOCOL_VERSION};
-pub use generator::{GeneratedFile, Generator, Output};
+pub use extension::{Extension, ExtensionCtx, ExtensionResult, Place, Step};
 pub use providers::{aws, azure, cloudflare, gcp, local};
 pub use topology::{link, Env, Environments, Link, Replication, ResourceRef, Target, TargetName};
 
 pub mod prelude {
     pub use crate::topology::{link, Env, Environments, Replication, Target};
-    pub use crate::{targets, Generator};
+    pub use crate::extension::{Extension, ExtensionCtx, ExtensionResult, Place, Step};
+    pub use crate::targets;
 }
 
 /// Turns typed targets into a list: `targets![&aws_eu, &azure_eu]`.
@@ -59,13 +60,10 @@ pub fn run(app: rondine::App, envs: Environments) {
             let d = describe(&app, &envs);
             println!("{}", serde_json::to_string_pretty(&d).expect("describe output serializes"));
         }
-        ["__rondine", "generate", env, target, out_dir] => {
-            match generator::run_generator(&app, &envs, env, target, std::path::Path::new(out_dir)) {
-                Ok(files) => println!("{}", serde_json::json!({ "files": files })),
-                Err(e) => {
-                    eprintln!("{e}");
-                    std::process::exit(1);
-                }
+        ["__rondine", "extension", phase, request, response] => {
+            if let Err(e) = extension::run(app.name(), &envs, phase, request.as_ref(), response.as_ref()) {
+                eprintln!("{e}");
+                std::process::exit(1);
             }
         }
         _ => {

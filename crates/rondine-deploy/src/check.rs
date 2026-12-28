@@ -1,3 +1,4 @@
+use crate::extension::vars_of;
 use crate::topology::{Environments, Mesh, Target};
 use rondine::app::Manifest;
 use rondine::entity::Replicate;
@@ -89,8 +90,33 @@ pub fn check(manifest: &Manifest, envs: &Environments) -> Vec<String> {
                 errs.push(p(format!("sets variable `{var}`, which the app does not declare")));
             }
         }
+        let mut from_extensions = Vec::new();
+        for t in &env.targets {
+            let mut ext_names = HashSet::new();
+            for e in t.extensions() {
+                if let Err(e) = validate_resource_name("extension", e.name()) {
+                    errs.push(p(e));
+                }
+                if !ext_names.insert(e.name()) {
+                    errs.push(p(format!("target `{}` has two extensions named `{}`", t.name(), e.name())));
+                }
+            }
+            let mut provided = HashSet::new();
+            for (ext, var, _) in vars_of(&manifest.app, name, env, t) {
+                let who = format!("extension `{ext}` of target `{}` provides `{var}`", t.name());
+                if !manifest.vars.iter().any(|v| v.name == var) {
+                    errs.push(p(format!("{who}, which the app does not declare with `.var(..)`")));
+                }
+                if env.vars.contains_key(&var) || provided.contains(&var) {
+                    errs.push(p(format!("{who}, which is already set")));
+                }
+                provided.insert(var);
+            }
+            from_extensions.push(provided);
+        }
         for v in manifest.vars.iter().filter(|v| v.default.is_none()) {
-            if !env.vars.contains_key(v.name) {
+            let extensions_do = !from_extensions.is_empty() && from_extensions.iter().all(|p| p.contains(v.name));
+            if !env.vars.contains_key(v.name) && !extensions_do {
                 errs.push(p(format!("does not set the required variable `{}`", v.name)));
             }
         }

@@ -1,9 +1,12 @@
+use crate::extension::vars_of;
 use crate::topology::{Env, Environments, Replication, Target};
 use rondine::app::Manifest;
 use serde::Serialize;
+use std::collections::BTreeMap;
 
-/// Version of the CLI ⇄ deploy binary protocol.
-pub const PROTOCOL_VERSION: u32 = 1;
+/// Version of the CLI ⇄ deploy binary protocol. 2 added allowed origins and extensions, which an
+/// older CLI would silently leave out.
+pub const PROTOCOL_VERSION: u32 = 2;
 
 /// What `<deploy binary> __rondine describe` prints.
 #[derive(Debug, Serialize)]
@@ -27,11 +30,18 @@ pub struct EnvDescribe {
     pub vars: std::collections::BTreeMap<String, String>,
     pub secrets: std::collections::BTreeSet<String>,
     pub allowed_origins: std::collections::BTreeSet<String>,
+    /// Target → variables its extensions provide.
+    pub extension_vars: BTreeMap<String, BTreeMap<String, String>>,
 }
 
 impl EnvDescribe {
-    fn new(name: &str, e: &Env) -> Self {
-        EnvDescribe { name: name.to_owned(), production: e.production, targets: e.targets.clone(), leader: e.leader.clone(), replication: e.replication.clone(), vars: e.vars.clone(), secrets: e.secrets.clone(), allowed_origins: e.allowed_origins.clone() }
+    fn new(app: &str, name: &str, e: &Env) -> Self {
+        let extension_vars = e
+            .targets
+            .iter()
+            .map(|t| (t.name().to_owned(), vars_of(app, name, e, t).into_iter().map(|(_, k, v)| (k, v)).collect()))
+            .collect();
+        EnvDescribe { name: name.to_owned(), production: e.production, targets: e.targets.clone(), leader: e.leader.clone(), replication: e.replication.clone(), vars: e.vars.clone(), secrets: e.secrets.clone(), allowed_origins: e.allowed_origins.clone(), extension_vars }
     }
 }
 
@@ -47,7 +57,7 @@ pub fn describe(app: &rondine::App, envs: &Environments) -> Describe {
         deploy_version: env!("CARGO_PKG_VERSION"),
         manifest,
         default_env: envs.default_env.clone(),
-        environments: envs.envs.iter().map(|(n, e)| EnvDescribe::new(n, e)).collect(),
+        environments: envs.envs.iter().map(|(n, e)| EnvDescribe::new(app.name(), n, e)).collect(),
         errors,
     }
 }

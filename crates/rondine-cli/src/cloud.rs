@@ -3,6 +3,7 @@
 //! selects targets, builds once per provider, prints plans and asks for confirmation.
 
 use crate::describe::describe;
+use crate::extension::{self, Phase};
 use crate::project::Project;
 use crate::release::{self, Files, Release};
 use serde_json::Value;
@@ -243,7 +244,8 @@ async fn target_ctx(app: &str, env: &Env<'_>, t: &Value) -> Result<TargetCtx, St
     let name = t["name"].as_str().unwrap_or_default().to_owned();
     let leader = env.leader.as_deref() == Some(name.as_str());
     let region = t["region"].as_str().unwrap_or_default().to_owned();
-    let vars = strings(&env.json["vars"]);
+    let mut vars = strings(&env.json["vars"]);
+    vars.extend(strings(&env.json["extension_vars"][&name]));
     let secret_refs = strings(&t["secret_refs"]);
     let allowed_origins: Vec<String> = string_list(&env.json["allowed_origins"]);
     let suffix = t["suffix"].as_str().map(str::to_owned);
@@ -368,6 +370,10 @@ fn load_built(release: &Release, dir: &std::path::Path, env: &Env<'_>) -> Result
     Ok(built)
 }
 
+fn extension_var<'a>(env: &'a Env<'_>, t: &Value, var: &str) -> Option<&'a str> {
+    env.json["extension_vars"][t["name"].as_str().unwrap_or_default()][var].as_str()
+}
+
 /// A release may be older than the deploy crate, whose checks only cover the current app.
 fn check_release(release: &Release, app: &str, env: &Env<'_>) -> Result<(), String> {
     let id = &release.id;
@@ -378,7 +384,9 @@ fn check_release(release: &Release, app: &str, env: &Env<'_>) -> Result<(), Stri
     let list = |k: &str| release.manifest[k].as_array().cloned().unwrap_or_default();
     for v in list("vars") {
         let name = v["name"].as_str().unwrap_or_default();
-        if v["default"].is_null() && env.json["vars"][name].is_null() {
+        let from_extensions =
+            !env.targets.is_empty() && env.targets.iter().all(|t| extension_var(env, t, name).is_some());
+        if v["default"].is_null() && env.json["vars"][name].is_null() && !from_extensions {
             return Err(format!("release {id} needs the variable `{name}`, which environment `{}` does not set", env.name));
         }
     }
@@ -537,6 +545,96 @@ impl TargetCtx {
     }
 }
 
+// --------------------------------------------------------------- extensions
+
+impl TargetCtx {
+    /// The real names of the app's resources, for extensions.
+    fn names(&self, m: &Manifests, account: &str) -> BTreeMap<String, String> {
+        let mut out = BTreeMap::new();
+        let mut add = |k: &str, v: String| {
+            out.insert(k.to_owned(), v);
+        };
+        macro_rules! data {
+            ($m:expr, $table:expr, $bucket:expr, $queue:expr) => {
+                $m.tables.iter().for_each(|x| add(&format!("table/{}", x.name), $table(&x.name)));
+                $m.buckets.iter().for_each(|x| add(&format!("bucket/{}", x.name), $bucket(&x.name)));
+                $m.queues.iter().for_each(|x| add(&format!("queue/{}", x.name), $queue(&x.name)));
+            };
+        }
+        match self {
+            TargetCtx::Aws(t, _) => {
+                let n = rondine_aws::provision::Names::new(t);
+                data!(m.aws, |x: &str| n.table(x), |x: &str| n.bucket(x, account, &t.region), |x: &str| n.queue(x));
+                add("function", n.function());
+                add("identity", n.role());
+            }
+            TargetCtx::Azure(t, _) => {
+                let n = rondine_azure::provision::Names::new(t);
+                data!(m.azure, |x: &str| n.container(x), |x: &str| n.blob_container(x), |x: &str| n.queue(x));
+                add("function", n.function_app());
+                add("resource_group", n.resource_group());
+                add("cosmos_account", n.cosmos_account());
+                add("database", n.database(&t.app));
+                add("storage_account", n.storage_account());
+                add("key_vault", n.key_vault());
+            }
+            TargetCtx::Gcp(t, _) => {
+                let n = rondine_gcp::provision::Names::new(t);
+                let project = t.account.as_deref().unwrap_or(account);
+                data!(m.gcp, |x: &str| n.collection(x), |x: &str| n.bucket(x, project, &t.region), |x: &str| n.topic(x));
+                add("function", n.service());
+                add("identity", format!("{}@{project}.iam.gserviceaccount.com", n.runtime_account()));
+            }
+            TargetCtx::Cloudflare(t, _) => {
+                let n = rondine_cloudflare::provision::Names::new(t);
+                // tables live inside the Worker's Durable Objects, so they have no name of their own
+                m.cloudflare.buckets.iter().for_each(|x| add(&format!("bucket/{}", x.name), n.bucket(&x.name)));
+                m.cloudflare.queues.iter().for_each(|x| add(&format!("queue/{}", x.name), n.queue(&x.name)));
+                add("function", n.script());
+            }
+        }
+        out
+    }
+
+    /// Runs one phase of the target's extensions, if it has any. The status request also checks
+    /// that the credentials belong to the declared account, before any extension runs.
+    async fn extensions(&self, p: &Project, app: &str, env: &Env<'_>, t: &Value, m: &Manifests, phase: Phase) -> Result<Vec<Value>, String> {
+        if t["extensions"].as_array().is_none_or(Vec::is_empty) {
+            return Ok(Vec::new());
+        }
+        let status = self.status().await?;
+        let aws = matches!(self, TargetCtx::Aws(..));
+        let request = extension::Request {
+            env: &env.name,
+            target: self.target(),
+            names: self.names(m, &status.account),
+            url: status.url,
+            profile: aws_profile(app, t).filter(|_| aws),
+            endpoint: std::env::var("RONDINE_AWS_ENDPOINT").ok().filter(|_| aws),
+        };
+        extension::run(p, phase, &request)
+    }
+}
+
+/// Adds the extensions' steps to the preview. Returns whether any of them is a change.
+fn add_extension_steps(plan: &mut PlanView, steps: &[Value]) -> bool {
+    let mut changes = false;
+    for s in steps {
+        let text = |k: &str| s[k].as_str().unwrap_or_default().to_owned();
+        let why = text("why");
+        let (marker, line) = match s["change"].as_str().unwrap_or_default() {
+            "create" => ("+", "create".to_owned()),
+            "update" => ("~", format!("update ({why})")),
+            "delete" => ("-", "delete".to_owned()),
+            "keep" => (" ", "no change".to_owned()),
+            _ => ("!", format!("attention: {why}")),
+        };
+        changes |= matches!(marker, "+" | "~" | "-");
+        plan.steps.push(StepView { kind: text("kind"), logical: text("extension"), physical: text("name"), marker, text: line });
+    }
+    changes
+}
+
 // ------------------------------------------------------------------- helpers
 
 fn runtime() -> Result<tokio::runtime::Runtime, String> {
@@ -657,15 +755,17 @@ pub fn run(p: &Project, cmd: Command, sel: Selection) -> Result<(), String> {
                 let mut plans = Vec::new();
                 for t in &env.targets {
                     let ctx = target_ctx(&app, &env, t).await?;
-                    let plan = ctx.plan(&manifests, &built).await?;
+                    let mut plan = ctx.plan(&manifests, &built).await?;
+                    let steps = ctx.extensions(p, &app, &env, t, &manifests, Phase::Plan).await?;
+                    let extend = add_extension_steps(&mut plan, &steps);
                     print_plan(ctx.target(), &plan);
-                    plans.push((ctx, plan));
+                    plans.push((ctx, plan, *t, extend));
                 }
                 let Command::Up { yes, .. } = cmd else {
                     println!("\napply exactly this with: rondine up {} --artifact {}", env.name, release.id);
                     return Ok(());
                 };
-                if !plans.iter().any(|(_, p)| p.changes) {
+                if !plans.iter().any(|(_, p, _, extend)| p.changes || *extend) {
                     println!("\nenvironment `{}` is up to date", env.name);
                     return Ok(());
                 }
@@ -677,14 +777,18 @@ pub fn run(p: &Project, cmd: Command, sel: Selection) -> Result<(), String> {
                 if !yes && !confirm(&prompt, &expected) {
                     return Err("cancelled".to_owned());
                 }
-                for (ctx, plan) in &plans {
-                    if !plan.changes {
+                for (ctx, plan, t, extend) in &plans {
+                    if !plan.changes && !extend {
                         continue;
                     }
                     println!("\napplying {}:", ctx.target());
-                    if let Some(url) = ctx.apply(&manifests, &built, &log).await? {
-                        println!("  {} is live at {url}", ctx.target());
+                    if plan.changes {
+                        if let Some(url) = ctx.apply(&manifests, &built, &log).await? {
+                            println!("  {} is live at {url}", ctx.target());
+                        }
                     }
+                    // also when only the app changed: an extension may depend on it
+                    ctx.extensions(p, &app, &env, t, &manifests, Phase::Apply).await?;
                 }
                 Ok(())
             })
@@ -707,9 +811,9 @@ pub fn run(p: &Project, cmd: Command, sel: Selection) -> Result<(), String> {
         Command::Down { yes, delete_data } => rt.block_on(async {
             let manifests = Manifests::from_json(manifest)?;
             let what = if delete_data {
-                "the app, its triggers AND ALL DATA (tables, buckets, queues)"
+                "the app, its triggers, its extensions AND ALL DATA (tables, buckets, queues)"
             } else {
-                "the app and its triggers (data is kept)"
+                "the app, its triggers and its extensions (data is kept)"
             };
             println!("This removes {what} of environment `{}`.", env.name);
             if !yes && !confirm(&format!("Type `{}` to continue:", env.name), &env.name) {
@@ -718,6 +822,7 @@ pub fn run(p: &Project, cmd: Command, sel: Selection) -> Result<(), String> {
             for t in &env.targets {
                 let ctx = target_ctx(&app, &env, t).await?;
                 println!("{}:", ctx.target());
+                ctx.extensions(p, &app, &env, t, &manifests, Phase::Down { delete_data }).await?;
                 ctx.down(&manifests, delete_data, &log).await?;
             }
             Ok(())

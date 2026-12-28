@@ -222,6 +222,27 @@ an index or the TTL can't be patched (use `update` for those).
   API from a browser (CORS) and use presigned URLs, on every target.
 - `tick.deadline` / `tick.time_left(ctx.now())`: a scheduled run has 14 minutes on every target.
 
+## Extensions
+
+When an app needs something Rondine doesn't set up, add it yourself in the deploy crate. An
+extension is part of `rondine preview`, `up` and `down`:
+
+```rust
+impl Extension for LogRetention {
+    fn name(&self) -> &str { "log-retention" }
+    fn plan(&self, cx: &ExtensionCtx) -> ExtensionResult<Vec<Step>> { /* what would change */ }
+    fn apply(&self, cx: &ExtensionCtx) -> ExtensionResult<()> { /* create or update it */ }
+    fn down(&self, cx: &ExtensionCtx, delete_data: bool) -> ExtensionResult<()> { /* remove it */ }
+}
+
+aws::target("aws").account("..").region("eu-north-1").extension(LogRetention::days(30))
+```
+
+`cx` knows the real names (`cx.table::<Order>()?`, `cx.function()?`) and runs `aws`, `az` or `gcloud`
+for the right account and region: `cx.cloud(&["logs", "describe-log-groups"])?`. `fn vars` gives the
+app values it reads with `ctx.var(..)`. The complete example is in
+[`extensions.rs`](https://github.com/aaaristo/rondine/blob/main/examples/orders-deploy/src/extensions.rs).
+
 ## Portable limits
 
 <p align="center">
@@ -275,7 +296,7 @@ Schedules use 5-field cron in UTC, and idle SSE streams get a keep-alive every 1
 | `crates/rondine-macros` | `#[derive(Entity, KeyPart, Bucket, Message)]`, `#[endpoint]`, `#[on_change]`, `#[on_message]`, `#[schedule]` |
 | `crates/rondine-local` | Local adapter: one process per region, SQLite and the filesystem, replication between local regions, chaos mode. In-memory mode for tests. |
 | `crates/rondine-conformance` | Behaviour every adapter must show. A feature joins the core only when every adapter passes. |
-| `crates/rondine-deploy` | Topology in Rust: targets, bindings to existing infrastructure, replication links, leaders, custom generators |
+| `crates/rondine-deploy` | Topology in Rust: targets, bindings to existing infrastructure, replication links, leaders, extensions |
 | `crates/rondine-cli` | The `rondine` command |
 | `crates/rondine-aws` | AWS adapter: Lambda, DynamoDB with streams, S3, SQS, EventBridge Scheduler, Secrets Manager; plus its provisioner |
 | `crates/rondine-azure` | Azure adapter: Functions Flex Consumption (custom handler), Cosmos DB, Blob Storage, Storage Queues, timer triggers, Key Vault; plus its provisioner |

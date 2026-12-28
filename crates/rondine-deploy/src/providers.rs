@@ -1,7 +1,7 @@
 //! Typed target builders, one module per provider. Provider-specific options live
 //! only on that provider's target, so `azure::Network` cannot end up on an AWS target.
 
-use crate::generator::GeneratorRef;
+use crate::extension::ExtensionRef;
 use crate::topology::ResourceRef;
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -15,9 +15,10 @@ pub struct Binding {
 
 macro_rules! common_target_methods {
     () => {
-        /// Uses a custom generator for this target's infrastructure.
-        pub fn generator(mut self, g: impl crate::Generator + 'static) -> Self {
-            self.generator = Some(crate::generator::GeneratorRef::new(g));
+        /// Sets up something Rondine doesn't know about, with `preview`, `up` and `down`
+        /// (see [`crate::extension`]). Extensions are applied in the order they are added.
+        pub fn extension(mut self, e: impl crate::Extension + 'static) -> Self {
+            self.extensions.push(ExtensionRef::new(e));
             self
         }
     };
@@ -42,7 +43,7 @@ pub mod aws {
         pub bindings: Vec<Binding>,
         /// Secret name → existing Secrets Manager secret (name or ARN).
         pub secret_refs: std::collections::BTreeMap<String, String>,
-        pub generator: Option<GeneratorRef>,
+        pub extensions: Vec<ExtensionRef>,
     }
 
     pub fn target(name: &str) -> AwsTarget {
@@ -57,7 +58,7 @@ pub mod aws {
             vpc: None,
             bindings: Vec::new(),
             secret_refs: Default::default(),
-            generator: None,
+            extensions: Vec::new(),
         }
     }
 
@@ -171,7 +172,7 @@ pub mod azure {
         pub bindings: Vec<Binding>,
         /// Secret name → existing Key Vault secret (name in the target's vault, or a secret URI).
         pub secret_refs: std::collections::BTreeMap<String, String>,
-        pub generator: Option<GeneratorRef>,
+        pub extensions: Vec<ExtensionRef>,
     }
 
     pub fn target(name: &str) -> AzureTarget {
@@ -185,7 +186,7 @@ pub mod azure {
             identity: None,
             bindings: Vec::new(),
             secret_refs: Default::default(),
-            generator: None,
+            extensions: Vec::new(),
         }
     }
 
@@ -299,7 +300,7 @@ pub mod gcp {
         pub bindings: Vec<Binding>,
         /// Secret name → existing Secret Manager secret (`name`, `projects/p/secrets/s[/versions/v]`).
         pub secret_refs: std::collections::BTreeMap<String, String>,
-        pub generator: Option<GeneratorRef>,
+        pub extensions: Vec<ExtensionRef>,
     }
 
     pub fn target(name: &str) -> GcpTarget {
@@ -310,7 +311,7 @@ pub mod gcp {
             service_account: None,
             bindings: Vec::new(),
             secret_refs: Default::default(),
-            generator: None,
+            extensions: Vec::new(),
         }
     }
 
@@ -358,11 +359,11 @@ pub mod cloudflare {
         pub name: String,
         pub account: Option<String>,
         pub bindings: Vec<Binding>,
-        pub generator: Option<GeneratorRef>,
+        pub extensions: Vec<ExtensionRef>,
     }
 
     pub fn target(name: &str) -> CloudflareTarget {
-        CloudflareTarget { name: name.to_owned(), account: None, bindings: Vec::new(), generator: None }
+        CloudflareTarget { name: name.to_owned(), account: None, bindings: Vec::new(), extensions: Vec::new() }
     }
 
     impl CloudflareTarget {

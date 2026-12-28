@@ -30,6 +30,50 @@ fn app() -> App {
     App::new("shop").tables(tables![Order, Session]).bucket::<Invoices>().schedule(nightly)
 }
 
+/// Provides the variable `0` with a value made from the place.
+struct Provides(&'static str);
+impl Extension for Provides {
+    fn name(&self) -> &str {
+        "provides"
+    }
+    fn vars(&self, place: &Place) -> Vec<(String, String)> {
+        vec![(self.0.to_owned(), place.name("topic"))]
+    }
+    fn plan(&self, _: &ExtensionCtx) -> ExtensionResult<Vec<Step>> {
+        Ok(Vec::new())
+    }
+    fn apply(&self, _: &ExtensionCtx) -> ExtensionResult<()> {
+        Ok(())
+    }
+    fn down(&self, _: &ExtensionCtx, _: bool) -> ExtensionResult<()> {
+        Ok(())
+    }
+}
+
+#[test]
+fn extensions_provide_declared_variables() {
+    let app = app().var("TOPIC");
+    let target = || aws::target("aws").account("1").region("eu-north-1");
+    let envs = |env: Env| Environments::new().env("test", env);
+    let errors = |env: Env| check(&app.manifest(), &envs(env));
+
+    assert!(errors(Env::new().target(target()))[0].contains("does not set the required variable `TOPIC`"));
+    let good = || Env::new().target(target().extension(Provides("TOPIC")));
+    assert_eq!(errors(good()), Vec::<String>::new());
+    let d = serde_json::to_value(describe(&app, &envs(good()))).unwrap();
+    assert_eq!(d["environments"][0]["extension_vars"]["aws"]["TOPIC"], "shop-test-aws-topic");
+    assert_eq!(d["environments"][0]["targets"][0]["extensions"], serde_json::json!(["provides"]));
+
+    // every target needs the variable
+    let azure = azure::target("azure").subscription("s").region("italynorth");
+    assert!(errors(good().target(azure).leader(targets![target()])).iter().any(|e| e.contains("required variable `TOPIC`")));
+    assert!(errors(good().var("TOPIC", "x")).iter().any(|e| e.contains("already set")));
+    let undeclared = Env::new().var("TOPIC", "x").target(target().extension(Provides("OTHER")));
+    assert!(errors(undeclared).iter().any(|e| e.contains("does not declare")));
+    let twice = Env::new().target(target().extension(Provides("TOPIC")).extension(Provides("TOPIC")));
+    assert!(errors(twice).iter().any(|e| e.contains("two extensions named")));
+}
+
 #[test]
 fn allowed_websites_are_checked_and_described() {
     let env = |o: &str| Environments::new().env("dev", Env::new().target(local::target()).allow_origins([o]));
@@ -64,7 +108,7 @@ fn a_valid_topology_has_no_problems() {
         .default_env("dev");
     assert_eq!(check(&app().manifest(), &envs), Vec::<String>::new());
     let d = describe(&app(), &envs);
-    assert_eq!(d.protocol, 1);
+    assert_eq!(d.protocol, 2);
     assert_eq!(d.environments.len(), 4);
 }
 

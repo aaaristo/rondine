@@ -276,6 +276,16 @@ trailing `/`; `"*"` allows every website). Preflights, error responses and presi
 don't write `OPTIONS` endpoints or CORS headers. Cookies aren't sent across websites; use an
 `Authorization` header.
 
+**Something Rondine doesn't set up** (a topic, an alarm, an extra permission): write an `Extension` in
+the deploy crate and attach it with `.extension(..)` on the target; never create it by hand or from the
+app. `plan` must not change anything, `apply` must accept what already exists, and `down` must keep
+data unless `delete_data` is set. Get names from `cx` (`cx.table::<T>()?`, `cx.function()?`,
+`cx.identity()?`, `cx.name("topic")` for your own resources), and call the cloud with
+`cx.cloud(&["sns", "create-topic", ..])`. For a value the app needs, declare `.var("TOPIC_ARN")` in the
+app and return it from `vars`. Remove an extension's resources with `down` before deleting its code:
+afterwards Rondine no longer knows about them. On AWS, remove extra policies you put on the app's role
+in `down`, or the role can't be deleted.
+
 **Configuration:** `.var("NAME")`, `.var_or("NAME", "default")` and `.secret("NAME")` on `App`; read
 them with `ctx.var("NAME")` and `ctx.secret("NAME").await?`. Every environment in the deploy crate
 must provide them: `Env::new().var("NAME", "value").secret("NAME")`. In tests, use `.var(..)` and

@@ -6,6 +6,7 @@
 mod build;
 mod cloud;
 mod describe;
+mod extension;
 mod init;
 mod project;
 mod release;

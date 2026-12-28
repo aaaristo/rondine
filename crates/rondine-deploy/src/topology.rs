@@ -79,13 +79,13 @@ impl Target {
         }
     }
 
-    pub(crate) fn generator(&self) -> Option<&crate::generator::GeneratorRef> {
+    pub(crate) fn extensions(&self) -> &[crate::extension::ExtensionRef] {
         match self {
-            Target::Aws(t) => t.generator.as_ref(),
-            Target::Azure(t) => t.generator.as_ref(),
-            Target::Gcp(t) => t.generator.as_ref(),
-            Target::Cloudflare(t) => t.generator.as_ref(),
-            Target::Local(_) => None,
+            Target::Aws(t) => &t.extensions,
+            Target::Azure(t) => &t.extensions,
+            Target::Gcp(t) => &t.extensions,
+            Target::Cloudflare(t) => &t.extensions,
+            Target::Local(_) => &[],
         }
     }
 
