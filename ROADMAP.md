@@ -19,30 +19,37 @@ emulators.
 For environments marked `.production()`: refuse to delete data, turn on the cloud's deletion protection
 where it exists, and keep point-in-time backups, with a restore that is tested on every cloud.
 
+Alongside it, a smaller task: prebuilt downloads of the `rondine` command for macOS and Linux, so
+installing it no longer means compiling it.
+
 ## 3. CORS
 
 Let a website on another address call the API from a browser, and use presigned links to upload and
 download files.
 
-## 4. Extensions
+## 4. Static files for web apps
+
+Serve a web app's files at the same address as its API, uploaded with the same `rondine up`. One
+address means the web app needs no CORS.
+
+## 5. Extensions
 
 Let an app fill a gap in Rondine itself: set up something Rondine doesn't know about, as part of
 `preview`, `up` and `down`, and give the app access to it.
 
-## 5. Durable workflows
+## 6. Durable workflows
 
 Functions that save their progress step by step, survive crashes and can wait for days without
 running. A separate crate on top of Rondine, with the same behavior on every cloud.
 
-## 6. Custom domains
+## 7. Custom domains
 
 Your own domain and certificate for an app, using what each cloud offers. Cloudflare in front of
 another cloud will be optional.
 
-## 7. Easier to start with
+## 8. Easier to start with
 
-Prebuilt downloads of the `rondine` command, a website with the documentation, and better guidance for
-coding agents.
+A website with the documentation, and better guidance for coding agents.
 
 ## Not planned
 

@@ -42,7 +42,9 @@ pub fn app() -> App {
 > **Status: early.** All four cloud adapters pass the same conformance suite on local emulators,
 > and the example app has been deployed to a real account on each of them. An environment can
 > deploy to several clouds, but copying data *between* clouds isn't implemented: replication works only
-> between local regions today. The API can still change.
+> between local regions today. The API can still change. See the
+> [roadmap](https://github.com/aaaristo/rondine/blob/main/ROADMAP.md) for what comes next, and for what
+> production data needs until then.
 
 | You declare | AWS | Azure | Google Cloud | Cloudflare | Local |
 |---|---|---|---|---|---|
