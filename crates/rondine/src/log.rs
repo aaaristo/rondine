@@ -138,6 +138,13 @@ pub struct Line {
     pub fields: Map<String, Value>,
 }
 
+fn push_field(out: &mut String, k: &str, v: &Value) {
+    match v {
+        Value::String(s) if !s.contains([' ', '\n', '"']) && !s.is_empty() => out.push_str(&format!(" {k}={s}")),
+        v => out.push_str(&format!(" {k}={v}")),
+    }
+}
+
 /// Names a line uses itself.
 const RESERVED: &[&str] = &["time", "level", "message", "trace", "severity"];
 
@@ -160,10 +167,7 @@ impl Line {
     pub fn text(&self) -> String {
         let mut out = format!("{:<5} {}", self.level.as_str().to_uppercase(), self.message);
         for (k, v) in &self.fields {
-            match v {
-                Value::String(s) if !s.contains([' ', '\n', '"']) && !s.is_empty() => out.push_str(&format!(" {k}={s}")),
-                v => out.push_str(&format!(" {k}={v}")),
-            }
+            push_field(&mut out, k, v);
         }
         out
     }
@@ -207,6 +211,79 @@ macro_rules! error {
     ($ctx:expr, $($rest:tt)+) => { $crate::log!($ctx, $crate::log::Level::Error, $($rest)+) };
 }
 
+/// Which stored lines `rondine logs` asks an adapter for.
+#[derive(Debug, Clone)]
+pub struct Query {
+    pub since: Timestamp,
+    /// Only this trace: 32 hexadecimal digits, checked by the caller.
+    pub trace: Option<String>,
+}
+
+/// The most lines an adapter returns for one [`Query`].
+pub const MAX_STORED: usize = 10_000;
+
+/// A line read back from where the cloud keeps it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Stored {
+    pub time: Timestamp,
+    /// The cloud's own ID of the entry.
+    pub id: String,
+    /// `None` for lines Rondine didn't write: the cloud's own, or a crash.
+    pub level: Option<Level>,
+    pub message: String,
+    pub fields: Map<String, Value>,
+}
+
+impl Stored {
+    /// `raw` is what the cloud kept: the JSON object of a [`Line`], that object as text, an object with
+    /// that text as its `message`, or any other text.
+    pub fn new(time: Timestamp, id: &str, raw: Value) -> Self {
+        fn object(v: &Value) -> Option<Map<String, Value>> {
+            match v {
+                Value::String(s) => serde_json::from_str::<Value>(s).ok().as_ref().and_then(|v| v.as_object().cloned()),
+                Value::Object(o) if !o.contains_key("level") => o.get("message").and_then(object).or_else(|| Some(o.clone())),
+                // it has a level, so it is a line, whatever its message looks like
+                Value::Object(o) => Some(o.clone()),
+                _ => None,
+            }
+        }
+        let mut out = Stored { time, id: id.to_owned(), level: None, message: String::new(), fields: Map::new() };
+        match object(&raw) {
+            Some(mut o) => {
+                out.level = o.get("level").and_then(Value::as_str).and_then(Level::parse);
+                out.message = match o.remove("message") {
+                    Some(Value::String(s)) => s,
+                    Some(v) => v.to_string(),
+                    None => String::new(),
+                };
+                for own in ["level", "time", "severity"] {
+                    o.remove(own);
+                }
+                out.fields = o;
+            }
+            None => out.message = raw.as_str().map_or_else(|| raw.to_string(), |s| s.trim_end().to_owned()),
+        }
+        out
+    }
+
+    /// For a terminal: fields after the message, the trace last. Control characters are escaped, as
+    /// lines may repeat what a stranger sent.
+    pub fn text(&self) -> String {
+        let trace = self.fields.get("trace");
+        let mut out = format!("{:<5} {}", self.level.map_or("-", Level::as_str).to_uppercase(), self.message);
+        for (k, v) in self.fields.iter().filter(|(k, _)| *k != "trace") {
+            push_field(&mut out, k, v);
+        }
+        if let Some(t) = trace {
+            push_field(&mut out, "trace", t);
+        }
+        out.chars().fold(String::with_capacity(out.len()), |mut s, c| {
+            if c.is_control() && c != '\n' && c != '\t' { s.extend(c.escape_default()) } else { s.push(c) }
+            s
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -248,6 +325,19 @@ mod tests {
         let full = format!("{{\"x\":\"{}\"}}", "a".repeat(MAX_MESSAGE_BYTES - 8)).into_bytes();
         assert_eq!(full.len(), MAX_MESSAGE_BYTES);
         assert_eq!(into_message(t, full.clone()), full);
+    }
+
+    #[test]
+    fn stored_lines() {
+        let new = |v: Value| Stored::new(Timestamp::from_millis(0), "1", v);
+        let line = r#"{"time":0,"level":"info","message":"{\"a\":1}","trace":"t","n":2}"#;
+        let s = new(line.into());
+        assert_eq!((s.level, s.message.as_str()), (Some(Level::Info), r#"{"a":1}"#), "a message that is JSON itself");
+        assert_eq!(new(serde_json::from_str(line).unwrap()), s, "read as an object, it is the same line");
+        assert_eq!(s.text(), r#"INFO  {"a":1} n=2 trace=t"#);
+        let crash = new("thread 'main' panicked\n  at x\u{1b}[2J\n".into());
+        assert_eq!((crash.level, crash.text().as_str()), (None, "-     thread 'main' panicked\n  at x\\u{1b}[2J"));
+        assert_eq!(new(Value::Null).message, "null");
     }
 
     #[test]

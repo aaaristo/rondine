@@ -63,6 +63,9 @@ fn make_plan(d: &Value, opts: &Options) -> Result<Plan, String> {
     if let Some(dir) = d["assets"].as_str() {
         vars.push((rondine::assets::ASSETS_DIR_VAR.to_owned(), dir.to_owned()));
     }
+    if let Some(level) = e["log_level"].as_str() {
+        vars.push((rondine::log::LEVEL_VAR.to_owned(), level.to_owned()));
+    }
     if !origins.is_empty() {
         vars.push(("RONDINE_ALLOWED_ORIGINS".to_owned(), origins.join(" ")));
     }

@@ -40,6 +40,7 @@ pub mod prelude {
     pub use crate::topology::{callee, callee_url, link, Env, Environments, Replication, Target};
     pub use crate::extension::{Extension, ExtensionCtx, ExtensionResult, Place, Step};
     pub use crate::targets;
+    pub use rondine::log::Level;
 }
 
 /// Turns typed targets into a list: `targets![&aws_eu, &azure_eu]`.

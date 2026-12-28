@@ -106,6 +106,7 @@ enforced locally, and tests need no cloud account.
 | `rondine preview <env> [--artifact <id>]` | Builds and shows what would change; changes nothing |
 | `rondine up <env> [--artifact <id>]` | Shows the changes, asks, then applies them |
 | `rondine status <env>` | Shows what is deployed |
+| `rondine logs <env> [--since 2h] [--level error] [--trace <id>] [--follow]` | Shows the log lines of every target, in order of time (not on Azure yet) |
 | `rondine restore <env> --to "2026-12-28 14:00"` | Restores the tables, as they were then (UTC), into a new copy |
 | `rondine repoint <env> --data <copy>` | Makes the app use a restored copy; `--data original` goes back |
 | `rondine rollback <env> --to "2026-12-28 14:00"` | Cloudflare: takes the live tables back in place; `--undo` reverses it |
@@ -331,6 +332,22 @@ switching. Such an app accepts about 13 callers, and calls to it can't carry an 
 header of their own.
 
 In tests, `LocalRuntime::builder(orders).called_app("billing", billing_runtime)` connects two apps.
+
+## Logs
+
+```rust
+info!(ctx, "order paid", order = id, cents = total);
+```
+
+`debug!`, `info!`, `warn!` and `error!` write one line with any fields you add. Rondine adds a line for
+every request, message, change and scheduled run, with its result and duration. It never logs bodies,
+headers or secrets. Failed requests answer with a general message; the reason is in the log.
+
+Every line has a trace ID that stays the same from a request to the messages it sends and the private
+apps it calls, so `rondine logs prod --trace <id>` shows the whole story. Answers carry it in the
+`rondine-trace-id` header. Handlers for table changes start a trace of their own.
+
+`Env::new().log_level(Level::Debug)` changes the lowest level written; it is `Info` otherwise.
 
 ## Extensions
 

@@ -54,12 +54,14 @@ use std::collections::HashMap;
 
 pub mod image;
 mod iam;
+mod logs;
 mod restore;
 mod spec;
 mod target;
 mod token;
 
 pub use iam::Member;
+pub use logs::logs;
 pub use restore::{check_data, data_in_use, restore};
 pub use spec::{IndexSpec, ManifestSpec, Names, QueueSpec, ScheduleSpec, TableSpec, TargetSpec};
 pub use target::{

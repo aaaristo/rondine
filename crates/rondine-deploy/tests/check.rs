@@ -211,3 +211,9 @@ fn backups_fit_the_cloud() {
     let errs = check(&app.manifest(), &bad).join("\n");
     assert!(errs.contains("asks for 35 days of backups, but target `gcp-us` (gcp) offers 7 days") && !errs.contains("`aws-eu` (aws) offers"), "{errs}");
 }
+
+#[test]
+fn the_log_level_is_described() {
+    let level = |e: Env| describe(&app(), &Environments::new().env("dev", e)).environments[0].log_level;
+    assert_eq!((level(Env::new()), level(Env::new().log_level(Level::Debug))), (None, Some(Level::Debug)));
+}

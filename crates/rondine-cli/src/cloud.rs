@@ -5,6 +5,7 @@
 use rondine::assets::AssetSet;
 use std::sync::Arc;
 use crate::describe::describe;
+use crate::logs;
 use crate::extension::{self, Phase};
 use crate::project::Project;
 use crate::release::{self, Files, Release};
@@ -20,6 +21,7 @@ pub enum Command {
     /// `None` undoes the last one.
     Rollback { to: Option<String>, yes: bool },
     Status,
+    Logs(logs::Options),
     Down { yes: bool, delete_data: bool },
     Login,
     SecretSet { name: String },
@@ -209,6 +211,7 @@ fn print_plan(target: &str, plan: &PlanView) {
 // ------------------------------------------------------------- per-provider glue
 
 /// One target, in its provider's terms, with clients.
+#[allow(clippy::large_enum_variant)] // there are only a few, never many
 enum TargetCtx {
     Aws(rondine_aws::provision::TargetSpec, rondine_aws::provision::Clients),
     Azure(rondine_azure::provision::TargetSpec, rondine_azure::provision::Clients),
@@ -260,6 +263,9 @@ async fn target_ctx(app: &str, env: &Env<'_>, t: &Value, assets: Option<Arc<Asse
     let region = t["region"].as_str().unwrap_or_default().to_owned();
     let mut vars = strings(&env.json["vars"]);
     vars.extend(strings(&env.json["extension_vars"][&name]));
+    if let Some(level) = env.json["log_level"].as_str() {
+        vars.insert(rondine::log::LEVEL_VAR.to_owned(), level.to_owned());
+    }
     let secret_refs = strings(&t["secret_refs"]);
     let allowed_origins: Vec<String> = string_list(&env.json["allowed_origins"]);
     let suffix = t["suffix"].as_str().map(str::to_owned);
@@ -604,6 +610,15 @@ impl TargetCtx {
         })
     }
 
+    async fn logs(&self, q: &rondine::log::Query, now: rondine::Timestamp) -> Result<Vec<rondine::log::Stored>, String> {
+        match self {
+            TargetCtx::Aws(t, c) => rondine_aws::provision::logs(c, t, q).await.map_err(s),
+            TargetCtx::Gcp(t, c) => rondine_gcp::provision::logs(c, t, q).await.map_err(s),
+            TargetCtx::Cloudflare(t, c) => rondine_cloudflare::provision::logs(c, t, q, now).await.map_err(s),
+            TargetCtx::Azure(..) => Err("`rondine logs` does not work on Azure yet".to_owned()),
+        }
+    }
+
     async fn down(&self, m: &Manifests, delete_data: bool, log: &(dyn Fn(String) + Sync)) -> Result<(), String> {
         match self {
             TargetCtx::Aws(t, c) => rondine_aws::provision::down(c, t, &m.aws, delete_data, log).await.map_err(s),
@@ -742,6 +757,11 @@ fn add_extension_steps(plan: &mut PlanView, steps: &[Value]) -> bool {
 
 fn runtime() -> Result<tokio::runtime::Runtime, String> {
     tokio::runtime::Builder::new_multi_thread().enable_all().build().map_err(s)
+}
+
+fn now() -> rondine::Timestamp {
+    let since = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+    rondine::Timestamp::from_millis(since.as_millis() as i64)
 }
 
 fn confirm(question: &str, expected: &str) -> bool {
@@ -967,6 +987,49 @@ pub fn run(p: &Project, cmd: Command, sel: Selection) -> Result<(), String> {
             }
             Ok(())
         }),
+        Command::Logs(o) => {
+            let level = o.level.as_deref().map(logs::parse_level).transpose()?;
+            let trace = o.trace.as_deref().map(logs::parse_trace).transpose()?;
+            let start = now() - logs::parse_since(&o.since)?;
+            rt.block_on(async {
+                let mut targets = Vec::new();
+                for t in &env.targets {
+                    targets.push(target_ctx(&app, &env, t, None).await?);
+                }
+                let width = targets.iter().map(|t| t.target().len()).max().unwrap_or(0);
+                let (mut printer, mut since, mut first) = (logs::Printer::default(), start, true);
+                loop {
+                    let (mut lines, mut failed) = (Vec::new(), 0);
+                    let at = now();
+                    for t in &targets {
+                        match t.logs(&rondine::log::Query { since, trace: trace.clone() }, at).await {
+                            Ok(found) => {
+                                if found.len() >= rondine::log::MAX_STORED {
+                                    eprintln!("{}: only {} lines are shown; use a shorter --since or --trace", t.target(), found.len());
+                                }
+                                lines.extend(found.into_iter().map(|l| (t.target().to_owned(), l)));
+                            }
+                            // one cloud's trouble doesn't hide the lines of the others
+                            Err(e) => {
+                                eprintln!("{}: {e}", t.target());
+                                failed += 1;
+                            }
+                        }
+                    }
+                    for line in printer.next(lines, level, width) {
+                        println!("{line}");
+                    }
+                    if failed > 0 && (!o.follow || (first && failed == targets.len())) {
+                        return Err(format!("cannot read the logs of {failed} of {} targets", targets.len()));
+                    }
+                    if !o.follow {
+                        return Ok(());
+                    }
+                    (since, first) = (logs::next_since(start, at), false);
+                    tokio::time::sleep(logs::POLL).await;
+                }
+            })
+        }
         Command::Down { yes, delete_data } => rt.block_on(async {
             let manifests = Manifests::from_json(manifest)?;
             let what = if delete_data {
@@ -1139,7 +1202,7 @@ async fn login(app: &str, env: &Env<'_>, t: &Value) -> Result<(), String> {
     if Provider::of(t)? == Provider::Cloudflare && std::env::var("CLOUDFLARE_API_TOKEN").is_err() {
         return Err(format!(
             "{name}: Cloudflare uses an API token: create one in the Cloudflare dashboard (Workers, D1, R2 and Queues edit \
-             permissions on the target's account) and set CLOUDFLARE_API_TOKEN"
+             permissions on the target's account, and Workers Observability read for `rondine logs`) and set CLOUDFLARE_API_TOKEN"
         ));
     }
     if let Ok(st) = target_ctx(app, env, t, None).await?.status().await {

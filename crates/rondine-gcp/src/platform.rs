@@ -146,6 +146,7 @@ impl Platform for GcpPlatform {
         };
         let mut v = serde_json::to_value(line).unwrap_or_default();
         v["severity"] = severity.to_uppercase().into();
+        v["time"] = line.time.to_string().into();
         println!("{v}");
     }
     fn var(&self, name: &str) -> Option<String> {

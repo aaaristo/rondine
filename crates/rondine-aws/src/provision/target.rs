@@ -25,6 +25,7 @@ pub struct Clients {
     pub scheduler: aws_sdk_scheduler::Client,
     pub sts: aws_sdk_sts::Client,
     pub secrets: aws_sdk_secretsmanager::Client,
+    pub logs: aws_sdk_cloudwatchlogs::Client,
 }
 
 impl Clients {
@@ -39,6 +40,7 @@ impl Clients {
             scheduler: aws_sdk_scheduler::Client::new(sdk),
             sts: aws_sdk_sts::Client::new(sdk),
             secrets: aws_sdk_secretsmanager::Client::new(sdk),
+            logs: aws_sdk_cloudwatchlogs::Client::new(sdk),
         }
     }
 }
@@ -191,6 +193,9 @@ fn function_env(
         if let Some(value) = t.vars.get(&v.name).or(v.default.as_ref()) {
             env.insert(v.name.clone(), value.clone());
         }
+    }
+    if let Some(level) = t.vars.get(rondine::log::LEVEL_VAR) {
+        env.insert(rondine::log::LEVEL_VAR.to_owned(), level.clone());
     }
     if t.private {
         env.insert(rondine::calls::PRIVATE_VAR.to_owned(), "1".to_owned());

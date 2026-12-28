@@ -242,6 +242,30 @@ dependencies = [
 ]
 
 [[package]]
+name = "aws-sdk-cloudwatchlogs"
+version = "1.173.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e6058892c1e1bfa5ae45b0c2dbbf12ff7f9509259e6e9520e847061fd9e1d96c"
+dependencies = [
+ "arc-swap",
+ "aws-credential-types",
+ "aws-runtime",
+ "aws-smithy-async",
+ "aws-smithy-eventstream",
+ "aws-smithy-http",
+ "aws-smithy-json",
+ "aws-smithy-observability",
+ "aws-smithy-runtime",
+ "aws-smithy-runtime-api",
+ "aws-smithy-schema",
+ "aws-smithy-types",
+ "aws-types",
+ "fastrand",
+ "regex-lite",
+ "tracing",
+]
+
+[[package]]
 name = "aws-sdk-dynamodb"
 version = "1.145.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2543,6 +2567,7 @@ version = "0.0.3"
 dependencies = [
  "async-trait",
  "aws-config",
+ "aws-sdk-cloudwatchlogs",
  "aws-sdk-dynamodb",
  "aws-sdk-dynamodbstreams",
  "aws-sdk-iam",

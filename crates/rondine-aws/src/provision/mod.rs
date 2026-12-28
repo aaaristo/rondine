@@ -19,11 +19,13 @@ use std::time::Duration;
 
 mod cron;
 mod backup;
+mod logs;
 mod restore;
 mod spec;
 mod target;
 
 pub use cron::to_aws_cron;
+pub use logs::logs;
 pub use restore::{check_data, data_in_use, restore};
 pub use spec::{ManifestSpec, Names, TableSpec, TargetSpec};
 pub use target::{apply, data_locked, down, plan, secret_set, secret_status, status, Artifact, Change, Clients, Outputs, Plan, SecretStatus, Status, Step};

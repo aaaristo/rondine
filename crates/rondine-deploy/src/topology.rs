@@ -226,6 +226,8 @@ pub struct Env {
     pub allow_data_deletion: bool,
     /// Days of backups: 0 for none, `None` for the default ([`DEFAULT_BACKUP_DAYS`] in production).
     pub backup_days: Option<u32>,
+    /// The lowest level of log lines that is written; `None` is `info`.
+    pub log_level: Option<rondine::log::Level>,
     /// Only apps that declare a call to this one can reach it (see [`Env::private`]).
     pub private: bool,
     /// Where the apps this one calls run.
@@ -310,6 +312,11 @@ impl Env {
     /// secret store with `rondine secret set`, or a target points at an existing one with `secret_ref`.
     pub fn secret(mut self, name: &str) -> Self {
         self.secrets.insert(name.to_owned());
+        self
+    }
+    /// The lowest level of log lines the app writes: `.log_level(Level::Debug)`. It is `Info` otherwise.
+    pub fn log_level(mut self, level: rondine::log::Level) -> Self {
+        self.log_level = Some(level);
         self
     }
     /// Lets these websites call the API from a browser, and use presigned URLs to upload and

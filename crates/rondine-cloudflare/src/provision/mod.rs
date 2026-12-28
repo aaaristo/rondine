@@ -54,12 +54,14 @@
 
 pub mod api;
 pub mod build;
+mod logs;
 mod rollback;
 pub mod script;
 mod spec;
 mod target;
 
 pub use api::{Api, Part};
+pub use logs::logs;
 pub use build::{Bundle, Tools};
 pub use rollback::rollback;
 pub use spec::{BucketSpec, IndexSpec, ManifestSpec, Names, QueueSpec, ScheduleSpec, TableSpec, TargetSpec};

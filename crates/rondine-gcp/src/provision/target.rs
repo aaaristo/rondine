@@ -38,6 +38,7 @@ pub const REQUIRED_APIS: &[&str] = &[
     "iamcredentials.googleapis.com",
     "artifactregistry.googleapis.com",
     "cloudresourcemanager.googleapis.com",
+    "logging.googleapis.com",
 ];
 
 /// API base URLs (overridable, e.g. for a recording proxy).
@@ -55,6 +56,7 @@ pub struct Apis {
     pub secretmanager: String,
     pub eventarc: String,
     pub artifactregistry: String,
+    pub logging: String,
 }
 
 impl Default for Apis {
@@ -73,6 +75,7 @@ impl Default for Apis {
             secretmanager: g("secretmanager"),
             eventarc: g("eventarc"),
             artifactregistry: g("artifactregistry"),
+            logging: g("logging"),
         }
     }
 }
@@ -360,6 +363,9 @@ pub(crate) fn service_env(x: &Target<'_>, m: &ManifestSpec) -> BTreeMap<String, 
         if let Some(value) = t.vars.get(&v.name).or(v.default.as_ref()) {
             set(v.name.clone(), value.clone());
         }
+    }
+    if let Some(level) = t.vars.get(rondine::log::LEVEL_VAR) {
+        set(rondine::log::LEVEL_VAR.into(), level.clone());
     }
     if t.private {
         set(rondine::calls::PRIVATE_VAR.into(), "1".into());

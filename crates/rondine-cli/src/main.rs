@@ -9,6 +9,7 @@ mod cloud;
 mod describe;
 mod extension;
 mod init;
+mod logs;
 mod project;
 mod release;
 mod start;
@@ -148,6 +149,24 @@ enum Cmd {
         #[arg(long)]
         target: Option<String>,
     },
+    /// Show the log lines of every target of an environment, in order of time.
+    Logs {
+        env: Option<String>,
+        #[arg(long)]
+        target: Option<String>,
+        /// How far to look back: 90s, 15m, 2h, 3d.
+        #[arg(long, default_value = "1h")]
+        since: String,
+        /// The lowest level to show: debug, info, warn or error.
+        #[arg(long)]
+        level: Option<String>,
+        /// Only this trace: the `rondine-trace-id` header of an answer.
+        #[arg(long)]
+        trace: Option<String>,
+        /// Keep showing new lines until Ctrl+C.
+        #[arg(long, short)]
+        follow: bool,
+    },
     /// Remove an environment's function and triggers; data is kept unless --delete-data.
     Down {
         env: String,
@@ -224,6 +243,9 @@ fn main() -> ExitCode {
             cloud_cmd(cli.deploy, cloud::Command::Up { yes, artifact, data: Some(data) }, Some(env), target)
         }
         Cmd::Status { env, target } => cloud_cmd(cli.deploy, cloud::Command::Status, env, target),
+        Cmd::Logs { env, target, since, level, trace, follow } => {
+            cloud_cmd(cli.deploy, cloud::Command::Logs(logs::Options { since, level, trace, follow }), env, target)
+        }
         Cmd::Down { env, target, delete_data, yes } => {
             cloud_cmd(cli.deploy, cloud::Command::Down { yes, delete_data }, Some(env), target)
         }
