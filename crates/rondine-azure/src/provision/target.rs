@@ -1006,7 +1006,7 @@ async fn ensure_vault(c: &Clients, t: &TargetSpec, ids: &Ids, n: &Names, tenant:
 /// Uploads the package. It is several megabytes, so a dropped connection starts it again, `pause`
 /// apart; so does a 409, the answer while the server still works on an upload that was cut off.
 async fn upload(http: &reqwest::Client, base: &str, token: &str, zip: &[u8], pause: Duration) -> Result<()> {
-    const ATTEMPTS: usize = 4;
+    const ATTEMPTS: u32 = 6;
     for attempt in 1.. {
         let sent = http
             .post(format!("{base}/api/publish?RemoteBuild=false&Deployer=rondine"))
@@ -1019,15 +1019,17 @@ async fn upload(http: &reqwest::Client, base: &str, token: &str, zip: &[u8], pau
         match sent {
             Ok(res) if res.status().is_success() => return Ok(()),
             Ok(res) if res.status().as_u16() == 409 && (2..ATTEMPTS).contains(&attempt) => {}
+            // the deployment endpoint restarts when the app's settings change
+            Ok(res) if matches!(res.status().as_u16(), 502..=504) && attempt < ATTEMPTS => {}
             Ok(res) => {
                 let status = res.status().as_u16();
-                return Err(Error::unavailable(format!("deployment: HTTP {status}: {}", res.text().await.unwrap_or_default())));
+                return Err(Error::unavailable(format!("deployment: HTTP {status}: {}", res.text().await.unwrap_or_default().chars().take(300).collect::<String>())));
             }
             // too slow for the limit once is too slow again
             Err(e) if attempt == ATTEMPTS || e.is_timeout() && !e.is_connect() => return Err(transport("deployment")(e)),
             Err(_) => {}
         }
-        tokio::time::sleep(pause).await;
+        tokio::time::sleep(pause * attempt).await;
     }
     unreachable!("the last attempt returns")
 }
