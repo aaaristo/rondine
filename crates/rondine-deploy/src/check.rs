@@ -104,6 +104,11 @@ pub fn check(manifest: &Manifest, envs: &Environments) -> Vec<String> {
                 errs.push(p(format!("does not provide the secret `{}` (add `.secret(\"{}\")`)", s.name, s.name)));
             }
         }
+        for o in &env.allowed_origins {
+            if let Err(e) = rondine::cors::validate_origin(o) {
+                errs.push(p(e));
+            }
+        }
         for t in &env.targets {
             for name in t.secret_refs().keys() {
                 if !manifest.secrets.iter().any(|x| x.name == name) {

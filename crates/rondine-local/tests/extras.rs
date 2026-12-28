@@ -57,3 +57,25 @@ async fn presigned_get_honours_range() {
     assert_eq!(get("bytes=8-").await.text(), "89");
     assert_eq!(get("bytes=10-").await.status, StatusCode::RANGE_NOT_SATISFIABLE);
 }
+
+#[tokio::test]
+async fn an_allowed_website_can_use_presigned_urls() {
+    let site = "http://localhost:5173";
+    let rt = LocalRuntime::builder(app()).var(rondine::cors::ALLOWED_ORIGINS_VAR, site).build().unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let server = rt.clone();
+    tokio::spawn(async move { server.serve_listener(listener).await });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    let put = rt.ctx().bucket::<Files>().presign_put("up.txt", Duration::from_secs(60)).await.unwrap();
+    let preflight = |origin: &'static str| {
+        rt.ctx().fetch(Method::OPTIONS, put.url.clone()).header("origin", origin).header("access-control-request-method", "PUT")
+    };
+    let res = preflight(site).await.unwrap();
+    assert_eq!((res.status, res.header_str("access-control-allow-origin")), (StatusCode::NO_CONTENT, Some(site)));
+    assert_eq!(res.header_str("access-control-allow-methods"), Some("GET, PUT"));
+    let res = preflight("https://evil.com").await.unwrap();
+    assert_eq!((res.status, res.header_str("access-control-allow-origin")), (StatusCode::FORBIDDEN, None));
+    let res = rt.ctx().fetch(Method::PUT, put.url.clone()).header("origin", site).body("hi").await.unwrap();
+    assert_eq!((res.status, res.header_str("access-control-allow-origin")), (StatusCode::OK, Some(site)));
+}

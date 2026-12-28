@@ -125,12 +125,14 @@ async fn http_streaming(app: &App, ctx: &Ctx, event: &Value) -> Response {
     // the function timeout is long enough for streams, so the portable deadline (until the
     // response starts) is enforced here, a little longer than the app's own code should take
     let deadline = rondine::limits::RESPONSE_DEADLINE + std::time::Duration::from_secs(5);
-    let res = match tokio::time::timeout(deadline, app.handle_http(ctx, request(event))).await {
+    let req = request(event);
+    let cors = rondine::cors::Cors::new(ctx, &req.headers);
+    let res = match tokio::time::timeout(deadline, app.handle_http(ctx, req)).await {
         Ok(res) => res,
-        Err(_) => rondine::http::IntoResponse::into_response(rondine::http::ApiError::new(
+        Err(_) => cors.apply(rondine::http::IntoResponse::into_response(rondine::http::ApiError::new(
             rondine::http::StatusCode::GATEWAY_TIMEOUT,
             "the request took longer than the portable 25 s",
-        )),
+        ))),
     };
     let mut headers = res.headers;
     let cookies = headers

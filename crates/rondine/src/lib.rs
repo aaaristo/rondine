@@ -14,6 +14,7 @@
 pub mod app;
 pub mod blob;
 pub mod change;
+pub mod cors;
 pub mod ctx;
 pub mod entity;
 pub mod error;

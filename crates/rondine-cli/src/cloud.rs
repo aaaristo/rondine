@@ -235,12 +235,17 @@ fn gcp_token() -> std::sync::Arc<dyn rondine_gcp::rest::TokenSource> {
     rondine_gcp::provision::gcloud_token()
 }
 
+fn string_list(v: &Value) -> Vec<String> {
+    v.as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_owned).collect()
+}
+
 async fn target_ctx(app: &str, env: &Env<'_>, t: &Value) -> Result<TargetCtx, String> {
     let name = t["name"].as_str().unwrap_or_default().to_owned();
     let leader = env.leader.as_deref() == Some(name.as_str());
     let region = t["region"].as_str().unwrap_or_default().to_owned();
     let vars = strings(&env.json["vars"]);
     let secret_refs = strings(&t["secret_refs"]);
+    let allowed_origins: Vec<String> = string_list(&env.json["allowed_origins"]);
     let suffix = t["suffix"].as_str().map(str::to_owned);
     Ok(match Provider::of(t)? {
         Provider::Aws => {
@@ -254,6 +259,7 @@ async fn target_ctx(app: &str, env: &Env<'_>, t: &Value) -> Result<TargetCtx, St
                 leader,
                 vars,
                 secret_refs,
+                allowed_origins,
             };
             let sdk = aws_sdk(app, t).await;
             TargetCtx::Aws(spec, rondine_aws::provision::Clients::new(&sdk, std::env::var("RONDINE_AWS_ENDPOINT").is_ok()))
@@ -271,6 +277,7 @@ async fn target_ctx(app: &str, env: &Env<'_>, t: &Value) -> Result<TargetCtx, St
                 leader,
                 vars,
                 secret_refs,
+                allowed_origins,
             };
             TargetCtx::Azure(spec, rondine_azure::provision::Clients::developer(tenant.as_deref()))
         }
@@ -285,6 +292,7 @@ async fn target_ctx(app: &str, env: &Env<'_>, t: &Value) -> Result<TargetCtx, St
                 leader,
                 vars,
                 secret_refs,
+                allowed_origins,
             };
             TargetCtx::Gcp(spec, rondine_gcp::provision::Clients::new(gcp_token()))
         }
@@ -298,6 +306,7 @@ async fn target_ctx(app: &str, env: &Env<'_>, t: &Value) -> Result<TargetCtx, St
                 leader,
                 vars,
                 secret_refs,
+                allowed_origins,
                 public_url: None,
             };
             let clients = rondine_cloudflare::provision::Clients::from_env()

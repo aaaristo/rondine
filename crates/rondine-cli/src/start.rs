@@ -50,10 +50,14 @@ fn make_plan(d: &Value, opts: &Options) -> Result<Plan, String> {
     } else {
         (0..n).map(|i| (format!("local-{}", (b'a' + i as u8) as char), port + i as u16)).collect()
     };
-    let vars = e["vars"]
+    let mut vars: Vec<(String, String)> = e["vars"]
         .as_object()
         .map(|m| m.iter().filter_map(|(k, v)| Some((k.clone(), v.as_str()?.to_owned()))).collect())
         .unwrap_or_default();
+    let origins: Vec<&str> = e["allowed_origins"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+    if !origins.is_empty() {
+        vars.push(("RONDINE_ALLOWED_ORIGINS".to_owned(), origins.join(" ")));
+    }
     Ok(Plan { env, regions, vars })
 }
 

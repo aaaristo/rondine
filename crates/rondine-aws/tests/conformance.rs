@@ -6,7 +6,7 @@ use async_trait::async_trait;
 use aws_config::{BehaviorVersion, Region};
 use rondine::schedule::Tick;
 use rondine::{App, Ctx, Result};
-use rondine_aws::provision::{ensure_bucket, ensure_queue, ensure_table, ManifestSpec, Tags};
+use rondine_aws::provision::{bucket_cors, ensure_bucket, ensure_bucket_cors, ensure_queue, ensure_table, ManifestSpec, Tags};
 use rondine_aws::pump::Pump;
 use rondine_aws::{AwsPlatform, Bindings};
 use rondine::http::RawRequest;
@@ -118,7 +118,15 @@ async fn harness(endpoint: String, app: App) -> Aws {
         ensure_table(&ddb, &format!("{prefix}{}", t.name), t, &tags).await.expect("create table");
     }
     for b in app.bucket_descriptors() {
-        ensure_bucket(&s3, &format!("{prefix}{}", b.name), b.name, "us-east-1", &tags).await.expect("create bucket");
+        let physical = format!("{prefix}{}", b.name);
+        ensure_bucket(&s3, &physical, b.name, "us-east-1", &tags).await.expect("create bucket");
+        // the browser rule is set, changed only when needed, and removed again
+        let site = [rondine_conformance::ALLOWED_ORIGIN.to_owned()];
+        for origins in [&[][..], &site[..], &site[..], &[][..]] {
+            ensure_bucket_cors(&s3, &physical, origins).await.expect("bucket CORS");
+            let rules = bucket_cors(&s3, &physical).await.expect("read bucket CORS");
+            assert_eq!(rules.iter().flat_map(|r| r.allowed_origins()).collect::<Vec<_>>(), origins.iter().collect::<Vec<_>>());
+        }
     }
     let mut queue_urls = Vec::new();
     for q in app.queue_descriptors() {
@@ -148,6 +156,7 @@ async fn harness(endpoint: String, app: App) -> Aws {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn conformance_localstack() {
+    std::env::set_var(rondine::cors::ALLOWED_ORIGINS_VAR, rondine_conformance::ALLOWED_ORIGIN);
     let Ok(endpoint) = std::env::var("RONDINE_TEST_LOCALSTACK") else {
         eprintln!("skipping: set RONDINE_TEST_LOCALSTACK=http://localhost:4566 to run against LocalStack");
         return;

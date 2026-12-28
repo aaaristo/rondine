@@ -218,6 +218,8 @@ an index or the TTL can't be patched (use `update` for those).
   GETs honour `Range` too.
 - `ctx.fetch(Method::POST, url).json(&body).await?`: outbound HTTP that also works on Workers.
   In tests, `LocalRuntime::builder(app).fetch_handler(..)` answers instead of the network.
+- `Env::new().allow_origins(["https://app.acme.com"])` in the deploy crate: lets a website call the
+  API from a browser (CORS) and use presigned URLs, on every target.
 - `tick.deadline` / `tick.time_left(ctx.now())`: a scheduled run has 14 minutes on every target.
 
 ## Portable limits

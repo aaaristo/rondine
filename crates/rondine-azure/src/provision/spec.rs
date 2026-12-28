@@ -106,6 +106,8 @@ pub struct TargetSpec {
     /// Secrets this target takes from an existing Key Vault secret (name in the target's vault,
     /// or a secret URI) instead of a managed one.
     pub secret_refs: std::collections::BTreeMap<String, String>,
+    /// Websites that may call the API from a browser and use presigned URLs (CORS).
+    pub allowed_origins: Vec<String>,
 }
 
 pub(crate) fn hash(s: &str, chars: usize) -> String {
@@ -223,6 +225,7 @@ pub(crate) mod tests {
             leader: true,
             vars: Default::default(),
             secret_refs: Default::default(),
+            allowed_origins: Default::default(),
         }
     }
 

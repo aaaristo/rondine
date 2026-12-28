@@ -31,6 +31,16 @@ fn app() -> App {
 }
 
 #[test]
+fn allowed_websites_are_checked_and_described() {
+    let env = |o: &str| Environments::new().env("dev", Env::new().target(local::target()).allow_origins([o]));
+    assert_eq!(check(&app().manifest(), &env("http://localhost:5173")), Vec::<String>::new());
+    let errs = check(&app().manifest(), &env("https://app.acme.com/"));
+    assert!(errs.len() == 1 && errs[0].contains("env `dev`") && errs[0].contains("trailing"), "{errs:?}");
+    let d = serde_json::to_value(describe(&app(), &env("*"))).unwrap();
+    assert_eq!(d["environments"][0]["allowed_origins"], serde_json::json!(["*"]));
+}
+
+#[test]
 fn a_valid_topology_has_no_problems() {
     let a = aws::target("aws-eu").account("111").region("eu-west-1");
     let z = azure::target("azure-eu")

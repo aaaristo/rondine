@@ -206,6 +206,8 @@ pub struct Env {
     pub vars: std::collections::BTreeMap<String, String>,
     /// Secrets this environment provides; values live in each target's secret store.
     pub secrets: std::collections::BTreeSet<String>,
+    /// Websites that may call the API from a browser and use presigned URLs (CORS).
+    pub allowed_origins: std::collections::BTreeSet<String>,
 }
 
 impl Env {
@@ -242,6 +244,13 @@ impl Env {
     /// secret store with `rondine secret set`, or a target points at an existing one with `secret_ref`.
     pub fn secret(mut self, name: &str) -> Self {
         self.secrets.insert(name.to_owned());
+        self
+    }
+    /// Lets these websites call the API from a browser, and use presigned URLs to upload and
+    /// download files: `.allow_origins(["https://app.acme.com", "http://localhost:5173"])`.
+    /// `"*"` allows every website. Browsers don't send cookies along; use the `Authorization` header.
+    pub fn allow_origins<S: Into<String>>(mut self, origins: impl IntoIterator<Item = S>) -> Self {
+        self.allowed_origins.extend(origins.into_iter().map(Into::into));
         self
     }
 }

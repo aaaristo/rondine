@@ -113,6 +113,8 @@ pub struct TargetSpec {
     /// Secrets this target takes from an existing Secret Manager secret instead of a managed
     /// one: a secret id, `projects/p/secrets/s` or `projects/p/secrets/s/versions/v`.
     pub secret_refs: BTreeMap<String, String>,
+    /// Websites that may call the API from a browser and use presigned URLs (CORS).
+    pub allowed_origins: Vec<String>,
 }
 
 impl TargetSpec {
@@ -227,6 +229,7 @@ pub(crate) fn test_target(app: &str, env: &str, name: &str) -> TargetSpec {
         leader: true,
         vars: Default::default(),
         secret_refs: Default::default(),
+        allowed_origins: Default::default(),
     }
 }
 

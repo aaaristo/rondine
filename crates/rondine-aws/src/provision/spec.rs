@@ -96,6 +96,8 @@ pub struct TargetSpec {
     pub vars: std::collections::BTreeMap<String, String>,
     /// Secrets this target takes from an existing secret instead of a managed one (name or ARN).
     pub secret_refs: std::collections::BTreeMap<String, String>,
+    /// Websites that may call the API from a browser and use presigned URLs (CORS).
+    pub allowed_origins: Vec<String>,
 }
 
 fn hash6(s: &str) -> String {
@@ -172,6 +174,7 @@ mod tests {
             leader: true,
             vars: Default::default(),
             secret_refs: Default::default(),
+            allowed_origins: Default::default(),
         };
         let n = Names::new(&t);
         assert_eq!(n.secret("WEBHOOK_TOKEN"), "rondine/orders-prod-aws-eu/WEBHOOK_TOKEN");

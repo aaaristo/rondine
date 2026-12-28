@@ -3,9 +3,10 @@
 //! state; nothing is stored anywhere else.
 
 use super::spec::{ManifestSpec, Names, ScheduleSpec, TargetSpec};
-use super::{build, ensure_bucket, ensure_queue, ensure_table, err, to_aws_cron, Tags, FUNCTION_TIMEOUT_SECS, QUEUE_VISIBILITY_SECS};
+use super::{bucket_cors, build, ensure_bucket, ensure_bucket_cors, wanted_cors, ensure_queue, ensure_table, err, to_aws_cron, Tags, FUNCTION_TIMEOUT_SECS, QUEUE_VISIBILITY_SECS};
 use crate::attr::gsi_name;
 use crate::bindings::env_key;
+use rondine::cors::ALLOWED_ORIGINS_VAR;
 use rondine::{Error, Result};
 use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -185,6 +186,9 @@ fn function_env(
         if let Some(value) = t.vars.get(&v.name).or(v.default.as_ref()) {
             env.insert(v.name.clone(), value.clone());
         }
+    }
+    if !t.allowed_origins.is_empty() {
+        env.insert(ALLOWED_ORIGINS_VAR.to_owned(), t.allowed_origins.join(" "));
     }
     for s in &m.secrets {
         env.insert(format!("RONDINE_SECRET_{}", s.name), secret_id(t, n, &s.name));
@@ -425,7 +429,9 @@ pub async fn plan(c: &Clients, t: &TargetSpec, m: &ManifestSpec, artifact_hash: 
         let physical = n.bucket(&b.name, &account, &t.region);
         if c.s3.head_bucket().bucket(&physical).send().await.is_ok() {
             check_owner("bucket", &physical, &bucket_tags(c, &physical).await?, t)?;
-            steps.push(step("bucket", &b.name, &physical, Change::Keep));
+            let same = bucket_cors(&c.s3, &physical).await? == wanted_cors(&t.allowed_origins)?;
+            let change = if same { Change::Keep } else { Change::Update("websites that may use presigned URLs".into()) };
+            steps.push(step("bucket", &b.name, &physical, change));
         } else {
             steps.push(step("bucket", &b.name, &physical, Change::Create));
         }
@@ -678,6 +684,7 @@ pub async fn apply(c: &Clients, t: &TargetSpec, m: &ManifestSpec, artifact: &Art
     for b in &m.buckets {
         let physical = n.bucket(&b.name, &account, &t.region);
         ensure_bucket(&c.s3, &physical, &b.name, &t.region, &tags).await?;
+        ensure_bucket_cors(&c.s3, &physical, &t.allowed_origins).await?;
         log(format!("bucket {physical}"));
     }
     let mut queue_urls = BTreeMap::new();
@@ -1125,6 +1132,7 @@ mod tests {
             leader: true,
             vars: Default::default(),
             secret_refs: Default::default(),
+            allowed_origins: Default::default(),
         }
     }
 

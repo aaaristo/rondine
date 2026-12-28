@@ -17,6 +17,7 @@ use crate::bindings::env_key;
 use crate::keyvault::{secret_url, KeyVault};
 use crate::util::transport;
 use base64::Engine;
+use rondine::cors::{ALLOWED_ORIGINS_VAR, PREFLIGHT_MAX_AGE_SECS};
 use rondine::{Error, Result};
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -332,6 +333,9 @@ pub fn app_settings(t: &TargetSpec, n: &Names, m: &ManifestSpec) -> BTreeMap<Str
             set(&v.name, value.clone());
         }
     }
+    if !t.allowed_origins.is_empty() {
+        set(ALLOWED_ORIGINS_VAR, t.allowed_origins.join(" "));
+    }
     // identity-based connections (system-assigned identity: the endpoint is enough)
     set("AzureWebJobsStorage__accountName", n.storage_account());
     set(&format!("{COSMOS_CONNECTION}__accountEndpoint"), cosmos_endpoint(n));
@@ -539,6 +543,10 @@ pub async fn plan(c: &Clients, t: &TargetSpec, m: &ManifestSpec, artifact_hash: 
 
     let (blobs, queues) = if have_storage {
         let sa = ids.storage(&n);
+        let blob_service = c.arm.get(&format!("{sa}/blobServices/default"), API_STORAGE).await?.unwrap_or(Value::Null);
+        if cors_of(&blob_service) != wanted_cors(t) {
+            steps.push(step("blob service", "browser access", &n.storage_account(), Change::Update("websites that may use presigned URLs".into())));
+        }
         (
             c.arm.list(&format!("{sa}/blobServices/default/containers"), API_STORAGE).await?,
             c.arm.list(&format!("{sa}/queueServices/default/queues"), API_STORAGE).await?,
@@ -655,6 +663,34 @@ pub async fn plan(c: &Clients, t: &TargetSpec, m: &ManifestSpec, artifact_hash: 
 }
 
 // -------------------------------------------------------------------- apply
+
+/// The blob service's CORS rule that lets the allowed websites use presigned URLs; empty if
+/// there are none.
+fn wanted_cors(t: &TargetSpec) -> Value {
+    if t.allowed_origins.is_empty() {
+        return json!([]);
+    }
+    json!([{
+        "allowedOrigins": t.allowed_origins,
+        "allowedMethods": ["GET", "HEAD", "PUT"],
+        "allowedHeaders": ["*"],
+        "exposedHeaders": ["*"],
+        "maxAgeInSeconds": PREFLIGHT_MAX_AGE_SECS,
+    }])
+}
+
+fn cors_of(blob_service: &Value) -> Value {
+    let rules = &blob_service["properties"]["cors"]["corsRules"];
+    if rules.is_array() { rules.clone() } else { json!([]) }
+}
+
+/// The blob service settings with other CORS rules: a PUT replaces all of them, so what someone
+/// else set (soft delete, versioning) is sent back unchanged.
+fn with_cors(blob_service: &Value, rules: Value) -> Value {
+    let mut properties = blob_service["properties"].as_object().cloned().unwrap_or_default();
+    properties.insert("cors".into(), json!({ "corsRules": rules }));
+    json!({ "properties": properties })
+}
 
 fn storage_body(t: &TargetSpec) -> Value {
     json!({
@@ -854,6 +890,12 @@ pub async fn apply(c: &Clients, t: &TargetSpec, m: &ManifestSpec, artifact: &Art
     ensure_owned(c, t, "storage account", &sa, API_STORAGE, &n.storage_account()).await?;
     c.arm.put(&sa, API_STORAGE, &storage_body(t)).await?;
     log(format!("storage account {}", n.storage_account()));
+    let blob_service = format!("{sa}/blobServices/default");
+    let have = c.arm.get(&blob_service, API_STORAGE).await?.unwrap_or(Value::Null);
+    if cors_of(&have) != wanted_cors(t) {
+        c.arm.put_plain(&blob_service, API_STORAGE, &with_cors(&have, wanted_cors(t))).await?;
+        log("browser access to blobs".to_owned());
+    }
     for (_, container) in desired_containers(m, &n) {
         c.arm.put(&format!("{sa}/blobServices/default/containers/{container}"), API_STORAGE, &json!({ "properties": { "publicAccess": "None" } })).await?;
         log(format!("blob container {container}"));
@@ -1053,6 +1095,18 @@ pub async fn secret_set(c: &Clients, t: &TargetSpec, name: &str, value: &str) ->
 mod tests {
     use super::super::spec::{BucketSpec, QueueSpec, SecretSpec, TableSpec, VarSpec};
     use super::*;
+
+    #[test]
+    fn browser_access_keeps_the_other_blob_settings() {
+        let mut t = super::super::spec::tests::target();
+        assert_eq!(cors_of(&Value::Null), wanted_cors(&t), "nothing to do without allowed websites");
+        t.allowed_origins = vec!["https://app.acme.com".into()];
+        let have = json!({ "properties": { "deleteRetentionPolicy": { "enabled": true, "days": 7 }, "cors": { "corsRules": [] } } });
+        let body = with_cors(&have, wanted_cors(&t));
+        assert_eq!(body["properties"]["deleteRetentionPolicy"]["days"], 7);
+        assert_eq!(cors_of(&body), wanted_cors(&t));
+        assert_eq!(cors_of(&body)[0]["allowedOrigins"], json!(["https://app.acme.com"]));
+    }
 
     fn spec(env: &str) -> TargetSpec {
         let mut t = super::super::spec::tests::target();

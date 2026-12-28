@@ -13,6 +13,7 @@ pub mod send;
 use crate::bindings::Bindings;
 use crate::cron::{same_cron, to_cloudflare_cron};
 use crate::presign::BLOB_ROUTE;
+use rondine::cors::Cors;
 use rondine::http::{HeaderName, HeaderValue, Method as HttpMethod, RawRequest, StatusCode};
 use rondine::limits::{MAX_BODY_BYTES, RESPONSE_DEADLINE};
 use rondine::schedule::Tick;
@@ -87,7 +88,7 @@ impl Runtime {
             }
         };
         if url.path().starts_with(BLOB_ROUTE) {
-            return blobs::serve(platform.r2(), req).await;
+            return self.presigned(platform, req).await;
         }
         let too_large = || Response::error("request body is larger than the portable 6 MB", 413);
         if req.headers().get("content-length")?.and_then(|l| l.parse::<usize>().ok()).is_some_and(|l| l > MAX_BODY_BYTES) {
@@ -100,24 +101,22 @@ impl Runtime {
             None => url.path().to_owned(),
         };
         let mut raw = RawRequest::new(method, &uri);
-        for (k, v) in req.headers().entries() {
-            if let (Ok(k), Ok(v)) = (HeaderName::from_bytes(k.as_bytes()), HeaderValue::from_str(&v)) {
-                raw.headers.append(k, v);
-            }
-        }
+        raw.headers = header_map(&req);
         let body = req.bytes().await?;
         if body.len() > MAX_BODY_BYTES {
             return too_large();
         }
         raw.body = body.into();
         let ctx = Ctx::new(Arc::new(platform));
+        let cors = Cors::new(&ctx, &raw.headers);
         let handled = Box::pin(self.app.handle_http(&ctx, raw));
         let deadline = worker::Delay::from(RESPONSE_DEADLINE);
         let res = match select(handled, deadline).await {
             Either::Left((res, _)) => res,
             Either::Right(_) => {
                 worker::console_error!("rondine: {} {} exceeded the 25 s deadline", req.method(), url.path());
-                return Response::error("the request took longer than the portable 25 s", StatusCode::GATEWAY_TIMEOUT.as_u16());
+                let res = Response::error("the request took longer than the portable 25 s", StatusCode::GATEWAY_TIMEOUT.as_u16())?;
+                return with_cors(&cors, res);
             }
         };
         let headers = worker::Headers::new();
@@ -135,6 +134,24 @@ impl Runtime {
             }
         };
         Ok(response.with_status(res.status.as_u16()).with_headers(headers))
+    }
+
+    /// A presigned blob request, including the preflight a browser sends before it.
+    async fn presigned(&self, platform: CloudflarePlatform, req: Request) -> worker::Result<Response> {
+        let mut raw = RawRequest::new(HttpMethod::from_bytes(req.method().to_string().as_bytes()).unwrap_or_default(), BLOB_ROUTE);
+        raw.headers = header_map(&req);
+        let platform = Arc::new(platform);
+        let cors = Cors::new(&Ctx::new(platform.clone()), &raw.headers);
+        if let Some(res) = cors.preflight(&raw, &[HttpMethod::GET, HttpMethod::PUT]) {
+            let headers = worker::Headers::new();
+            for (k, v) in res.headers.iter() {
+                if let Ok(v) = v.to_str() {
+                    headers.append(k.as_str(), v)?;
+                }
+            }
+            return Ok(Response::empty()?.with_status(res.status.as_u16()).with_headers(headers));
+        }
+        with_cors(&cors, blobs::serve(platform.r2(), req).await?)
     }
 
     /// The `queue` event: app queues and the internal change-feed queue.
@@ -175,4 +192,25 @@ impl Runtime {
             }
         }
     }
+}
+
+fn header_map(req: &Request) -> rondine::http::HeaderMap {
+    let mut out = rondine::http::HeaderMap::new();
+    for (k, v) in req.headers().entries() {
+        if let (Ok(k), Ok(v)) = (HeaderName::from_bytes(k.as_bytes()), HeaderValue::from_str(&v)) {
+            out.append(k, v);
+        }
+    }
+    out
+}
+
+/// Adds the CORS headers to a response the adapter made itself.
+fn with_cors(cors: &Cors, res: Response) -> worker::Result<Response> {
+    let headers = res.headers().clone();
+    for (k, v) in cors.apply(rondine::http::RawResponse::new(StatusCode::OK)).headers.iter() {
+        if let Ok(v) = v.to_str() {
+            headers.append(k.as_str(), v)?;
+        }
+    }
+    Ok(res.with_headers(headers))
 }

@@ -189,6 +189,46 @@ pub async fn ensure_bucket(client: &aws_sdk_s3::Client, physical: &str, logical:
     Ok(())
 }
 
+/// The CORS rule that lets `origins` use presigned URLs from a browser; empty if there are none.
+pub(crate) fn wanted_cors(origins: &[String]) -> Result<Vec<aws_sdk_s3::types::CorsRule>> {
+    if origins.is_empty() {
+        return Ok(Vec::new());
+    }
+    let list = |v: &[&str]| Some(v.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>());
+    let rule = aws_sdk_s3::types::CorsRule::builder()
+        .set_allowed_origins(Some(origins.to_vec()))
+        .set_allowed_methods(list(&["GET", "HEAD", "PUT"]))
+        .allowed_headers("*")
+        .set_expose_headers(list(&["ETag", "Content-Range", "Content-Length", "Accept-Ranges", "Content-Disposition"]))
+        .max_age_seconds(rondine::cors::PREFLIGHT_MAX_AGE_SECS as i32);
+    Ok(vec![build(rule.build())?])
+}
+
+/// The bucket's CORS rules.
+pub async fn bucket_cors(client: &aws_sdk_s3::Client, physical: &str) -> Result<Vec<aws_sdk_s3::types::CorsRule>> {
+    use aws_sdk_s3::error::ProvideErrorMetadata;
+    match client.get_bucket_cors().bucket(physical).send().await {
+        Ok(o) => Ok(o.cors_rules().to_vec()),
+        Err(e) if e.code() == Some("NoSuchCORSConfiguration") => Ok(Vec::new()),
+        Err(e) => Err(err("GetBucketCors")(e)),
+    }
+}
+
+/// Lets exactly `origins` use presigned URLs of the bucket from a browser.
+pub async fn ensure_bucket_cors(client: &aws_sdk_s3::Client, physical: &str, origins: &[String]) -> Result<()> {
+    let want = wanted_cors(origins)?;
+    if bucket_cors(client, physical).await? == want {
+        return Ok(());
+    }
+    if want.is_empty() {
+        client.delete_bucket_cors().bucket(physical).send().await.map_err(err("DeleteBucketCors"))?;
+    } else {
+        let cors = build(aws_sdk_s3::types::CorsConfiguration::builder().set_cors_rules(Some(want)).build())?;
+        client.put_bucket_cors().bucket(physical).cors_configuration(cors).send().await.map_err(err("PutBucketCors"))?;
+    }
+    Ok(())
+}
+
 /// An SQS queue plus its dead-letter queue (`<name>-dlq`), redriving after `max_attempts`.
 /// Returns the queue URL.
 pub async fn ensure_queue(client: &aws_sdk_sqs::Client, physical: &str, logical: &str, max_attempts: u32, tags: &Tags) -> Result<String> {

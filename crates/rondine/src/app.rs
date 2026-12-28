@@ -3,6 +3,7 @@
 
 use crate::blob::{Bucket, BucketDescriptor};
 use crate::change::{Change, ChangeOrigin, RawChange};
+use crate::cors::Cors;
 use crate::ctx::Ctx;
 use crate::entity::{Entity, TableDescriptor};
 use crate::error::{Error, Result};
@@ -474,8 +475,24 @@ impl App {
 
     // ------------------------------------------------------------ dispatch
 
-    /// Routes and runs an HTTP request.
-    pub async fn handle_http(&self, ctx: &Ctx, mut req: RawRequest) -> RawResponse {
+    /// Routes and runs an HTTP request. Also answers browsers' preflight requests and adds the
+    /// CORS headers for the websites the environment allows (see [`crate::cors`]).
+    pub async fn handle_http(&self, ctx: &Ctx, req: RawRequest) -> RawResponse {
+        let cors = Cors::new(ctx, &req.headers);
+        if req.method == Method::OPTIONS {
+            let methods: Vec<Method> =
+                self.endpoints.iter().filter(|e| match_route(e.path, &req.path).is_some()).map(|e| e.method.clone()).collect();
+            // an endpoint the app declares for OPTIONS answers itself
+            if !methods.is_empty() && !methods.contains(&Method::OPTIONS) {
+                if let Some(res) = cors.preflight(&req, &methods) {
+                    return res;
+                }
+            }
+        }
+        cors.apply(self.route_http(ctx, req).await)
+    }
+
+    async fn route_http(&self, ctx: &Ctx, mut req: RawRequest) -> RawResponse {
         if req.body.len() > MAX_BODY_BYTES {
             return ApiError::new(StatusCode::PAYLOAD_TOO_LARGE, "request body is larger than the portable 6 MB")
                 .into_response();

@@ -165,6 +165,9 @@ pub fn config_bindings(t: &TargetSpec, m: &ManifestSpec, index_db: Option<&str>,
             out.push(ScriptBinding::PlainText { name: v.name.clone(), text: value.clone() });
         }
     }
+    if !t.allowed_origins.is_empty() {
+        out.push(ScriptBinding::PlainText { name: rondine::cors::ALLOWED_ORIGINS_VAR.into(), text: t.allowed_origins.join(" ") });
+    }
     Ok(out)
 }
 

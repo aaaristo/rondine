@@ -4,6 +4,7 @@ use crate::db::{self, lock, random_bytes, sql, Db};
 use crate::docs::SqliteDocStore;
 use crate::platform::LocalPlatform;
 use crate::queue::SqliteQueue;
+use rondine::cors::Cors;
 use rondine::app::Manifest;
 use rondine::change::RawChange;
 use rondine::entity::Meta;
@@ -274,11 +275,17 @@ impl LocalRuntime {
 
     /// Handles one HTTP request in-process, with the portable response deadline.
     pub async fn call(&self, req: RawRequest) -> RawResponse {
+        let cors = Cors::new(&self.inner.ctx, &req.headers);
         match tokio::time::timeout(RESPONSE_DEADLINE, self.inner.app.handle_http(&self.inner.ctx, req)).await {
             Ok(res) => res,
-            Err(_) => ApiError::new(StatusCode::GATEWAY_TIMEOUT, "the handler took longer than the portable 25 s")
-                .into_response(),
+            Err(_) => cors.apply(
+                ApiError::new(StatusCode::GATEWAY_TIMEOUT, "the handler took longer than the portable 25 s").into_response(),
+            ),
         }
+    }
+
+    pub(crate) fn cors(&self, headers: &rondine::http::HeaderMap) -> Cors {
+        Cors::new(&self.inner.ctx, headers)
     }
 
     /// Delivers pending changes and ready messages until nothing is left.

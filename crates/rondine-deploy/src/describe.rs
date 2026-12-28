@@ -26,11 +26,12 @@ pub struct EnvDescribe {
     pub replication: Option<Replication>,
     pub vars: std::collections::BTreeMap<String, String>,
     pub secrets: std::collections::BTreeSet<String>,
+    pub allowed_origins: std::collections::BTreeSet<String>,
 }
 
 impl EnvDescribe {
     fn new(name: &str, e: &Env) -> Self {
-        EnvDescribe { name: name.to_owned(), production: e.production, targets: e.targets.clone(), leader: e.leader.clone(), replication: e.replication.clone(), vars: e.vars.clone(), secrets: e.secrets.clone() }
+        EnvDescribe { name: name.to_owned(), production: e.production, targets: e.targets.clone(), leader: e.leader.clone(), replication: e.replication.clone(), vars: e.vars.clone(), secrets: e.secrets.clone(), allowed_origins: e.allowed_origins.clone() }
     }
 }
 

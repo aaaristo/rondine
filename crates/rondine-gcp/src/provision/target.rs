@@ -14,6 +14,7 @@ use crate::events::{CHANGE_PATH, QUEUE_PATH, TICK_PATH};
 use crate::outbox::{lease_collection, COMMIT_TS, EXPIRES, SEQ, TABLE};
 use crate::rest::{enc, ApiError, Rest, TokenSource};
 use base64::Engine;
+use rondine::cors::{ALLOWED_ORIGINS_VAR, PREFLIGHT_MAX_AGE_SECS};
 use rondine::{Error, Result};
 use reqwest::Method;
 use serde_json::{json, Value};
@@ -331,6 +332,9 @@ pub(crate) fn service_env(x: &Target<'_>, m: &ManifestSpec) -> BTreeMap<String, 
         if let Some(value) = t.vars.get(&v.name).or(v.default.as_ref()) {
             set(v.name.clone(), value.clone());
         }
+    }
+    if !t.allowed_origins.is_empty() {
+        set(ALLOWED_ORIGINS_VAR.into(), t.allowed_origins.join(" "));
     }
     env
 }
@@ -705,7 +709,8 @@ pub async fn plan(c: &Clients, t: &TargetSpec, m: &ManifestSpec, artifact_hash: 
         match get_opt(c, &format!("{}/storage/v1/b/{physical}", c.apis.storage), "get bucket").await? {
             Some(v) => {
                 check_owner("bucket", &physical, &labels_of(&v), t)?;
-                steps.push(step("bucket", &b.name, &physical, Change::Keep));
+                let change = if cors_of(&v) == wanted_cors(t) { Change::Keep } else { Change::Update("websites that may use presigned URLs".into()) };
+                steps.push(step("bucket", &b.name, &physical, change));
             }
             None => steps.push(step("bucket", &b.name, &physical, Change::Create)),
         }
@@ -997,6 +1002,24 @@ async fn grant_all(c: &Clients, grants: &[Grant], log: &(dyn Fn(String) + Sync))
     Ok(())
 }
 
+/// The bucket CORS rule that lets the allowed websites use presigned URLs; empty if there are none.
+/// `responseHeader` is both what a preflight allows and what scripts may read.
+fn wanted_cors(t: &TargetSpec) -> Value {
+    if t.allowed_origins.is_empty() {
+        return json!([]);
+    }
+    json!([{
+        "origin": t.allowed_origins,
+        "method": ["GET", "HEAD", "PUT"],
+        "responseHeader": ["Content-Type", "Content-Length", "Content-Range", "Content-Disposition", "Accept-Ranges", "ETag", "Range"],
+        "maxAgeSeconds": PREFLIGHT_MAX_AGE_SECS,
+    }])
+}
+
+fn cors_of(bucket: &Value) -> Value {
+    bucket.get("cors").cloned().unwrap_or_else(|| json!([]))
+}
+
 /// Creates or updates everything the app needs on this target. Never deletes data.
 pub async fn apply(c: &Clients, t: &TargetSpec, m: &ManifestSpec, artifact: &Artifact, log: &(dyn Fn(String) + Sync)) -> Result<Outputs> {
     let x = identity(c, t).await?;
@@ -1032,6 +1055,12 @@ pub async fn apply(c: &Clients, t: &TargetSpec, m: &ManifestSpec, artifact: &Art
             check_owner("bucket", &physical, &labels_of(&v), t)?;
         }
         ensure_bucket(&c.rest, &c.apis.storage, &x.project, &physical, &b.name, &t.region, &labels).await?;
+        let url = format!("{}/storage/v1/b/{physical}", c.apis.storage);
+        let have = get_opt(c, &url, "get bucket").await?.map(|v| cors_of(&v)).unwrap_or_else(|| json!([]));
+        let want = wanted_cors(t);
+        if have != want {
+            c.rest.json(reqwest::Method::PATCH, &url, Some(&json!({ "cors": want }))).await.map_err(api_err("set bucket CORS"))?;
+        }
         log(format!("bucket {physical}"));
     }
     for q in &m.queues {
@@ -1338,6 +1367,15 @@ pub async fn down(c: &Clients, t: &TargetSpec, m: &ManifestSpec, delete_data: bo
 mod tests {
     use super::super::spec::{test_target, BucketSpec, ChangeHandlerSpec, IndexSpec, MessageHandlerSpec, QueueSpec, SecretSpec, TableSpec, VarSpec};
     use super::*;
+
+    #[test]
+    fn buckets_allow_the_listed_websites() {
+        let mut t = test_target("orders", "prod", "gcp-eu");
+        assert_eq!(cors_of(&json!({ "name": "b" })), wanted_cors(&t), "nothing to do without allowed websites");
+        t.allowed_origins = vec!["https://app.acme.com".into()];
+        assert_eq!(wanted_cors(&t)[0]["origin"], json!(["https://app.acme.com"]));
+        assert_ne!(cors_of(&json!({ "name": "b" })), wanted_cors(&t));
+    }
 
     fn manifest() -> ManifestSpec {
         ManifestSpec {

@@ -115,6 +115,8 @@ pub struct TargetSpec {
     pub vars: BTreeMap<String, String>,
     /// Not supported on Cloudflare (Workers secrets live on the script); must be empty.
     pub secret_refs: BTreeMap<String, String>,
+    /// Websites that may call the API from a browser and use presigned URLs (CORS).
+    pub allowed_origins: Vec<String>,
     /// Base URL of presigned blob URLs when the script is served on a custom domain;
     /// default: its workers.dev URL.
     pub public_url: Option<String>,
@@ -197,6 +199,7 @@ pub(crate) fn sample_target() -> TargetSpec {
         leader: true,
         vars: Default::default(),
         secret_refs: Default::default(),
+        allowed_origins: Default::default(),
         public_url: None,
     }
 }

@@ -171,7 +171,12 @@ async fn platform(env: &Env, app: &App) -> AzurePlatform {
     };
     let credential: Credential = Arc::new(rondine_azure::auth::StaticToken("unused".into()));
     // what the provisioner writes as app settings: every declared variable, defaults included
-    let app_vars = app.var_descriptors().iter().filter_map(|v| Some((v.name.to_owned(), v.default?.to_owned()))).collect();
+    let app_vars = app
+        .var_descriptors()
+        .iter()
+        .filter_map(|v| Some((v.name.to_owned(), v.default?.to_owned())))
+        .chain([(rondine::cors::ALLOWED_ORIGINS_VAR.to_owned(), rondine_conformance::ALLOWED_ORIGIN.to_owned())])
+        .collect();
     AzurePlatform::with_parts(http, Bindings::from_vars(vars), credential, secrets).expect("platform").with_vars(app_vars)
 }
 

@@ -162,6 +162,7 @@ fn enabled() -> bool {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn conformance_emulators() {
+    std::env::set_var(rondine::cors::ALLOWED_ORIGINS_VAR, rondine_conformance::ALLOWED_ORIGIN);
     if !enabled() {
         return;
     }

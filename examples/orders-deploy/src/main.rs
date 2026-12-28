@@ -43,7 +43,8 @@ fn environments() -> Environments {
     let base = |support: &str| Env::new().var("SUPPORT_EMAIL", support).secret("WEBHOOK_TOKEN");
 
     let envs = Environments::new()
-        .env("dev", base("dev@example.com").target(local::target()))
+        // a website under development may call the API from the browser
+        .env("dev", base("dev@example.com").target(local::target()).allow_origins(["http://localhost:5173"]))
         .env("dev-multi", base("dev@example.com").target(local::target().regions(2)))
         // LocalStack: `RONDINE_AWS_ENDPOINT=http://localhost:4566 rondine up aws-local`
         .env("aws-local", base("dev@example.com").target(aws::target("aws-local").account("000000000000").region("us-east-1")))

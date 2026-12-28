@@ -59,6 +59,7 @@ fn target() -> TargetSpec {
         leader: true,
         vars: Default::default(),
         secret_refs: Default::default(),
+        allowed_origins: vec![rondine_conformance::ALLOWED_ORIGIN.into()],
         public_url: None,
     }
 }
@@ -185,6 +186,22 @@ async fn conformance_in_local_workerd() {
     assert_eq!(res.headers()["content-type"], "text/plain");
     assert_eq!(res.text().await.unwrap(), "hello presigned");
     assert_eq!(reqwest::get(get_url.replace("hello.txt", "other.txt")).await.unwrap().status(), 403);
+
+    // the allowed website may use presigned URLs from a browser, preflight included
+    let site = rondine_conformance::ALLOWED_ORIGIN;
+    let res = http
+        .request(reqwest::Method::OPTIONS, p["put"]["url"].as_str().unwrap())
+        .header("origin", site)
+        .header("access-control-request-method", "PUT")
+        .header("access-control-request-headers", "content-type")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!((res.status().as_u16(), res.headers()["access-control-allow-origin"].to_str().unwrap()), (204, site));
+    assert_eq!(res.headers()["access-control-allow-methods"], "GET, PUT");
+    let res = http.get(get_url).header("origin", site).send().await.unwrap();
+    assert_eq!((res.status().as_u16(), res.headers()["access-control-allow-origin"].to_str().unwrap()), (200, site));
+    assert_eq!(res.headers()["content-type"], "text/plain");
 
     // presigned GETs honour a single `Range` (206 + Content-Range; 416 when unsatisfiable)
     let ranged = |range: &'static str| {

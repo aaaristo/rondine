@@ -270,6 +270,12 @@ all of them to the client). Use presigned requests for anything that may exceed 
 `.error_for_status()?` and `.json::<T>()?`. In tests, `LocalRuntime::builder(app).fetch_handler(..)`
 answers instead of the network.
 
+**Browsers (CORS):** if a website on another address calls the API, list it per environment in the
+deploy crate: `Env::new().allow_origins(["https://app.acme.com"])` (scheme, host and port only, no
+trailing `/`; `"*"` allows every website). Preflights, error responses and presigned URLs are covered:
+don't write `OPTIONS` endpoints or CORS headers. Cookies aren't sent across websites; use an
+`Authorization` header.
+
 **Configuration:** `.var("NAME")`, `.var_or("NAME", "default")` and `.secret("NAME")` on `App`; read
 them with `ctx.var("NAME")` and `ctx.secret("NAME").await?`. Every environment in the deploy crate
 must provide them: `Env::new().var("NAME", "value").secret("NAME")`. In tests, use `.var(..)` and
