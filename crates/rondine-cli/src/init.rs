@@ -19,6 +19,15 @@ fn default_source(core: &Path) -> Source {
     }
 }
 
+/// The full guide for coding agents, for the version of Rondine the app uses.
+fn guide_url(source: &Source) -> String {
+    let reference = match source {
+        Source::Registry(version) => format!("v{version}"),
+        _ => "main".to_owned(),
+    };
+    format!("https://raw.githubusercontent.com/aaaristo/rondine/{reference}/AGENTS.md")
+}
+
 pub fn init(dir: &Path, name: Option<String>, path: Option<PathBuf>, git: Option<String>) -> Result<(), String> {
     let name = match name {
         Some(n) => n,
@@ -57,6 +66,7 @@ pub fn init(dir: &Path, name: Option<String>, path: Option<PathBuf>, git: Option
     let files: Vec<(&str, String)> = vec![
         ("Cargo.toml", "[workspace]\nresolver = \"2\"\nmembers = [\"app\", \"deploy\"]\n".to_owned()),
         (".gitignore", "/target\n/.rondine\n".to_owned()),
+        ("AGENTS.md", AGENTS.replace("{name}", &name).replace("{guide}", &guide_url(&source))),
         (
             "app/Cargo.toml",
             format!(
@@ -92,6 +102,41 @@ pub fn init(dir: &Path, name: Option<String>, path: Option<PathBuf>, git: Option
     println!("  rondine test         # in-process tests\n  rondine describe     # resources and environments");
     Ok(())
 }
+
+const AGENTS: &str = r#"# {name}: guide for coding agents
+
+A backend built with Rondine, a Rust framework: the same app runs locally and on AWS, Azure,
+Google Cloud and Cloudflare. Rondine is new, so don't write its API from memory. **Before writing
+code, read the full guide**, which has a complete example, the API reference, the limits and what
+doesn't exist: {guide}
+
+## Layout
+
+- `app/`: the app, with its entities, handlers and tests. Knows nothing about clouds.
+- `deploy/`: where the app runs: environments, targets and their settings.
+
+## Rules
+
+1. In `app/`, depend only on `rondine`, `serde` and pure-logic crates. Never add a cloud SDK, a web
+   framework, an HTTP client or `tokio` there, except as dev-dependencies for tests.
+2. Register every handler, table, bucket and queue in `app()`.
+3. Get the time, IDs, outbound HTTP, variables and secrets from `Ctx`, never from the system.
+4. Message, change and schedule handlers can run more than once. Make them idempotent.
+5. Never put a secret value in code. Declare its name with `.secret("NAME")`.
+6. Don't run `rondine up`, `rondine down` or `rondine secret set` unless the user asks: they change
+   real cloud accounts. `rondine down --delete-data` destroys data.
+
+## Check your work
+
+```sh
+cargo check         # keys, routes and field names are checked here
+rondine test        # in-process tests
+rondine describe    # fails if the app or its environments have problems
+rondine start       # http://127.0.0.1:8700 (runs until stopped; use --no-watch in scripts)
+```
+
+Install the command with `cargo install rondine-cli --locked`.
+"#;
 
 const APP_LIB: &str = r#"//! A rondine app. Everything here is logical; where it runs lives in the deploy crate.
 
@@ -170,5 +215,23 @@ mod tests {
         assert!(matches!(default_source(&core), Source::Path(_)));
         let dep = default_source(Path::new("/no/such/checkout")).dependency("rondine").unwrap();
         assert_eq!(dep, format!("\"={}\"", env!("CARGO_PKG_VERSION")));
+    }
+    #[test]
+    fn a_new_app_has_a_guide_for_agents() {
+        let dir = std::env::temp_dir().join(format!("rondine-init-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        init(&dir, Some("my-app".into()), None, None).unwrap();
+        let guide = std::fs::read_to_string(dir.join("AGENTS.md")).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(guide.starts_with("# my-app: guide for coding agents"));
+        // no placeholder left behind
+        assert!(!guide.contains("{name}") && !guide.contains("{guide}"));
+    }
+
+    #[test]
+    fn the_guide_matches_the_version_the_app_uses() {
+        let url = guide_url(&Source::Registry("1.2.3".into()));
+        assert_eq!(url, "https://raw.githubusercontent.com/aaaristo/rondine/v1.2.3/AGENTS.md");
+        assert!(guide_url(&Source::Path("/x".into())).contains("/main/"));
     }
 }
