@@ -847,6 +847,8 @@ fn site_body(t: &TargetSpec, n: &Names, ids: &Ids, settings: &BTreeMap<String, S
             "httpsOnly": true,
             "siteConfig": {
                 "minTlsVersion": "1.2",
+                // Azure answers browsers' preflight requests itself, so the app never sees them
+                "cors": { "allowedOrigins": t.allowed_origins, "supportCredentials": false },
                 "appSettings": settings.iter().map(|(k, v)| json!({ "name": k, "value": v })).collect::<Vec<_>>()
             },
             "functionAppConfig": {
@@ -1390,6 +1392,7 @@ mod tests {
         assert_eq!(site["properties"]["functionAppConfig"]["deployment"]["storage"]["authentication"]["type"], "SystemAssignedIdentity");
         assert!(site["properties"]["serverFarmId"].as_str().unwrap().ends_with(&format!("/serverfarms/{}", n.plan())));
         assert_eq!(site["properties"]["siteConfig"]["appSettings"][0], json!({ "name": "A", "value": "1" }));
+        assert_eq!(site["properties"]["siteConfig"]["cors"]["allowedOrigins"], json!(t.allowed_origins));
     }
 
     #[test]
