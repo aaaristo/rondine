@@ -361,6 +361,9 @@ pub(crate) fn service_env(x: &Target<'_>, m: &ManifestSpec) -> BTreeMap<String, 
             set(v.name.clone(), value.clone());
         }
     }
+    if t.private {
+        set(rondine::calls::PRIVATE_VAR.into(), "1".into());
+    }
     let of = |app: &str, at: &rondine::calls::Callee| x.beside(&t.callee(app, at)).service_url();
     if let Some(v) = rondine::calls::addresses(&m.calls, &t.callees, |app, at| format!("run:{}", of(app, at))) {
         set(rondine::calls::CALLS_VAR.into(), v);

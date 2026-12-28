@@ -51,6 +51,7 @@ pub struct LocalBuilder {
     vars: HashMap<String, String>,
     fetch_handler: Option<crate::platform::FetchHandler>,
     called_apps: HashMap<String, LocalRuntime>,
+    on_log: Option<crate::platform::LogHandler>,
 }
 
 impl LocalBuilder {
@@ -72,6 +73,11 @@ impl LocalBuilder {
         Fut: std::future::Future<Output = Result<rondine::fetch::FetchResponse>> + Send + 'static,
     {
         self.fetch_handler = Some(Arc::new(move |req| Box::pin(handler(req))));
+        self
+    }
+    /// Hands log lines to `f` instead of printing them (tests).
+    pub fn on_log(mut self, f: impl Fn(&rondine::log::Line) + Send + Sync + 'static) -> Self {
+        self.on_log = Some(Arc::new(f));
         self
     }
     /// Sets a secret directly (tests).
@@ -161,6 +167,7 @@ impl LocalBuilder {
             secrets_file: self.secrets_file,
             fetch_handler: self.fetch_handler,
             called_apps: self.called_apps,
+            on_log: self.on_log,
         });
         let ctx = Ctx::new(platform.clone());
         Ok(LocalRuntime {
@@ -253,6 +260,7 @@ impl LocalRuntime {
             vars: HashMap::new(),
             fetch_handler: None,
             called_apps: HashMap::new(),
+            on_log: None,
         }
     }
 

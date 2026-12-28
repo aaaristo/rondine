@@ -359,6 +359,9 @@ pub fn app_settings(t: &TargetSpec, n: &Names, m: &ManifestSpec, access: &BTreeM
             set(&v.name, value.clone());
         }
     }
+    if t.private {
+        set(rondine::calls::PRIVATE_VAR, "1".to_owned());
+    }
     if let Some(v) = rondine::calls::addresses(&m.calls, &t.callees, |app, at| {
         let host = format!("{}.azurewebsites.net", Names::new(&t.callee(app, at)).function_app());
         access.get(app).unwrap_or(&Access::Key).address(app, &host)

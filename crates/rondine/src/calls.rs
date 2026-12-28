@@ -17,6 +17,7 @@ use crate::ctx::{Ctx, Platform};
 use crate::fetch::{Fetch, FetchResponse};
 use crate::http::Method;
 use crate::limits::MAX_MESSAGE_BYTES;
+use crate::log::{Trace, TRACEPARENT};
 use crate::queue::Message;
 use crate::{BoxFuture, Error, Result};
 use serde::{Deserialize, Serialize};
@@ -28,7 +29,7 @@ use std::time::Duration;
 /// Environment variable with the address of every app this one calls (JSON: name → address). An
 /// address is an `http(s)` URL, or what the adapter's [`Platform::call`] understands.
 pub const CALLS_VAR: &str = "RONDINE_CALLS";
-/// Environment variable that is set where the app is private but its host is reachable anyway.
+/// Environment variable that is `1` where the app is private: whoever reaches it was let in by the cloud.
 pub const PRIVATE_VAR: &str = "RONDINE_PRIVATE";
 /// The queue Rondine adds for `.send_later()`. Apps can't declare one with this name.
 pub const QUEUE: &str = "app-calls";
@@ -72,16 +73,17 @@ pub struct OtherApp {
     platform: Arc<dyn Platform>,
     name: String,
     id: String,
+    trace: Trace,
 }
 
 impl OtherApp {
     pub(crate) fn new(ctx: &Ctx, name: &str) -> Self {
-        OtherApp { platform: ctx.platform().clone(), name: name.to_owned(), id: ctx.ulid().to_string() }
+        OtherApp { platform: ctx.platform().clone(), name: name.to_owned(), id: ctx.ulid().to_string(), trace: ctx.trace() }
     }
     /// `path` may have a query string: `/invoices?customer=42`.
     pub fn call(self, method: Method, path: impl Into<String>) -> Call {
-        let request = Fetch::new(self.platform.clone(), method, path).header(CALL_ID_HEADER, &self.id);
-        Call { platform: self.platform, name: self.name, request }
+        let request = Fetch::new(self.platform.clone(), method, path).header(CALL_ID_HEADER, &self.id).header(TRACEPARENT, &self.trace.traceparent());
+        Call { platform: self.platform, name: self.name, request, trace: self.trace }
     }
     pub fn get(self, path: impl Into<String>) -> Call {
         self.call(Method::GET, path)
@@ -105,6 +107,7 @@ pub struct Call {
     platform: Arc<dyn Platform>,
     name: String,
     request: Fetch,
+    trace: Trace,
 }
 
 impl Call {
@@ -149,6 +152,7 @@ impl Call {
         if body.len() > MAX_MESSAGE_BYTES {
             return Err(Error::limit_exceeded("a call to send later is larger than the portable 64 KB; put the data in a bucket and send its key"));
         }
+        let body = crate::log::into_message(self.trace, body);
         self.platform.queues().send(QUEUE, body.into(), Duration::ZERO).await
     }
 }

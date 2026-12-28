@@ -5,6 +5,7 @@ use crate::http::Method;
 use crate::error::{Error, Result};
 use crate::id::Ulid;
 use crate::limits::{MAX_MESSAGE_BYTES, MAX_MESSAGE_DELAY};
+use crate::log::{Level, Trace, LEVEL_VAR};
 use crate::queue::{Message, QueueStore};
 use crate::store::DocStore;
 use crate::table::Table;
@@ -25,6 +26,10 @@ pub trait Platform: Send + Sync + 'static {
     fn now(&self) -> Timestamp;
     fn random_u128(&self) -> u128;
     fn sleep(&self, d: Duration) -> BoxFuture<'static, ()>;
+    /// Writes a log line where this target keeps them. The core has already checked the level.
+    fn log(&self, line: &crate::log::Line) {
+        println!("{}", line.json());
+    }
     /// Configuration value for the target (defaults declared by the app applied).
     fn var(&self, name: &str) -> Option<String>;
     /// A secret's value from the target's secret store. `Internal` if it is not configured
@@ -47,11 +52,34 @@ pub trait Platform: Send + Sync + 'static {
 #[derive(Clone)]
 pub struct Ctx {
     platform: Arc<dyn Platform>,
+    trace: Trace,
 }
 
 impl Ctx {
     pub fn new(platform: Arc<dyn Platform>) -> Self {
-        Ctx { platform }
+        let trace = Trace::new(platform.random_u128());
+        Ctx { platform, trace }
+    }
+
+    /// The same, for one piece of work: in the trace it came with, or in a new one.
+    pub(crate) fn for_work(&self, trace: Option<Trace>) -> Self {
+        let random = self.platform.random_u128();
+        Ctx { platform: self.platform.clone(), trace: trace.map_or_else(|| Trace::new(random), |t| t.child(random)) }
+    }
+
+    /// The trace this work belongs to; see [`crate::log`].
+    pub fn trace(&self) -> Trace {
+        self.trace
+    }
+
+    /// Whether lines of this level are written.
+    pub fn logs(&self, level: Level) -> bool {
+        level >= self.platform.var(LEVEL_VAR).and_then(|v| Level::parse(&v)).unwrap_or(Level::Info)
+    }
+
+    #[doc(hidden)]
+    pub fn write(&self, line: crate::log::Line) {
+        self.platform.log(&line);
     }
 
     /// Typed access to the table of `T`.
@@ -82,6 +110,7 @@ impl Ctx {
                 body.len()
             )));
         }
+        let body = crate::log::into_message(self.trace, body);
         self.platform.queues().send(M::QUEUE, body.into(), delay).await
     }
 

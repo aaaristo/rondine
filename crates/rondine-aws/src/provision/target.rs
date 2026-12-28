@@ -192,6 +192,9 @@ fn function_env(
             env.insert(v.name.clone(), value.clone());
         }
     }
+    if t.private {
+        env.insert(rondine::calls::PRIVATE_VAR.to_owned(), "1".to_owned());
+    }
     if let Some(v) = rondine::calls::addresses(&m.calls, &t.callees, |app, at| format!("lambda:{}", Names::new(&t.callee(app, at)).function())) {
         env.insert(rondine::calls::CALLS_VAR.to_owned(), v);
     }

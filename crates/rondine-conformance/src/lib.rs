@@ -69,7 +69,7 @@ impl HttpTrace {
 
 /// Records an in-process response: polls its body and notes when each chunk arrives.
 pub async fn trace(started: std::time::Instant, res: RawResponse) -> Result<HttpTrace> {
-    let RawResponse { status, headers, body } = res;
+    let RawResponse { status, headers, body, .. } = res;
     let mut stream = body.into_stream();
     let mut chunks = Vec::new();
     while let Some(chunk) = stream.next().await {

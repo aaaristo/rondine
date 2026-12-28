@@ -32,7 +32,12 @@ pub struct LocalPlatform {
     pub(crate) fetch_handler: Option<FetchHandler>,
     /// Other apps running in this process (tests).
     pub(crate) called_apps: HashMap<String, crate::LocalRuntime>,
+    /// Gets the log lines instead of the terminal (tests).
+    pub(crate) on_log: Option<LogHandler>,
 }
+
+/// Gets the log lines of a runtime: see [`crate::LocalBuilder::on_log`].
+pub type LogHandler = Arc<dyn Fn(&rondine::log::Line) + Send + Sync>;
 
 /// Stands in for the network in tests: see [`crate::LocalBuilder::fetch_handler`].
 pub type FetchHandler = Arc<dyn Fn(FetchRequest) -> BoxFuture<'static, Result<FetchResponse>> + Send + Sync>;
@@ -58,6 +63,12 @@ impl Platform for LocalPlatform {
     }
     fn random_u128(&self) -> u128 {
         u128::from_le_bytes(random_bytes::<16>())
+    }
+    fn log(&self, line: &rondine::log::Line) {
+        match &self.on_log {
+            Some(f) => f(line),
+            None => println!("{}", line.text()),
+        }
     }
     fn sleep(&self, d: Duration) -> BoxFuture<'static, ()> {
         Box::pin(tokio::time::sleep(d))

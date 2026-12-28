@@ -138,6 +138,16 @@ impl Platform for GcpPlatform {
     fn sleep(&self, d: Duration) -> BoxFuture<'static, ()> {
         Box::pin(tokio::time::sleep(d))
     }
+    fn log(&self, line: &rondine::log::Line) {
+        // Cloud Logging reads the level from `severity`
+        let severity = match line.level {
+            rondine::log::Level::Warn => "WARNING",
+            l => l.as_str(),
+        };
+        let mut v = serde_json::to_value(line).unwrap_or_default();
+        v["severity"] = severity.to_uppercase().into();
+        println!("{v}");
+    }
     fn var(&self, name: &str) -> Option<String> {
         std::env::var(name).ok().or_else(|| self.var_defaults.get(name).cloned())
     }

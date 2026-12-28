@@ -25,6 +25,7 @@ pub mod http;
 pub mod id;
 pub mod key;
 pub mod limits;
+pub mod log;
 pub mod names;
 pub mod patch;
 pub mod queue;
@@ -75,6 +76,7 @@ pub mod prelude {
     pub use crate::schedule::Tick;
     pub use crate::table::{Page, PageParams};
     pub use crate::time::{DurationExt, Timestamp};
+    pub use crate::{debug, error, info, warn};
     pub use crate::{endpoint, endpoints, field, on_change, on_message, schedule, tables};
     pub use futures::{Stream, StreamExt, TryStreamExt};
     pub use serde::{Deserialize, Serialize};
