@@ -71,13 +71,18 @@ fn environments() -> Environments {
         )
         .default_env("dev");
 
-    // your own AWS account, kept out of the source:
+    // your own accounts, kept out of the source:
     // `ORDERS_AWS_ACCOUNT=... ORDERS_AWS_REGION=... ORDERS_AWS_PROFILE=... rondine preview demo`
+    // `ORDERS_CLOUDFLARE_ACCOUNT=... CLOUDFLARE_API_TOKEN=... rondine preview demo-edge`
     let var = |name: &str| std::env::var(name).ok();
-    match (var("ORDERS_AWS_ACCOUNT"), var("ORDERS_AWS_REGION"), var("ORDERS_AWS_PROFILE")) {
+    let envs = match (var("ORDERS_AWS_ACCOUNT"), var("ORDERS_AWS_REGION"), var("ORDERS_AWS_PROFILE")) {
         (Some(account), Some(region), Some(profile)) => {
             envs.env("demo", base("demo@example.com").target(aws::target("aws").account(&account).region(&region).profile(&profile)))
         }
         _ => envs,
+    };
+    match var("ORDERS_CLOUDFLARE_ACCOUNT") {
+        Some(account) => envs.env("demo-edge", base("demo@example.com").target(cloudflare::target("cf-edge").account(&account))),
+        None => envs,
     }
 }
