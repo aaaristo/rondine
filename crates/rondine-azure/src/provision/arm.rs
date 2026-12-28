@@ -83,6 +83,9 @@ impl Arm {
             let mut req = self.http.request(method.clone(), &url).bearer_auth(token).timeout(Duration::from_secs(120));
             if let Some(b) = body {
                 req = req.header("content-type", "application/json").body(b.to_string());
+            } else if method == Method::POST {
+                // hyper leaves the length out when there is no body, and Azure answers 411
+                req = req.header("content-length", "0");
             }
             let res = req.send().await.map_err(transport("Azure Resource Manager"))?;
             let status = res.status().as_u16();

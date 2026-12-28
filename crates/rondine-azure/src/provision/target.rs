@@ -432,6 +432,50 @@ fn host_owned(name: &str) -> bool {
     name.starts_with("azure-webjobs") || name.starts_with("scm-") || name.starts_with("app-package-")
 }
 
+// -------------------------------------------------------- resource providers
+
+/// The Azure services (resource providers) a target uses, with a resource type of each that
+/// every deployed target has. A new subscription has them switched off, and creating a
+/// resource through the REST API does not switch them on.
+const PROVIDERS: [(&str, &str); 4] = [
+    ("Microsoft.Storage", "Microsoft.Storage/storageAccounts"),
+    ("Microsoft.DocumentDB", "Microsoft.DocumentDB/databaseAccounts"),
+    ("Microsoft.KeyVault", "Microsoft.KeyVault/vaults"),
+    ("Microsoft.Web", "Microsoft.Web/serverfarms"),
+];
+
+async fn is_registered(c: &Clients, sub: &str, provider: &str) -> Result<bool> {
+    let v = c.arm.get(&format!("/subscriptions/{sub}/providers/{provider}"), API_RG).await?;
+    Ok(v.is_some_and(|v| v["registrationState"] == "Registered"))
+}
+
+/// The providers this subscription still has to register. One with a resource in `inventory`
+/// is registered already, so a deployed target costs no extra calls (the answers are large).
+async fn unregistered(c: &Clients, sub: &str, inventory: &[Value]) -> Result<Vec<&'static str>> {
+    let in_use = |kind: &str| inventory.iter().any(|r| r["type"].as_str().is_some_and(|k| k.eq_ignore_ascii_case(kind)));
+    let ask = PROVIDERS.iter().filter(|(_, kind)| !in_use(kind)).map(|(provider, _)| async move {
+        Ok::<_, Error>((*provider, is_registered(c, sub, provider).await?))
+    });
+    Ok(futures::future::try_join_all(ask).await?.into_iter().filter(|(_, ok)| !ok).map(|(p, _)| p).collect())
+}
+
+/// Registers `providers` and waits until all are ready, `poll` apart. `down` leaves them
+/// registered: that is free, and other resources in the subscription may rely on it.
+async fn register(c: &Clients, sub: &str, providers: &[&'static str], poll: Duration) -> Result<()> {
+    futures::future::try_join_all(providers.iter().map(|provider| async move {
+        c.arm.post(&format!("/subscriptions/{sub}/providers/{provider}/register"), API_RG, None).await?;
+        for _ in 0..60 {
+            if is_registered(c, sub, provider).await? {
+                return Ok(());
+            }
+            tokio::time::sleep(poll).await;
+        }
+        Err(Error::unavailable(format!("{provider} is still being registered in subscription {sub}; run the command again in a few minutes")))
+    }))
+    .await
+    .map(|_| ())
+}
+
 // --------------------------------------------------------------------- plan
 
 /// Reads the target's subscription and compares it with what the app needs. Read-only.
@@ -448,6 +492,9 @@ pub async fn plan(c: &Clients, t: &TargetSpec, m: &ManifestSpec, artifact_hash: 
     }
     steps.push(step("resource group", "target", &ids.rg, if group.is_some() { Change::Keep } else { Change::Create }));
     let inventory = if group.is_some() { c.arm.list(&format!("{}/resources", ids.group()), API_RG).await? } else { Vec::new() };
+    for provider in unregistered(c, &account, &inventory).await? {
+        steps.push(step("service", "used by the app", provider, Change::Update("register in this subscription".into())));
+    }
     let find = |kind: &str, name: &str| {
         inventory.iter().find(|r| r["type"].as_str().is_some_and(|k| k.eq_ignore_ascii_case(kind)) && r["name"] == name).cloned()
     };
@@ -734,27 +781,46 @@ async fn ensure_vault(c: &Clients, t: &TargetSpec, ids: &Ids, n: &Names, tenant:
     Ok(())
 }
 
+/// Uploads the package. It is several megabytes, so a dropped connection starts it again, `pause`
+/// apart; so does a 409, the answer while the server still works on an upload that was cut off.
+async fn upload(http: &reqwest::Client, base: &str, token: &str, zip: &[u8], pause: Duration) -> Result<()> {
+    const ATTEMPTS: usize = 4;
+    for attempt in 1.. {
+        let sent = http
+            .post(format!("{base}/api/publish?RemoteBuild=false&Deployer=rondine"))
+            .bearer_auth(token)
+            .header("content-type", "application/zip")
+            .body(zip.to_vec())
+            .timeout(Duration::from_secs(600))
+            .send()
+            .await;
+        match sent {
+            Ok(res) if res.status().is_success() => return Ok(()),
+            Ok(res) if res.status().as_u16() == 409 && (2..ATTEMPTS).contains(&attempt) => {}
+            Ok(res) => {
+                let status = res.status().as_u16();
+                return Err(Error::unavailable(format!("deployment: HTTP {status}: {}", res.text().await.unwrap_or_default())));
+            }
+            // too slow for the limit once is too slow again
+            Err(e) if attempt == ATTEMPTS || e.is_timeout() && !e.is_connect() => return Err(transport("deployment")(e)),
+            Err(_) => {}
+        }
+        tokio::time::sleep(pause).await;
+    }
+    unreachable!("the last attempt returns")
+}
+
 /// Deploys the package through the app's deployment endpoint (OneDeploy) and waits.
 async fn deploy(c: &Clients, scm_host: &str, artifact: &Artifact) -> Result<()> {
     let token = c.credential.token(ARM_SCOPE).await?.token;
     let base = format!("https://{scm_host}");
-    let res = c
-        .http
-        .post(format!("{base}/api/publish?RemoteBuild=false&Deployer=rondine"))
-        .bearer_auth(&token)
-        .header("content-type", "application/zip")
-        .body(artifact.zip.clone())
-        .timeout(Duration::from_secs(600))
-        .send()
-        .await
-        .map_err(transport("deployment"))?;
-    let status = res.status().as_u16();
-    if !(200..300).contains(&status) {
-        return Err(Error::unavailable(format!("deployment: HTTP {status}: {}", res.text().await.unwrap_or_default())));
-    }
+    upload(&c.http, &base, &token, &artifact.zip, Duration::from_secs(5)).await?;
     for _ in 0..120 {
-        let r = c.http.get(format!("{base}/api/deployments/latest")).bearer_auth(&token).send().await.map_err(transport("deployment status"))?;
-        let v: Value = r.bytes().await.ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or(Value::Null);
+        // no answer counts as "not finished yet"
+        let v: Value = match c.http.get(format!("{base}/api/deployments/latest")).bearer_auth(&token).send().await {
+            Ok(r) => r.bytes().await.ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or(Value::Null),
+            Err(_) => Value::Null,
+        };
         match v["status"].as_i64() {
             Some(4) => return Ok(()),
             Some(3) => return Err(Error::unavailable(format!("deployment failed: {}", v["status_text"]))),
@@ -772,6 +838,13 @@ pub async fn apply(c: &Clients, t: &TargetSpec, m: &ManifestSpec, artifact: &Art
     let n = Names::new(t);
     let ids = Ids::new(&account, &n);
     let tenant = tenant_of(c, &account).await?;
+
+    let inventory = c.arm.list(&format!("{}/resources", ids.group()), API_RG).await?;
+    let missing = unregistered(c, &account, &inventory).await?;
+    if !missing.is_empty() {
+        log(format!("registering {} (can take a few minutes)", missing.join(", ")));
+        register(c, &account, &missing, Duration::from_secs(10)).await?;
+    }
 
     ensure_group(c, t, &ids).await?;
     log(format!("resource group {}", ids.rg));
@@ -1098,5 +1171,96 @@ mod tests {
         let payload = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(br#"{"oid":"abc","idtyp":"app"}"#);
         assert_eq!(token_object_id(&format!("h.{payload}.s")).as_deref(), Some("abc"));
         assert_eq!(token_object_id("garbage"), None);
+    }
+
+    /// A fake Resource Manager: a provider is `Registered` on the second look after `register`.
+    async fn fake_arm(registered: &[&str]) -> (Clients, Arc<std::sync::Mutex<Vec<String>>>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let log = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let registered: Vec<String> = registered.iter().map(|s| s.to_string()).collect();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let calls = log.clone();
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let mut buf = vec![0u8; 8192];
+                let n = socket.read(&mut buf).await.unwrap_or(0);
+                let head = String::from_utf8_lossy(&buf[..n]).into_owned();
+                let line = head.lines().next().unwrap_or_default().split('?').next().unwrap_or_default().to_owned();
+                let provider = line.split("/providers/").nth(1).unwrap_or_default().trim_end_matches("/register").to_owned();
+                let state = {
+                    let mut calls = calls.lock().unwrap();
+                    calls.push(line.clone());
+                    let post = calls.iter().position(|c| *c == format!("POST /subscriptions/s/providers/{provider}/register"));
+                    let looks = post.map_or(0, |p| calls[p..].iter().filter(|c| **c == format!("GET /subscriptions/s/providers/{provider}")).count());
+                    if registered.contains(&provider) || looks >= 2 { "Registered" } else { "NotRegistered" }
+                };
+                let body = json!({ "namespace": provider, "registrationState": state }).to_string();
+                // like the real one, refuses a POST that does not state its length
+                let refused = line.starts_with("POST") && !head.to_ascii_lowercase().contains("content-length:");
+                let status = if refused { "411 Length Required" } else { "200 OK" };
+                let res = format!("HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len());
+                let _ = socket.write_all(res.as_bytes()).await;
+            }
+        });
+        let mut c = Clients::new(reqwest::Client::new(), Arc::new(crate::auth::StaticToken("t".into())));
+        c.arm = c.arm.with_endpoint(&endpoint);
+        (c, log)
+    }
+
+    /// A server that answers one connection after the other; `None` hangs up without an answer.
+    async fn answers(list: &'static [Option<&'static str>]) -> (String, tokio::task::JoinHandle<()>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let served = tokio::spawn(async move {
+            for answer in list {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let _ = socket.read(&mut [0u8; 8192]).await;
+                if let Some(status) = answer {
+                    let res = format!("HTTP/1.1 {status}\r\ncontent-length: 0\r\nconnection: close\r\n\r\n");
+                    let _ = socket.write_all(res.as_bytes()).await;
+                }
+            }
+        });
+        (base, served)
+    }
+
+    #[tokio::test]
+    async fn a_dropped_upload_starts_again() {
+        let send = |base: String| async move { upload(&reqwest::Client::new(), &base, "t", b"zip", Duration::ZERO).await };
+
+        let (base, served) = answers(&[None, Some("409 Conflict"), Some("202 Accepted")]).await;
+        send(base).await.unwrap();
+        served.await.unwrap();
+
+        // a refusal is final: the second answer is never asked for
+        let (base, served) = answers(&[Some("403 Forbidden"), Some("202 Accepted")]).await;
+        assert!(send(base).await.unwrap_err().to_string().contains("403"));
+        assert!(!served.is_finished());
+        served.abort();
+
+        let (base, served) = answers(&[None, None, None, None]).await;
+        assert!(send(base).await.is_err(), "gives up after a few attempts");
+        served.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_new_subscription_gets_the_services_registered() {
+        let (c, calls) = fake_arm(&["Microsoft.Storage"]).await;
+        // a vault exists already, so Key Vault is not even asked about
+        let inventory = [json!({ "type": "microsoft.keyvault/vaults", "name": "v" })];
+        let missing = unregistered(&c, "s", &inventory).await.unwrap();
+        assert_eq!(missing, ["Microsoft.DocumentDB", "Microsoft.Web"]);
+        assert!(!calls.lock().unwrap().iter().any(|l| l.contains("KeyVault") || l.starts_with("POST")), "asking changes nothing");
+
+        register(&c, "s", &missing, Duration::from_millis(1)).await.unwrap();
+        let calls = calls.lock().unwrap();
+        let posts: BTreeSet<&str> = calls.iter().filter(|l| l.starts_with("POST")).map(String::as_str).collect();
+        assert_eq!(posts.len(), 2, "{posts:?}");
+        for p in &missing {
+            let get = format!("GET /subscriptions/s/providers/{p}");
+            assert_eq!(calls.iter().filter(|l| **l == get).count(), 3, "one check, then waits until registered");
+        }
     }
 }
