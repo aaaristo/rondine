@@ -18,7 +18,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.0.2"
+version = "0.0.3"
 edition = "2021"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/aaaristo/rondine"
@@ -26,16 +26,16 @@ readme = "README.md"
 rust-version = "1.94.1"
 
 [workspace.dependencies]
-rondine = { path = "crates/rondine", version = "0.0.2" }
-rondine-macros = { path = "crates/rondine-macros", version = "0.0.2" }
-rondine-local = { path = "crates/rondine-local", version = "0.0.2" }
-rondine-fetch = { path = "crates/rondine-fetch", version = "0.0.2" }
-rondine-conformance = { path = "crates/rondine-conformance", version = "0.0.2" }
-rondine-deploy = { path = "crates/rondine-deploy", version = "0.0.2" }
-rondine-aws = { path = "crates/rondine-aws", version = "0.0.2" }
-rondine-azure = { path = "crates/rondine-azure", version = "0.0.2" }
-rondine-gcp = { path = "crates/rondine-gcp", version = "0.0.2" }
-rondine-cloudflare = { path = "crates/rondine-cloudflare", version = "0.0.2" }
+rondine = { path = "crates/rondine", version = "0.0.3" }
+rondine-macros = { path = "crates/rondine-macros", version = "0.0.3" }
+rondine-local = { path = "crates/rondine-local", version = "0.0.3" }
+rondine-fetch = { path = "crates/rondine-fetch", version = "0.0.3" }
+rondine-conformance = { path = "crates/rondine-conformance", version = "0.0.3" }
+rondine-deploy = { path = "crates/rondine-deploy", version = "0.0.3" }
+rondine-aws = { path = "crates/rondine-aws", version = "0.0.3" }
+rondine-azure = { path = "crates/rondine-azure", version = "0.0.3" }
+rondine-gcp = { path = "crates/rondine-gcp", version = "0.0.3" }
+rondine-cloudflare = { path = "crates/rondine-cloudflare", version = "0.0.3" }
 orders = { path = "examples/orders" }
 
 # core (runtime-agnostic, provider-agnostic)
