@@ -40,7 +40,7 @@ pub fn app() -> App {
 ```
 
 > **Status: early.** All four cloud adapters pass the same conformance suite on local emulators,
-> but on real accounts only AWS and Cloudflare have been tried so far, with the example app. An environment can
+> but on real accounts only AWS, Azure and Cloudflare have been tried so far, with the example app. An environment can
 > deploy to several clouds, but copying data *between* clouds isn't implemented: replication works only
 > between local regions today. The API can still change.
 

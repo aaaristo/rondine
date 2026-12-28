@@ -74,6 +74,8 @@ fn environments() -> Environments {
     // your own accounts, kept out of the source:
     // `ORDERS_AWS_ACCOUNT=... ORDERS_AWS_REGION=... ORDERS_AWS_PROFILE=... rondine preview demo`
     // `ORDERS_CLOUDFLARE_ACCOUNT=... CLOUDFLARE_API_TOKEN=... rondine preview demo-edge`
+    // `ORDERS_AZURE_TENANT=... ORDERS_AZURE_SUBSCRIPTION=... ORDERS_AZURE_REGION=... rondine preview demo-azure`
+    // `ORDERS_GCP_PROJECT=... ORDERS_GCP_REGION=... rondine preview demo-gcp`
     let var = |name: &str| std::env::var(name).ok();
     let envs = match (var("ORDERS_AWS_ACCOUNT"), var("ORDERS_AWS_REGION"), var("ORDERS_AWS_PROFILE")) {
         (Some(account), Some(region), Some(profile)) => {
@@ -81,8 +83,20 @@ fn environments() -> Environments {
         }
         _ => envs,
     };
-    match var("ORDERS_CLOUDFLARE_ACCOUNT") {
+    let envs = match var("ORDERS_CLOUDFLARE_ACCOUNT") {
         Some(account) => envs.env("demo-edge", base("demo@example.com").target(cloudflare::target("cf-edge").account(&account))),
         None => envs,
+    };
+    let envs = match (var("ORDERS_AZURE_TENANT"), var("ORDERS_AZURE_SUBSCRIPTION"), var("ORDERS_AZURE_REGION")) {
+        (Some(tenant), Some(subscription), Some(region)) => {
+            envs.env("demo-azure", base("demo@example.com").target(azure::target("azure").tenant(&tenant).subscription(&subscription).region(&region)))
+        }
+        _ => envs,
+    };
+    match (var("ORDERS_GCP_PROJECT"), var("ORDERS_GCP_REGION")) {
+        (Some(project), Some(region)) => {
+            envs.env("demo-gcp", base("demo@example.com").target(gcp::target("gcp").project(&project).region(&region)))
+        }
+        _ => envs,
     }
 }
