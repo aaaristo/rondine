@@ -1307,11 +1307,15 @@ pub async fn down(c: &Clients, t: &TargetSpec, m: &ManifestSpec, delete_data: bo
     }
     // the original tables and every restored copy
     let original = Names::new(&TargetSpec { data: None, ..t.clone() });
-    let copies = restore::copy_tables(c, t).await?.into_iter().map(|(_, name, _)| name);
-    for physical in m.tables.iter().map(|tb| original.table(&tb.name)).chain(copies) {
+    let copies: Vec<(String, bool)> = restore::copy_tables(c, t).await?.into_iter().map(|(_, name, _)| (name, true)).collect();
+    for (physical, copy) in m.tables.iter().map(|tb| (original.table(&tb.name), false)).chain(copies) {
         if let Ok(d) = c.ddb.describe_table().table_name(&physical).send().await {
             let arn = d.table().and_then(|t| t.table_arn()).unwrap_or_default().to_owned();
             check_owner("table", &physical, &table_tags(c, &arn).await?, t)?;
+            if copy {
+                // `up` only takes the protection off the tables in use
+                backup::table(&c.ddb, &physical, Protection { days: None, lock: Some(false) }, false).await?;
+            }
             ignore_missing(
                 c.ddb.delete_table().table_name(&physical).send().await,
                 |e| e.is_resource_not_found_exception(),
