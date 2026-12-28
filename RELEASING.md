@@ -17,8 +17,9 @@ Other types: `perf`, `refactor`, `docs`, `test`, `build`, `ci`, `chore`, `revert
 
 ## A release
 
-1. Every push to `main` updates a pull request named `chore: release v...`, with the new version and
-   the changelog. Edit the changelog there if you like.
+1. A push to `main` updates a pull request named `chore: release v...`, with the new version and the
+   changelog, if there is something to release: a `feat`, `fix`, `perf`, `revert` or breaking change.
+   Edit the changelog there if you like.
 2. Merge it when you want to release. `.github/workflows/release.yml` sees a version without a tag and
    runs the whole CI, including the four conformance suites.
 3. Approve the `crates-io` deployment when GitHub asks. The crates are published, then the tag and the
@@ -27,8 +28,20 @@ Other types: `perf`, `refactor`, `docs`, `test`, `build`, `ci`, `chore`, `revert
 If publishing stops halfway, re-run the failed job: versions already published are skipped. A published
 version can't be deleted or replaced, only yanked.
 
-GitHub doesn't run CI on the release pull request itself, because a workflow opened it. CI runs after
-the merge and before anything is published.
+CI also runs after the merge, before anything is published.
+
+## The release app
+
+GitHub waits for an approval before it runs CI on a pull request opened with a workflow's own token. A
+GitHub App avoids that for the release pull request. Without it, releases work the same, but CI on
+that pull request has to be approved each time.
+
+1. Create a GitHub App (Settings → Developer settings → GitHub Apps) without a webhook, with the
+   repository permissions Contents and Pull requests set to read and write. Install it on this
+   repository only.
+2. Under the repository's Settings → Secrets and variables → Actions, add the variable
+   `RELEASE_APP_CLIENT_ID` with the app's client ID, and the secret `RELEASE_APP_PRIVATE_KEY` with a
+   private key generated for the app.
 
 To choose the version yourself, change it in the release pull request: `[workspace.package]` and the
 `rondine*` entries of `[workspace.dependencies]` in `Cargo.toml`, then `cargo check` for `Cargo.lock`.
