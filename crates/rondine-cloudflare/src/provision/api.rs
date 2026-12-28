@@ -28,6 +28,20 @@ pub struct Part {
     pub bytes: Vec<u8>,
 }
 
+/// Cloudflare's error code when R2 was never turned on for the account. It comes as a 403, but
+/// no token permission fixes it.
+const R2_NOT_ENABLED: u64 = 10042;
+
+/// What to do about a 401 or 403.
+fn refusal_hint(body: &Value) -> &'static str {
+    let r2_off = body["errors"].as_array().is_some_and(|a| a.iter().any(|e| e["code"].as_u64() == Some(R2_NOT_ENABLED)));
+    if r2_off {
+        "the app declares a bucket, so turn on R2 for this account: https://dash.cloudflare.com/?to=/:account/r2"
+    } else {
+        "check the API token's permissions"
+    }
+}
+
 impl Api {
     pub fn new(token: impl Into<String>) -> Self {
         Self::with_base(token, API_BASE)
@@ -68,7 +82,7 @@ impl Api {
             let msg = format!("Cloudflare API {what}: {status}: {detail}");
             return Err(match status.as_u16() {
                 400 | 422 => Error::invalid(msg),
-                401 | 403 => Error::invalid(format!("{msg} (check the API token's permissions)")),
+                401 | 403 => Error::invalid(format!("{msg} ({})", refusal_hint(&body))),
                 409 => Error::conflict(msg),
                 _ => Error::unavailable(msg),
             });
@@ -137,5 +151,20 @@ impl Api {
             .await?
             .map(|b| b["result"].clone())
             .ok_or_else(|| Error::not_found(format!("Cloudflare API PUT {path}: not found")))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn a_403_because_r2_is_off_does_not_blame_the_token() {
+        let off = json!({ "success": false, "errors": [{ "code": 10042, "message": "Please enable R2 through the Cloudflare Dashboard." }] });
+        assert!(refusal_hint(&off).contains("turn on R2"));
+        let denied = json!({ "success": false, "errors": [{ "code": 10000, "message": "Authentication error" }] });
+        assert!(refusal_hint(&denied).contains("token's permissions"));
+        assert!(refusal_hint(&Value::Null).contains("token's permissions"));
     }
 }
