@@ -301,6 +301,7 @@ async fn target_ctx(app: &str, env: &Env<'_>, t: &Value, assets: Option<Arc<Asse
                 lock_data,
                 assets,
                 private,
+                app_registration: t["app_registration"].as_str().map(str::to_owned),
                 callees,
             };
             TargetCtx::Azure(spec, rondine_azure::provision::Clients::developer(tenant.as_deref()))

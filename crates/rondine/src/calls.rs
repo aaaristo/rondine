@@ -1,9 +1,10 @@
 //! Calls to other Rondine apps: `ctx.app("billing").post("/invoices").json(&order).await?`.
 //!
 //! The calling app declares the other app by name, `App::new("orders").calls("billing")`; the deploy
-//! crate says where it runs. The cloud checks the caller's own identity, so there is no shared
+//! crate says where it runs. The cloud checks the caller's own identity, so apps share no
 //! secret and the called app can be private (`Env::new().private()`): AWS invokes the function
-//! through IAM, Google Cloud sends an identity token, Cloudflare uses a service binding.
+//! through IAM, Google Cloud sends an identity token, Cloudflare uses a service binding. Azure uses
+//! a function key per caller, or tokens for an app registration.
 //!
 //! Two ways to call the same endpoints:
 //! - `.await` waits for the answer. An error status is still `Ok`, as with [`crate::fetch`].

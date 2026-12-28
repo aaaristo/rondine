@@ -282,8 +282,8 @@ Everything in the folder except hidden files becomes public. The bucket name `we
 `Ok`; use `.error_for_status()?`), and `.send_later().await?` queues it with retries. A call sent later
 can arrive twice: the called endpoint must be idempotent, for example by storing the
 `rondine-call-id` header. Don't use `ctx.fetch` or a shared secret between Rondine apps. Where the
-other app runs belongs in the deploy crate (`Env::callee`). `Env::private()` removes an app's public
-address (not on Azure). In tests use `LocalRuntime::builder(app).called_app("billing", other)`.
+other app runs belongs in the deploy crate (`Env::callee`). `Env::private()` closes an app to
+everyone but its callers (on Azure with function keys, or `azure::target(..).app_registration("name")`). In tests use `LocalRuntime::builder(app).called_app("billing", other)`.
 
 **Browsers (CORS):** if a website on another address calls the API, list it per environment in the
 deploy crate: `Env::new().allow_origins(["https://app.acme.com"])` (scheme, host and port only, no

@@ -179,12 +179,14 @@ fn calls_private_apps_and_assets_are_checked() {
 
     let bad = Environments::new().assets("../secrets").env(
         "prod",
-        Env::new().private().target(&azure).callee("email", callee("prod", "azure-eu")).callee("billing", callee_url("http://billing.acme.com")),
-    );
+        Env::new().private().target(azure.clone().app_registration("bill ing")).callee("email", callee("prod", "azure-eu")).callee("billing", callee_url("http://billing.acme.com")),
+    )
+    .env("test", Env::new().target(azure::target("azure-us").tenant("t").subscription("s").region("westeurope").app_registration("billing")));
     let errs = check(&app.manifest(), &bad).join("\n");
     for expected in [
         "assets folder `../secrets` must be a folder inside the workspace",
-        "`.private()` is not available on Azure yet",
+        "app registration `bill ing` must be a client ID, or a name",
+        "target `azure-us` has an app registration, which only a private app uses",
         "says where `email` runs, but the app does not call it",
         "the address of `billing` must start with `https://`",
     ] {

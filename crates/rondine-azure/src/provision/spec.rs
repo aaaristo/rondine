@@ -118,6 +118,8 @@ pub struct TargetSpec {
     pub assets: Option<std::sync::Arc<rondine::assets::AssetSet>>,
     /// Only apps that declare a call to this one can reach it.
     pub private: bool,
+    /// Private through this Entra ID app registration (a name or a client ID) instead of function keys.
+    pub app_registration: Option<String>,
     /// Where called apps run, if not in the environment and target with this one's names.
     pub callees: std::collections::BTreeMap<String, rondine::calls::Callee>,
 }
@@ -146,6 +148,12 @@ fn alnum(s: &str) -> String {
 
 impl TargetSpec {
     /// The target of an app this one calls, to derive its names from.
+    /// The apps in `calls` that Rondine deploys, and where.
+    pub(crate) fn deployed_callees(&self, calls: &[String]) -> Vec<(String, TargetSpec)> {
+        let at = |name: &String| self.callees.get(name).cloned().unwrap_or_default();
+        calls.iter().filter(|c| at(c).url.is_none()).map(|c| (c.clone(), self.callee(c, &at(c)))).collect()
+    }
+
     pub(crate) fn callee(&self, app: &str, at: &rondine::calls::Callee) -> TargetSpec {
         TargetSpec {
             app: app.to_owned(),
@@ -254,6 +262,7 @@ pub(crate) mod tests {
             lock_data: None,
             assets: None,
             private: false,
+            app_registration: None,
             callees: Default::default(),
         }
     }

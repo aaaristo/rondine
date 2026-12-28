@@ -37,12 +37,14 @@
 //!   Contributor plus User Access Administrator, on the subscription.
 //! - **Compute:** Flex Consumption runs Linux on x86_64; [`package`] refuses other binaries.
 
+mod access;
 mod arm;
 mod cron;
 mod package;
 mod spec;
 mod target;
 
+pub use access::Access;
 pub use arm::{Arm, ARM_ENDPOINT};
 pub use cron::to_ncrontab;
 pub use package::{check_binary, functions, host_json, package, Artifact, HANDLER_EXECUTABLE};

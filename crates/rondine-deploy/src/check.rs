@@ -137,8 +137,15 @@ pub fn check(manifest: &Manifest, envs: &Environments) -> Vec<String> {
                 errs.push(p(format!("does not provide the secret `{}` (add `.secret(\"{}\")`)", s.name, s.name)));
             }
         }
-        if env.private && env.targets.iter().any(|t| t.provider() == "azure") {
-            errs.push(p("`.private()` is not available on Azure yet".to_owned()));
+        for t in &env.targets {
+            let crate::Target::Azure(a) = t else { continue };
+            let Some(name) = &a.app_registration else { continue };
+            if !env.private {
+                errs.push(p(format!("target `{}` has an app registration, which only a private app uses (add `.private()`)", a.name)));
+            }
+            if name.is_empty() || name.len() > 100 || !name.chars().all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c)) {
+                errs.push(p(format!("app registration `{name}` must be a client ID, or a name of letters, digits, `-`, `_` and `.`")));
+            }
         }
         for (app, at) in &env.callees {
             if !manifest.calls.contains(&app.as_str()) {

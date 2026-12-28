@@ -9,6 +9,7 @@
 //! and function app with a system-assigned managed identity. The identity gets data-plane roles
 //! on exactly these resources.
 
+use super::access::{self, Access};
 use super::arm::Arm;
 use super::package::{functions, Artifact, COSMOS_CONNECTION, STORAGE_CONNECTION};
 use super::spec::{hash, ManifestSpec, Names, TargetSpec, DEPLOYMENT_CONTAINER, LEASE_CONTAINER};
@@ -30,7 +31,7 @@ const API_SUB: &str = "2022-12-01";
 const API_STORAGE: &str = "2023-05-01";
 const API_COSMOS: &str = "2024-11-15";
 const API_VAULT: &str = "2023-07-01";
-const API_WEB: &str = "2024-04-01";
+pub(super) const API_WEB: &str = "2024-04-01";
 const API_AUTH: &str = "2022-04-01";
 
 /// Built-in role definition ids.
@@ -168,7 +169,7 @@ pub fn tags(t: &TargetSpec, resource: &str) -> Value {
     })
 }
 
-fn tag_map(resource: &Value) -> HashMap<String, String> {
+pub(super) fn tag_map(resource: &Value) -> HashMap<String, String> {
     resource["tags"]
         .as_object()
         .map(|m| m.iter().filter_map(|(k, v)| Some((k.clone(), v.as_str()?.to_owned()))).collect())
@@ -273,13 +274,13 @@ pub fn check_manifest(m: &ManifestSpec) -> Result<()> {
 }
 
 /// ARM resource ids of the target.
-struct Ids {
+pub(super) struct Ids {
     sub: String,
     rg: String,
 }
 
 impl Ids {
-    fn new(sub: &str, n: &Names) -> Self {
+    pub(super) fn new(sub: &str, n: &Names) -> Self {
         Ids { sub: sub.to_owned(), rg: n.resource_group() }
     }
     fn group(&self) -> String {
@@ -300,7 +301,7 @@ impl Ids {
     fn plan(&self, n: &Names) -> String {
         self.resource("Microsoft.Web/serverfarms", &n.plan())
     }
-    fn site(&self, n: &Names) -> String {
+    pub(super) fn site(&self, n: &Names) -> String {
         self.resource("Microsoft.Web/sites", &n.function_app())
     }
     fn role_definition(&self, role: &str) -> String {
@@ -327,8 +328,9 @@ fn secret_ref(t: &TargetSpec, n: &Names, name: &str) -> String {
 }
 
 /// The app settings of the function app: the bindings contract, variables, secret references
-/// and the identity-based connections of the host and the triggers.
-pub fn app_settings(t: &TargetSpec, n: &Names, m: &ManifestSpec) -> BTreeMap<String, String> {
+/// and the identity-based connections of the host and the triggers. `access` says how the apps it
+/// calls are called.
+pub fn app_settings(t: &TargetSpec, n: &Names, m: &ManifestSpec, access: &BTreeMap<String, Access>) -> BTreeMap<String, String> {
     let mut s = BTreeMap::new();
     let mut set = |k: &str, v: String| {
         s.insert(k.to_owned(), v);
@@ -356,7 +358,10 @@ pub fn app_settings(t: &TargetSpec, n: &Names, m: &ManifestSpec) -> BTreeMap<Str
             set(&v.name, value.clone());
         }
     }
-    if let Some(v) = rondine::calls::addresses(&m.calls, &t.callees, |app, at| format!("https://{}.azurewebsites.net", Names::new(&t.callee(app, at)).function_app())) {
+    if let Some(v) = rondine::calls::addresses(&m.calls, &t.callees, |app, at| {
+        let host = format!("{}.azurewebsites.net", Names::new(&t.callee(app, at)).function_app());
+        access.get(app).unwrap_or(&Access::Key).address(app, &host)
+    }) {
         set(rondine::calls::CALLS_VAR, v);
     }
     if let Some(a) = &t.assets {
@@ -515,9 +520,6 @@ async fn register(c: &Clients, sub: &str, providers: &[&'static str], poll: Dura
 pub async fn plan(c: &Clients, t: &TargetSpec, m: &ManifestSpec, artifact_hash: Option<&str>) -> Result<Plan> {
     let account = identity(c, t).await?;
     check_manifest(m)?;
-    if t.private {
-        return Err(Error::invalid("private apps are not available on Azure yet"));
-    }
     let n = Names::new(t);
     let ids = Ids::new(&account, &n);
     let mut steps = Vec::new();
@@ -624,6 +626,31 @@ pub async fn plan(c: &Clients, t: &TargetSpec, m: &ManifestSpec, artifact_hash: 
         None => None,
     };
     let want_functions = functions(m, t)?;
+    // how this app is protected, and how it calls others
+    let wanted = if t.private { t.app_registration.as_deref() } else { None };
+    let mut registration = None;
+    if let Some(name) = wanted {
+        registration = access::find_registration(c, &tenant_of(c, &account).await?, name).await?;
+        let physical = registration.as_ref().map_or("created if you may", |r| r.client_id.as_str());
+        steps.push(step("app registration", name, physical, if registration.is_some() { Change::Keep } else { Change::Create }));
+    }
+    let called = access::called_apps(c, t, m, &account).await?;
+    let how = access::access_of(called.iter().filter_map(|(_, _, a)| a.as_ref()));
+    for (name, at, app) in &called {
+        let physical = Names::new(at).function_app();
+        let change = match app {
+            None => Change::Attention("not deployed; deploy that app first".into()),
+            Some(a) => {
+                let allowed = match (&a.access, &site) {
+                    (_, None) => false,
+                    (Access::Key, _) => have_vault && access::find_key(c, a, &n).await?.is_some(),
+                    (Access::Registration(_), Some(s)) => access::accepts(c, a, s["identity"]["principalId"].as_str().unwrap_or_default()).await?,
+                };
+                if allowed { Change::Keep } else { Change::Create }
+            }
+        };
+        steps.push(step("call", name, &physical, change));
+    }
     match &site {
         None => {
             steps.push(step("function app", "app", &site_name, Change::Create));
@@ -636,12 +663,15 @@ pub async fn plan(c: &Clients, t: &TargetSpec, m: &ManifestSpec, artifact_hash: 
             let site_tags = tag_map(s);
             check_owner("function app", &site_name, &site_tags, t)?;
             let deployed = site_tags.get("rondine:code").cloned();
+            if site_tags.get(access::REGISTRATION_TAG) != registration.as_ref().map(|r| &r.client_id) {
+                steps.push(step("access", "function app", &site_name, Change::Update("who may call it".into())));
+            }
             let settings = c.arm.post(&format!("{}/config/appsettings/list", ids.site(&n)), API_WEB, None).await?;
             let have: BTreeMap<String, String> = settings["properties"]
                 .as_object()
                 .map(|m| m.iter().filter_map(|(k, v)| Some((k.clone(), v.as_str()?.to_owned()))).collect())
                 .unwrap_or_default();
-            let want = app_settings(t, &n, m);
+            let want = app_settings(t, &n, m, &how);
             let change = if artifact_hash.is_some_and(|h| Some(h) != deployed.as_deref()) {
                 Change::Update("new code".into())
             } else if want.iter().any(|(k, v)| have.get(k) != Some(v)) || have.keys().any(|k| !want.contains_key(k) && k.starts_with("RONDINE_")) {
@@ -794,11 +824,19 @@ fn plan_body(t: &TargetSpec) -> Value {
     })
 }
 
-fn site_body(t: &TargetSpec, n: &Names, ids: &Ids, settings: &BTreeMap<String, String>, code: Option<&str>) -> Value {
-    let mut site_tags = tags(t, "function");
+fn site_tags(t: &TargetSpec, code: Option<&str>, registration: Option<&str>) -> Value {
+    let mut all = tags(t, "function");
     if let Some(h) = code {
-        site_tags["rondine:code"] = json!(h);
+        all["rondine:code"] = json!(h);
     }
+    if let Some(id) = registration {
+        all[access::REGISTRATION_TAG] = json!(id);
+    }
+    all
+}
+
+fn site_body(t: &TargetSpec, n: &Names, ids: &Ids, settings: &BTreeMap<String, String>, code: Option<&str>, registration: Option<&str>) -> Value {
+    let site_tags = site_tags(t, code, registration);
     json!({
         "location": t.region,
         "kind": "functionapp,linux",
@@ -933,12 +971,25 @@ async fn deploy(c: &Clients, scm_host: &str, artifact: &Artifact) -> Result<()> 
 pub async fn apply(c: &Clients, t: &TargetSpec, m: &ManifestSpec, artifact: &Artifact, log: &(dyn Fn(String) + Sync)) -> Result<Outputs> {
     let account = identity(c, t).await?;
     check_manifest(m)?;
-    if t.private {
-        return Err(Error::invalid("private apps are not available on Azure yet"));
-    }
     let n = Names::new(t);
     let ids = Ids::new(&account, &n);
     let tenant = tenant_of(c, &account).await?;
+
+    // what this app needs from others comes first: without it, nothing is changed
+    let mut called = Vec::new();
+    for (name, at, app) in access::called_apps(c, t, m, &account).await? {
+        called.push(app.ok_or_else(|| {
+            Error::invalid(format!("this app calls `{name}`, which is not deployed in env `{}`, target `{}`; deploy it first", at.env, at.target))
+        })?);
+    }
+    let registration = match t.app_registration.as_deref().filter(|_| t.private) {
+        Some(name) => {
+            let r = access::ensure_registration(c, t, &tenant, name).await?;
+            log(format!("app registration {name}"));
+            Some(r)
+        }
+        None => None,
+    };
 
     let inventory = c.arm.list(&format!("{}/resources", ids.group()), API_RG).await?;
     let missing = unregistered(c, &account, &inventory).await?;
@@ -1018,14 +1069,22 @@ pub async fn apply(c: &Clients, t: &TargetSpec, m: &ManifestSpec, artifact: &Art
         assign_role(c, &ids, &ids.vault(&n), roles::KEY_VAULT_SECRETS_OFFICER, &oid, kind).await?;
     }
 
+    // the keys for the apps it calls
+    for a in called.iter().filter(|a| a.access == Access::Key) {
+        let key = access::ensure_key(c, a, &n).await?;
+        let url = secret_url(&vault_uri(&n), &access::key_secret(&a.name));
+        store_secret(c, t, &access::key_secret(&a.name), &url, &key, true).await?;
+        log(format!("key to call {}", a.name));
+    }
+
     // compute
-    let settings = app_settings(t, &n, m);
+    let settings = app_settings(t, &n, m, &access::access_of(&called));
     ensure_owned(c, t, "plan", &ids.plan(&n), API_WEB, &n.plan()).await?;
     c.arm.put(&ids.plan(&n), API_WEB, &plan_body(t)).await?;
     let site_name = n.function_app();
     let existing = ensure_owned(c, t, "function app", &ids.site(&n), API_WEB, &site_name).await?;
     let deployed = existing.as_ref().and_then(|s| tag_map(s).get("rondine:code").cloned());
-    let site = c.arm.put(&ids.site(&n), API_WEB, &site_body(t, &n, &ids, &settings, deployed.as_deref())).await?;
+    let site = c.arm.put(&ids.site(&n), API_WEB, &site_body(t, &n, &ids, &settings, deployed.as_deref(), registration.as_ref().map(|r| r.client_id.as_str()))).await?;
     log(format!("function app {site_name}"));
     let principal = site["identity"]["principalId"].as_str().ok_or_else(|| Error::unavailable("the function app has no managed identity"))?.to_owned();
 
@@ -1035,6 +1094,15 @@ pub async fn apply(c: &Clients, t: &TargetSpec, m: &ManifestSpec, artifact: &Art
     }
     c.arm.put(&cosmos_assignment_path(&ids, &n, &principal, &db), API_COSMOS, &cosmos_assignment_body(&ids, &n, &principal, &db)).await?;
     log("permissions".to_owned());
+    for a in called.iter().filter(|a| a.access != Access::Key) {
+        access::accept(c, a, &principal).await?;
+        log(format!("access to {}", a.name));
+    }
+    // on before the code that relies on it, off only after the code that no longer does
+    if registration.is_some() {
+        access::protect(c, &ids.site(&n), &principal, &tenant, registration.as_ref()).await?;
+        log("only its callers may call it".to_owned());
+    }
 
     // configuration (replaces every setting, so removed variables disappear)
     c.arm.put_plain(&format!("{}/config/appsettings", ids.site(&n)), API_WEB, &json!({ "properties": settings })).await?;
@@ -1047,10 +1115,12 @@ pub async fn apply(c: &Clients, t: &TargetSpec, m: &ManifestSpec, artifact: &Art
             .map(str::to_owned)
             .unwrap_or_else(|| format!("{site_name}.scm.azurewebsites.net"));
         deploy(c, &scm, artifact).await?;
-        let mut site_tags = tags(t, "function");
-        site_tags["rondine:code"] = json!(artifact.hash);
+        let site_tags = site_tags(t, Some(&artifact.hash), registration.as_ref().map(|r| r.client_id.as_str()));
         c.arm.send(reqwest::Method::PATCH, &ids.site(&n), API_WEB, Some(&json!({ "tags": site_tags }))).await?;
         log(format!("function app {site_name} (new code {})", artifact.hash));
+    }
+    if registration.is_none() && access::protect(c, &ids.site(&n), &principal, &tenant, None).await? {
+        log("app registration no longer used".to_owned());
     }
     let host = site["properties"]["defaultHostName"].as_str().map(|h| format!("https://{h}/"));
     if let Some(u) = &host {
@@ -1094,6 +1164,9 @@ pub async fn down(c: &Clients, t: &TargetSpec, m: &ManifestSpec, delete_data: bo
 
     if let Some(site) = c.arm.get(&ids.site(&n), API_WEB).await? {
         check_owner("function app", &n.function_app(), &tag_map(&site), t)?;
+        for a in access::called_apps(c, t, m, &account).await?.into_iter().filter_map(|(_, _, a)| a) {
+            access::revoke(c, &a, &n, site["identity"]["principalId"].as_str()).await?;
+        }
         if let Some(principal) = site["identity"]["principalId"].as_str() {
             for (scope, role) in function_roles(&ids, &n) {
                 let path = format!("{scope}/providers/Microsoft.Authorization/roleAssignments/{}", assignment_name(&scope, role, principal));
@@ -1118,6 +1191,11 @@ pub async fn down(c: &Clients, t: &TargetSpec, m: &ManifestSpec, delete_data: bo
     for r in &inventory {
         let name = r["name"].as_str().unwrap_or_default();
         check_owner(r["type"].as_str().unwrap_or("resource"), name, &tag_map(r), t)?;
+    }
+    if let Some(name) = &t.app_registration {
+        if access::delete_registration(c, t, &tenant_of(c, &account).await?, name).await? {
+            log(format!("app registration {name}"));
+        }
     }
     c.arm.delete(&ids.group(), API_RG).await?;
     log(format!("resource group {} (data deleted; the key vault stays soft-deleted for 7 days and is recovered by the next `up`)", ids.rg));
@@ -1158,6 +1236,11 @@ pub async fn secret_set(c: &Clients, t: &TargetSpec, name: &str, value: &str) ->
     let (oid, kind) = deployer(c).await?;
     assign_role(c, &ids, &ids.vault(&n), roles::KEY_VAULT_SECRETS_OFFICER, &oid, kind).await?;
     let url = secret_url(&vault_uri(&n), &n.secret(name));
+    store_secret(c, t, name, &url, value, false).await
+}
+
+/// Writes a secret of this target. `only_if_new`: not if it already has this value.
+async fn store_secret(c: &Clients, t: &TargetSpec, name: &str, url: &str, value: &str, only_if_new: bool) -> Result<String> {
     let kv = vault_client(c);
     let pairs: Vec<(String, String)> = tags(t, name)
         .as_object()
@@ -1166,11 +1249,14 @@ pub async fn secret_set(c: &Clients, t: &TargetSpec, name: &str, value: &str) ->
     // a new role assignment takes up to a few minutes to apply to the data plane
     let mut last = None;
     for _ in 0..24 {
-        match kv.describe(&url).await {
+        match kv.describe(url).await {
             Ok(Some(existing)) => {
                 let tags: HashMap<String, String> =
                     existing.iter().filter_map(|(k, v)| Some((k.clone(), v.as_str()?.to_owned()))).collect();
-                check_owner("secret", &n.secret(name), &tags, t)?;
+                check_owner("secret", &Names::new(t).secret(name), &tags, t)?;
+                if only_if_new && kv.get(url).await?.as_deref() == Some(value) {
+                    return Ok(url.to_owned());
+                }
             }
             Ok(None) => {}
             Err(e) if e.message().contains("access denied") || e.message().contains("HTTP 403") => {
@@ -1180,7 +1266,7 @@ pub async fn secret_set(c: &Clients, t: &TargetSpec, name: &str, value: &str) ->
             }
             Err(e) => return Err(e),
         }
-        return kv.set(&url, value, &pairs).await;
+        return kv.set(url, value, &pairs).await;
     }
     Err(last.unwrap_or_else(|| Error::unavailable("Key Vault did not accept the secret")))
 }
@@ -1262,7 +1348,7 @@ mod tests {
         t.secret_refs.insert("STRIPE_KEY".into(), "https://corp.vault.azure.net/secrets/stripe".into());
         let m = manifest();
         let n = Names::new(&t);
-        let s = app_settings(&t, &n, &m);
+        let s = app_settings(&t, &n, &m, &BTreeMap::new());
         assert_eq!(s["SUPPORT_EMAIL"], "help@acme.com");
         assert_eq!(s["FOOTER"], "thanks");
         assert_eq!(s["RONDINE_SECRET_WEBHOOK_TOKEN"], "WEBHOOK-TOKEN");
@@ -1297,7 +1383,7 @@ mod tests {
         assert_eq!(vault_body(&t, "tid", false)["properties"]["enableRbacAuthorization"], true);
         assert_eq!(vault_body(&t, "tid", true)["properties"]["createMode"], "recover");
         assert_eq!(plan_body(&t)["sku"]["tier"], "FlexConsumption");
-        let site = site_body(&t, &n, &ids, &BTreeMap::from([("A".to_owned(), "1".to_owned())]), Some("abc"));
+        let site = site_body(&t, &n, &ids, &BTreeMap::from([("A".to_owned(), "1".to_owned())]), Some("abc"), None);
         assert_eq!(site["identity"]["type"], "SystemAssigned");
         assert_eq!(site["tags"]["rondine:code"], "abc");
         assert_eq!(site["properties"]["functionAppConfig"]["runtime"]["name"], "custom");

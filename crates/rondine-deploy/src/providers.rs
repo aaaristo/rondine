@@ -170,6 +170,8 @@ pub mod azure {
         pub network: Option<Network>,
         pub identity: Option<String>,
         pub bindings: Vec<Binding>,
+        /// The app registration that protects a private app (a name or a client ID); function keys if not set.
+        pub app_registration: Option<String>,
         /// Secret name → existing Key Vault secret (name in the target's vault, or a secret URI).
         pub secret_refs: std::collections::BTreeMap<String, String>,
         pub extensions: Vec<ExtensionRef>,
@@ -182,6 +184,7 @@ pub mod azure {
             tenant: None,
             subscription: None,
             resource_group: None,
+            app_registration: None,
             network: None,
             identity: None,
             bindings: Vec::new(),
@@ -212,6 +215,15 @@ pub mod azure {
         }
         pub fn resource_group(mut self, name: &str) -> Self {
             self.resource_group = Some(name.to_owned());
+            self
+        }
+        /// Protects a private app (`Env::private`) with an Entra ID app registration instead of
+        /// function keys: its callers send tokens of their managed identities. `name` is looked up
+        /// in the tenant (Application ID URI `api://<tenant ID>/<name>`) and created if it doesn't
+        /// exist and you may create it; otherwise an administrator can create it beforehand. A
+        /// client ID is used as it is, without looking it up.
+        pub fn app_registration(mut self, name: &str) -> Self {
+            self.app_registration = Some(name.to_owned());
             self
         }
         pub fn network(mut self, n: Network) -> Self {

@@ -3,7 +3,7 @@
 //! ```text
 //! host.json                          custom handler, HTTP forwarding, queue settings
 //! handler                            the compiled app (Linux x86_64, executable)
-//! rondine-http/function.json       every HTTP request (route `{*path}`, anonymous)
+//! rondine-http/function.json       every HTTP request (route `{*path}`)
 //! rondine-change-<table>/…         Cosmos DB change feed trigger per watched table
 //! rondine-queue-<queue>/…          queue trigger per consumed queue
 //! rondine-tick-<schedule>/…        timer trigger per schedule that runs on this target
@@ -74,10 +74,12 @@ pub fn host_json(m: &ManifestSpec) -> Value {
 /// Every function: its name (folder) and `function.json`.
 pub fn functions(m: &ManifestSpec, t: &TargetSpec) -> Result<Vec<(String, Value)>> {
     let n = Names::new(t);
+    // with an app registration, App Service checks the caller before the request gets here
+    let auth = if t.private && t.app_registration.is_none() { "function" } else { "anonymous" };
     let mut out = vec![(
         HTTP_FUNCTION.to_owned(),
         json!({ "bindings": [
-            { "type": "httpTrigger", "direction": "in", "name": "req", "authLevel": "anonymous",
+            { "type": "httpTrigger", "direction": "in", "name": "req", "authLevel": auth,
               "methods": ["get", "post", "put", "patch", "delete", "head", "options"], "route": "{*path}" },
             { "type": "http", "direction": "out", "name": "res" }
         ]}),

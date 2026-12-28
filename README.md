@@ -258,7 +258,7 @@ let invoice: Invoice = ctx.app("billing").post("/invoices").json(&order).await?.
 ctx.app("billing").post("/invoices").json(&order).send_later().await?;
 ```
 
-The cloud checks who is calling, so there is no shared secret, and the called app can be off the
+The cloud checks who is calling, so your apps need no shared secret, and the called app can be off the
 internet: `Env::new().private()`. By default `billing` is looked up in the environment and target
 with the caller's names; the deploy crate can say otherwise:
 
@@ -271,9 +271,22 @@ Env::new().callee("billing", callee_url("http://localhost:8701"))   // for `rond
   After 5 failed attempts it goes to the dead-letter queue. It can have up to 64 KB.
 - An answer to a waiting call can have up to 6 MB, or about 4.5 MB on AWS if it isn't text. Put
   larger files in a bucket and return a presigned link.
-- Deploy the called app first. On Google Cloud and Cloudflare `rondine up` insists on it.
-- **Azure:** calls work, but without an identity, so the called app must be public. `.private()` is
-  refused there for now.
+- Deploy the called app first. On Azure, Google Cloud and Cloudflare `rondine up` insists on it.
+
+**On Azure** a private app asks for a function key. Every caller gets its own, which `rondine up`
+creates and keeps in the caller's Key Vault. To replace one, delete it on the called function app
+and run `rondine up` for the caller. To use Entra ID identities instead of keys, protect the called
+app with an app registration:
+
+```rust
+Env::new().private().target(azure::target("azure-eu").app_registration("billing"))
+```
+
+`rondine up` looks for a registration with the Application ID URI `api://<tenant ID>/billing` and
+creates it if there is none. If you may not create one, an administrator can do it once, with its
+enterprise application; or pass the client ID of an existing one. Deploy the callers again after
+switching. Such an app accepts about 13 callers, and calls to it can't carry an `authorization`
+header of their own.
 
 In tests, `LocalRuntime::builder(orders).called_app("billing", billing_runtime)` connects two apps.
 
