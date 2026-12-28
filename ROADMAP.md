@@ -37,17 +37,23 @@ address means the web app needs no CORS.
 Let an app fill a gap in Rondine itself: set up something Rondine doesn't know about, as part of
 `preview`, `up` and `down`, and give the app access to it.
 
-## 6. Durable workflows
+## 6. Calls between apps
+
+Let one app call another, such as orders calling billing, using the cloud's own identity: no shared
+secrets, and the called app can stay private. Either wait for the answer, or send the call and let
+Rondine retry it until it works.
+
+## 7. Durable workflows
 
 Functions that save their progress step by step, survive crashes and can wait for days without
 running. A separate crate on top of Rondine, with the same behavior on every cloud.
 
-## 7. Custom domains
+## 8. Custom domains
 
 Your own domain and certificate for an app, using what each cloud offers. Cloudflare in front of
 another cloud will be optional.
 
-## 8. Easier to start with
+## 9. Easier to start with
 
 A website with the documentation, and better guidance for coding agents.
 
