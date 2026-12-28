@@ -34,6 +34,13 @@ pub trait Platform: Send + Sync + 'static {
     /// URL, timeout and body size; adapters apply the timeout and follow redirects. Network
     /// failures and timeouts are `Unavailable`.
     fn fetch(&self, req: FetchRequest) -> BoxFuture<'static, Result<FetchResponse>>;
+    /// Calls another app with the cloud's own identity (see [`crate::calls`]). `address` is what this
+    /// adapter's provisioner wrote; `req.url` is only the path and query. Must not repeat the
+    /// request by itself. Failing to reach the app is `Unavailable`.
+    fn call(&self, address: &str, req: FetchRequest) -> BoxFuture<'static, Result<FetchResponse>> {
+        let e = Error::internal(format!("this platform cannot call `{address}` ({})", req.url));
+        Box::pin(async move { Err(e) })
+    }
 }
 
 /// The handle every handler receives: tables, buckets, queues, time and config.
@@ -114,6 +121,12 @@ impl Ctx {
     /// See [`crate::fetch`].
     pub fn fetch(&self, method: Method, url: impl Into<String>) -> Fetch {
         Fetch::new(self.platform.clone(), method, url)
+    }
+
+    /// Another Rondine app that this one declared with [`App::calls`](crate::App::calls): see
+    /// [`crate::calls`].
+    pub fn app(&self, name: &str) -> crate::calls::OtherApp {
+        crate::calls::OtherApp::new(self, name)
     }
 
     pub fn platform(&self) -> &Arc<dyn Platform> {

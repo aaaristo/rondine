@@ -50,9 +50,15 @@ pub struct LocalBuilder {
     secrets_file: Option<PathBuf>,
     vars: HashMap<String, String>,
     fetch_handler: Option<crate::platform::FetchHandler>,
+    called_apps: HashMap<String, LocalRuntime>,
 }
 
 impl LocalBuilder {
+    /// Answers `ctx.app(name)` with an app running in this process (tests).
+    pub fn called_app(mut self, name: impl Into<String>, app: LocalRuntime) -> Self {
+        self.called_apps.insert(name.into(), app);
+        self
+    }
     /// Sets a configuration variable directly (tests); it wins over the process environment.
     pub fn var(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
         self.vars.insert(name.into(), value.into());
@@ -118,7 +124,12 @@ impl LocalBuilder {
         self
     }
 
-    pub fn build(self) -> Result<LocalRuntime> {
+    pub fn build(mut self) -> Result<LocalRuntime> {
+        if !self.called_apps.is_empty() {
+            let addresses: HashMap<&String, String> = self.called_apps.keys().map(|n| (n, format!("test:{n}"))).collect();
+            let json = serde_json::to_string(&addresses).map_err(|e| Error::internal(e.to_string()))?;
+            self.vars.insert(rondine::calls::CALLS_VAR.to_owned(), json);
+        }
         self.app
             .validate()
             .map_err(|errs| Error::invalid(format!("app `{}` is invalid:\n  - {}", self.app.name(), errs.join("\n  - "))))?;
@@ -149,6 +160,7 @@ impl LocalBuilder {
             secrets: self.secrets,
             secrets_file: self.secrets_file,
             fetch_handler: self.fetch_handler,
+            called_apps: self.called_apps,
         });
         let ctx = Ctx::new(platform.clone());
         Ok(LocalRuntime {
@@ -240,6 +252,7 @@ impl LocalRuntime {
             secrets_file: None,
             vars: HashMap::new(),
             fetch_handler: None,
+            called_apps: HashMap::new(),
         }
     }
 

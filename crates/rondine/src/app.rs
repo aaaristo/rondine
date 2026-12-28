@@ -182,6 +182,8 @@ pub struct Manifest {
     pub schedules: Vec<ScheduleInfo>,
     pub vars: Vec<VarDescriptor>,
     pub secrets: Vec<SecretDescriptor>,
+    /// Other apps this one calls.
+    pub calls: Vec<&'static str>,
 }
 
 /// A configuration variable the app reads with `ctx.var(..)`.
@@ -236,6 +238,7 @@ pub struct App {
     schedules: Vec<ScheduleDef>,
     vars: Vec<VarDescriptor>,
     secrets: Vec<SecretDescriptor>,
+    calls: Vec<&'static str>,
     assets: crate::assets::Assets,
 }
 
@@ -252,6 +255,7 @@ impl App {
             schedules: Vec::new(),
             vars: Vec::new(),
             secrets: Vec::new(),
+            calls: Vec::new(),
             assets: Default::default(),
         }
     }
@@ -361,6 +365,16 @@ impl App {
         &self.buckets
     }
 
+    /// Declares that this app calls another Rondine app, by that app's name; the code then uses
+    /// `ctx.app("billing")`. See [`crate::calls`].
+    pub fn calls(mut self, app: &'static str) -> Self {
+        if self.calls.is_empty() {
+            self = self.on_message(crate::calls::handler());
+        }
+        self.calls.push(app);
+        self
+    }
+
     /// Checks names, routes and references. Adapters call this at startup.
     pub fn validate(&self) -> std::result::Result<(), Vec<String>> {
         let mut errs = Vec::new();
@@ -368,6 +382,17 @@ impl App {
             errs.push(e);
         }
         let mut seen = std::collections::HashSet::new();
+        for c in &self.calls {
+            if let Err(e) = validate_resource_name("called app", c) {
+                errs.push(e);
+            }
+            if !seen.insert(("called app", *c)) {
+                errs.push(format!("called app `{c}` is declared twice"));
+            }
+        }
+        if self.calls.is_empty() && self.queues.iter().any(|q| q.name == crate::calls::QUEUE) {
+            errs.push(format!("queue name `{}` is reserved for calls to other apps", crate::calls::QUEUE));
+        }
         for t in &self.tables {
             if let Err(e) = validate_resource_name("table", t.name) {
                 errs.push(e);
@@ -475,6 +500,7 @@ impl App {
                 .collect(),
             vars: self.vars.clone(),
             secrets: self.secrets.clone(),
+            calls: self.calls.clone(),
         }
     }
 

@@ -90,6 +90,10 @@ impl Runtime {
         if url.path().starts_with(BLOB_ROUTE) {
             return self.presigned(platform, req).await;
         }
+        use rondine::Platform;
+        if platform.var(rondine::calls::PRIVATE_VAR).is_some_and(|v| v == "1") && url.host_str() != Some(platform::INTERNAL_HOST) {
+            return Response::error("not found", 404);
+        }
         let too_large = || Response::error("request body is larger than the portable 6 MB", 413);
         if req.headers().get("content-length")?.and_then(|l| l.parse::<usize>().ok()).is_some_and(|l| l > MAX_BODY_BYTES) {
             return too_large();

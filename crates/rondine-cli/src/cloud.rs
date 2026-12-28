@@ -261,6 +261,8 @@ async fn target_ctx(app: &str, env: &Env<'_>, t: &Value, assets: Option<Arc<Asse
     let allowed_origins: Vec<String> = string_list(&env.json["allowed_origins"]);
     let suffix = t["suffix"].as_str().map(str::to_owned);
     let lock_data = env.lock_data();
+    let private = env.json["private"] == true;
+    let callees: BTreeMap<String, rondine::calls::Callee> = serde_json::from_value(env.json["callees"].clone()).unwrap_or_default();
     Ok(match Provider::of(t)? {
         Provider::Aws => {
             let spec = rondine_aws::provision::TargetSpec {
@@ -276,6 +278,8 @@ async fn target_ctx(app: &str, env: &Env<'_>, t: &Value, assets: Option<Arc<Asse
                 allowed_origins,
                 lock_data,
                 assets,
+                private,
+                callees,
             };
             let sdk = aws_sdk(app, t).await;
             TargetCtx::Aws(spec, rondine_aws::provision::Clients::new(&sdk, std::env::var("RONDINE_AWS_ENDPOINT").is_ok()))
@@ -296,6 +300,8 @@ async fn target_ctx(app: &str, env: &Env<'_>, t: &Value, assets: Option<Arc<Asse
                 allowed_origins,
                 lock_data,
                 assets,
+                private,
+                callees,
             };
             TargetCtx::Azure(spec, rondine_azure::provision::Clients::developer(tenant.as_deref()))
         }
@@ -313,6 +319,8 @@ async fn target_ctx(app: &str, env: &Env<'_>, t: &Value, assets: Option<Arc<Asse
                 allowed_origins,
                 lock_data,
                 assets,
+                private,
+                callees,
             };
             TargetCtx::Gcp(spec, rondine_gcp::provision::Clients::new(gcp_token()))
         }
@@ -329,6 +337,8 @@ async fn target_ctx(app: &str, env: &Env<'_>, t: &Value, assets: Option<Arc<Asse
                 allowed_origins,
                 lock_data,
                 assets,
+                private,
+                callees,
                 public_url: None,
             };
             let clients = rondine_cloudflare::provision::Clients::from_env()

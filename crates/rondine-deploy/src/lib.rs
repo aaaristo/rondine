@@ -34,10 +34,10 @@ pub use check::check;
 pub use describe::{describe, Describe, PROTOCOL_VERSION};
 pub use extension::{Extension, ExtensionCtx, ExtensionResult, Place, Step};
 pub use providers::{aws, azure, cloudflare, gcp, local};
-pub use topology::{link, Env, Environments, Link, Replication, ResourceRef, Target, TargetName};
+pub use topology::{callee, callee_url, link, Callee, Env, Environments, Link, Replication, ResourceRef, Target, TargetName};
 
 pub mod prelude {
-    pub use crate::topology::{link, Env, Environments, Replication, Target};
+    pub use crate::topology::{callee, callee_url, link, Env, Environments, Replication, Target};
     pub use crate::extension::{Extension, ExtensionCtx, ExtensionResult, Place, Step};
     pub use crate::targets;
 }

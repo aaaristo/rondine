@@ -69,6 +69,9 @@ pub struct ManifestSpec {
     pub vars: Vec<VarSpec>,
     #[serde(default)]
     pub secrets: Vec<SecretSpec>,
+    /// Other apps this one calls.
+    #[serde(default)]
+    pub calls: Vec<String>,
 }
 
 impl ManifestSpec {
@@ -120,9 +123,30 @@ pub struct TargetSpec {
     pub lock_data: Option<bool>,
     /// The web app's static files; uploaded before the app switches to them.
     pub assets: Option<std::sync::Arc<rondine::assets::AssetSet>>,
+    /// Only apps that declare a call to this one can reach it.
+    pub private: bool,
+    /// Where called apps run, if not in the environment and target with this one's names.
+    pub callees: std::collections::BTreeMap<String, rondine::calls::Callee>,
 }
 
 impl TargetSpec {
+    /// The target of an app this one calls, to derive its names from.
+    pub(crate) fn callee(&self, app: &str, at: &rondine::calls::Callee) -> TargetSpec {
+        TargetSpec {
+            app: app.to_owned(),
+            env: at.env.clone().unwrap_or_else(|| self.env.clone()),
+            target: at.target.clone().unwrap_or_else(|| self.target.clone()),
+            suffix: at.suffix.clone(),
+            ..self.clone()
+        }
+    }
+
+    /// The apps this one calls that Rondine deployed, with their targets.
+    pub(crate) fn deployed_callees(&self, calls: &[String]) -> Vec<(String, TargetSpec)> {
+        let at = |name: &String| self.callees.get(name).cloned().unwrap_or_default();
+        calls.iter().filter(|c| at(c).url.is_none()).map(|c| (c.clone(), self.callee(c, &at(c)))).collect()
+    }
+
     pub fn project(&self) -> rondine::Result<&str> {
         self.account.as_deref().filter(|p| !p.is_empty()).ok_or_else(|| {
             rondine::Error::invalid(format!("target `{}` must declare its GCP project with `.project(..)`", self.target))
@@ -237,6 +261,8 @@ pub(crate) fn test_target(app: &str, env: &str, name: &str) -> TargetSpec {
         allowed_origins: Default::default(),
         lock_data: None,
         assets: None,
+        private: false,
+        callees: Default::default(),
     }
 }
 

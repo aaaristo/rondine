@@ -190,6 +190,9 @@ fn function_env(
             env.insert(v.name.clone(), value.clone());
         }
     }
+    if let Some(v) = rondine::calls::addresses(&m.calls, &t.callees, |app, at| format!("lambda:{}", Names::new(&t.callee(app, at)).function())) {
+        env.insert(rondine::calls::CALLS_VAR.to_owned(), v);
+    }
     if let Some(a) = &t.assets {
         env.insert(rondine::assets::ASSETS_VAR.to_owned(), a.id.clone());
     }
@@ -628,11 +631,23 @@ pub async fn plan(c: &Clients, t: &TargetSpec, m: &ManifestSpec, artifact_hash: 
     }
     let url = if func.is_some() { function_url_config(c, &function).await? } else { None };
     let url_change = match &url {
+        Some(_) if t.private => Change::Delete,
+        None if t.private => Change::Keep,
         None => Change::Create,
         Some((_, false)) => Change::Update("switch to response streaming".into()),
         Some((_, true)) => Change::Keep,
     };
-    steps.push(step("url", "https endpoint", url.as_ref().map_or(function.as_str(), |(u, _)| u.as_str()), url_change));
+    if t.private && url.is_none() {
+        steps.push(step("access", "private", "only apps that call this one", url_change));
+    } else {
+        steps.push(step("url", "https endpoint", url.as_ref().map_or(function.as_str(), |(u, _)| u.as_str()), url_change));
+    }
+
+    for (app, at) in t.deployed_callees(&m.calls) {
+        let name = Names::new(&at).function();
+        let found = function_info(c, &name).await?.is_some();
+        steps.push(step("call", &app, &name, if found { Change::Keep } else { Change::Attention("not deployed yet; calls to it will fail".into()) }));
+    }
 
     // event sources
     let existing = if func.is_some() { mappings(c, &function).await? } else { HashMap::new() };
@@ -784,6 +799,8 @@ fn function_policy(t: &TargetSpec, n: &Names, m: &ManifestSpec, account: &str) -
         &["secretsmanager:GetSecretValue"],
         m.secrets.iter().map(|s| secret_arn_pattern(r, account, &secret_id(t, n, &s.name))).collect(),
     );
+    let callees = t.deployed_callees(&m.calls);
+    add(&["lambda:InvokeFunction"], callees.iter().map(|(_, c)| format!("arn:aws:lambda:{r}:{account}:function:{}", Names::new(c).function())).collect());
     json!({ "Version": "2012-10-17", "Statement": statements }).to_string()
 }
 
@@ -804,10 +821,89 @@ async fn wait_function(c: &Clients, name: &str) -> Result<()> {
     Err(Error::unavailable(format!("function {name} did not become active")))
 }
 
+/// The public HTTPS endpoint; the app does its own authentication.
+async fn ensure_public_url(c: &Clients, function: &str, log: &(dyn Fn(String) + Sync)) -> Result<String> {
+    use aws_sdk_lambda::types::{FunctionUrlAuthType, InvokeMode};
+    let url = match function_url_config(c, function).await? {
+        Some((u, true)) => u,
+        Some((u, false)) => {
+            c.lambda
+                .update_function_url_config()
+                .function_name(function)
+                .invoke_mode(InvokeMode::ResponseStream)
+                .send()
+                .await
+                .map_err(err("UpdateFunctionUrlConfig"))?;
+            u
+        }
+        None => {
+            let out = c
+                .lambda
+                .create_function_url_config()
+                .function_name(function)
+                .auth_type(FunctionUrlAuthType::None)
+                .invoke_mode(InvokeMode::ResponseStream)
+                .send()
+                .await
+                .map_err(err("CreateFunctionUrlConfig"))?;
+            out.function_url().to_owned()
+        }
+    };
+    let url_permission = c
+        .lambda
+        .add_permission()
+        .function_name(function)
+        .statement_id("rondine-url")
+        .action("lambda:InvokeFunctionUrl")
+        .principal("*")
+        .function_url_auth_type(FunctionUrlAuthType::None)
+        .send()
+        .await;
+    if let Err(e) = url_permission {
+        if !e.as_service_error().is_some_and(|s| s.is_resource_conflict_exception()) {
+            return Err(err("AddPermission")(e));
+        }
+    }
+    // required for public function URLs since 2025 (lambda:InvokeFunction via the URL only)
+    let invoke_permission = c
+        .lambda
+        .add_permission()
+        .function_name(function)
+        .statement_id("rondine-url-invoke")
+        .action("lambda:InvokeFunction")
+        .principal("*")
+        .invoked_via_function_url(true)
+        .send()
+        .await;
+    if let Err(e) = invoke_permission {
+        if !e.as_service_error().is_some_and(|s| s.is_resource_conflict_exception()) {
+            log(format!("note: could not add the InvokeFunction permission for the URL: {e:?}"));
+        }
+    }
+    log(format!("url {url}"));
+    Ok(url)
+}
+
+/// Takes the public endpoint away: callers invoke the function itself.
+async fn remove_public_url(c: &Clients, function: &str, log: &(dyn Fn(String) + Sync)) -> Result<()> {
+    if function_url_config(c, function).await?.is_some() {
+        c.lambda.delete_function_url_config().function_name(function).send().await.map_err(err("DeleteFunctionUrlConfig"))?;
+        log("url removed (private)".to_owned());
+    }
+    for id in ["rondine-url", "rondine-url-invoke"] {
+        ignore_missing(
+            c.lambda.remove_permission().function_name(function).statement_id(id).send().await,
+            |e| e.is_resource_not_found_exception(),
+            "RemovePermission",
+        )?;
+    }
+    Ok(())
+}
+
 /// Creates or updates everything the app needs on this target. Never deletes data.
 pub async fn apply(c: &Clients, t: &TargetSpec, m: &ManifestSpec, artifact: &Artifact, log: &(dyn Fn(String) + Sync)) -> Result<Outputs> {
     use aws_sdk_lambda::primitives::Blob;
-    use aws_sdk_lambda::types::{Architecture, Environment, EventSourcePosition, FunctionCode, FunctionResponseType, FunctionUrlAuthType, InvokeMode, Runtime};
+    use aws_sdk_lambda::types::{Architecture, Environment, EventSourcePosition, FunctionCode, FunctionResponseType, Runtime};
 
     let account = identity(c, t).await?;
     let n = Names::new(t);
@@ -918,64 +1014,12 @@ pub async fn apply(c: &Clients, t: &TargetSpec, m: &ManifestSpec, artifact: &Art
         .and_then(|f| f.configuration().and_then(|c| c.function_arn()).map(str::to_owned))
         .ok_or_else(|| Error::internal("function has no ARN"))?;
 
-    // public HTTPS endpoint; the app does its own authentication
-    let url = match function_url_config(c, &function).await? {
-        Some((u, true)) => u,
-        Some((u, false)) => {
-            c.lambda
-                .update_function_url_config()
-                .function_name(&function)
-                .invoke_mode(InvokeMode::ResponseStream)
-                .send()
-                .await
-                .map_err(err("UpdateFunctionUrlConfig"))?;
-            u
-        }
-        None => {
-            let out = c
-                .lambda
-                .create_function_url_config()
-                .function_name(&function)
-                .auth_type(FunctionUrlAuthType::None)
-                .invoke_mode(InvokeMode::ResponseStream)
-                .send()
-                .await
-                .map_err(err("CreateFunctionUrlConfig"))?;
-            out.function_url().to_owned()
-        }
+    let url = if t.private {
+        remove_public_url(c, &function, log).await?;
+        None
+    } else {
+        Some(ensure_public_url(c, &function, log).await?)
     };
-    let url_permission = c
-        .lambda
-        .add_permission()
-        .function_name(&function)
-        .statement_id("rondine-url")
-        .action("lambda:InvokeFunctionUrl")
-        .principal("*")
-        .function_url_auth_type(FunctionUrlAuthType::None)
-        .send()
-        .await;
-    if let Err(e) = url_permission {
-        if !e.as_service_error().is_some_and(|s| s.is_resource_conflict_exception()) {
-            return Err(err("AddPermission")(e));
-        }
-    }
-    // required for public function URLs since 2025 (lambda:InvokeFunction via the URL only)
-    let invoke_permission = c
-        .lambda
-        .add_permission()
-        .function_name(&function)
-        .statement_id("rondine-url-invoke")
-        .action("lambda:InvokeFunction")
-        .principal("*")
-        .invoked_via_function_url(true)
-        .send()
-        .await;
-    if let Err(e) = invoke_permission {
-        if !e.as_service_error().is_some_and(|s| s.is_resource_conflict_exception()) {
-            log(format!("note: could not add the InvokeFunction permission for the URL: {e:?}"));
-        }
-    }
-    log(format!("url {url}"));
 
     // event sources
     let existing = mappings(c, &function).await?;
@@ -1021,7 +1065,7 @@ pub async fn apply(c: &Clients, t: &TargetSpec, m: &ManifestSpec, artifact: &Art
 
     // schedules
     apply_schedules(c, t, &n, m, &tags, &function_arn, log).await?;
-    Ok(Outputs { url: Some(url) })
+    Ok(Outputs { url })
 }
 
 /// EventBridge Scheduler's answer while a new role is not assumable yet; other validation errors
@@ -1287,6 +1331,8 @@ mod tests {
             allowed_origins: Default::default(),
             lock_data: None,
             assets: None,
+            private: false,
+            callees: Default::default(),
         }
     }
 
@@ -1324,12 +1370,33 @@ mod tests {
             ],
             vars: vec![],
             secrets: vec![],
+            calls: vec![],
         };
         let mut t = spec("prod");
         assert_eq!(desired_schedules(&m, &t).len(), 2);
         t.leader = false;
         let names: Vec<&str> = desired_schedules(&m, &t).iter().map(|s| s.name.as_str()).collect();
         assert_eq!(names, ["everywhere"]);
+    }
+
+    #[test]
+    fn calls_are_limited_to_the_declared_apps() {
+        use serde_json::Value;
+        let mut t = spec("prod");
+        let m = |calls: Value| {
+            ManifestSpec::from_json(&json!({ "app": "orders", "tables": [], "buckets": [], "queues": [], "change_handlers": [], "message_handlers": [], "schedules": [], "calls": calls })).unwrap()
+        };
+        let n = Names::new(&t);
+        assert!(!function_policy(&t, &n, &m(json!([])), "111").contains("InvokeFunction"));
+        t.callees.insert("email".into(), rondine::calls::Callee { env: Some("shared".into()), target: Some("main".into()), ..Default::default() });
+        t.callees.insert("rates".into(), rondine::calls::Callee { url: Some("https://rates.example.com".into()), ..Default::default() });
+        let m = m(json!(["billing", "email", "rates"]));
+        let policy: Value = serde_json::from_str(&function_policy(&t, &n, &m, "111")).unwrap();
+        let invoke = policy["Statement"].as_array().unwrap().iter().find(|s| s["Action"][0] == "lambda:InvokeFunction").unwrap();
+        let arn = |f: &str| format!("arn:aws:lambda:{}:111:function:{f}", t.region);
+        assert_eq!(invoke["Resource"], json!([arn("billing-prod-aws-eu"), arn("email-shared-main")]));
+        let calls: Value = serde_json::from_str(&function_env(&t, &n, &m, "111", &BTreeMap::new())[rondine::calls::CALLS_VAR]).unwrap();
+        assert_eq!(calls, json!({ "billing": "lambda:billing-prod-aws-eu", "email": "lambda:email-shared-main", "rates": "https://rates.example.com" }));
     }
 
     #[test]
@@ -1351,6 +1418,7 @@ mod tests {
                 VarSpec { name: "FOOTER".into(), default: Some("thanks".into()) },
             ],
             secrets: vec![SecretSpec { name: "WEBHOOK_TOKEN".into() }, SecretSpec { name: "STRIPE_KEY".into() }],
+            calls: vec![],
         };
         let n = Names::new(&t);
         let env = function_env(&t, &n, &m, "111", &BTreeMap::new());

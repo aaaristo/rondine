@@ -1,7 +1,7 @@
 //! The reconciler for one GCP target: read what exists, compare with what the app needs,
 //! and apply idempotent steps in dependency order (re-run to finish after a failure).
 
-use super::iam::{grant, revoke, Member, PolicyApi};
+use super::iam::{self, has_member, grant, revoke, Member, PolicyApi};
 use super::image::{self, ContainerImage};
 use super::spec::{ManifestSpec, Names, ScheduleSpec, TargetSpec};
 use super::{
@@ -214,6 +214,11 @@ pub(crate) struct Target<'a> {
 }
 
 impl Target<'_> {
+    /// Another app in the same project, for its names and address.
+    fn beside<'t>(&self, t: &'t TargetSpec) -> Target<'t> {
+        Target { t, n: Names::new(t), project: self.project.clone(), number: self.number.clone() }
+    }
+
     fn email(&self, account_id: &str) -> String {
         format!("{account_id}@{}.iam.gserviceaccount.com", self.project)
     }
@@ -355,6 +360,10 @@ pub(crate) fn service_env(x: &Target<'_>, m: &ManifestSpec) -> BTreeMap<String, 
             set(v.name.clone(), value.clone());
         }
     }
+    let of = |app: &str, at: &rondine::calls::Callee| x.beside(&t.callee(app, at)).service_url();
+    if let Some(v) = rondine::calls::addresses(&m.calls, &t.callees, |app, at| format!("run:{}", of(app, at))) {
+        set(rondine::calls::CALLS_VAR.into(), v);
+    }
     if let Some(a) = &t.assets {
         set(rondine::assets::ASSETS_VAR.into(), a.id.clone());
     }
@@ -482,7 +491,13 @@ pub(crate) fn desired_grants(c: &Clients, x: &Target<'_>, m: &ManifestSpec) -> V
     }
     let service = PolicyApi::ReadWithGet { resource_url: format!("{}/v2/{}", a.run, x.service_name()) };
     // public: the app authenticates its own users; internal deliveries are verified in-process
-    add(service.clone(), "roles/run.invoker", &Member::AllUsers, "public endpoint".into());
+    if !x.t.private {
+        add(service.clone(), "roles/run.invoker", &Member::AllUsers, "public endpoint".into());
+    }
+    for (app, at) in x.t.deployed_callees(&m.calls) {
+        let api = PolicyApi::ReadWithGet { resource_url: format!("{}/v2/{}", a.run, x.beside(&at).service_name()) };
+        add(api, "roles/run.invoker", &runtime, format!("calls to {app}"));
+    }
     add(service, "roles/run.invoker", &events, "event deliveries".into());
     g
 }
@@ -622,6 +637,10 @@ fn field_ok(cfg: Option<&Value>, want: FieldConfig) -> bool {
         }
         (None, _) => false,
     }
+}
+
+async fn service_exists(c: &Clients, name: &str) -> Result<bool> {
+    Ok(get_opt(c, &format!("{}/v2/{name}", c.apis.run), "get Cloud Run service").await?.is_some())
 }
 
 async fn run_service(c: &Clients, x: &Target<'_>) -> Result<Option<Value>> {
@@ -869,6 +888,28 @@ pub async fn plan(c: &Clients, t: &TargetSpec, m: &ManifestSpec, artifact_hash: 
                 steps.push(step("topic", "no longer declared", name, Change::Orphan));
             }
         }
+    }
+
+    // who may reach the service, and which services it may call
+    let invokers = |name: String| PolicyApi::ReadWithGet { resource_url: format!("{}/v2/{name}", c.apis.run) };
+    if run_service(c, &x).await?.is_some() {
+        let public = has_member(&iam::read(&c.rest, &invokers(x.service_name()), "read service access").await?, "roles/run.invoker", &Member::AllUsers);
+        if public == t.private {
+            let to = if t.private { "remove public access" } else { "allow public access" };
+            steps.push(step("access", "service", &x.n.service(), Change::Update(to.into())));
+        }
+    }
+    let runtime = Member::ServiceAccount(x.runtime_email());
+    for (app, at) in t.deployed_callees(&m.calls) {
+        let other = x.beside(&at);
+        let change = if !service_exists(c, &other.service_name()).await? {
+            Change::Attention("not deployed; deploy that app first".into())
+        } else if has_member(&iam::read(&c.rest, &invokers(other.service_name()), "read service access").await?, "roles/run.invoker", &runtime) {
+            Change::Keep
+        } else {
+            Change::Create
+        };
+        steps.push(step("call", &app, &other.n.service(), change));
     }
 
     if let Some(change) = lock_change(t.lock_data, is_locked(repository_labels(c, &x).await?.as_ref())) {
@@ -1204,6 +1245,18 @@ pub async fn apply(c: &Clients, t: &TargetSpec, m: &ManifestSpec, artifact: &Art
         ensure_subscription(&c.rest, &c.apis.pubsub, &spec, &q.name, &labels).await?;
         log(format!("push subscription {}", spec.name));
     }
+    for (app, at) in t.deployed_callees(&m.calls) {
+        // the permission to call it is stored on its service
+        if !service_exists(c, &x.beside(&at).service_name()).await? {
+            return Err(Error::invalid(format!("this app calls `{app}`, which is not deployed in env `{}`, target `{}`; deploy it first", at.env, at.target)));
+        }
+    }
+    if t.private {
+        let service = PolicyApi::ReadWithGet { resource_url: format!("{}/v2/{}", c.apis.run, x.service_name()) };
+        if revoke(&c.rest, &service, "roles/run.invoker", &Member::AllUsers, "make the service private").await? {
+            log("public access removed (private)".into());
+        }
+    }
     grant_all(c, &desired_grants(c, &x, m), log).await?;
     if !m.change_handlers.is_empty() {
         let location = trigger_location(c, &x).await?;
@@ -1375,7 +1428,16 @@ pub async fn down(c: &Clients, t: &TargetSpec, m: &ManifestSpec, delete_data: bo
             Err(e) => return Err(api_err("delete Cloud Run service")(e)),
         }
     }
-    // project-level grants of our accounts, then the accounts
+    // project-level grants of our accounts and those on the apps it calls, then the accounts
+    if service_account(c, &x, &x.runtime_email()).await?.is_some() {
+        for (_, at) in t.deployed_callees(&m.calls) {
+            let name = x.beside(&at).service_name();
+            if service_exists(c, &name).await? {
+                let api = PolicyApi::ReadWithGet { resource_url: format!("{}/v2/{name}", c.apis.run) };
+                revoke(&c.rest, &api, "roles/run.invoker", &Member::ServiceAccount(x.runtime_email()), "remove call grant").await?;
+            }
+        }
+    }
     let project = PolicyApi::Methods { resource_url: format!("{}/v1/projects/{}", c.apis.resourcemanager, x.project) };
     for (role, email) in [("roles/datastore.user", x.runtime_email()), ("roles/eventarc.eventReceiver", x.events_email())] {
         if service_account(c, &x, &email).await?.is_some() {
@@ -1470,6 +1532,7 @@ mod tests {
 
     fn manifest() -> ManifestSpec {
         ManifestSpec {
+            calls: vec![],
             app: "orders".into(),
             tables: vec![
                 TableSpec { name: "orders".into(), indexes: vec![IndexSpec { name: "by_status".into() }] },
@@ -1772,6 +1835,30 @@ mod tests {
         assert!(field_ok(Some(&json!({"ttlConfig": {"state": "ACTIVE"}})), FieldConfig::Ttl));
         assert!(!field_ok(Some(&json!({"indexConfig": {"usesAncestorConfig": true, "indexes": [{}]}})), FieldConfig::NoIndex));
         assert!(field_ok(Some(&json!({"indexConfig": {"usesAncestorConfig": false}})), FieldConfig::NoIndex));
+    }
+
+    #[test]
+    fn private_services_and_calls() {
+        let mut t = test_target("orders", "prod", "gcp-us");
+        t.private = true;
+        let mut m = manifest();
+        m.calls = vec!["billing".into()];
+        let x = target(&t);
+        let c = Clients::new(Arc::new(crate::rest::NoAuth));
+        let invokers: Vec<(String, String)> = desired_grants(&c, &x, &m)
+            .into_iter()
+            .filter(|g| g.role == "roles/run.invoker")
+            .map(|g| match g.api {
+                PolicyApi::ReadWithGet { resource_url } => (resource_url.rsplit('/').next().unwrap().to_owned(), g.member.principal()),
+                _ => panic!(),
+            })
+            .collect();
+        let sa = |email: String| format!("serviceAccount:{email}");
+        // nobody but its own event deliveries; and it may call billing, which grants nothing back
+        assert_eq!(invokers, [("billing-prod-gcp-us".to_owned(), sa(x.runtime_email())), (x.n.service(), sa(x.events_email()))]);
+        let calls: Value = serde_json::from_str(&service_env(&x, &m)[rondine::calls::CALLS_VAR]).unwrap();
+        let url = calls["billing"].as_str().unwrap();
+        assert!(url.starts_with("run:https://billing-prod-gcp-us-") && url.ends_with(".run.app"), "{url}");
     }
 
     #[test]

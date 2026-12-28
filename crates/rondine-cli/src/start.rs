@@ -55,6 +55,11 @@ fn make_plan(d: &Value, opts: &Options) -> Result<Plan, String> {
         .map(|m| m.iter().filter_map(|(k, v)| Some((k.clone(), v.as_str()?.to_owned()))).collect())
         .unwrap_or_default();
     let origins: Vec<&str> = e["allowed_origins"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+    let callees: BTreeMap<String, rondine::calls::Callee> = serde_json::from_value(e["callees"].clone()).unwrap_or_default();
+    let addresses: BTreeMap<&String, &String> = callees.iter().filter_map(|(app, c)| Some((app, c.url.as_ref()?))).collect();
+    if !addresses.is_empty() {
+        vars.push((rondine::calls::CALLS_VAR.to_owned(), serde_json::to_string(&addresses).map_err(|e| e.to_string())?));
+    }
     if let Some(dir) = d["assets"].as_str() {
         vars.push((rondine::assets::ASSETS_DIR_VAR.to_owned(), dir.to_owned()));
     }

@@ -78,6 +78,8 @@ pub struct MetadataServer {
     http: reqwest::Client,
     base: String,
     cache: Mutex<Option<(String, Instant)>>,
+    /// Audience → identity token.
+    identities: Mutex<std::collections::HashMap<String, (String, Instant)>>,
 }
 
 impl Default for MetadataServer {
@@ -89,7 +91,7 @@ impl Default for MetadataServer {
 impl MetadataServer {
     pub fn new() -> Self {
         let host = std::env::var("GCE_METADATA_HOST").unwrap_or_else(|_| "metadata.google.internal".to_owned());
-        MetadataServer { http: http_client(), base: format!("http://{host}/computeMetadata/v1"), cache: Mutex::new(None) }
+        MetadataServer { http: http_client(), base: format!("http://{host}/computeMetadata/v1"), cache: Mutex::new(None), identities: Default::default() }
     }
 
     async fn get(&self, path: &str) -> Result<String> {
@@ -109,6 +111,21 @@ impl MetadataServer {
     /// The email of the service account the service runs as.
     pub async fn email(&self) -> Result<String> {
         self.get("instance/service-accounts/default/email").await
+    }
+
+    /// A token that proves to `audience` which service account this is. Reused for
+    /// five minutes.
+    pub async fn identity(&self, audience: &str) -> Result<String> {
+        if let Some((t, until)) = self.identities.lock().unwrap_or_else(|p| p.into_inner()).get(audience) {
+            if Instant::now() < *until {
+                return Ok(t.clone());
+            }
+        }
+        let token = self.get(&format!("instance/service-accounts/default/identity?audience={}", enc(audience))).await?.trim().to_owned();
+        // the metadata server may hand out one it made earlier, so don't trust the full hour
+        let until = Instant::now() + Duration::from_secs(5 * 60);
+        self.identities.lock().unwrap_or_else(|p| p.into_inner()).insert(audience.to_owned(), (token.clone(), until));
+        Ok(token)
     }
 
     pub async fn project_id(&self) -> Result<String> {

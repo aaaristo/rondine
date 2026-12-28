@@ -244,6 +244,39 @@ them. Run the web app's own build first (`npm run build`). `rondine start` serve
 
 The app itself sends the files, from a private bucket, uncompressed except on Cloudflare.
 
+## Calling another app
+
+One Rondine app can call the endpoints of another. The caller declares it by name:
+
+```rust
+App::new("orders").calls("billing")
+
+// wait for the answer
+let invoice: Invoice = ctx.app("billing").post("/invoices").json(&order).await?.error_for_status()?.json()?;
+
+// or send it and go on; Rondine retries until billing answers with a success status
+ctx.app("billing").post("/invoices").json(&order).send_later().await?;
+```
+
+The cloud checks who is calling, so there is no shared secret, and the called app can be off the
+internet: `Env::new().private()`. By default `billing` is looked up in the environment and target
+with the caller's names; the deploy crate can say otherwise:
+
+```rust
+Env::new().callee("billing", callee("prod", "aws-main"))            // same account and region
+Env::new().callee("billing", callee_url("http://localhost:8701"))   // for `rondine start`
+```
+
+- A call sent later can arrive more than once. Its `rondine-call-id` header is the same each time.
+  After 5 failed attempts it goes to the dead-letter queue. It can have up to 64 KB.
+- An answer to a waiting call can have up to 6 MB, or about 4.5 MB on AWS if it isn't text. Put
+  larger files in a bucket and return a presigned link.
+- Deploy the called app first. On Google Cloud and Cloudflare `rondine up` insists on it.
+- **Azure:** calls work, but without an identity, so the called app must be public. `.private()` is
+  refused there for now.
+
+In tests, `LocalRuntime::builder(orders).called_app("billing", billing_runtime)` connects two apps.
+
 ## Extensions
 
 When an app needs something Rondine doesn't set up, add it yourself in the deploy crate. An

@@ -40,6 +40,8 @@ pub struct FetchRequest {
     pub headers: HeaderMap,
     pub body: Bytes,
     pub timeout: Duration,
+    /// `false`: a redirect is returned as it is.
+    pub follow_redirects: bool,
 }
 
 /// A response to [`Ctx::fetch`](crate::Ctx::fetch), fully buffered.
@@ -88,7 +90,7 @@ pub struct Fetch {
 
 impl Fetch {
     pub(crate) fn new(platform: Arc<dyn Platform>, method: Method, url: impl Into<String>) -> Self {
-        let req = FetchRequest { method, url: url.into(), headers: HeaderMap::new(), body: Bytes::new(), timeout: DEFAULT_FETCH_TIMEOUT };
+        let req = FetchRequest { method, url: url.into(), headers: HeaderMap::new(), body: Bytes::new(), timeout: DEFAULT_FETCH_TIMEOUT, follow_redirects: true };
         Fetch { platform, req, error: None }
     }
 
@@ -141,6 +143,21 @@ impl Fetch {
         self
     }
 
+    /// The request, if everything but its URL is valid.
+    pub(crate) fn checked(self) -> Result<FetchRequest> {
+        if let Some(e) = self.error {
+            return Err(e);
+        }
+        let req = self.req;
+        if req.timeout.is_zero() || req.timeout > MAX_FETCH_TIMEOUT {
+            return Err(Error::invalid(format!("fetch timeout must be between 1 ms and {} s", MAX_FETCH_TIMEOUT.as_secs())));
+        }
+        if req.body.len() > MAX_BODY_BYTES {
+            return Err(Error::limit_exceeded("fetch request body is larger than the portable 6 MB"));
+        }
+        Ok(req)
+    }
+
     /// At most [`MAX_FETCH_TIMEOUT`].
     pub fn timeout(mut self, d: Duration) -> Self {
         self.req.timeout = d;
@@ -153,20 +170,12 @@ impl IntoFuture for Fetch {
     type IntoFuture = BoxFuture<'static, Result<FetchResponse>>;
     fn into_future(self) -> Self::IntoFuture {
         Box::pin(async move {
-            if let Some(e) = self.error {
-                return Err(e);
-            }
-            let req = self.req;
+            let platform = self.platform.clone();
+            let req = self.checked()?;
             if !(req.url.starts_with("https://") || req.url.starts_with("http://")) {
                 return Err(Error::invalid(format!("fetch needs an absolute http(s) URL, got `{}`", req.url)));
             }
-            if req.timeout.is_zero() || req.timeout > MAX_FETCH_TIMEOUT {
-                return Err(Error::invalid(format!("fetch timeout must be between 1 ms and {} s", MAX_FETCH_TIMEOUT.as_secs())));
-            }
-            if req.body.len() > MAX_BODY_BYTES {
-                return Err(Error::limit_exceeded("fetch request body is larger than the portable 6 MB"));
-            }
-            let res = self.platform.fetch(req).await?;
+            let res = platform.fetch(req).await?;
             if res.body.len() > MAX_FETCH_RESPONSE_BYTES {
                 return Err(Error::limit_exceeded("fetch response is larger than the portable 20 MB"));
             }

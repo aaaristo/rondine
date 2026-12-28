@@ -14,6 +14,7 @@
 pub mod app;
 pub mod assets;
 pub mod blob;
+pub mod calls;
 pub mod change;
 pub mod cors;
 pub mod ctx;

@@ -78,16 +78,7 @@ pub(crate) fn remove_member(policy: &mut Value, role: &str, member: &str) -> boo
 
 async fn edit(rest: &Rest, api: &PolicyApi, what: &str, f: &(dyn Fn(&mut Value) -> bool + Sync)) -> Result<bool> {
     for _ in 0..5 {
-        let mut policy = match api {
-            PolicyApi::Methods { resource_url } => rest
-                .post(&format!("{resource_url}:getIamPolicy"), &json!({ "options": { "requestedPolicyVersion": 3 } }))
-                .await
-                .map_err(api_err(what))?,
-            PolicyApi::ReadWithGet { resource_url } => {
-                rest.get(&format!("{resource_url}:getIamPolicy?options.requestedPolicyVersion=3")).await.map_err(api_err(what))?
-            }
-            PolicyApi::Storage { bucket_url } => rest.get(&format!("{bucket_url}/iam")).await.map_err(api_err(what))?,
-        };
+        let mut policy = read(rest, api, what).await?;
         if !f(&mut policy) {
             return Ok(false);
         }
@@ -115,8 +106,19 @@ pub(crate) async fn revoke(rest: &Rest, api: &PolicyApi, role: &str, member: &Me
     edit(rest, api, what, &|p| remove_member(p, role, &m)).await
 }
 
+/// The current policy of a resource.
+pub(crate) async fn read(rest: &Rest, api: &PolicyApi, what: &str) -> Result<Value> {
+    match api {
+        PolicyApi::Methods { resource_url } => {
+            rest.post(&format!("{resource_url}:getIamPolicy"), &json!({ "options": { "requestedPolicyVersion": 3 } })).await
+        }
+        PolicyApi::ReadWithGet { resource_url } => rest.get(&format!("{resource_url}:getIamPolicy?options.requestedPolicyVersion=3")).await,
+        PolicyApi::Storage { bucket_url } => rest.get(&format!("{bucket_url}/iam")).await,
+    }
+    .map_err(api_err(what))
+}
+
 /// Whether the policy already has the binding.
-#[cfg(test)]
 pub(crate) fn has_member(policy: &Value, role: &str, member: &Member) -> bool {
     let m = member.principal();
     policy["bindings"]

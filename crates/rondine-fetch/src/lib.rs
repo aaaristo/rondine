@@ -1,17 +1,22 @@
-//! `ctx.fetch` for adapters that run natively (local, AWS, Azure, GCP): one shared HTTP client
-//! per process, with rustls. Cloudflare uses the Workers runtime's `fetch` instead.
+//! `ctx.fetch` for adapters that run natively (local, AWS, Azure, GCP): shared HTTP clients, with rustls. Cloudflare uses the Workers runtime's `fetch` instead.
 
 use rondine::fetch::{FetchRequest, FetchResponse};
 use rondine::limits::MAX_FETCH_RESPONSE_BYTES;
 use rondine::{BoxFuture, Error, Result};
 use std::sync::OnceLock;
 
-fn client() -> &'static reqwest::Client {
-    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
-    CLIENT.get_or_init(|| {
+fn client(follow_redirects: bool) -> &'static reqwest::Client {
+    static FOLLOWING: OnceLock<reqwest::Client> = OnceLock::new();
+    static DIRECT: OnceLock<reqwest::Client> = OnceLock::new();
+    let (client, policy) = if follow_redirects {
+        (&FOLLOWING, reqwest::redirect::Policy::limited(10))
+    } else {
+        (&DIRECT, reqwest::redirect::Policy::none())
+    };
+    client.get_or_init(|| {
         reqwest::Client::builder()
             .user_agent(concat!("rondine/", env!("CARGO_PKG_VERSION")))
-            .redirect(reqwest::redirect::Policy::limited(10))
+            .redirect(policy)
             .build()
             .expect("the HTTP client builds")
     })
@@ -25,7 +30,7 @@ pub fn fetch(req: FetchRequest) -> BoxFuture<'static, Result<FetchResponse>> {
             let what = if e.is_timeout() { "timed out" } else { "failed" };
             Error::unavailable(format!("request to {url} {what}: {e}"))
         };
-        let mut res = client()
+        let mut res = client(req.follow_redirects)
             .request(req.method, &req.url)
             .headers(req.headers)
             .body(req.body)

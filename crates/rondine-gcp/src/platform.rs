@@ -50,6 +50,7 @@ pub struct GcpPlatform {
     secrets: Arc<dyn SecretSource>,
     secret_cache: Mutex<HashMap<String, (String, Instant)>>,
     var_defaults: HashMap<String, String>,
+    metadata: Arc<crate::rest::MetadataServer>,
 }
 
 impl GcpPlatform {
@@ -64,6 +65,7 @@ impl GcpPlatform {
             secrets: services.secrets,
             secret_cache: Mutex::new(HashMap::new()),
             var_defaults: HashMap::new(),
+            metadata: Arc::new(crate::rest::MetadataServer::new()),
             rest,
             bindings,
         }
@@ -96,6 +98,19 @@ impl GcpPlatform {
 impl Platform for GcpPlatform {
     fn fetch(&self, req: rondine::fetch::FetchRequest) -> rondine::BoxFuture<'static, rondine::Result<rondine::fetch::FetchResponse>> {
         rondine_fetch::fetch(req)
+    }
+    /// `run:<service URL>`: a request with an identity token of this service's account.
+    fn call(&self, address: &str, mut req: rondine::fetch::FetchRequest) -> rondine::BoxFuture<'static, rondine::Result<rondine::fetch::FetchResponse>> {
+        let (metadata, address) = (self.metadata.clone(), address.to_owned());
+        Box::pin(async move {
+            let service = address.strip_prefix("run:").ok_or_else(|| Error::internal(format!("unknown address `{address}`")))?;
+            let token = metadata.identity(service).await?;
+            // not `authorization`, which belongs to the app
+            let value = rondine::http::HeaderValue::from_str(&format!("Bearer {token}")).map_err(|_| Error::internal("malformed identity token"))?;
+            req.headers.insert("x-serverless-authorization", value);
+            req.url = format!("{service}{}", req.url);
+            rondine_fetch::fetch(req).await
+        })
     }
     fn docs(&self) -> Arc<dyn DocStore> {
         self.docs.clone()

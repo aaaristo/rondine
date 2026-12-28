@@ -277,6 +277,14 @@ answers instead of the network.
 they win over files, and unknown pages show `index.html`. Build the web app before `rondine up`.
 Everything in the folder except hidden files becomes public. The bucket name `web-assets` is reserved.
 
+**Calling another Rondine app:** declare it with `App::new("orders").calls("billing")`, then
+`ctx.app("billing").post("/invoices").json(&x).await?` waits for the answer (an error status is still
+`Ok`; use `.error_for_status()?`), and `.send_later().await?` queues it with retries. A call sent later
+can arrive twice: the called endpoint must be idempotent, for example by storing the
+`rondine-call-id` header. Don't use `ctx.fetch` or a shared secret between Rondine apps. Where the
+other app runs belongs in the deploy crate (`Env::callee`). `Env::private()` removes an app's public
+address (not on Azure). In tests use `LocalRuntime::builder(app).called_app("billing", other)`.
+
 **Browsers (CORS):** if a website on another address calls the API, list it per environment in the
 deploy crate: `Env::new().allow_origins(["https://app.acme.com"])` (scheme, host and port only, no
 trailing `/`; `"*"` allows every website). Preflights, error responses and presigned URLs are covered:

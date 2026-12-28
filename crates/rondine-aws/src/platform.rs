@@ -20,6 +20,8 @@ pub struct AwsPlatform {
     blobs: Arc<S3BlobStore>,
     queues: Arc<SqsQueue>,
     secrets: aws_sdk_secretsmanager::Client,
+    /// Calls to other apps; never repeats a request by itself.
+    lambda: aws_sdk_lambda::Client,
     secret_cache: Mutex<HashMap<String, (String, Instant)>>,
     var_defaults: HashMap<String, String>,
 }
@@ -40,6 +42,9 @@ impl AwsPlatform {
             blobs: Arc::new(S3BlobStore::new(aws_sdk_s3::Client::from_conf(s3), bindings.clone())),
             queues: Arc::new(SqsQueue::new(aws_sdk_sqs::Client::new(sdk), bindings.clone())),
             secrets: aws_sdk_secretsmanager::Client::new(sdk),
+            lambda: aws_sdk_lambda::Client::from_conf(
+                aws_sdk_lambda::config::Builder::from(sdk).retry_config(aws_sdk_lambda::config::retry::RetryConfig::disabled()).build(),
+            ),
             secret_cache: Mutex::new(HashMap::new()),
             var_defaults: HashMap::new(),
             bindings,
@@ -64,6 +69,9 @@ impl AwsPlatform {
 impl Platform for AwsPlatform {
     fn fetch(&self, req: rondine::fetch::FetchRequest) -> rondine::BoxFuture<'static, rondine::Result<rondine::fetch::FetchResponse>> {
         rondine_fetch::fetch(req)
+    }
+    fn call(&self, address: &str, req: rondine::fetch::FetchRequest) -> rondine::BoxFuture<'static, rondine::Result<rondine::fetch::FetchResponse>> {
+        Box::pin(crate::lambda::call(self.lambda.clone(), address.to_owned(), req))
     }
     fn docs(&self) -> Arc<dyn DocStore> {
         self.docs.clone()

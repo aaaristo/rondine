@@ -1,4 +1,5 @@
 use crate::providers::{aws::AwsTarget, azure::AzureTarget, cloudflare::CloudflareTarget, gcp::GcpTarget, local::LocalTarget};
+pub use rondine::calls::Callee;
 use rondine::{Resource, ResourceKind};
 use serde::Serialize;
 
@@ -141,6 +142,16 @@ impl TargetName for &Target {
     }
 }
 
+/// A called app by its environment and target (see [`Env::callee`]).
+pub fn callee(env: impl Into<String>, target: impl TargetName) -> Callee {
+    Callee { env: Some(env.into()), target: Some(target.target_name()), ..Default::default() }
+}
+
+/// A called app by its address. The call carries no identity, so the address must be public.
+pub fn callee_url(url: impl Into<String>) -> Callee {
+    Callee { url: Some(url.into()), ..Default::default() }
+}
+
 /// A replication link between two targets.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Link {
@@ -210,6 +221,10 @@ pub struct Env {
     pub allowed_origins: std::collections::BTreeSet<String>,
     /// Takes the data lock off (see [`Env::allow_data_deletion`]).
     pub allow_data_deletion: bool,
+    /// Only apps that declare a call to this one can reach it (see [`Env::private`]).
+    pub private: bool,
+    /// Where the apps this one calls run.
+    pub callees: std::collections::BTreeMap<String, Callee>,
 }
 
 impl Env {
@@ -227,6 +242,25 @@ impl Env {
     /// production. Takes effect with the next `rondine up`. Remove it again to put the lock back.
     pub fn allow_data_deletion(mut self) -> Self {
         self.allow_data_deletion = true;
+        self
+    }
+    /// Takes the app off the internet: only apps that declare a call to it, in the same account,
+    /// reach its endpoints. Queues, schedules, change handlers and presigned URLs keep working. Not
+    /// available on Azure yet.
+    pub fn private(mut self) -> Self {
+        self.private = true;
+        self
+    }
+    /// Where an app that this one calls runs. Without it, that is the environment and target with
+    /// the same names as the caller's. It must be in the same account, and on AWS and Google Cloud
+    /// in the same region.
+    ///
+    /// ```ignore
+    /// .callee("billing", callee("prod", "aws-eu"))
+    /// .callee("billing", callee_url("http://localhost:8701")) // `rondine start`, or any HTTPS API
+    /// ```
+    pub fn callee(mut self, app: impl Into<String>, at: Callee) -> Self {
+        self.callees.insert(app.into(), at);
         self
     }
     pub fn target(mut self, t: impl Into<Target>) -> Self {

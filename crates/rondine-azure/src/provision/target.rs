@@ -356,6 +356,9 @@ pub fn app_settings(t: &TargetSpec, n: &Names, m: &ManifestSpec) -> BTreeMap<Str
             set(&v.name, value.clone());
         }
     }
+    if let Some(v) = rondine::calls::addresses(&m.calls, &t.callees, |app, at| format!("https://{}.azurewebsites.net", Names::new(&t.callee(app, at)).function_app())) {
+        set(rondine::calls::CALLS_VAR, v);
+    }
     if let Some(a) = &t.assets {
         set(rondine::assets::ASSETS_VAR, a.id.clone());
     }
@@ -512,6 +515,9 @@ async fn register(c: &Clients, sub: &str, providers: &[&'static str], poll: Dura
 pub async fn plan(c: &Clients, t: &TargetSpec, m: &ManifestSpec, artifact_hash: Option<&str>) -> Result<Plan> {
     let account = identity(c, t).await?;
     check_manifest(m)?;
+    if t.private {
+        return Err(Error::invalid("private apps are not available on Azure yet"));
+    }
     let n = Names::new(t);
     let ids = Ids::new(&account, &n);
     let mut steps = Vec::new();
@@ -927,6 +933,9 @@ async fn deploy(c: &Clients, scm_host: &str, artifact: &Artifact) -> Result<()> 
 pub async fn apply(c: &Clients, t: &TargetSpec, m: &ManifestSpec, artifact: &Artifact, log: &(dyn Fn(String) + Sync)) -> Result<Outputs> {
     let account = identity(c, t).await?;
     check_manifest(m)?;
+    if t.private {
+        return Err(Error::invalid("private apps are not available on Azure yet"));
+    }
     let n = Names::new(t);
     let ids = Ids::new(&account, &n);
     let tenant = tenant_of(c, &account).await?;
@@ -1224,6 +1233,7 @@ mod tests {
 
     fn manifest() -> ManifestSpec {
         ManifestSpec {
+            calls: vec![],
             app: "orders".into(),
             tables: vec![TableSpec { name: "orders".into(), indexes: vec![] }],
             buckets: vec![BucketSpec { name: "invoices".into() }],

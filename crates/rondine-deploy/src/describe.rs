@@ -4,7 +4,8 @@ use rondine::app::Manifest;
 use serde::Serialize;
 use std::collections::BTreeMap;
 
-/// Version of the CLI ⇄ deploy binary protocol. 2 added allowed origins, extensions and static files, which an
+/// Version of the CLI ⇄ deploy binary protocol. 2 added allowed origins, extensions, static files, private apps and
+/// calls between apps, which an
 /// older CLI would silently leave out.
 pub const PROTOCOL_VERSION: u32 = 2;
 
@@ -33,6 +34,8 @@ pub struct EnvDescribe {
     pub secrets: std::collections::BTreeSet<String>,
     pub allowed_origins: std::collections::BTreeSet<String>,
     pub allow_data_deletion: bool,
+    pub private: bool,
+    pub callees: BTreeMap<String, rondine::calls::Callee>,
     /// Target → variables its extensions provide.
     pub extension_vars: BTreeMap<String, BTreeMap<String, String>>,
 }
@@ -44,7 +47,7 @@ impl EnvDescribe {
             .iter()
             .map(|t| (t.name().to_owned(), vars_of(app, name, e, t).into_iter().map(|(_, k, v)| (k, v)).collect()))
             .collect();
-        EnvDescribe { name: name.to_owned(), production: e.production, targets: e.targets.clone(), leader: e.leader.clone(), replication: e.replication.clone(), vars: e.vars.clone(), secrets: e.secrets.clone(), allowed_origins: e.allowed_origins.clone(), allow_data_deletion: e.allow_data_deletion, extension_vars }
+        EnvDescribe { name: name.to_owned(), production: e.production, targets: e.targets.clone(), leader: e.leader.clone(), replication: e.replication.clone(), vars: e.vars.clone(), secrets: e.secrets.clone(), allowed_origins: e.allowed_origins.clone(), allow_data_deletion: e.allow_data_deletion, private: e.private, callees: e.callees.clone(), extension_vars }
     }
 }
 

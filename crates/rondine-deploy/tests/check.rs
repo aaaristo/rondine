@@ -166,3 +166,28 @@ fn configuration_must_match_what_the_app_declares() {
         assert!(errs.contains(expected), "missing problem `{expected}` in:\n{errs}");
     }
 }
+
+#[test]
+fn calls_private_apps_and_assets_are_checked() {
+    let azure = azure::target("azure-eu").tenant("t").subscription("s").region("westeurope");
+    let app = App::new("shop").calls("billing");
+    let ok = Environments::new()
+        .assets("web/dist")
+        .env("dev", Env::new().target(local::target()).callee("billing", callee_url("http://localhost:8701")))
+        .env("prod", Env::new().private().target(aws::target("aws-eu").account("1").region("eu-west-1")).callee("billing", callee("shared", "main")));
+    assert_eq!(check(&app.manifest(), &ok), Vec::<String>::new());
+
+    let bad = Environments::new().assets("../secrets").env(
+        "prod",
+        Env::new().private().target(&azure).callee("email", callee("prod", "azure-eu")).callee("billing", callee_url("http://billing.acme.com")),
+    );
+    let errs = check(&app.manifest(), &bad).join("\n");
+    for expected in [
+        "assets folder `../secrets` must be a folder inside the workspace",
+        "`.private()` is not available on Azure yet",
+        "says where `email` runs, but the app does not call it",
+        "the address of `billing` must start with `https://`",
+    ] {
+        assert!(errs.contains(expected), "missing problem `{expected}` in:\n{errs}");
+    }
+}

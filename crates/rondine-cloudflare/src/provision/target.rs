@@ -291,6 +291,11 @@ pub async fn plan(c: &Clients, t: &TargetSpec, m: &ManifestSpec, artifact_hash: 
     let subdomain = account_subdomain(c, &account).await?;
     let url = public_url(t, &script_name, subdomain.as_deref());
     let state = script(c, &account, &script_name).await?;
+    for (app, at) in t.deployed_callees(&m.calls) {
+        let name = Names::new(&at).script();
+        let found = script(c, &account, &name).await?.is_some();
+        steps.push(step("call", &app, &name, if found { Change::Keep } else { Change::Attention("not deployed; deploy that app first".into()) }));
+    }
     let locked = state.as_ref().and_then(|s| s.deployment.as_deref()).and_then(Deployment::parse).is_some_and(|d| d.locked);
     if let Some(change) = lock_change(t.lock_data, locked) {
         steps.push(step("lock", "data", &script_name, change));
@@ -425,6 +430,11 @@ pub async fn apply(c: &Clients, t: &TargetSpec, m: &ManifestSpec, artifact: &Art
         Some(s) => check_owner(t, &script_name, s.deployment.as_deref())?.locked,
         None => false,
     };
+    for (app, at) in t.deployed_callees(&m.calls) {
+        if script(c, &account, &Names::new(&at).script()).await?.is_none() {
+            return Err(Error::invalid(format!("this app calls `{app}`, which is not deployed in env `{}`, target `{}`; deploy it first", at.env, at.target)));
+        }
+    }
     let migrations = migrations_for(state.as_ref().and_then(|s| s.migration_tag.as_deref()))?;
 
     let db = if m.has_indexes() { Some(ensure_d1(c, &account, &n.index_db(), log).await?) } else { None };

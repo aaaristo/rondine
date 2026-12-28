@@ -69,6 +69,9 @@ pub struct ManifestSpec {
     pub vars: Vec<VarSpec>,
     #[serde(default)]
     pub secrets: Vec<SecretSpec>,
+    /// Other apps this one calls.
+    #[serde(default)]
+    pub calls: Vec<String>,
 }
 
 impl ManifestSpec {
@@ -113,6 +116,10 @@ pub struct TargetSpec {
     pub lock_data: Option<bool>,
     /// The web app's static files; uploaded before the app switches to them.
     pub assets: Option<std::sync::Arc<rondine::assets::AssetSet>>,
+    /// Only apps that declare a call to this one can reach it.
+    pub private: bool,
+    /// Where called apps run, if not in the environment and target with this one's names.
+    pub callees: std::collections::BTreeMap<String, rondine::calls::Callee>,
 }
 
 pub(crate) fn hash(s: &str, chars: usize) -> String {
@@ -135,6 +142,19 @@ fn dns(s: &str) -> String {
 
 fn alnum(s: &str) -> String {
     s.chars().filter(char::is_ascii_alphanumeric).collect::<String>().to_lowercase()
+}
+
+impl TargetSpec {
+    /// The target of an app this one calls, to derive its names from.
+    pub(crate) fn callee(&self, app: &str, at: &rondine::calls::Callee) -> TargetSpec {
+        TargetSpec {
+            app: app.to_owned(),
+            env: at.env.clone().unwrap_or_else(|| self.env.clone()),
+            target: at.target.clone().unwrap_or_else(|| self.target.clone()),
+            suffix: at.suffix.clone(),
+            ..self.clone()
+        }
+    }
 }
 
 /// Deterministic physical names within Azure's limits. Names that are global across Azure
@@ -233,6 +253,8 @@ pub(crate) mod tests {
             allowed_origins: Default::default(),
             lock_data: None,
             assets: None,
+            private: false,
+            callees: Default::default(),
         }
     }
 

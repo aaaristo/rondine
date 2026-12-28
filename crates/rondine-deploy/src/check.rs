@@ -137,6 +137,17 @@ pub fn check(manifest: &Manifest, envs: &Environments) -> Vec<String> {
                 errs.push(p(format!("does not provide the secret `{}` (add `.secret(\"{}\")`)", s.name, s.name)));
             }
         }
+        if env.private && env.targets.iter().any(|t| t.provider() == "azure") {
+            errs.push(p("`.private()` is not available on Azure yet".to_owned()));
+        }
+        for (app, at) in &env.callees {
+            if !manifest.calls.contains(&app.as_str()) {
+                errs.push(p(format!("says where `{app}` runs, but the app does not call it (add `.calls(\"{app}\")`)")));
+            }
+            if at.url.as_ref().is_some_and(|u| !u.starts_with("https://") && !u.starts_with("http://localhost") && !u.starts_with("http://127.0.0.1")) {
+                errs.push(p(format!("the address of `{app}` must start with `https://` (or be on this computer)")));
+            }
+        }
         for o in &env.allowed_origins {
             if let Err(e) = rondine::cors::validate_origin(o) {
                 errs.push(p(e));
