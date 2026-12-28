@@ -36,6 +36,7 @@ const API_AUTH: &str = "2022-04-01";
 /// Built-in role definition ids.
 pub mod roles {
     pub const STORAGE_BLOB_DATA_OWNER: &str = "b7e6dc6d-f1e8-4753-8033-0f276bb0955b";
+    pub const STORAGE_BLOB_DATA_CONTRIBUTOR: &str = "ba92f5b4-2d11-453d-a403-e96b0029c9fe";
     pub const STORAGE_QUEUE_DATA_CONTRIBUTOR: &str = "974c5e8b-45b9-4653-ba55-5f855dd0fb88";
     pub const KEY_VAULT_SECRETS_USER: &str = "4633458b-17de-408a-b874-0445c86b69e6";
     pub const KEY_VAULT_SECRETS_OFFICER: &str = "b86a8fe4-44ce-4948-aee5-eccb2c155cd7";
@@ -354,6 +355,9 @@ pub fn app_settings(t: &TargetSpec, n: &Names, m: &ManifestSpec) -> BTreeMap<Str
         if let Some(value) = t.vars.get(&v.name).or(v.default.as_ref()) {
             set(&v.name, value.clone());
         }
+    }
+    if let Some(a) = &t.assets {
+        set(rondine::assets::ASSETS_VAR, a.id.clone());
     }
     if !t.allowed_origins.is_empty() {
         set(ALLOWED_ORIGINS_VAR, t.allowed_origins.join(" "));
@@ -955,6 +959,32 @@ pub async fn apply(c: &Clients, t: &TargetSpec, m: &ManifestSpec, artifact: &Art
     for (_, queue) in desired_queues(m, &n) {
         c.arm.put(&format!("{sa}/queueServices/default/queues/{queue}"), API_STORAGE, &json!({ "properties": {} })).await?;
         log(format!("queue {queue}"));
+    }
+
+    if let Some(a) = &t.assets {
+        let container = n.blob_container(rondine::assets::BUCKET);
+        let (oid, kind) = deployer(c).await?;
+        // this account takes no shared keys, so whoever deploys gets access to this one container
+        assign_role(c, &ids, &format!("{sa}/blobServices/default/containers/{container}"), roles::STORAGE_BLOB_DATA_CONTRIBUTOR, &oid, kind).await?;
+        let account = n.storage_account();
+        let bindings = crate::bindings::Bindings { buckets: HashMap::from([(crate::bindings::env_key(rondine::assets::BUCKET), container)]), ..Default::default() };
+        let auth = crate::storage::StorageAuth::Token(c.credential.clone());
+        let storage = crate::storage::Storage::new(c.http.clone(), &account, &format!("https://{account}.blob.core.windows.net"), &format!("https://{account}.queue.core.windows.net"), auth);
+        let store = crate::blobs::AzureBlobStore::new(Arc::new(storage), Arc::new(bindings));
+        // a new role takes up to a few minutes to work
+        let mut attempt = 0;
+        while let Err(e) = rondine::blob::BlobStore::list(&store, rondine::assets::BUCKET, "", None, 1).await {
+            attempt += 1;
+            if attempt == 60 || !e.to_string().contains("403") {
+                return Err(e);
+            }
+            if attempt == 1 {
+                log("waiting for access to the static files (can take a few minutes)".to_owned());
+            }
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        }
+        let new = a.publish(&store).await?;
+        log(format!("static files ({} files, {new} new)", a.index.len()));
     }
 
     // documents

@@ -355,6 +355,9 @@ pub(crate) fn service_env(x: &Target<'_>, m: &ManifestSpec) -> BTreeMap<String, 
             set(v.name.clone(), value.clone());
         }
     }
+    if let Some(a) = &t.assets {
+        set(rondine::assets::ASSETS_VAR.into(), a.id.clone());
+    }
     if !t.allowed_origins.is_empty() {
         set(ALLOWED_ORIGINS_VAR.into(), t.allowed_origins.join(" "));
     }
@@ -1023,6 +1026,19 @@ async fn set_data_lock(c: &Clients, x: &Target<'_>, on: bool, log: &(dyn Fn(Stri
     Ok(())
 }
 
+/// Uploading static files needs no presigned URLs.
+struct NoSigner;
+
+#[async_trait::async_trait]
+impl crate::sign::Signer for NoSigner {
+    async fn email(&self) -> Result<String> {
+        Err(Error::internal("no signer while deploying"))
+    }
+    async fn sign(&self, _: &[u8]) -> Result<Vec<u8>> {
+        Err(Error::internal("no signer while deploying"))
+    }
+}
+
 async fn ensure_repository(c: &Clients, x: &Target<'_>) -> Result<()> {
     let repo = x.repository();
     match get_opt(c, &format!("{}/v1/{repo}", c.apis.artifactregistry), "get repository").await? {
@@ -1121,6 +1137,16 @@ pub async fn apply(c: &Clients, t: &TargetSpec, m: &ManifestSpec, artifact: &Art
             c.rest.json(reqwest::Method::PATCH, &url, Some(&json!({ "cors": want }))).await.map_err(api_err("set bucket CORS"))?;
         }
         log(format!("bucket {physical}"));
+    }
+    if let Some(a) = &t.assets {
+        let bindings = crate::bindings::Bindings {
+            buckets: HashMap::from([(crate::bindings::env_key(rondine::assets::BUCKET), x.bucket(rondine::assets::BUCKET))]),
+            endpoints: crate::bindings::Endpoints { storage: c.apis.storage.clone(), ..Default::default() },
+            ..Default::default()
+        };
+        let store = crate::blobs::GcsBlobs::new(c.rest.clone(), std::sync::Arc::new(bindings), std::sync::Arc::new(NoSigner));
+        let new = a.publish(&store).await?;
+        log(format!("static files ({} files, {new} new)", a.index.len()));
     }
     for q in &m.queues {
         for (logical, topic) in [(format!("{}-dlq", q.name), x.dead_letter_topic(&q.name)), (q.name.clone(), x.topic(&q.name))] {

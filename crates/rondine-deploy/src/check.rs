@@ -18,6 +18,13 @@ pub fn check(manifest: &Manifest, envs: &Environments) -> Vec<String> {
             errs.push(format!("default environment `{d}` is not defined"));
         }
     }
+    if let Some(dir) = &envs.assets {
+        use std::path::{Component, Path};
+        let inside = Path::new(dir).components().all(|c| matches!(c, Component::Normal(_)));
+        if dir.is_empty() || !inside {
+            errs.push(format!("assets folder `{dir}` must be a folder inside the workspace, such as `web/dist`"));
+        }
+    }
     let mut env_names = HashSet::new();
     for (name, env) in &envs.envs {
         let p = |m: String| format!("env `{name}`: {m}");

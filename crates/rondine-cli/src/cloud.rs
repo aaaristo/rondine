@@ -2,6 +2,8 @@
 //! Each target is handled by its provider's provisioner (AWS, Azure, GCP); this module only
 //! selects targets, builds once per provider, prints plans and asks for confirmation.
 
+use rondine::assets::AssetSet;
+use std::sync::Arc;
 use crate::describe::describe;
 use crate::extension::{self, Phase};
 use crate::project::Project;
@@ -249,7 +251,7 @@ fn string_list(v: &Value) -> Vec<String> {
     v.as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_owned).collect()
 }
 
-async fn target_ctx(app: &str, env: &Env<'_>, t: &Value) -> Result<TargetCtx, String> {
+async fn target_ctx(app: &str, env: &Env<'_>, t: &Value, assets: Option<Arc<AssetSet>>) -> Result<TargetCtx, String> {
     let name = t["name"].as_str().unwrap_or_default().to_owned();
     let leader = env.leader.as_deref() == Some(name.as_str());
     let region = t["region"].as_str().unwrap_or_default().to_owned();
@@ -273,6 +275,7 @@ async fn target_ctx(app: &str, env: &Env<'_>, t: &Value) -> Result<TargetCtx, St
                 secret_refs,
                 allowed_origins,
                 lock_data,
+                assets,
             };
             let sdk = aws_sdk(app, t).await;
             TargetCtx::Aws(spec, rondine_aws::provision::Clients::new(&sdk, std::env::var("RONDINE_AWS_ENDPOINT").is_ok()))
@@ -292,6 +295,7 @@ async fn target_ctx(app: &str, env: &Env<'_>, t: &Value) -> Result<TargetCtx, St
                 secret_refs,
                 allowed_origins,
                 lock_data,
+                assets,
             };
             TargetCtx::Azure(spec, rondine_azure::provision::Clients::developer(tenant.as_deref()))
         }
@@ -308,6 +312,7 @@ async fn target_ctx(app: &str, env: &Env<'_>, t: &Value) -> Result<TargetCtx, St
                 secret_refs,
                 allowed_origins,
                 lock_data,
+                assets,
             };
             TargetCtx::Gcp(spec, rondine_gcp::provision::Clients::new(gcp_token()))
         }
@@ -323,6 +328,7 @@ async fn target_ctx(app: &str, env: &Env<'_>, t: &Value) -> Result<TargetCtx, St
                 secret_refs,
                 allowed_origins,
                 lock_data,
+                assets,
                 public_url: None,
             };
             let clients = rondine_cloudflare::provision::Clients::from_env()
@@ -339,10 +345,13 @@ struct Built {
     azure_binary: Option<Vec<u8>>,
     gcp: Option<rondine_gcp::provision::Artifact>,
     cloudflare: Option<rondine_cloudflare::provision::Artifact>,
+    assets: Option<Arc<AssetSet>>,
 }
 
 /// Compiles the app once for each provider and saves the result as a release.
-fn build_release(p: &Project, manifest: &Value, providers: &BTreeSet<Provider>) -> Result<Release, String> {
+fn build_release(p: &Project, d: &Value, providers: &BTreeSet<Provider>) -> Result<Release, String> {
+    // first, because a missing folder should not cost a build
+    let web = d["assets"].as_str().map(|dir| crate::assets::read(&p.root, dir)).transpose()?;
     let mut out = BTreeMap::new();
     for provider in providers {
         let name = provider.name();
@@ -352,7 +361,10 @@ fn build_release(p: &Project, manifest: &Value, providers: &BTreeSet<Provider>) 
         };
         out.insert(name.to_owned(), files);
     }
-    let release = Release::new(manifest.clone(), out);
+    if let Some(files) = web {
+        out.insert(crate::assets::PROVIDER.to_owned(), files);
+    }
+    let release = Release::new(d["manifest"].clone(), out);
     let dir = release.save(&release::store(&p.root))?;
     println!("rondine: release {} saved in {}", release.id, dir.display());
     Ok(release)
@@ -364,6 +376,9 @@ const PROGRAM: &str = "app";
 /// Turns a release into what the environment's provisioners upload.
 fn load_built(release: &Release, dir: &std::path::Path, env: &Env<'_>) -> Result<Built, String> {
     let mut built = Built::default();
+    if let Some(files) = release.providers.get(crate::assets::PROVIDER) {
+        built.assets = Some(Arc::new(crate::assets::from_release(files)?));
+    }
     for provider in env.providers() {
         let name = provider.name();
         let missing = || format!("release {} has no {name} build; run `rondine build {}`", release.id, env.name);
@@ -427,7 +442,7 @@ pub fn build(p: &Project, env: Option<String>) -> Result<(), String> {
     if providers.is_empty() {
         return Err("nothing to build: only local targets".to_owned());
     }
-    let release = build_release(p, &d["manifest"], &providers)?;
+    let release = build_release(p, &d, &providers)?;
     println!("deploy it with: rondine up <env> --artifact {}", release.id);
     Ok(())
 }
@@ -765,7 +780,7 @@ pub fn run(p: &Project, cmd: Command, sel: Selection) -> Result<(), String> {
             let (release, dir) = match artifact {
                 Some(a) => release::load(&p.root, a)?,
                 None => {
-                    let r = build_release(p, manifest, &env.providers())?;
+                    let r = build_release(p, &d, &env.providers())?;
                     release::load(&p.root, &r.id)?
                 }
             };
@@ -777,7 +792,7 @@ pub fn run(p: &Project, cmd: Command, sel: Selection) -> Result<(), String> {
             rt.block_on(async {
                 let mut plans = Vec::new();
                 for t in &env.targets {
-                    let ctx = target_ctx(&app, &env, t).await?;
+                    let ctx = target_ctx(&app, &env, t, built.assets.clone()).await?;
                     let mut plan = ctx.plan(&manifests, &built).await?;
                     let steps = ctx.extensions(p, &app, &env, t, &manifests, Phase::Plan).await?;
                     let extend = add_extension_steps(&mut plan, &steps);
@@ -818,7 +833,7 @@ pub fn run(p: &Project, cmd: Command, sel: Selection) -> Result<(), String> {
         }
         Command::Status => rt.block_on(async {
             for t in &env.targets {
-                let ctx = target_ctx(&app, &env, t).await?;
+                let ctx = target_ctx(&app, &env, t, None).await?;
                 let st = ctx.status().await?;
                 println!("{} (account {}):", ctx.target(), st.account);
                 if st.deployed {
@@ -842,7 +857,7 @@ pub fn run(p: &Project, cmd: Command, sel: Selection) -> Result<(), String> {
             if delete_data {
                 let mut locked = env.lock_data() == Some(true);
                 for t in &env.targets {
-                    locked = locked || target_ctx(&app, &env, t).await?.data_locked(&manifests).await?;
+                    locked = locked || target_ctx(&app, &env, t, None).await?.data_locked(&manifests).await?;
                 }
                 if locked {
                     return Err(format!(
@@ -860,7 +875,7 @@ pub fn run(p: &Project, cmd: Command, sel: Selection) -> Result<(), String> {
                 return Err("cancelled".to_owned());
             }
             for t in &env.targets {
-                let ctx = target_ctx(&app, &env, t).await?;
+                let ctx = target_ctx(&app, &env, t, None).await?;
                 println!("{}:", ctx.target());
                 ctx.extensions(p, &app, &env, t, &manifests, Phase::Down { delete_data }).await?;
                 ctx.down(&manifests, delete_data, &log).await?;
@@ -872,7 +887,7 @@ pub fn run(p: &Project, cmd: Command, sel: Selection) -> Result<(), String> {
             let value = read_secret(&format!("value for {name} in `{}`: ", env.name))?;
             rt.block_on(async {
                 for t in &env.targets {
-                    let ctx = target_ctx(&app, &env, t).await?;
+                    let ctx = target_ctx(&app, &env, t, None).await?;
                     let id = ctx.secret_set(&name, &value).await?;
                     println!("{}: stored `{name}` in {id}", ctx.target());
                 }
@@ -881,7 +896,7 @@ pub fn run(p: &Project, cmd: Command, sel: Selection) -> Result<(), String> {
         }
         Command::SecretList => rt.block_on(async {
             for t in &env.targets {
-                let ctx = target_ctx(&app, &env, t).await?;
+                let ctx = target_ctx(&app, &env, t, None).await?;
                 let refs = strings(&t["secret_refs"]);
                 println!("{}:", ctx.target());
                 for name in &declared_secrets {
@@ -1004,7 +1019,7 @@ async fn login(app: &str, env: &Env<'_>, t: &Value) -> Result<(), String> {
              permissions on the target's account) and set CLOUDFLARE_API_TOKEN"
         ));
     }
-    if let Ok(st) = target_ctx(app, env, t).await?.status().await {
+    if let Ok(st) = target_ctx(app, env, t, None).await?.status().await {
         println!("{name}: ✓ signed in, account {}", st.account);
         return Ok(());
     }
@@ -1043,7 +1058,7 @@ async fn login(app: &str, env: &Env<'_>, t: &Value) -> Result<(), String> {
             return Err(format!("{name}: the token in CLOUDFLARE_API_TOKEN cannot reach the declared account"));
         }
     }
-    let st = target_ctx(app, env, t)
+    let st = target_ctx(app, env, t, None)
         .await?
         .status()
         .await

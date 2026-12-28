@@ -14,9 +14,11 @@ rust-version.workspace = true
 default = []
 # The reconciler (plan/apply/down/status/secrets) over the Cloudflare REST API, and the
 # worker build/package step. Native only.
-provision = ["dep:reqwest", "dep:getrandom"]
+provision = ["dep:async-trait", "dep:bytes", "dep:reqwest", "dep:getrandom"]
 
 [dependencies]
+async-trait = { workspace = true, optional = true }
+bytes = { workspace = true, optional = true }
 rondine.workspace = true
 serde = { version = "1.0.228", features = ["derive"] }
 serde_json = { version = "1.0.145", features = ["raw_value"] }

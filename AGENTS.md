@@ -272,6 +272,11 @@ all of them to the client). Use presigned requests for anything that may exceed 
 `.error_for_status()?` and `.json::<T>()?`. In tests, `LocalRuntime::builder(app).fetch_handler(..)`
 answers instead of the network.
 
+**Websites:** to serve a web app from the API's own address, add `.assets("web/dist")` to
+`Environments::new()` in the deploy crate (path from the workspace root). Put endpoints under `/api`:
+they win over files, and unknown pages show `index.html`. Build the web app before `rondine up`.
+Everything in the folder except hidden files becomes public. The bucket name `web-assets` is reserved.
+
 **Browsers (CORS):** if a website on another address calls the API, list it per environment in the
 deploy crate: `Env::new().allow_origins(["https://app.acme.com"])` (scheme, host and port only, no
 trailing `/`; `"*"` allows every website). Preflights, error responses and presigned URLs are covered:

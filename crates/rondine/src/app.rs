@@ -236,6 +236,7 @@ pub struct App {
     schedules: Vec<ScheduleDef>,
     vars: Vec<VarDescriptor>,
     secrets: Vec<SecretDescriptor>,
+    assets: crate::assets::Assets,
 }
 
 impl App {
@@ -251,6 +252,7 @@ impl App {
             schedules: Vec::new(),
             vars: Vec::new(),
             secrets: Vec::new(),
+            assets: Default::default(),
         }
     }
 
@@ -375,6 +377,9 @@ impl App {
             }
         }
         for b in &self.buckets {
+            if b.name == crate::assets::BUCKET {
+                errs.push(format!("bucket name `{}` is reserved for the app's static files", b.name));
+            }
             if let Err(e) = validate_resource_name("bucket", b.name) {
                 errs.push(e);
             }
@@ -498,9 +503,11 @@ impl App {
                 .into_response();
         }
         let mut path_matched = false;
+        let mut has_get = false;
         for e in &self.endpoints {
             if let Some(params) = match_route(e.path, &req.path) {
                 path_matched = true;
+                has_get |= e.method == Method::GET;
                 if e.method == req.method {
                     req.set_params(params);
                     let mut res = (e.handler)(ctx.clone(), req).await;
@@ -513,6 +520,11 @@ impl App {
                     }
                     return res;
                 }
+            }
+        }
+        if !has_get && (req.method == Method::GET || req.method == Method::HEAD) {
+            if let Some(res) = self.assets.serve(ctx, &req).await {
+                return res;
             }
         }
         if path_matched {

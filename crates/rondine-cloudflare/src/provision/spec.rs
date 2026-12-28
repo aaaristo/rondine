@@ -120,6 +120,8 @@ pub struct TargetSpec {
     /// The data lock, which makes `down` refuse to delete data: `Some(true)` puts it on,
     /// `Some(false)` takes it off, `None` leaves it as it is.
     pub lock_data: Option<bool>,
+    /// The web app's static files; uploaded before the app switches to them.
+    pub assets: Option<std::sync::Arc<rondine::assets::AssetSet>>,
     /// Base URL of presigned blob URLs when the script is served on a custom domain;
     /// default: its workers.dev URL.
     pub public_url: Option<String>,
@@ -204,6 +206,7 @@ pub(crate) fn sample_target() -> TargetSpec {
         secret_refs: Default::default(),
         allowed_origins: Default::default(),
         lock_data: None,
+        assets: None,
         public_url: None,
     }
 }

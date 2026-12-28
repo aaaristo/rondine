@@ -61,6 +61,7 @@ fn target() -> TargetSpec {
         secret_refs: Default::default(),
         allowed_origins: vec![rondine_conformance::ALLOWED_ORIGIN.into()],
         lock_data: None,
+        assets: None,
         public_url: None,
     }
 }

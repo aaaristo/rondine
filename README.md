@@ -222,6 +222,28 @@ an index or the TTL can't be patched (use `update` for those).
   API from a browser (CORS) and use presigned URLs, on every target.
 - `tick.deadline` / `tick.time_left(ctx.now())`: a scheduled run has 14 minutes on every target.
 
+## Websites
+
+Serve a web app from the same address as its API, so it needs no CORS. Name its build folder in the
+deploy crate:
+
+```rust
+Environments::new().assets("web/dist")
+```
+
+`rondine build` and `rondine up` put the files in the release, next to the program that goes with
+them. Run the web app's own build first (`npm run build`). `rondine start` serves the folder too.
+
+- Endpoints come first, so give them a common prefix such as `/api`.
+- A page the folder doesn't have shows `index.html`, for apps that do their own routing. If there is
+  a `404.html`, that is shown instead. Scripts that call a wrong API path still get a 404.
+- Files with a hash in their name (`index-BX3k9aZ1.js`) are cached for a year; for all others the
+  browser asks whether they changed.
+- Files of earlier versions stay available, so a tab that is still open keeps working.
+- Everyone can read the files. Hidden ones (`.env`) are left out, and one file can have up to 6 MB.
+
+The app itself sends the files, from a private bucket, uncompressed except on Cloudflare.
+
 ## Extensions
 
 When an app needs something Rondine doesn't set up, add it yourself in the deploy crate. An

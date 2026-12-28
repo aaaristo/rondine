@@ -101,6 +101,8 @@ pub struct TargetSpec {
     /// The data lock, which makes `down` refuse to delete data: `Some(true)` puts it on,
     /// `Some(false)` takes it off, `None` leaves it as it is.
     pub lock_data: Option<bool>,
+    /// The web app's static files; uploaded before the app switches to them.
+    pub assets: Option<std::sync::Arc<rondine::assets::AssetSet>>,
 }
 
 fn hash6(s: &str) -> String {
@@ -179,6 +181,7 @@ mod tests {
             secret_refs: Default::default(),
             allowed_origins: Default::default(),
             lock_data: None,
+            assets: None,
         };
         let n = Names::new(&t);
         assert_eq!(n.secret("WEBHOOK_TOKEN"), "rondine/orders-prod-aws-eu/WEBHOOK_TOKEN");

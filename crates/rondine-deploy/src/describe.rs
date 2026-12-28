@@ -4,7 +4,7 @@ use rondine::app::Manifest;
 use serde::Serialize;
 use std::collections::BTreeMap;
 
-/// Version of the CLI ⇄ deploy binary protocol. 2 added allowed origins and extensions, which an
+/// Version of the CLI ⇄ deploy binary protocol. 2 added allowed origins, extensions and static files, which an
 /// older CLI would silently leave out.
 pub const PROTOCOL_VERSION: u32 = 2;
 
@@ -15,6 +15,8 @@ pub struct Describe {
     pub deploy_version: &'static str,
     pub manifest: Manifest,
     pub default_env: Option<String>,
+    /// The folder with the web app's static files.
+    pub assets: Option<String>,
     pub environments: Vec<EnvDescribe>,
     /// Problems found by [`crate::check`]; the CLI refuses to deploy while there are any.
     pub errors: Vec<String>,
@@ -47,7 +49,10 @@ impl EnvDescribe {
 }
 
 pub fn describe(app: &rondine::App, envs: &Environments) -> Describe {
-    let manifest = app.manifest();
+    let mut manifest = app.manifest();
+    if envs.assets.is_some() {
+        manifest.buckets.push(rondine::blob::BucketDescriptor { name: rondine::assets::BUCKET, replicate: false });
+    }
     let mut errors: Vec<String> = match app.validate() {
         Ok(()) => Vec::new(),
         Err(errs) => errs.into_iter().map(|e| format!("app: {e}")).collect(),
@@ -58,6 +63,7 @@ pub fn describe(app: &rondine::App, envs: &Environments) -> Describe {
         deploy_version: env!("CARGO_PKG_VERSION"),
         manifest,
         default_env: envs.default_env.clone(),
+        assets: envs.assets.clone(),
         environments: envs.envs.iter().map(|(n, e)| EnvDescribe::new(app.name(), n, e)).collect(),
         errors,
     }

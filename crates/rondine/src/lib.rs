@@ -12,6 +12,7 @@
 //! by the core on every target, so portability problems show up locally.
 
 pub mod app;
+pub mod assets;
 pub mod blob;
 pub mod change;
 pub mod cors;

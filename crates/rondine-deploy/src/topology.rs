@@ -270,6 +270,7 @@ impl Env {
 pub struct Environments {
     pub(crate) envs: Vec<(String, Env)>,
     pub(crate) default_env: Option<String>,
+    pub(crate) assets: Option<String>,
 }
 
 impl Environments {
@@ -278,6 +279,15 @@ impl Environments {
     }
     pub fn env(mut self, name: impl Into<String>, env: Env) -> Self {
         self.envs.push((name.into(), env));
+        self
+    }
+    /// The folder with the built web app, relative to the workspace root, such as `web/dist`. Its
+    /// files are part of every release and are served at the app's own address wherever no endpoint
+    /// matches: `/` is `index.html`, and so is any page the folder doesn't have, unless it has a
+    /// `404.html`. Build the web app before `rondine build` or `rondine up`. Everyone can read these
+    /// files; hidden ones (`.env`) are left out.
+    pub fn assets(mut self, dir: impl Into<String>) -> Self {
+        self.assets = Some(dir.into());
         self
     }
     /// The environment the CLI uses when none is given.

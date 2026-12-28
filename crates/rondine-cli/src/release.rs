@@ -23,7 +23,7 @@ pub struct Release {
     pub providers: BTreeMap<String, Files>,
 }
 
-fn sha(bytes: &[u8]) -> String {
+pub fn sha(bytes: &[u8]) -> String {
     Sha256::digest(bytes).iter().map(|b| format!("{b:02x}")).collect()
 }
 

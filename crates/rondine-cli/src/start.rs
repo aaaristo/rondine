@@ -55,6 +55,9 @@ fn make_plan(d: &Value, opts: &Options) -> Result<Plan, String> {
         .map(|m| m.iter().filter_map(|(k, v)| Some((k.clone(), v.as_str()?.to_owned()))).collect())
         .unwrap_or_default();
     let origins: Vec<&str> = e["allowed_origins"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+    if let Some(dir) = d["assets"].as_str() {
+        vars.push((rondine::assets::ASSETS_DIR_VAR.to_owned(), dir.to_owned()));
+    }
     if !origins.is_empty() {
         vars.push(("RONDINE_ALLOWED_ORIGINS".to_owned(), origins.join(" ")));
     }

@@ -435,6 +435,11 @@ pub async fn apply(c: &Clients, t: &TargetSpec, m: &ManifestSpec, artifact: &Art
             log(format!("bucket {physical}"));
         }
     }
+    if let Some(a) = &t.assets {
+        let store = super::api::R2Rest { api: &c.api, account: &account, bucket: n.bucket(rondine::assets::BUCKET) };
+        let new = a.publish(&store).await?;
+        log(format!("static files ({} files, {new} new)", a.index.len()));
+    }
     let mut have_queues = queues(c, &account).await?;
     for q in queue_names(t, m) {
         if !have_queues.contains_key(&q) {

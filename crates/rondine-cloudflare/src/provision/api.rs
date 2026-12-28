@@ -1,5 +1,6 @@
 //! A thin client for the Cloudflare REST API (v4), authenticated with an API token.
 
+use rondine::blob::{Blob, BlobInfo, BlobList, BlobRange, BlobStore, ByteRange, PresignMethod, PresignedRequest};
 use rondine::{Error, Result};
 use serde_json::Value;
 
@@ -127,6 +128,23 @@ impl Api {
             .ok_or_else(|| Error::not_found(format!("Cloudflare API PUT {path}: not found")))
     }
 
+    /// The body of a GET that answers with a file, `None` on 404.
+    async fn get_bytes(&self, path: &str) -> Result<Option<bytes::Bytes>> {
+        let failed = |e: reqwest::Error| Error::unavailable(format!("Cloudflare API GET {path}: {e}"));
+        let res = self.http.get(self.url(path)).bearer_auth(&self.token).send().await.map_err(failed)?;
+        match res.status().as_u16() {
+            404 => Ok(None),
+            200 => res.bytes().await.map(Some).map_err(failed),
+            status => Err(Error::unavailable(format!("Cloudflare API GET {path}: {status}"))),
+        }
+    }
+
+    async fn put_bytes(&self, path: &str, bytes: bytes::Bytes, content_type: &str) -> Result<()> {
+        let req = self.http.put(self.url(path)).header("content-type", content_type).body(bytes);
+        let sent = self.send(&format!("PUT {path}"), req).await?;
+        sent.map(|_| ()).ok_or_else(|| Error::not_found(format!("Cloudflare API PUT {path}: not found")))
+    }
+
     /// DELETE; a missing resource is not an error (idempotent).
     pub async fn delete(&self, path: &str) -> Result<()> {
         self.send(&format!("DELETE {path}"), self.http.delete(self.url(path))).await.map(|_| ())
@@ -151,6 +169,64 @@ impl Api {
             .await?
             .map(|b| b["result"].clone())
             .ok_or_else(|| Error::not_found(format!("Cloudflare API PUT {path}: not found")))
+    }
+}
+
+/// One R2 bucket through the REST API: what uploading static files needs, no more.
+pub(crate) struct R2Rest<'a> {
+    pub api: &'a Api,
+    pub account: &'a str,
+    pub bucket: String,
+}
+
+impl R2Rest<'_> {
+    fn objects(&self) -> String {
+        format!("/accounts/{}/r2/buckets/{}/objects", self.account, self.bucket)
+    }
+
+    fn object(&self, key: &str) -> String {
+        format!("{}/{}", self.objects(), crate::presign::encode_path(key).replace('/', "%2F"))
+    }
+}
+
+fn unsupported<T>() -> Result<T> {
+    Err(Error::internal("not available while deploying"))
+}
+
+#[async_trait::async_trait]
+impl BlobStore for R2Rest<'_> {
+    async fn put(&self, _: &str, key: &str, bytes: bytes::Bytes, content_type: Option<String>) -> Result<BlobInfo> {
+        let size = bytes.len() as u64;
+        self.api.put_bytes(&self.object(key), bytes, content_type.as_deref().unwrap_or("application/octet-stream")).await?;
+        Ok(BlobInfo { key: key.to_owned(), size, etag: String::new(), content_type })
+    }
+    async fn get(&self, _: &str, key: &str) -> Result<Option<Blob>> {
+        Ok(self.api.get_bytes(&self.object(key)).await?.map(|bytes| Blob { bytes, content_type: None, etag: String::new() }))
+    }
+    async fn head(&self, bucket: &str, key: &str) -> Result<Option<BlobInfo>> {
+        Ok(self.list(bucket, key, None, 1000).await?.items.into_iter().find(|i| i.key == key))
+    }
+    async fn list(&self, _: &str, prefix: &str, cursor: Option<String>, limit: usize) -> Result<BlobList> {
+        let mut path = format!("{}?per_page={limit}&prefix={}", self.objects(), crate::presign::encode_path(prefix));
+        if let Some(c) = cursor {
+            path.push_str(&format!("&cursor={}", crate::presign::encode_path(&c)));
+        }
+        let what = format!("GET {}", self.objects());
+        let body = self.api.send(&what, self.api.http.get(self.api.url(&path))).await?.unwrap_or(Value::Null);
+        let items = body["result"].as_array().into_iter().flatten().filter_map(|o| {
+            Some(BlobInfo { key: o["key"].as_str()?.to_owned(), size: o["size"].as_u64().unwrap_or(0), etag: String::new(), content_type: None })
+        });
+        let cursor = body["result_info"]["cursor"].as_str().filter(|c| !c.is_empty()).map(str::to_owned);
+        Ok(BlobList { items: items.collect(), cursor })
+    }
+    async fn get_range(&self, _: &str, _: &str, _: ByteRange) -> Result<Option<BlobRange>> {
+        unsupported()
+    }
+    async fn delete(&self, _: &str, _: &str) -> Result<()> {
+        unsupported()
+    }
+    async fn presign(&self, _: &str, _: &str, _: PresignMethod, _: std::time::Duration) -> Result<PresignedRequest> {
+        unsupported()
     }
 }
 

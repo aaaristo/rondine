@@ -3,6 +3,7 @@
 //! The CLI is the engine; the app's deploy crate is a plugin it builds and asks
 //! (`<deploy binary> __rondine describe`). Nothing here links the app or any adapter.
 
+mod assets;
 mod build;
 mod cloud;
 mod describe;

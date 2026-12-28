@@ -190,6 +190,9 @@ fn function_env(
             env.insert(v.name.clone(), value.clone());
         }
     }
+    if let Some(a) = &t.assets {
+        env.insert(rondine::assets::ASSETS_VAR.to_owned(), a.id.clone());
+    }
     if !t.allowed_origins.is_empty() {
         env.insert(ALLOWED_ORIGINS_VAR.to_owned(), t.allowed_origins.join(" "));
     }
@@ -822,6 +825,13 @@ pub async fn apply(c: &Clients, t: &TargetSpec, m: &ManifestSpec, artifact: &Art
         ensure_bucket_cors(&c.s3, &physical, &t.allowed_origins).await?;
         log(format!("bucket {physical}"));
     }
+    if let Some(a) = &t.assets {
+        let physical = n.bucket(rondine::assets::BUCKET, &account, &t.region);
+        let buckets = HashMap::from([(crate::bindings::env_key(rondine::assets::BUCKET), physical)]);
+        let store = crate::blobs::S3BlobStore::new(c.s3.clone(), std::sync::Arc::new(crate::bindings::Bindings { buckets, ..Default::default() }));
+        let new = a.publish(&store).await?;
+        log(format!("static files ({} files, {new} new)", a.index.len()));
+    }
     let mut queue_urls = BTreeMap::new();
     for q in &m.queues {
         let url = ensure_queue(&c.sqs, &n.queue(&q.name), &q.name, q.max_attempts, &tags).await?;
@@ -1276,6 +1286,7 @@ mod tests {
             secret_refs: Default::default(),
             allowed_origins: Default::default(),
             lock_data: None,
+            assets: None,
         }
     }
 
