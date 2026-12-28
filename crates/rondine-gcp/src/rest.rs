@@ -142,6 +142,13 @@ pub(crate) fn http_client() -> reqwest::Client {
         .expect("TLS backend initializes")
 }
 
+/// The code of a call to an API the project has not enabled. Google answers `PERMISSION_DENIED`
+/// with this as the reason in the details.
+const SERVICE_DISABLED: &str = "SERVICE_DISABLED";
+
+/// The code of a request that never reached the server.
+const NOT_CONNECTED: &str = "NOT_CONNECTED";
+
 /// An error response from a Google API (or a transport failure, with `status == 0`).
 #[derive(Debug, Clone)]
 pub struct ApiError {
@@ -154,6 +161,10 @@ pub struct ApiError {
 impl ApiError {
     pub fn is_not_found(&self) -> bool {
         self.status == 404
+    }
+    /// The project has not enabled this API (or only did so moments ago).
+    pub fn is_api_disabled(&self) -> bool {
+        self.code == SERVICE_DISABLED
     }
     pub fn is_conflict(&self) -> bool {
         self.status == 409
@@ -192,11 +203,29 @@ pub type ApiResult<T> = std::result::Result<T, ApiError>;
 pub struct Rest {
     http: reqwest::Client,
     auth: Arc<dyn TokenSource>,
+    /// How long to keep trying an API that is not enabled, and how often.
+    api_wait: (Duration, Duration),
+    /// The first pause before a throttled request (or an interrupted read) is tried again;
+    /// each further pause is twice as long. `None`: never tried again.
+    backoff: Option<Duration>,
 }
 
 impl Rest {
     pub fn new(auth: Arc<dyn TokenSource>) -> Self {
-        Rest { http: http_client(), auth }
+        Rest { http: http_client(), auth, api_wait: (Duration::ZERO, Duration::ZERO), backoff: None }
+    }
+
+    /// For the provisioner, which can afford to wait: JSON requests that are throttled, and reads
+    /// that fail for a passing reason, are tried up to 6 times. Everyone signed in with `gcloud`
+    /// shares some per-minute quotas, so with a `first` pause of 2 s this outlasts a minute.
+    pub fn retrying(&self, first: Duration) -> Self {
+        Rest { backoff: Some(first), ..self.clone() }
+    }
+
+    /// For right after enabling APIs, which takes up to a few minutes to have an effect: JSON
+    /// requests that find an API disabled are tried again every `poll`, for at most `limit`.
+    pub fn waiting_for_apis(&self, limit: Duration, poll: Duration) -> Self {
+        Rest { api_wait: (limit, poll), ..self.clone() }
     }
 
     pub(crate) fn http(&self) -> &reqwest::Client {
@@ -226,7 +255,7 @@ impl Rest {
             .await?
             .send()
             .await
-            .map_err(|e| ApiError { status: 0, code: "UNAVAILABLE".into(), message: e.to_string() })?;
+            .map_err(|e| ApiError { status: 0, code: if e.is_connect() { NOT_CONNECTED } else { "UNAVAILABLE" }.into(), message: e.to_string() })?;
         if res.status().is_success() {
             return Ok(res);
         }
@@ -237,6 +266,28 @@ impl Rest {
 
     /// A JSON request; an empty response body becomes `Value::Null`.
     pub async fn json(&self, method: Method, url: &str, body: Option<&Value>) -> ApiResult<Value> {
+        let started = Instant::now();
+        let (limit, poll) = self.api_wait;
+        let mut retries = 0;
+        // reading a policy is a POST in some APIs; writing one carries the etag that was read
+        let repeatable = method == Method::GET || url.ends_with(":getIamPolicy") || url.ends_with(":setIamPolicy");
+        loop {
+            match self.json_once(method.clone(), url, body).await {
+                Err(e)
+                    if retries < 5
+                        && self.backoff.is_some()
+                        && (e.status == 429 || e.code == NOT_CONNECTED || repeatable && e.is_transient() && e.code != "UNAUTHENTICATED") =>
+                {
+                    tokio::time::sleep(self.backoff.unwrap_or_default() * 2u32.pow(retries)).await;
+                    retries += 1;
+                }
+                Err(e) if e.is_api_disabled() && started.elapsed() < limit => tokio::time::sleep(poll).await,
+                done => return done,
+            }
+        }
+    }
+
+    async fn json_once(&self, method: Method, url: &str, body: Option<&Value>) -> ApiResult<Value> {
         let mut rb = self.http.request(method, url);
         if let Some(b) = body {
             rb = rb.header("content-type", "application/json").body(serde_json::to_vec(b).unwrap_or_default());
@@ -271,7 +322,8 @@ impl Rest {
 pub(crate) fn parse_error(status: u16, text: &str) -> ApiError {
     let v: Value = serde_json::from_str(text).unwrap_or(Value::Null);
     let e = &v["error"];
-    let code = e["status"].as_str().map(str::to_owned).unwrap_or_else(|| {
+    let disabled = e["details"].as_array().is_some_and(|d| d.iter().any(|d| d["reason"] == SERVICE_DISABLED));
+    let code = if disabled { Some(SERVICE_DISABLED) } else { e["status"].as_str() }.map(str::to_owned).unwrap_or_else(|| {
         match status {
             400 => "INVALID_ARGUMENT",
             401 => "UNAUTHENTICATED",

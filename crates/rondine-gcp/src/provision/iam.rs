@@ -25,8 +25,11 @@ impl Member {
 /// How a resource's policy is read and written.
 #[derive(Debug, Clone)]
 pub(crate) enum PolicyApi {
-    /// `POST {resource}:getIamPolicy` / `POST {resource}:setIamPolicy {policy}` (most APIs).
+    /// `POST {resource}:getIamPolicy` / `POST {resource}:setIamPolicy {policy}`
+    /// (Resource Manager, IAM, Cloud Tasks).
     Methods { resource_url: String },
+    /// The same, but read with `GET` (Pub/Sub, Secret Manager, Cloud Run); `POST` answers 404.
+    ReadWithGet { resource_url: String },
     /// `GET {bucket}/iam` / `PUT {bucket}/iam` (Cloud Storage).
     Storage { bucket_url: String },
 }
@@ -80,13 +83,16 @@ async fn edit(rest: &Rest, api: &PolicyApi, what: &str, f: &(dyn Fn(&mut Value) 
                 .post(&format!("{resource_url}:getIamPolicy"), &json!({ "options": { "requestedPolicyVersion": 3 } }))
                 .await
                 .map_err(api_err(what))?,
+            PolicyApi::ReadWithGet { resource_url } => {
+                rest.get(&format!("{resource_url}:getIamPolicy?options.requestedPolicyVersion=3")).await.map_err(api_err(what))?
+            }
             PolicyApi::Storage { bucket_url } => rest.get(&format!("{bucket_url}/iam")).await.map_err(api_err(what))?,
         };
         if !f(&mut policy) {
             return Ok(false);
         }
         let res = match api {
-            PolicyApi::Methods { resource_url } => rest.post(&format!("{resource_url}:setIamPolicy"), &json!({ "policy": policy })).await,
+            PolicyApi::Methods { resource_url } | PolicyApi::ReadWithGet { resource_url } => rest.post(&format!("{resource_url}:setIamPolicy"), &json!({ "policy": policy })).await,
             PolicyApi::Storage { bucket_url } => rest.json(reqwest::Method::PUT, &format!("{bucket_url}/iam"), Some(&policy)).await,
         };
         match res {

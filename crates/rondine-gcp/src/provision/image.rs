@@ -141,6 +141,7 @@ pub async fn push(rest: &Rest, path: &str, image: &ContainerImage, tag: &str) ->
             .header("authorization", &basic)
             .header("content-type", "application/octet-stream")
             .body(blob.clone())
+            .timeout(std::time::Duration::from_secs(900)) // several megabytes, maybe on a slow line
             .send()
             .await
             .map_err(|e| fail("upload", e.to_string()))?;

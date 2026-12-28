@@ -20,6 +20,7 @@ use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::sync::Arc;
+use std::time::Duration;
 
 /// APIs a rondine service uses.
 pub const REQUIRED_APIS: &[&str] = &[
@@ -84,7 +85,7 @@ pub struct Clients {
 impl Clients {
     /// `auth`: [`super::gcloud_token`], [`super::adc_token`] or any other source.
     pub fn new(auth: Arc<dyn TokenSource>) -> Self {
-        Clients { rest: Rest::new(auth), apis: Apis::default() }
+        Clients { rest: Rest::new(auth).retrying(Duration::from_secs(2)), apis: Apis::default() }
     }
 }
 
@@ -425,14 +426,14 @@ pub(crate) fn desired_grants(c: &Clients, x: &Target<'_>, m: &ManifestSpec) -> V
     }
     let consumed: BTreeSet<&str> = m.consumed_queues().iter().map(|q| q.name.as_str()).collect();
     for q in &m.queues {
-        let topic = PolicyApi::Methods { resource_url: format!("{}/v1/{}", a.pubsub, x.topic(&q.name)) };
-        let dlq = PolicyApi::Methods { resource_url: format!("{}/v1/{}", a.pubsub, x.dead_letter_topic(&q.name)) };
+        let topic = PolicyApi::ReadWithGet { resource_url: format!("{}/v1/{}", a.pubsub, x.topic(&q.name)) };
+        let dlq = PolicyApi::ReadWithGet { resource_url: format!("{}/v1/{}", a.pubsub, x.dead_letter_topic(&q.name)) };
         add(topic, "roles/pubsub.publisher", &runtime, format!("queue {}", q.name));
         add(dlq.clone(), "roles/pubsub.publisher", &runtime, format!("dead letters of {}", q.name));
         if consumed.contains(q.name.as_str()) {
             // Pub/Sub's own dead-lettering needs to publish there and to ack the original
             add(dlq, "roles/pubsub.publisher", &pubsub, format!("dead letters of {}", q.name));
-            let sub = PolicyApi::Methods { resource_url: format!("{}/v1/{}", a.pubsub, x.subscription(&q.name)) };
+            let sub = PolicyApi::ReadWithGet { resource_url: format!("{}/v1/{}", a.pubsub, x.subscription(&q.name)) };
             add(sub, "roles/pubsub.subscriber", &pubsub, format!("subscription {}", q.name));
         }
     }
@@ -447,10 +448,10 @@ pub(crate) fn desired_grants(c: &Clients, x: &Target<'_>, m: &ManifestSpec) -> V
         add(sa(x.events_email()), "roles/iam.serviceAccountTokenCreator", &pubsub, "push authentication".into());
     }
     for s in &m.secrets {
-        let api = PolicyApi::Methods { resource_url: format!("{}/v1/{}", a.secretmanager, x.secret(&s.name).0) };
+        let api = PolicyApi::ReadWithGet { resource_url: format!("{}/v1/{}", a.secretmanager, x.secret(&s.name).0) };
         add(api, "roles/secretmanager.secretAccessor", &runtime, format!("secret {}", s.name));
     }
-    let service = PolicyApi::Methods { resource_url: format!("{}/v2/{}", a.run, x.service_name()) };
+    let service = PolicyApi::ReadWithGet { resource_url: format!("{}/v2/{}", a.run, x.service_name()) };
     // public: the app authenticates its own users; internal deliveries are verified in-process
     add(service.clone(), "roles/run.invoker", &Member::AllUsers, "public endpoint".into());
     add(service, "roles/run.invoker", &events, "event deliveries".into());
@@ -497,8 +498,9 @@ fn job_body(x: &Target<'_>, s: &ScheduleSpec) -> Value {
     })
 }
 
-fn trigger_body(x: &Target<'_>) -> Value {
+fn trigger_body(x: &Target<'_>, location: &str) -> Value {
     json!({
+        "name": format!("projects/{}/locations/{location}/triggers/{}", x.project, x.n.trigger()),
         "eventFilters": [
             { "attribute": "type", "value": "google.cloud.firestore.document.v1.created" },
             { "attribute": "database", "value": "(default)" },
@@ -506,7 +508,8 @@ fn trigger_body(x: &Target<'_>) -> Value {
         ],
         "destination": { "cloudRun": { "service": x.n.service(), "region": x.t.region, "path": CHANGE_PATH } },
         "serviceAccount": x.events_email(),
-        "eventDataContentType": "application/json",
+        // the only format Firestore events come in; the service just reads the headers
+        "eventDataContentType": "application/protobuf",
         "labels": Labels::of(x.t).json("changes"),
     })
 }
@@ -529,8 +532,13 @@ fn check_cron(expr: &str) -> Result<()> {
 
 // ------------------------------------------------------------------ reads
 
+/// The resource, or `None` if it does not exist. In a new project most APIs are still disabled,
+/// so nothing of theirs can exist.
 async fn get_opt(c: &Clients, url: &str, what: &str) -> Result<Option<Value>> {
-    c.rest.get_opt(url).await.map_err(api_err(what))
+    match c.rest.get_opt(url).await {
+        Err(e) if e.is_api_disabled() => Ok(None),
+        r => r.map_err(api_err(what)),
+    }
 }
 
 async fn enabled_apis(c: &Clients, x: &Target<'_>) -> Result<BTreeSet<String>> {
@@ -557,9 +565,17 @@ fn index_fields(ix: &Value) -> Vec<(String, String)> {
         .collect()
 }
 
-async fn existing_indexes(c: &Clients, x: &Target<'_>, cg: &str) -> Result<Vec<Vec<(String, String)>>> {
+/// The composite indexes of one collection group. Firestore lists those of the whole database
+/// whatever collection group is asked for, so the others are left out here.
+async fn indexes_of(c: &Clients, x: &Target<'_>, cg: &str) -> Result<Vec<Value>> {
     let url = format!("{}/v1/{}/collectionGroups/{}/indexes", c.apis.firestore, x.database(), enc(cg));
     let list = list_all(&c.rest, &url, "indexes").await.map_err(api_err("list Firestore indexes"))?;
+    let own = format!("/collectionGroups/{cg}/indexes/");
+    Ok(list.into_iter().filter(|ix| ix["name"].as_str().is_some_and(|n| n.contains(&own))).collect())
+}
+
+async fn existing_indexes(c: &Clients, x: &Target<'_>, cg: &str) -> Result<Vec<Vec<(String, String)>>> {
+    let list = indexes_of(c, x, cg).await?;
     Ok(list.iter().filter(|ix| ix["state"] != "NEEDS_REPAIR").map(index_fields).collect())
 }
 
@@ -572,7 +588,8 @@ fn field_ok(cfg: Option<&Value>, want: FieldConfig) -> bool {
     match (cfg, want) {
         (Some(f), FieldConfig::Ttl) => f["ttlConfig"]["state"].is_string(),
         (Some(f), FieldConfig::NoIndex) => {
-            f["indexConfig"]["usesAncestorConfig"] == false && f["indexConfig"]["indexes"].as_array().is_none_or(Vec::is_empty)
+            // Google leaves out fields that are false or empty
+            f["indexConfig"].is_object() && f["indexConfig"]["usesAncestorConfig"] != true && f["indexConfig"]["indexes"].as_array().is_none_or(Vec::is_empty)
         }
         (None, _) => false,
     }
@@ -885,7 +902,7 @@ async fn ensure_collections(c: &Clients, x: &Target<'_>, m: &ManifestSpec, log: 
             log(format!("index {cg} ({})", ix.fields.iter().map(|f| f.0.as_str()).collect::<Vec<_>>().join(", ")));
         }
     }
-    // field configs run one at a time (Firestore serializes them per database)
+    // each takes 5 to 10 minutes, even on an empty database, but Firestore runs them side by side
     for (cg, field, cfg) in desired_fields(m, &x.n) {
         if field_ok(field_config(c, x, &cg, field).await?.as_ref(), cfg) {
             continue;
@@ -896,12 +913,21 @@ async fn ensure_collections(c: &Clients, x: &Target<'_>, m: &ManifestSpec, log: 
         };
         let url = format!("{base}/{}/collectionGroups/{}/fields/{field}?updateMask={mask}", x.database(), enc(&cg));
         let op = c.rest.json(Method::PATCH, &url, Some(&body)).await.map_err(api_err("configure Firestore field"))?;
-        wait_op(&c.rest, &base, op, "configure Firestore field").await?;
-        log(format!("{} {cg}.{field}", if cfg == FieldConfig::Ttl { "TTL policy" } else { "index exemption" }));
+        match cfg {
+            // only cleans up: expired documents are hidden by the app itself
+            FieldConfig::Ttl => log(format!("TTL policy {cg}.{field} (active in about 10 minutes)")),
+            FieldConfig::NoIndex => {
+                ops.push(op);
+                log(format!("index exemption {cg}.{field}"));
+            }
+        }
     }
     // queries fail until their indexes are built
+    if !ops.is_empty() {
+        log("waiting for Firestore to build the indexes (can take 10 minutes)".into());
+    }
     for op in ops {
-        wait_op(&c.rest, &base, op, "build Firestore index").await?;
+        wait_op(&c.rest, &base, op, "set up Firestore indexes").await?;
     }
     Ok(())
 }
@@ -915,7 +941,7 @@ async fn ensure_tasks_queue(c: &Clients, x: &Target<'_>) -> Result<()> {
         "name": name,
         "retryConfig": { "maxAttempts": 100, "maxRetryDuration": "86400s", "minBackoff": "1s", "maxBackoff": "300s" },
     });
-    create(c, &format!("{}/v2/{}", c.apis.tasks, x.location()), &body, "create Cloud Tasks queue").await?;
+    create(c, &format!("{}/v2/{}/queues", c.apis.tasks, x.location()), &body, "create Cloud Tasks queue").await?;
     Ok(())
 }
 
@@ -962,7 +988,7 @@ async fn grant_all(c: &Clients, grants: &[Grant], log: &(dyn Fn(String) + Sync))
                 }
                 Err(e) if attempt < 20 && (e.message().contains("does not exist") || e.message().contains("not found")) => {
                     attempt += 1;
-                    tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+                    tokio::time::sleep(Duration::from_secs(3)).await;
                 }
                 Err(e) => return Err(e),
             }
@@ -982,6 +1008,9 @@ pub async fn apply(c: &Clients, t: &TargetSpec, m: &ManifestSpec, artifact: &Art
     // APIs
     let enabled = enabled_apis(c, &x).await?;
     let missing: Vec<&str> = REQUIRED_APIS.iter().copied().filter(|a| !enabled.contains(*a)).collect();
+    // an API can keep answering "disabled" for a few minutes after it was enabled, also when an
+    // earlier `up` enabled it
+    let c = &Clients { rest: c.rest.waiting_for_apis(Duration::from_secs(300), Duration::from_secs(5)), apis: c.apis.clone() };
     if !missing.is_empty() {
         let url = format!("{}/v1/projects/{}/services:batchEnable", c.apis.serviceusage, x.number);
         let op = c.rest.post(&url, &json!({ "serviceIds": missing })).await.map_err(api_err("enable APIs"))?;
@@ -1066,8 +1095,19 @@ pub async fn apply(c: &Clients, t: &TargetSpec, m: &ManifestSpec, artifact: &Art
             Some(v) => check_owner("trigger", &x.n.trigger(), &labels_of(&v), t)?,
             None => {
                 let create_url = format!("{}/v1/projects/{}/locations/{location}/triggers?triggerId={}", c.apis.eventarc, x.project, x.n.trigger());
-                if let Some(op) = create(c, &create_url, &trigger_body(&x), "create Eventarc trigger").await? {
-                    wait_op(&c.rest, &format!("{}/v1", c.apis.eventarc), op, "create Eventarc trigger").await?;
+                let started = std::time::Instant::now();
+                loop {
+                    let created = match create(c, &create_url, &trigger_body(&x, &location), "create Eventarc trigger").await {
+                        Ok(Some(op)) => wait_op(&c.rest, &format!("{}/v1", c.apis.eventarc), op, "create Eventarc trigger").await.map(|_| ()),
+                        r => r.map(|_| ()),
+                    };
+                    match created {
+                        // Google sets this agent up on first use, which takes a few minutes
+                        Err(e) if e.message().contains("Eventarc Service Agent") && started.elapsed() < Duration::from_secs(300) => {
+                            tokio::time::sleep(Duration::from_secs(10)).await;
+                        }
+                        r => break r?,
+                    }
                 }
                 log(format!("trigger {} (outbox → service)", x.n.trigger()));
             }
@@ -1246,8 +1286,7 @@ pub async fn down(c: &Clients, t: &TargetSpec, m: &ManifestSpec, delete_data: bo
         }
         // composite indexes of our collection groups
         for cg in &collections {
-            let url = format!("{}/v1/{}/collectionGroups/{}/indexes", c.apis.firestore, x.database(), enc(cg));
-            for ix in list_all(&c.rest, &url, "indexes").await.map_err(api_err("list Firestore indexes"))? {
+            for ix in indexes_of(c, &x, cg).await? {
                 if let Some(name) = ix["name"].as_str() {
                     delete(&c.rest, &format!("{}/v1/{name}", c.apis.firestore), "delete Firestore index").await?;
                 }
@@ -1322,6 +1361,212 @@ mod tests {
 
     fn target(t: &TargetSpec) -> Target<'_> {
         Target { t, n: Names::new(t), project: "acme-orders".into(), number: "123456789012".into() }
+    }
+
+    /// An API that answers "disabled" `times` times and then `{"name":"r"}`.
+    async fn disabled_api(times: usize) -> (Clients, String, Arc<std::sync::atomic::AtomicUsize>) {
+        let details = json!([{ "@type": "type.googleapis.com/google.rpc.ErrorInfo", "reason": "SERVICE_DISABLED" }]);
+        failing_api(times, "403 Forbidden", json!({ "code": 403, "status": "PERMISSION_DENIED", "message": "it is disabled", "details": details })).await
+    }
+
+    /// An API that answers with `error` `times` times and then `{"name":"r"}`.
+    async fn failing_api(times: usize, status: &'static str, error: Value) -> (Clients, String, Arc<std::sync::atomic::AtomicUsize>) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let calls = Arc::new(AtomicUsize::new(0));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/r", listener.local_addr().unwrap());
+        let count = calls.clone();
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let _ = socket.read(&mut [0u8; 8192]).await;
+                let (status, body) = if count.fetch_add(1, Ordering::SeqCst) < times {
+                    (status, json!({ "error": error }))
+                } else {
+                    ("200 OK", json!({ "name": "r" }))
+                };
+                let body = body.to_string();
+                let res = format!("HTTP/1.1 {status}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len());
+                let _ = socket.write_all(res.as_bytes()).await;
+            }
+        });
+        (Clients::new(Arc::new(crate::rest::NoAuth)), url, calls)
+    }
+
+    #[tokio::test]
+    async fn a_new_project_with_disabled_apis_can_be_planned_and_deployed() {
+        // reading: nothing exists there, and no waiting
+        let (c, url, calls) = disabled_api(usize::MAX).await;
+        assert_eq!(get_opt(&c, &url, "get").await.unwrap(), None);
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert!(c.rest.get(&url).await.unwrap_err().is_api_disabled(), "only the provisioner's reads treat it as absent");
+
+        // right after enabling: waits until the API answers
+        let (c, url, calls) = disabled_api(3).await;
+        let rest = c.rest.waiting_for_apis(Duration::from_secs(30), Duration::from_millis(1));
+        assert_eq!(rest.post(&url, &json!({})).await.unwrap()["name"], "r");
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 4);
+
+        // but not forever
+        let (c, url, _) = disabled_api(usize::MAX).await;
+        let rest = c.rest.waiting_for_apis(Duration::from_millis(20), Duration::from_millis(1));
+        assert!(rest.get(&url).await.unwrap_err().is_api_disabled());
+    }
+
+    #[tokio::test]
+    async fn throttled_requests_and_interrupted_reads_are_tried_again() {
+        use std::sync::atomic::Ordering::SeqCst;
+        let throttled = || json!({ "code": 429, "status": "RESOURCE_EXHAUSTED", "message": "quota" });
+        let down = || json!({ "code": 503, "status": "UNAVAILABLE", "message": "down" });
+        let quick = |c: &Clients| c.rest.retrying(Duration::from_millis(1));
+
+        let (c, url, calls) = failing_api(2, "429 Too Many Requests", throttled()).await;
+        assert_eq!(quick(&c).post(&url, &json!({})).await.unwrap()["name"], "r");
+        assert_eq!(calls.load(SeqCst), 3);
+
+        let (c, url, calls) = failing_api(2, "503 Service Unavailable", down()).await;
+        assert!(quick(&c).post(&url, &json!({})).await.is_err(), "a write that may have happened is not repeated");
+        assert_eq!(calls.load(SeqCst), 1);
+        assert_eq!(quick(&c).get(&url).await.unwrap()["name"], "r");
+
+        let (c, url, _) = failing_api(2, "503 Service Unavailable", down()).await;
+        assert_eq!(quick(&c).post(&format!("{url}:getIamPolicy"), &json!({})).await.unwrap()["name"], "r", "a read, although a POST");
+
+        // nobody listens at first: the write cannot have happened, so it is repeated
+        let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let late = tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            let listener = tokio::net::TcpListener::bind(("127.0.0.1", port)).await.unwrap();
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let _ = socket.read(&mut [0u8; 8192]).await;
+            let _ = socket.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\n{}").await;
+        });
+        c.rest.retrying(Duration::from_millis(50)).post(&format!("http://127.0.0.1:{port}/r"), &json!({})).await.unwrap();
+        late.await.unwrap();
+
+        let (c, url, calls) = failing_api(usize::MAX, "429 Too Many Requests", throttled()).await;
+        assert_eq!(quick(&c).get(&url).await.unwrap_err().status, 429);
+        assert_eq!(calls.load(SeqCst), 6);
+        assert!(Rest::new(Arc::new(crate::rest::NoAuth)).get(&url).await.is_err());
+        assert_eq!(calls.load(SeqCst), 7, "a deployed app decides itself");
+    }
+
+    #[tokio::test]
+    async fn indexes_of_other_collections_are_left_alone() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut c = Clients::new(Arc::new(crate::rest::NoAuth));
+        c.apis.firestore = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let _ = socket.read(&mut [0u8; 8192]).await;
+                // like Firestore: every index of the database, whatever was asked for
+                let ix = |cg: &str| json!({ "name": format!("projects/p/databases/(default)/collectionGroups/{cg}/indexes/1"), "fields": [{ "fieldPath": cg, "order": "ASCENDING" }] });
+                let body = json!({ "indexes": [ix("mine"), ix("mine-too"), ix("another-app")] }).to_string();
+                let _ = socket.write_all(format!("HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len()).as_bytes()).await;
+            }
+        });
+        let t = test_target("orders", "prod", "gcp-us");
+        let have = existing_indexes(&c, &target(&t), "mine").await.unwrap();
+        assert_eq!(have, [[("mine".to_owned(), "ASCENDING".to_owned())]]);
+        assert_eq!(indexes_of(&c, &target(&t), "mine").await.unwrap().len(), 1, "what `down` deletes");
+    }
+
+    #[test]
+    fn finished_field_settings_are_recognized() {
+        // as Firestore returns them
+        let exempt = json!({ "indexConfig": { "ancestorField": "f" } });
+        let default = json!({ "indexConfig": { "indexes": [{ "state": "READY" }], "usesAncestorConfig": true }, "ttlConfig": { "state": "ACTIVE" } });
+        assert!(field_ok(Some(&exempt), FieldConfig::NoIndex) && !field_ok(Some(&exempt), FieldConfig::Ttl));
+        assert!(field_ok(Some(&default), FieldConfig::Ttl) && !field_ok(Some(&default), FieldConfig::NoIndex));
+        assert!(!field_ok(Some(&json!({})), FieldConfig::NoIndex));
+    }
+
+    #[tokio::test]
+    async fn requests_match_the_google_apis() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut c = Clients::new(Arc::new(crate::rest::NoAuth));
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        for (api, name) in [
+            (&mut c.apis.tasks, "tasks"),
+            (&mut c.apis.pubsub, "pubsub"),
+            (&mut c.apis.secretmanager, "secretmanager"),
+            (&mut c.apis.run, "run"),
+            (&mut c.apis.iam, "iam"),
+            (&mut c.apis.storage, "storage"),
+            (&mut c.apis.resourcemanager, "resourcemanager"),
+        ] {
+            *api = format!("{base}/{name}");
+        }
+        let calls = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let seen = calls.clone();
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let mut buf = vec![0u8; 8192];
+                let n = socket.read(&mut buf).await.unwrap_or(0);
+                let line = String::from_utf8_lossy(&buf[..n]).lines().next().unwrap_or_default().to_owned();
+                let missing = line.starts_with("GET /tasks/");
+                seen.lock().unwrap().push(line);
+                let status = if missing { "404 Not Found" } else { "200 OK" };
+                let _ = socket.write_all(format!("HTTP/1.1 {status}\r\ncontent-length: 2\r\nconnection: close\r\n\r\n{{}}").as_bytes()).await;
+            }
+        });
+        let t = test_target("orders", "prod", "gcp-us");
+        let x = target(&t);
+        ensure_tasks_queue(&c, &x).await.unwrap();
+        let created = calls.lock().unwrap().iter().find(|l| l.starts_with("POST")).cloned().unwrap();
+        assert_eq!(created, format!("POST /tasks/v2/{}/queues HTTP/1.1", x.location()));
+
+        // the method that reads a policy, per API, from Google's discovery documents
+        grant_all(&c, &desired_grants(&c, &x, &manifest()), &|_| {}).await.unwrap();
+        let calls = calls.lock().unwrap();
+        let reads: BTreeSet<String> = calls
+            .iter()
+            .filter(|l| l.contains("getIamPolicy") || l.contains("/iam HTTP"))
+            .map(|l| l.split('/').take(2).collect::<Vec<_>>().join("/"))
+            .filter(|l| !l.starts_with("PUT"))
+            .collect();
+        let want = ["GET /pubsub", "GET /run", "GET /secretmanager", "GET /storage", "POST /iam", "POST /resourcemanager", "POST /tasks"];
+        assert_eq!(reads.iter().map(String::as_str).collect::<Vec<_>>(), want);
+    }
+
+    #[tokio::test]
+    async fn firestore_settings_start_together_and_ttl_is_not_waited_for() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut c = Clients::new(Arc::new(crate::rest::NoAuth));
+        c.apis.firestore = format!("http://{}", listener.local_addr().unwrap());
+        let calls = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let seen = calls.clone();
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let mut buf = vec![0u8; 8192];
+                let n = socket.read(&mut buf).await.unwrap_or(0);
+                let line = String::from_utf8_lossy(&buf[..n]).lines().next().unwrap_or_default().to_owned();
+                let body = match line.split_whitespace().next() {
+                    Some("POST") => json!({ "name": "operations/index" }),
+                    Some("PATCH") => json!({ "name": if line.contains("ttlConfig") { "operations/ttl" } else { "operations/exemption" } }),
+                    _ if line.contains("/operations/") => json!({ "done": true, "response": {} }),
+                    _ => json!({}),
+                }
+                .to_string();
+                seen.lock().unwrap().push(line);
+                let res = format!("HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len());
+                let _ = socket.write_all(res.as_bytes()).await;
+            }
+        });
+        let t = test_target("orders", "prod", "gcp-us");
+        ensure_collections(&c, &target(&t), &manifest(), &|_| {}).await.unwrap();
+        let calls = calls.lock().unwrap();
+        let first_wait = calls.iter().position(|l| l.contains("/operations/")).unwrap();
+        let last_start = calls.iter().rposition(|l| l.starts_with("PATCH") || l.starts_with("POST")).unwrap();
+        assert!(last_start < first_wait, "everything starts before the first wait: {calls:?}");
+        assert_eq!(calls.iter().filter(|l| l.starts_with("PATCH")).count(), 7);
+        assert_eq!(calls.iter().filter(|l| l.contains("/operations/exemption")).count(), 3);
+        assert!(calls.iter().any(|l| l.contains("/operations/index")));
+        assert!(!calls.iter().any(|l| l.contains("/operations/ttl")));
     }
 
     #[test]
@@ -1412,7 +1657,7 @@ mod tests {
                 .iter()
                 .filter(|g| g.role == role && &g.member == member)
                 .map(|g| match &g.api {
-                    PolicyApi::Methods { resource_url } => resource_url.clone(),
+                    PolicyApi::Methods { resource_url } | PolicyApi::ReadWithGet { resource_url } => resource_url.clone(),
                     PolicyApi::Storage { bucket_url } => bucket_url.clone(),
                 })
                 .collect()
@@ -1449,10 +1694,11 @@ mod tests {
         assert_eq!(j["schedule"], "0 3 * * *");
         assert_eq!(j["httpTarget"]["oidcToken"]["serviceAccountEmail"], x.events_email());
         assert!(check_owner("scheduler job", "j", &labels_in_description(j["description"].as_str().unwrap()), &t).is_ok());
-        let tr = trigger_body(&x);
+        let tr = trigger_body(&x, "nam5");
+        assert_eq!(tr["name"], "projects/acme-orders/locations/nam5/triggers/orders-prod-gcp-us-changes");
         assert_eq!(tr["eventFilters"][2]["value"], "orders-prod-gcp-us--outbox/{id}");
         assert_eq!(tr["destination"]["cloudRun"]["path"], "/_rondine/events/change");
-        assert_eq!(tr["eventDataContentType"], "application/json");
+        assert_eq!(tr["eventDataContentType"], "application/protobuf");
         let p = push_target(&x, "render-invoice");
         assert_eq!(p.endpoint, "https://orders-prod-gcp-us-123456789012.us-central1.run.app/_rondine/events/queue/render-invoice");
         assert_eq!(p.audience, x.service_url());
