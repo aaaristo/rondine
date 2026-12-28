@@ -87,12 +87,24 @@ impl Invocation {
     }
 }
 
-/// A trigger's data value: the host passes JSON values either as they are or as JSON strings.
+/// A trigger's JSON data. The host serializes what the trigger hands over, and the Cosmos DB
+/// trigger hands over JSON text, so the documents arrive encoded twice: a string that holds a
+/// JSON string that holds the array. Unwraps strings until something else is inside.
 fn data_value(v: &Value) -> Value {
-    match v {
-        Value::String(s) => serde_json::from_str(s).unwrap_or_else(|_| v.clone()),
-        other => other.clone(),
+    let mut v = v.clone();
+    while let Value::String(s) = &v {
+        match serde_json::from_str(s) {
+            Ok(inner) => v = inner,
+            Err(_) => break,
+        }
     }
+    v
+}
+
+/// The text of a queue message, which the host passes as a JSON string inside a string. Only
+/// that one layer is removed: the message itself may be a JSON string.
+fn message_text(s: &str) -> String {
+    serde_json::from_str::<String>(s).unwrap_or_else(|_| s.to_owned())
 }
 
 fn number(v: &Value) -> Option<u64> {
@@ -125,7 +137,9 @@ impl Handler {
     async fn changes(&self, table: &str, payload: &Value) -> Invocation {
         let docs = match payload["Data"].as_object().and_then(|d| d.values().next()).map(data_value) {
             Some(Value::Array(docs)) => docs,
-            Some(other) => vec![other],
+            Some(doc @ Value::Object(_)) => vec![doc],
+            // never skip these: answering "ok" would drop the changes for good
+            Some(_) => return Invocation::failed("change feed invocation whose documents are not readable"),
             None => return Invocation::failed("change feed invocation without documents"),
         };
         for item in &docs {
@@ -146,7 +160,7 @@ impl Handler {
 
     async fn message(&self, queue: &str, payload: &Value) -> Invocation {
         let body: Bytes = match payload["Data"].as_object().and_then(|d| d.values().next()) {
-            Some(Value::String(s)) => Bytes::from(s.clone()),
+            Some(Value::String(s)) => Bytes::from(message_text(s)),
             Some(other) => Bytes::from(other.to_string()),
             None => return Invocation::failed("queue invocation without a message"),
         };
@@ -293,6 +307,13 @@ mod tests {
     fn data_values() {
         assert_eq!(data_value(&json!("[1,2]")), json!([1, 2]));
         assert_eq!(data_value(&json!("not json")), json!("not json"));
+        // what the Functions host really sends for a Cosmos DB trigger
+        let twice = Value::String(json!([{ "id": "k" }]).to_string()).to_string();
+        assert_eq!(data_value(&Value::String(twice)), json!([{ "id": "k" }]));
+        // queue messages lose the host's layer and nothing else
+        assert_eq!(message_text(r#""{\"id\":1}""#), r#"{"id":1}"#);
+        assert_eq!(message_text(r#"{"id":1}"#), r#"{"id":1}"#);
+        assert_eq!(message_text(r#""\"text\"""#), r#""text""#);
         assert_eq!(number(&json!("3")), Some(3));
         assert_eq!(number(&json!(2)), Some(2));
     }

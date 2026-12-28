@@ -8,11 +8,17 @@
 
 use crate::handler::{function_name, Handler, Trigger};
 use rondine::{Error, Result};
-use serde_json::json;
+use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::Mutex;
+
+/// How the Functions host puts a trigger's text into `Data` and `Metadata`: serialized once more
+/// (`RpcScriptInvocationContextExtensions.GetHttpScriptInvocationContextValue`).
+fn host_string(text: &str) -> Value {
+    Value::String(Value::from(text).to_string())
+}
 
 pub struct Pump {
     handler: Arc<Handler>,
@@ -49,7 +55,7 @@ impl Pump {
                     continue;
                 }
                 let n = docs.len();
-                let payload = json!({ "Data": { "documents": docs }, "Metadata": {} });
+                let payload = json!({ "Data": { "documents": host_string(&Value::Array(docs).to_string()) }, "Metadata": {} });
                 let out = self.handler.invoke(&function_name(&Trigger::Change(table.clone())), &payload).await;
                 if out.succeeded() {
                     conts.insert(key, next);
@@ -77,11 +83,11 @@ impl Pump {
             let client = platform.queue_client();
             for m in client.get(&physical, 16, self.visibility).await? {
                 let payload = json!({
-                    "Data": { "message": m.text },
+                    "Data": { "message": host_string(&m.text) },
                     "Metadata": {
-                        "DequeueCount": m.dequeue_count,
-                        "Id": m.id,
-                        "PopReceipt": m.pop_receipt,
+                        "DequeueCount": m.dequeue_count.to_string(),
+                        "Id": host_string(&m.id),
+                        "PopReceipt": host_string(&m.pop_receipt),
                         "InsertionTime": m.insertion_time,
                         "sys": { "MethodName": function_name(&Trigger::Queue(queue.clone())) },
                     },
