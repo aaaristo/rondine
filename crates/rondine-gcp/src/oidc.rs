@@ -119,19 +119,44 @@ impl OidcVerifier {
         Ok(keys)
     }
 
-    /// Verifies an `Authorization` header value.
-    pub async fn check(&self, authorization: Option<&str>) -> Result<Claims, String> {
+    /// The configured audiences and the address the request was sent to. Cloud Run gives a
+    /// service two hosts, and Eventarc puts the one we do not configure, with the path, in its
+    /// tokens. A caller cannot make up a matching `Host` for a stolen token: Cloud Run routes by
+    /// it, so it always names this service.
+    fn accepted(&self, host: Option<&str>, path: &str) -> Vec<String> {
+        let own = host.map(|h| [format!("https://{h}"), format!("https://{h}{path}")]);
+        self.audiences.iter().cloned().chain(own.into_iter().flatten()).collect()
+    }
+
+    /// Verifies the `Authorization` header value of a request to `path` on `host`.
+    pub async fn check(&self, authorization: Option<&str>, host: Option<&str>, path: &str) -> Result<Claims, String> {
         let invoker = self.invoker.as_deref().ok_or("no event invoker is configured (RONDINE_EVENTS_INVOKER)")?;
         if self.audiences.is_empty() {
             return Err("no event audience is configured (RONDINE_EVENTS_AUDIENCE or RONDINE_SERVICE_URL)".into());
         }
         let token = authorization.and_then(|h| h.strip_prefix("Bearer ")).ok_or("missing bearer token")?.trim();
+        let audiences = self.accepted(host, path);
         let now = crate::docs::now().as_millis() / 1000;
         let keys = self.keys(false).await?;
-        match verify(token, &keys, &self.audiences, invoker, now) {
+        match verify(token, &keys, &audiences, invoker, now) {
             // keys rotate: refetch once when the key id is new
-            Err(e) if e.starts_with("unknown signing key") => verify(token, &self.keys(true).await?, &self.audiences, invoker, now),
+            Err(e) if e.starts_with("unknown signing key") => verify(token, &self.keys(true).await?, &audiences, invoker, now),
             other => other,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_service_answers_to_both_of_its_addresses() {
+        let v = OidcVerifier::new("http://certs", vec!["https://app-123.europe-west6.run.app".into()], None);
+        let path = "/_rondine/events/change";
+        assert_eq!(v.accepted(None, path), ["https://app-123.europe-west6.run.app"]);
+        // the audience of a real Eventarc delivery
+        assert!(v.accepted(Some("app-a1b2c3d4e5-oa.a.run.app"), path).contains(&format!("https://app-a1b2c3d4e5-oa.a.run.app{path}")));
+        assert!(!v.accepted(Some("app-a1b2c3d4e5-oa.a.run.app"), path).contains(&format!("https://other.a.run.app{path}")));
     }
 }

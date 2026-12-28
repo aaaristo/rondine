@@ -73,7 +73,7 @@ impl Service {
                 return ApiError::new(StatusCode::METHOD_NOT_ALLOWED, "events are POSTed").into_response();
             }
             if let EventAuth::Oidc(v) = self.auth.as_ref() {
-                if let Err(why) = v.check(req.header_str("authorization")).await {
+                if let Err(why) = v.check(req.header_str("authorization"), req.header_str("host"), &req.path).await {
                     eprintln!("rondine-gcp: rejected an event delivery to {}: {why}", req.path);
                     return ApiError::new(StatusCode::UNAUTHORIZED, "event deliveries must carry a valid token").into_response();
                 }

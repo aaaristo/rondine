@@ -22,7 +22,7 @@
 //! Pub/Sub, Eventarc, Cloud Scheduler and Cloud Tasks deliver to reserved paths under
 //! `/_rondine/events/` (see [`events`]). The service is public (the app authenticates its
 //! own users), so these deliveries must carry a Google-signed OIDC token whose audience is
-//! the service URL and whose email is the event invoker service account
+//! a URL of the service and whose email is the event invoker service account
 //! (`RONDINE_EVENTS_INVOKER`); anything else is rejected with 401 (see [`oidc`]).
 //!
 //! ## Change feed ordering
