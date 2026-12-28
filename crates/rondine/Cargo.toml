@@ -1,11 +1,13 @@
 [package]
 name = "rondine"
-description = "Portable, provider-agnostic API for functions, documents, blobs, queues and cron"
+description = "Write a serverless backend once in Rust: HTTP endpoints, documents, files, queues and cron on AWS, Azure, Google Cloud, Cloudflare or your laptop"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
 readme.workspace = true
+keywords = ["serverless", "multi-cloud", "aws", "azure", "cloudflare"]
+categories = ["web-programming::http-server", "asynchronous", "database"]
 rust-version.workspace = true
 
 # The core must stay free of provider SDKs, web frameworks and async runtimes.

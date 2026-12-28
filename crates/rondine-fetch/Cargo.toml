@@ -6,6 +6,8 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 readme.workspace = true
+keywords = ["http", "client", "serverless", "multi-cloud"]
+categories = ["web-programming::http-client"]
 rust-version.workspace = true
 
 [dependencies]

@@ -6,6 +6,8 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 readme.workspace = true
+keywords = ["gcp", "cloud-run", "firestore", "serverless", "multi-cloud"]
+categories = ["web-programming::http-server"]
 rust-version.workspace = true
 
 [features]

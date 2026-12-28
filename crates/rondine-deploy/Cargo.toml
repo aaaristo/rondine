@@ -6,6 +6,8 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 readme.workspace = true
+keywords = ["deploy", "infrastructure", "serverless", "multi-cloud"]
+categories = ["development-tools"]
 rust-version.workspace = true
 
 # Pure data and validation: no cloud SDKs. The `rondine` CLI does the deploying.

@@ -1,11 +1,13 @@
 [package]
 name = "rondine-cli"
-description = "The rondine command: init, describe, start (local runtime with hot reload), test"
+description = "The rondine command: create, run, test and deploy portable serverless backends on AWS, Azure, Google Cloud and Cloudflare"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
 readme.workspace = true
+keywords = ["serverless", "multi-cloud", "deploy", "cli", "agents"]
+categories = ["command-line-utilities", "development-tools"]
 rust-version.workspace = true
 
 [[bin]]
