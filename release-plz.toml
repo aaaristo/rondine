@@ -1,6 +1,8 @@
 # One version, one changelog and one tag for all crates. Publishing and tagging are done by
 # .github/workflows/release.yml; release-plz only prepares the release pull request.
 [workspace]
+# only what users notice opens a release pull request, not documentation or CI changes
+release_commits = '^((feat|fix|perf|revert)(\([a-z0-9-]+\))?!?|[a-z]+(\([a-z0-9-]+\))?!): '
 changelog_update = false
 git_release_enable = false
 git_tag_enable = false

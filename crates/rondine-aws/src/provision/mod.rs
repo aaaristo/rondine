@@ -14,15 +14,19 @@ use aws_sdk_dynamodb::types::{
     TableStatus, TimeToLiveSpecification,
 };
 use rondine::{Error, Result};
+use std::collections::HashMap;
 use std::time::Duration;
 
 mod cron;
+mod backup;
+mod restore;
 mod spec;
 mod target;
 
 pub use cron::to_aws_cron;
+pub use restore::{check_data, data_in_use, restore};
 pub use spec::{ManifestSpec, Names, TableSpec, TargetSpec};
-pub use target::{apply, down, plan, secret_set, secret_status, status, Artifact, Change, Clients, Outputs, Plan, SecretStatus, Status, Step};
+pub use target::{apply, data_locked, down, plan, secret_set, secret_status, status, Artifact, Change, Clients, Outputs, Plan, SecretStatus, Status, Step};
 
 /// Ownership tags: `rondine:app`, `rondine:env`, `rondine:target`, `rondine:resource`.
 #[derive(Debug, Clone)]
@@ -124,6 +128,12 @@ pub async fn ensure_table(client: &aws_sdk_dynamodb::Client, physical: &str, des
             wait_active(client, physical).await?;
         }
         Some(t) => {
+            // a restored table has no stream
+            if !t.stream_specification().is_some_and(|s| s.stream_enabled()) {
+                let stream = build(StreamSpecification::builder().stream_enabled(true).stream_view_type(StreamViewType::NewImage).build())?;
+                client.update_table().table_name(physical).stream_specification(stream).send().await.map_err(err("UpdateTable"))?;
+                wait_active(client, physical).await?;
+            }
             let have: Vec<String> = t.global_secondary_indexes().iter().filter_map(|g| g.index_name().map(str::to_owned)).collect();
             for ix in desc.indexes.iter().filter(|ix| !have.contains(&gsi_name(&ix.name))) {
                 // DynamoDB adds one GSI per update
@@ -164,7 +174,7 @@ pub async fn ensure_table(client: &aws_sdk_dynamodb::Client, physical: &str, des
 
 /// An S3 bucket for a logical bucket, tagged.
 pub async fn ensure_bucket(client: &aws_sdk_s3::Client, physical: &str, logical: &str, region: &str, tags: &Tags) -> Result<()> {
-    use aws_sdk_s3::types::{BucketLocationConstraint, CreateBucketConfiguration, Tag as S3Tag, Tagging};
+    use aws_sdk_s3::types::{BucketLocationConstraint, CreateBucketConfiguration};
     let exists = client.head_bucket().bucket(physical).send().await.is_ok();
     if !exists {
         let mut req = client.create_bucket().bucket(physical);
@@ -175,17 +185,74 @@ pub async fn ensure_bucket(client: &aws_sdk_s3::Client, physical: &str, logical:
         }
         req.send().await.map_err(err("CreateBucket"))?;
     }
+    // the call replaces all tags, so what others added is sent back
+    let have = read_bucket_tags(client, physical).await?;
+    let mut want = have.clone();
+    want.extend(tags.pairs(logical));
+    if want != have {
+        write_bucket_tags(client, physical, &want).await?;
+    }
+    Ok(())
+}
+
+/// A bucket's tags; empty if it has none.
+pub(crate) async fn read_bucket_tags(client: &aws_sdk_s3::Client, physical: &str) -> Result<HashMap<String, String>> {
+    use aws_sdk_s3::error::ProvideErrorMetadata;
+    match client.get_bucket_tagging().bucket(physical).send().await {
+        Ok(o) => Ok(o.tag_set().iter().map(|t| (t.key().to_owned(), t.value().to_owned())).collect()),
+        Err(e) if e.code() == Some("NoSuchTagSet") => Ok(HashMap::new()),
+        Err(e) => Err(err("GetBucketTagging")(e)),
+    }
+}
+
+/// Replaces a bucket's tags.
+pub(crate) async fn write_bucket_tags(client: &aws_sdk_s3::Client, physical: &str, tags: &HashMap<String, String>) -> Result<()> {
+    use aws_sdk_s3::types::{Tag as S3Tag, Tagging};
     let mut tagging = Tagging::builder();
-    for (k, v) in tags.pairs(logical) {
+    for (k, v) in tags {
         tagging = tagging.tag_set(build(S3Tag::builder().key(k).value(v).build())?);
     }
-    client
-        .put_bucket_tagging()
-        .bucket(physical)
-        .tagging(build(tagging.build())?)
-        .send()
-        .await
-        .map_err(err("PutBucketTagging"))?;
+    client.put_bucket_tagging().bucket(physical).tagging(build(tagging.build())?).send().await.map_err(err("PutBucketTagging"))?;
+    Ok(())
+}
+
+/// The CORS rule that lets `origins` use presigned URLs from a browser; empty if there are none.
+pub(crate) fn wanted_cors(origins: &[String]) -> Result<Vec<aws_sdk_s3::types::CorsRule>> {
+    if origins.is_empty() {
+        return Ok(Vec::new());
+    }
+    let list = |v: &[&str]| Some(v.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>());
+    let rule = aws_sdk_s3::types::CorsRule::builder()
+        .set_allowed_origins(Some(origins.to_vec()))
+        .set_allowed_methods(list(&["GET", "HEAD", "PUT"]))
+        .allowed_headers("*")
+        .set_expose_headers(list(&["ETag", "Content-Range", "Content-Length", "Accept-Ranges", "Content-Disposition"]))
+        .max_age_seconds(rondine::cors::PREFLIGHT_MAX_AGE_SECS as i32);
+    Ok(vec![build(rule.build())?])
+}
+
+/// The bucket's CORS rules.
+pub async fn bucket_cors(client: &aws_sdk_s3::Client, physical: &str) -> Result<Vec<aws_sdk_s3::types::CorsRule>> {
+    use aws_sdk_s3::error::ProvideErrorMetadata;
+    match client.get_bucket_cors().bucket(physical).send().await {
+        Ok(o) => Ok(o.cors_rules().to_vec()),
+        Err(e) if e.code() == Some("NoSuchCORSConfiguration") => Ok(Vec::new()),
+        Err(e) => Err(err("GetBucketCors")(e)),
+    }
+}
+
+/// Lets exactly `origins` use presigned URLs of the bucket from a browser.
+pub async fn ensure_bucket_cors(client: &aws_sdk_s3::Client, physical: &str, origins: &[String]) -> Result<()> {
+    let want = wanted_cors(origins)?;
+    if bucket_cors(client, physical).await? == want {
+        return Ok(());
+    }
+    if want.is_empty() {
+        client.delete_bucket_cors().bucket(physical).send().await.map_err(err("DeleteBucketCors"))?;
+    } else {
+        let cors = build(aws_sdk_s3::types::CorsConfiguration::builder().set_cors_rules(Some(want)).build())?;
+        client.put_bucket_cors().bucket(physical).cors_configuration(cors).send().await.map_err(err("PutBucketCors"))?;
+    }
     Ok(())
 }
 

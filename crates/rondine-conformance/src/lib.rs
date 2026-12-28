@@ -8,7 +8,8 @@
 //! handler, a schedule, a variable and a secret). Handlers record what they saw in the
 //! `rn-seen` table, so every check goes through the portable API only.
 //!
-//! Harnesses must provide the secret [`SECRET_NAME`] with the value [`SECRET_VALUE`].
+//! Harnesses must provide the secret [`SECRET_NAME`] with the value [`SECRET_VALUE`], and allow the
+//! website [`ALLOWED_ORIGIN`] by setting [`rondine::cors::ALLOWED_ORIGINS_VAR`] to it.
 
 use async_trait::async_trait;
 use rondine::prelude::*;
@@ -206,6 +207,8 @@ async fn rn_hello(ctx: Ctx) -> Json<serde_json::Value> {
 
 pub const SECRET_NAME: &str = "RN_TOKEN";
 pub const SECRET_VALUE: &str = "conformance-token";
+/// The website harnesses allow (CORS).
+pub const ALLOWED_ORIGIN: &str = "https://conformance.example.com";
 
 /// The app every adapter runs for the suite.
 pub fn app() -> App {
@@ -695,6 +698,45 @@ where
     ensure!(hello.status == StatusCode::OK, "buffered endpoint answered {}", hello.status);
     let body: serde_json::Value = serde_json::from_slice(&hello.body()).map_err(|e| format!("buffered body: {e}"))?;
     ensure!(body["greeting"] == "hello", "buffered endpoint answered {body}");
+    check_cors(&send).await
+}
+
+/// The allowed website may call the API from a browser: preflights are answered, and responses
+/// (errors and streams too) carry the CORS headers. Other websites get none.
+async fn check_cors<F, Fut>(send: &F) -> std::result::Result<(), String>
+where
+    F: Fn(RawRequest) -> Fut,
+    Fut: Future<Output = Result<HttpTrace>>,
+{
+    let value = |t: &HttpTrace, name: &str| {
+        let all: Vec<String> = t.headers.get_all(name).iter().map(|v| v.to_str().unwrap_or_default().to_owned()).collect();
+        all.join(", ")
+    };
+    let preflight = |origin: &str| {
+        RawRequest::new(Method::OPTIONS, "/rn/hello")
+            .header("origin", origin)
+            .header("access-control-request-method", "GET")
+            .header("access-control-request-headers", "authorization,x-custom")
+    };
+    let t = send(preflight(ALLOWED_ORIGIN)).await.map_err(e2s)?;
+    ensure!(t.status == StatusCode::NO_CONTENT, "the preflight answered {}", t.status);
+    ensure!(value(&t, "access-control-allow-origin") == ALLOWED_ORIGIN, "the preflight allowed `{}`", value(&t, "access-control-allow-origin"));
+    ensure!(value(&t, "access-control-allow-methods") == "GET", "the preflight allowed methods `{}`", value(&t, "access-control-allow-methods"));
+    let headers = value(&t, "access-control-allow-headers");
+    ensure!(headers.contains("authorization") && headers.contains("x-custom"), "the preflight allowed headers `{headers}`");
+
+    for path in ["/rn/hello", "/rn/events", "/rn/missing"] {
+        let t = send(RawRequest::get(path).header("origin", ALLOWED_ORIGIN)).await.map_err(e2s)?;
+        // exactly once: browsers refuse a repeated header
+        ensure!(value(&t, "access-control-allow-origin") == ALLOWED_ORIGIN, "{path} allowed `{}`", value(&t, "access-control-allow-origin"));
+        ensure!(value(&t, "vary").to_lowercase().contains("origin"), "{path} has no `Vary: Origin`");
+    }
+
+    let other = "https://other.example.com";
+    for req in [preflight(other), RawRequest::get("/rn/hello").header("origin", other)] {
+        let t = send(req).await.map_err(e2s)?;
+        ensure!(!t.headers.contains_key("access-control-allow-origin"), "a website that isn't allowed got CORS headers");
+    }
     Ok(())
 }
 

@@ -19,15 +19,20 @@ use std::sync::Arc;
 use std::time::Duration;
 use worker::Env;
 
+/// The host of requests that come through a service binding. Cloudflare only routes a script's own
+/// hosts to it, so a request from the internet can never carry this one.
+pub(crate) const INTERNAL_HOST: &str = "app.rondine.internal";
+
 /// Outbound HTTP with the runtime's `fetch`: redirects followed, the whole exchange (headers
 /// and body) bounded by the request's timeout, which aborts it; network failures and timeouts
 /// are `Unavailable`; bodies over [`MAX_FETCH_RESPONSE_BYTES`] are `LimitExceeded`.
-async fn fetch(req: FetchRequest) -> Result<FetchResponse> {
+/// With a `service`, the request goes to that Worker of the same account instead of the internet.
+async fn fetch(req: FetchRequest, service: Option<worker::Fetcher>) -> Result<FetchResponse> {
     let url = req.url.clone();
     let timeout = req.timeout;
     let controller = worker::AbortController::default();
     let signal = controller.signal();
-    let exchange = Box::pin(exchange(req, signal));
+    let exchange = Box::pin(exchange(req, signal, service));
     match select(exchange, worker::Delay::from(timeout)).await {
         Either::Left((res, _)) => res,
         Either::Right(_) => {
@@ -37,7 +42,7 @@ async fn fetch(req: FetchRequest) -> Result<FetchResponse> {
     }
 }
 
-async fn exchange(req: FetchRequest, signal: worker::AbortSignal) -> Result<FetchResponse> {
+async fn exchange(req: FetchRequest, signal: worker::AbortSignal, service: Option<worker::Fetcher>) -> Result<FetchResponse> {
     let what = format!("fetch {}", req.url);
     let failed = |e: worker::Error| Error::unavailable(format!("{what}: {e}"));
     let headers = worker::Headers::new();
@@ -48,12 +53,16 @@ async fn exchange(req: FetchRequest, signal: worker::AbortSignal) -> Result<Fetc
     let mut init = worker::RequestInit::new();
     init.with_method(worker::Method::from(req.method.as_str().to_owned()))
         .with_headers(headers)
-        .with_redirect(worker::RequestRedirect::Follow);
+        .with_redirect(if req.follow_redirects { worker::RequestRedirect::Follow } else { worker::RequestRedirect::Manual });
     if !req.body.is_empty() {
         init.with_body(Some(js_sys::Uint8Array::from(&req.body[..]).into()));
     }
     let request = worker::Request::new_with_init(&req.url, &init).map_err(|e| Error::invalid(format!("{what}: {e}")))?;
-    let mut res = worker::Fetch::Request(request).send_with_signal(&signal).await.map_err(failed)?;
+    let mut res = match service {
+        Some(s) => s.fetch_request(request).await,
+        None => worker::Fetch::Request(request).send_with_signal(&signal).await,
+    }
+    .map_err(failed)?;
     let status = StatusCode::from_u16(res.status_code()).map_err(|e| Error::unavailable(format!("{what}: bad status: {e}")))?;
     let mut out_headers = HeaderMap::new();
     for (k, v) in res.headers().entries() {
@@ -156,7 +165,16 @@ impl CloudflarePlatform {
 
 impl Platform for CloudflarePlatform {
     fn fetch(&self, req: FetchRequest) -> BoxFuture<'static, Result<FetchResponse>> {
-        Box::pin(send(fetch(req)))
+        Box::pin(send(fetch(req, None)))
+    }
+    /// `service:<binding>`: a service binding, which only this script has.
+    fn call(&self, address: &str, mut req: FetchRequest) -> BoxFuture<'static, Result<FetchResponse>> {
+        let service = address
+            .strip_prefix("service:")
+            .ok_or_else(|| Error::internal(format!("unknown address `{address}`")))
+            .and_then(|b| self.env.service(b).map_err(|e| Error::internal(format!("service binding `{b}`: {e}"))));
+        req.url = format!("https://{INTERNAL_HOST}{}", req.url);
+        Box::pin(send(async move { fetch(req, Some(service?)).await }))
     }
     fn docs(&self) -> Arc<dyn DocStore> {
         self.docs.clone()

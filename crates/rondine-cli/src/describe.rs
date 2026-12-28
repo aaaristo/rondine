@@ -2,7 +2,8 @@ use crate::project::Project;
 use serde_json::Value;
 use std::process::{Command, Stdio};
 
-const PROTOCOL: u64 = 1;
+/// The newest protocol this CLI speaks; it also understands 1 (before allowed origins and extensions).
+const PROTOCOL: u64 = 2;
 
 /// Builds the deploy crate and asks it to describe the app and its environments.
 pub fn describe(p: &Project) -> Result<Value, String> {
@@ -18,7 +19,7 @@ pub fn describe(p: &Project) -> Result<Value, String> {
     let d: Value = serde_json::from_slice(&out.stdout)
         .map_err(|e| format!("`{}` did not answer the describe request: {e}", p.deploy.name))?;
     match d["protocol"].as_u64() {
-        Some(PROTOCOL) => Ok(d),
+        Some(1..=PROTOCOL) => Ok(d),
         other => Err(format!(
             "`{}` speaks protocol {other:?} but this CLI speaks {PROTOCOL}; align the rondine-deploy and CLI versions",
             p.deploy.name
@@ -77,6 +78,12 @@ pub fn run(p: &Project, json: bool) -> Result<(), String> {
             _ => "",
         };
         println!("  {name}{marker}: {}", targets.join(", "));
+        for t in e["targets"].as_array().into_iter().flatten() {
+            let x: Vec<&str> = t["extensions"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+            if !x.is_empty() {
+                println!("    extensions of {}: {}", t["name"].as_str().unwrap_or("?"), x.join(", "));
+            }
+        }
         if let Some(l) = e["leader"].as_array().filter(|l| !l.is_empty()) {
             let l: Vec<&str> = l.iter().filter_map(Value::as_str).collect();
             println!("    leader: {}", l.join(" → "));

@@ -30,6 +30,8 @@ pub struct LocalPlatform {
     pub(crate) secrets_file: Option<PathBuf>,
     /// Answers `ctx.fetch` instead of the network (tests).
     pub(crate) fetch_handler: Option<FetchHandler>,
+    /// Other apps running in this process (tests).
+    pub(crate) called_apps: HashMap<String, crate::LocalRuntime>,
 }
 
 /// Stands in for the network in tests: see [`crate::LocalBuilder::fetch_handler`].
@@ -90,5 +92,17 @@ impl Platform for LocalPlatform {
             Some(h) => h(req),
             None => rondine_fetch::fetch(req),
         }
+    }
+    fn call(&self, address: &str, req: FetchRequest) -> BoxFuture<'static, Result<FetchResponse>> {
+        let app = address.strip_prefix("test:").and_then(|name| self.called_apps.get(name)).cloned();
+        let address = address.to_owned();
+        Box::pin(async move {
+            let app = app.ok_or_else(|| Error::internal(format!("unknown address `{address}`")))?;
+            let mut raw = rondine::http::RawRequest::new(req.method, &req.url).with_body(req.body);
+            raw.headers = req.headers;
+            let res = app.call(raw).await;
+            let (status, headers) = (res.status, res.headers);
+            Ok(FetchResponse { status, headers, body: res.body.collect().await? })
+        })
     }
 }

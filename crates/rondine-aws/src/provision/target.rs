@@ -2,10 +2,13 @@
 //! and apply idempotent steps. Deterministic names plus `rondine:*` tags are the only
 //! state; nothing is stored anywhere else.
 
+use super::backup::{self, Protection};
+use super::restore;
 use super::spec::{ManifestSpec, Names, ScheduleSpec, TargetSpec};
-use super::{build, ensure_bucket, ensure_queue, ensure_table, err, to_aws_cron, Tags, FUNCTION_TIMEOUT_SECS, QUEUE_VISIBILITY_SECS};
+use super::{bucket_cors, build, ensure_bucket, ensure_bucket_cors, ensure_queue, ensure_table, err, read_bucket_tags, to_aws_cron, wanted_cors, write_bucket_tags, Tags, FUNCTION_TIMEOUT_SECS, QUEUE_VISIBILITY_SECS};
 use crate::attr::gsi_name;
 use crate::bindings::env_key;
+use rondine::cors::ALLOWED_ORIGINS_VAR;
 use rondine::{Error, Result};
 use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -108,7 +111,7 @@ pub struct Status {
 
 // ------------------------------------------------------------------ helpers
 
-async fn identity(c: &Clients, t: &TargetSpec) -> Result<String> {
+pub(super) async fn identity(c: &Clients, t: &TargetSpec) -> Result<String> {
     let id = c
         .sts
         .get_caller_identity()
@@ -127,12 +130,15 @@ async fn identity(c: &Clients, t: &TargetSpec) -> Result<String> {
     Ok(account)
 }
 
-fn tags_of(t: &TargetSpec) -> Tags {
+/// The data lock (see [`data_locked`]).
+const LOCK_TAG: &str = "rondine:data-lock";
+
+pub(super) fn tags_of(t: &TargetSpec) -> Tags {
     Tags { app: t.app.clone(), env: t.env.clone(), target: t.target.clone() }
 }
 
 /// Errors if a resource with our name exists but is not ours (other env, other app, untagged).
-fn check_owner(kind: &str, physical: &str, tags: &HashMap<String, String>, t: &TargetSpec) -> Result<()> {
+pub(super) fn check_owner(kind: &str, physical: &str, tags: &HashMap<String, String>, t: &TargetSpec) -> Result<()> {
     let get = |k: &str| tags.get(k).map(String::as_str);
     match (get("rondine:app"), get("rondine:env"), get("rondine:target")) {
         (None, _, _) => Err(Error::conflict(format!(
@@ -185,6 +191,15 @@ fn function_env(
         if let Some(value) = t.vars.get(&v.name).or(v.default.as_ref()) {
             env.insert(v.name.clone(), value.clone());
         }
+    }
+    if let Some(v) = rondine::calls::addresses(&m.calls, &t.callees, |app, at| format!("lambda:{}", Names::new(&t.callee(app, at)).function())) {
+        env.insert(rondine::calls::CALLS_VAR.to_owned(), v);
+    }
+    if let Some(a) = &t.assets {
+        env.insert(rondine::assets::ASSETS_VAR.to_owned(), a.id.clone());
+    }
+    if !t.allowed_origins.is_empty() {
+        env.insert(ALLOWED_ORIGINS_VAR.to_owned(), t.allowed_origins.join(" "));
     }
     for s in &m.secrets {
         env.insert(format!("RONDINE_SECRET_{}", s.name), secret_id(t, n, &s.name));
@@ -276,16 +291,120 @@ async fn queue_tags(c: &Clients, url: &str) -> Result<HashMap<String, String>> {
     Ok(c.sqs.list_queue_tags().queue_url(url).send().await.map_err(err("ListQueueTags"))?.tags.unwrap_or_default())
 }
 
-async fn table_tags(c: &Clients, arn: &str) -> Result<HashMap<String, String>> {
+pub(super) async fn table_tags(c: &Clients, arn: &str) -> Result<HashMap<String, String>> {
     let out = c.ddb.list_tags_of_resource().resource_arn(arn).send().await.map_err(err("ListTagsOfResource"))?;
     Ok(out.tags().iter().map(|t| (t.key().to_owned(), t.value().to_owned())).collect())
 }
 
 async fn bucket_tags(c: &Clients, name: &str) -> Result<HashMap<String, String>> {
-    match c.s3.get_bucket_tagging().bucket(name).send().await {
-        Ok(o) => Ok(o.tag_set().iter().map(|t| (t.key().to_owned(), t.value().to_owned())).collect()),
-        Err(_) => Ok(HashMap::new()), // no tags at all
+    read_bucket_tags(&c.s3, name).await
+}
+
+/// One resource that holds data, with its tags.
+struct DataResource {
+    id: DataId,
+    physical: String,
+    tags: HashMap<String, String>,
+}
+
+enum DataId {
+    /// By ARN.
+    Table(String),
+    Bucket,
+    /// By URL.
+    Queue(String),
+}
+
+impl DataResource {
+    fn locked(&self) -> bool {
+        self.tags.get(LOCK_TAG).is_some_and(|v| v == "true")
     }
+    /// Static files come from the release, so they need no backups.
+    fn is_assets(&self, n: &Names, account: &str, t: &TargetSpec) -> bool {
+        self.physical == n.bucket(rondine::assets::BUCKET, account, &t.region)
+    }
+}
+
+/// The app's tables, buckets and queues that exist. The data lock is a tag on each of them,
+/// because they are what a plain `down` leaves behind.
+async fn data_resources(c: &Clients, t: &TargetSpec, m: &ManifestSpec, account: &str) -> Result<Vec<DataResource>> {
+    let n = Names::new(t);
+    let mut out = Vec::new();
+    for tb in &m.tables {
+        let physical = n.table(&tb.name);
+        match c.ddb.describe_table().table_name(&physical).send().await {
+            Ok(d) => {
+                let arn = d.table().and_then(|t| t.table_arn()).unwrap_or_default().to_owned();
+                let tags = table_tags(c, &arn).await?;
+                out.push(DataResource { id: DataId::Table(arn), physical, tags });
+            }
+            Err(e) if e.as_service_error().is_some_and(|s| s.is_resource_not_found_exception()) => {}
+            Err(e) => return Err(err("DescribeTable")(e)),
+        }
+    }
+    for b in &m.buckets {
+        let physical = n.bucket(&b.name, account, &t.region);
+        match c.s3.head_bucket().bucket(&physical).send().await {
+            Ok(_) => {
+                let tags = bucket_tags(c, &physical).await?;
+                out.push(DataResource { id: DataId::Bucket, physical, tags });
+            }
+            Err(e) if e.as_service_error().is_some_and(|s| s.is_not_found()) => {}
+            Err(e) => return Err(err("HeadBucket")(e)),
+        }
+    }
+    for q in &m.queues {
+        let physical = n.queue(&q.name);
+        if let Some(url) = existing_queue_url(c, &physical).await? {
+            let tags = queue_tags(c, &url).await?;
+            out.push(DataResource { id: DataId::Queue(url), physical, tags });
+        }
+    }
+    Ok(out)
+}
+
+/// Whether the data lock is on in the cloud, whatever the deploy crate says now.
+pub async fn data_locked(c: &Clients, t: &TargetSpec, m: &ManifestSpec) -> Result<bool> {
+    let account = identity(c, t).await?;
+    Ok(data_resources(c, t, m, &account).await?.iter().any(DataResource::locked))
+}
+
+async fn set_data_lock(c: &Clients, t: &TargetSpec, m: &ManifestSpec, account: &str, on: bool, log: &(dyn Fn(String) + Sync)) -> Result<()> {
+    let mut changed = false;
+    for r in data_resources(c, t, m, account).await? {
+        if r.locked() == on {
+            continue;
+        }
+        check_owner("data resource", &r.physical, &r.tags, t)?;
+        changed = true;
+        match (&r.id, on) {
+            (DataId::Table(arn), true) => {
+                let tag = build(aws_sdk_dynamodb::types::Tag::builder().key(LOCK_TAG).value("true").build())?;
+                c.ddb.tag_resource().resource_arn(arn).tags(tag).send().await.map_err(err("TagResource"))?;
+            }
+            (DataId::Table(arn), false) => {
+                c.ddb.untag_resource().resource_arn(arn).tag_keys(LOCK_TAG).send().await.map_err(err("UntagResource"))?;
+            }
+            (DataId::Bucket, _) => {
+                let mut tags = r.tags.clone();
+                tags.remove(LOCK_TAG);
+                if on {
+                    tags.insert(LOCK_TAG.to_owned(), "true".to_owned());
+                }
+                write_bucket_tags(&c.s3, &r.physical, &tags).await?;
+            }
+            (DataId::Queue(url), true) => {
+                c.sqs.tag_queue().queue_url(url).tags(LOCK_TAG, "true").send().await.map_err(err("TagQueue"))?;
+            }
+            (DataId::Queue(url), false) => {
+                c.sqs.untag_queue().queue_url(url).tag_keys(LOCK_TAG).send().await.map_err(err("UntagQueue"))?;
+            }
+        }
+    }
+    if changed {
+        log(format!("data lock {}", if on { "on" } else { "off" }));
+    }
+    Ok(())
 }
 
 async fn role_arn(c: &Clients, name: &str) -> Result<Option<(String, HashMap<String, String>)>> {
@@ -379,6 +498,28 @@ async fn group_schedules(c: &Clients, group: &str) -> Result<Option<HashMap<Stri
     }
 }
 
+/// The preview line of the data lock, if it matters.
+fn lock_change(want: Option<bool>, have: bool) -> Option<Change> {
+    match (want, have) {
+        (Some(true), true) => Some(Change::Keep),
+        (Some(true), false) => Some(Change::Create),
+        (Some(false), true) => Some(Change::Delete),
+        (None, true) => Some(Change::Attention("still on; `.allow_data_deletion()` on the environment takes it off".into())),
+        (_, false) => None,
+    }
+}
+
+/// Fails if the data of this target may not be deleted.
+fn check_unlocked(t: &TargetSpec, locked: bool) -> Result<()> {
+    if locked || t.lock_data == Some(true) {
+        return Err(Error::conflict(format!(
+            "the data of `{}` in env `{}` is locked; to delete it, add `.allow_data_deletion()` to the environment and run `rondine up {}` first",
+            t.target, t.env, t.env
+        )));
+    }
+    Ok(())
+}
+
 fn step(kind: &'static str, logical: &str, physical: &str, change: Change) -> Step {
     Step { kind, logical: logical.to_owned(), physical: physical.to_owned(), change }
 }
@@ -425,7 +566,9 @@ pub async fn plan(c: &Clients, t: &TargetSpec, m: &ManifestSpec, artifact_hash: 
         let physical = n.bucket(&b.name, &account, &t.region);
         if c.s3.head_bucket().bucket(&physical).send().await.is_ok() {
             check_owner("bucket", &physical, &bucket_tags(c, &physical).await?, t)?;
-            steps.push(step("bucket", &b.name, &physical, Change::Keep));
+            let same = bucket_cors(&c.s3, &physical).await? == wanted_cors(&t.allowed_origins)?;
+            let change = if same { Change::Keep } else { Change::Update("websites that may use presigned URLs".into()) };
+            steps.push(step("bucket", &b.name, &physical, change));
         } else {
             steps.push(step("bucket", &b.name, &physical, Change::Create));
         }
@@ -494,11 +637,23 @@ pub async fn plan(c: &Clients, t: &TargetSpec, m: &ManifestSpec, artifact_hash: 
     }
     let url = if func.is_some() { function_url_config(c, &function).await? } else { None };
     let url_change = match &url {
+        Some(_) if t.private => Change::Delete,
+        None if t.private => Change::Keep,
         None => Change::Create,
         Some((_, false)) => Change::Update("switch to response streaming".into()),
         Some((_, true)) => Change::Keep,
     };
-    steps.push(step("url", "https endpoint", url.as_ref().map_or(function.as_str(), |(u, _)| u.as_str()), url_change));
+    if t.private && url.is_none() {
+        steps.push(step("access", "private", "only apps that call this one", url_change));
+    } else {
+        steps.push(step("url", "https endpoint", url.as_ref().map_or(function.as_str(), |(u, _)| u.as_str()), url_change));
+    }
+
+    for (app, at) in t.deployed_callees(&m.calls) {
+        let name = Names::new(&at).function();
+        let found = function_info(c, &name).await?.is_some();
+        steps.push(step("call", &app, &name, if found { Change::Keep } else { Change::Attention("not deployed yet; calls to it will fail".into()) }));
+    }
 
     // event sources
     let existing = if func.is_some() { mappings(c, &function).await? } else { HashMap::new() };
@@ -551,7 +706,9 @@ pub async fn plan(c: &Clients, t: &TargetSpec, m: &ManifestSpec, artifact_hash: 
     loop {
         let page = c.ddb.list_tables().set_exclusive_start_table_name(start).send().await.map_err(err("ListTables"))?;
         for name in page.table_names() {
-            if name.starts_with(&prefix) && !declared_tables.contains(name) {
+            if name.starts_with(&n.copies()) && !declared_tables.contains(name) {
+                steps.push(step("table", "not in use", name, Change::Orphan));
+            } else if name.starts_with(&prefix) && !declared_tables.contains(name) {
                 steps.push(step("table", "no longer declared", name, Change::Orphan));
             }
         }
@@ -570,6 +727,33 @@ pub async fn plan(c: &Clients, t: &TargetSpec, m: &ManifestSpec, artifact_hash: 
         }
     }
 
+    let data = data_resources(c, t, m, &account).await?;
+    let expected = m.tables.len() + m.buckets.len() + m.queues.len();
+    let locked = match t.lock_data {
+        // on only if nothing is left out, such as a table added since
+        Some(true) => data.len() == expected && data.iter().all(DataResource::locked),
+        _ => data.iter().any(DataResource::locked),
+    };
+    if let Some(change) = lock_change(t.lock_data, locked).filter(|_| expected > 0) {
+        steps.push(step("lock", "data", &n.base, change));
+    }
+    let want = Protection { days: t.backup_days, lock: t.lock_data };
+    if want.days.is_some() || want.lock.is_some() {
+        let mut differs = data.iter().filter(|r| !matches!(r.id, DataId::Queue(_))).count() < m.tables.len() + m.buckets.len();
+        for r in &data {
+            differs |= match (&r.id, want.days) {
+                (DataId::Table(_), _) => backup::table(&c.ddb, &r.physical, want, true).await?,
+                (DataId::Bucket, Some(days)) if !r.is_assets(&n, &account, t) => backup::bucket(&c.s3, &r.physical, days, true).await?,
+                _ => false,
+            };
+        }
+        let what = match want.days {
+            Some(0) => "none".to_owned(),
+            Some(d) => format!("{d} days"),
+            None => "deletion protection".to_owned(),
+        };
+        steps.push(step("backups", &what, &n.base, if differs { Change::Update("backups and deletion protection".into()) } else { Change::Keep }));
+    }
     Ok(Plan { account, steps })
 }
 
@@ -640,6 +824,8 @@ fn function_policy(t: &TargetSpec, n: &Names, m: &ManifestSpec, account: &str) -
         &["secretsmanager:GetSecretValue"],
         m.secrets.iter().map(|s| secret_arn_pattern(r, account, &secret_id(t, n, &s.name))).collect(),
     );
+    let callees = t.deployed_callees(&m.calls);
+    add(&["lambda:InvokeFunction"], callees.iter().map(|(_, c)| format!("arn:aws:lambda:{r}:{account}:function:{}", Names::new(c).function())).collect());
     json!({ "Version": "2012-10-17", "Statement": statements }).to_string()
 }
 
@@ -660,10 +846,89 @@ async fn wait_function(c: &Clients, name: &str) -> Result<()> {
     Err(Error::unavailable(format!("function {name} did not become active")))
 }
 
+/// The public HTTPS endpoint; the app does its own authentication.
+async fn ensure_public_url(c: &Clients, function: &str, log: &(dyn Fn(String) + Sync)) -> Result<String> {
+    use aws_sdk_lambda::types::{FunctionUrlAuthType, InvokeMode};
+    let url = match function_url_config(c, function).await? {
+        Some((u, true)) => u,
+        Some((u, false)) => {
+            c.lambda
+                .update_function_url_config()
+                .function_name(function)
+                .invoke_mode(InvokeMode::ResponseStream)
+                .send()
+                .await
+                .map_err(err("UpdateFunctionUrlConfig"))?;
+            u
+        }
+        None => {
+            let out = c
+                .lambda
+                .create_function_url_config()
+                .function_name(function)
+                .auth_type(FunctionUrlAuthType::None)
+                .invoke_mode(InvokeMode::ResponseStream)
+                .send()
+                .await
+                .map_err(err("CreateFunctionUrlConfig"))?;
+            out.function_url().to_owned()
+        }
+    };
+    let url_permission = c
+        .lambda
+        .add_permission()
+        .function_name(function)
+        .statement_id("rondine-url")
+        .action("lambda:InvokeFunctionUrl")
+        .principal("*")
+        .function_url_auth_type(FunctionUrlAuthType::None)
+        .send()
+        .await;
+    if let Err(e) = url_permission {
+        if !e.as_service_error().is_some_and(|s| s.is_resource_conflict_exception()) {
+            return Err(err("AddPermission")(e));
+        }
+    }
+    // required for public function URLs since 2025 (lambda:InvokeFunction via the URL only)
+    let invoke_permission = c
+        .lambda
+        .add_permission()
+        .function_name(function)
+        .statement_id("rondine-url-invoke")
+        .action("lambda:InvokeFunction")
+        .principal("*")
+        .invoked_via_function_url(true)
+        .send()
+        .await;
+    if let Err(e) = invoke_permission {
+        if !e.as_service_error().is_some_and(|s| s.is_resource_conflict_exception()) {
+            log(format!("note: could not add the InvokeFunction permission for the URL: {e:?}"));
+        }
+    }
+    log(format!("url {url}"));
+    Ok(url)
+}
+
+/// Takes the public endpoint away: callers invoke the function itself.
+async fn remove_public_url(c: &Clients, function: &str, log: &(dyn Fn(String) + Sync)) -> Result<()> {
+    if function_url_config(c, function).await?.is_some() {
+        c.lambda.delete_function_url_config().function_name(function).send().await.map_err(err("DeleteFunctionUrlConfig"))?;
+        log("url removed (private)".to_owned());
+    }
+    for id in ["rondine-url", "rondine-url-invoke"] {
+        ignore_missing(
+            c.lambda.remove_permission().function_name(function).statement_id(id).send().await,
+            |e| e.is_resource_not_found_exception(),
+            "RemovePermission",
+        )?;
+    }
+    Ok(())
+}
+
 /// Creates or updates everything the app needs on this target. Never deletes data.
 pub async fn apply(c: &Clients, t: &TargetSpec, m: &ManifestSpec, artifact: &Artifact, log: &(dyn Fn(String) + Sync)) -> Result<Outputs> {
     use aws_sdk_lambda::primitives::Blob;
-    use aws_sdk_lambda::types::{Architecture, Environment, EventSourcePosition, FunctionCode, FunctionResponseType, FunctionUrlAuthType, InvokeMode, Runtime};
+    use aws_sdk_lambda::types::{Architecture, Environment, EventSourcePosition, FunctionCode, FunctionResponseType, Runtime};
 
     let account = identity(c, t).await?;
     let n = Names::new(t);
@@ -678,7 +943,15 @@ pub async fn apply(c: &Clients, t: &TargetSpec, m: &ManifestSpec, artifact: &Art
     for b in &m.buckets {
         let physical = n.bucket(&b.name, &account, &t.region);
         ensure_bucket(&c.s3, &physical, &b.name, &t.region, &tags).await?;
+        ensure_bucket_cors(&c.s3, &physical, &t.allowed_origins).await?;
         log(format!("bucket {physical}"));
+    }
+    if let Some(a) = &t.assets {
+        let physical = n.bucket(rondine::assets::BUCKET, &account, &t.region);
+        let buckets = HashMap::from([(crate::bindings::env_key(rondine::assets::BUCKET), physical)]);
+        let store = crate::blobs::S3BlobStore::new(c.s3.clone(), std::sync::Arc::new(crate::bindings::Bindings { buckets, ..Default::default() }));
+        let new = a.publish(&store).await?;
+        log(format!("static files ({} files, {new} new)", a.index.len()));
     }
     let mut queue_urls = BTreeMap::new();
     for q in &m.queues {
@@ -686,6 +959,25 @@ pub async fn apply(c: &Clients, t: &TargetSpec, m: &ManifestSpec, artifact: &Art
         log(format!("queue {}", n.queue(&q.name)));
         queue_urls.insert(q.name.clone(), url);
     }
+    if let Some(on) = t.lock_data {
+        set_data_lock(c, t, m, &account, on, log).await?;
+    }
+    let mut protected = false;
+    for tb in &m.tables {
+        protected |= backup::table(&c.ddb, &n.table(&tb.name), Protection { days: t.backup_days, lock: t.lock_data }, false).await?;
+    }
+    for b in m.buckets.iter().filter(|b| b.name != rondine::assets::BUCKET) {
+        if let Some(days) = t.backup_days {
+            protected |= backup::bucket(&c.s3, &n.bucket(&b.name, &account, &t.region), days, false).await?;
+        }
+    }
+    if protected {
+        log("backups and deletion protection".to_owned());
+    }
+
+    // before the app switches: if this stops halfway, the next `up` finishes it
+    restore::new_streams(c, t, m).await?;
+    restore::set_in_use(c, t, log).await?;
 
     // function
     let function = n.function();
@@ -763,64 +1055,12 @@ pub async fn apply(c: &Clients, t: &TargetSpec, m: &ManifestSpec, artifact: &Art
         .and_then(|f| f.configuration().and_then(|c| c.function_arn()).map(str::to_owned))
         .ok_or_else(|| Error::internal("function has no ARN"))?;
 
-    // public HTTPS endpoint; the app does its own authentication
-    let url = match function_url_config(c, &function).await? {
-        Some((u, true)) => u,
-        Some((u, false)) => {
-            c.lambda
-                .update_function_url_config()
-                .function_name(&function)
-                .invoke_mode(InvokeMode::ResponseStream)
-                .send()
-                .await
-                .map_err(err("UpdateFunctionUrlConfig"))?;
-            u
-        }
-        None => {
-            let out = c
-                .lambda
-                .create_function_url_config()
-                .function_name(&function)
-                .auth_type(FunctionUrlAuthType::None)
-                .invoke_mode(InvokeMode::ResponseStream)
-                .send()
-                .await
-                .map_err(err("CreateFunctionUrlConfig"))?;
-            out.function_url().to_owned()
-        }
+    let url = if t.private {
+        remove_public_url(c, &function, log).await?;
+        None
+    } else {
+        Some(ensure_public_url(c, &function, log).await?)
     };
-    let url_permission = c
-        .lambda
-        .add_permission()
-        .function_name(&function)
-        .statement_id("rondine-url")
-        .action("lambda:InvokeFunctionUrl")
-        .principal("*")
-        .function_url_auth_type(FunctionUrlAuthType::None)
-        .send()
-        .await;
-    if let Err(e) = url_permission {
-        if !e.as_service_error().is_some_and(|s| s.is_resource_conflict_exception()) {
-            return Err(err("AddPermission")(e));
-        }
-    }
-    // required for public function URLs since 2025 (lambda:InvokeFunction via the URL only)
-    let invoke_permission = c
-        .lambda
-        .add_permission()
-        .function_name(&function)
-        .statement_id("rondine-url-invoke")
-        .action("lambda:InvokeFunction")
-        .principal("*")
-        .invoked_via_function_url(true)
-        .send()
-        .await;
-    if let Err(e) = invoke_permission {
-        if !e.as_service_error().is_some_and(|s| s.is_resource_conflict_exception()) {
-            log(format!("note: could not add the InvokeFunction permission for the URL: {e:?}"));
-        }
-    }
-    log(format!("url {url}"));
 
     // event sources
     let existing = mappings(c, &function).await?;
@@ -866,7 +1106,7 @@ pub async fn apply(c: &Clients, t: &TargetSpec, m: &ManifestSpec, artifact: &Art
 
     // schedules
     apply_schedules(c, t, &n, m, &tags, &function_arn, log).await?;
-    Ok(Outputs { url: Some(url) })
+    Ok(Outputs { url })
 }
 
 /// EventBridge Scheduler's answer while a new role is not assumable yet; other validation errors
@@ -1016,6 +1256,10 @@ async fn delete_role(c: &Clients, name: &str, t: &TargetSpec) -> Result<bool> {
 /// unless `delete_data` is set. Only resources tagged for this app, env and target are touched.
 pub async fn down(c: &Clients, t: &TargetSpec, m: &ManifestSpec, delete_data: bool, log: &(dyn Fn(String) + Sync)) -> Result<()> {
     let account = identity(c, t).await?;
+    if delete_data {
+        let locked = data_resources(c, t, m, &account).await?.iter().any(DataResource::locked);
+        check_unlocked(t, locked)?;
+    }
     let n = Names::new(t);
 
     let group = n.schedule_group();
@@ -1061,11 +1305,17 @@ pub async fn down(c: &Clients, t: &TargetSpec, m: &ManifestSpec, delete_data: bo
     if !delete_data {
         return Ok(());
     }
-    for tb in &m.tables {
-        let physical = n.table(&tb.name);
+    // the original tables and every restored copy
+    let original = Names::new(&TargetSpec { data: None, ..t.clone() });
+    let copies: Vec<(String, bool)> = restore::copy_tables(c, t).await?.into_iter().map(|(_, name, _)| (name, true)).collect();
+    for (physical, copy) in m.tables.iter().map(|tb| (original.table(&tb.name), false)).chain(copies) {
         if let Ok(d) = c.ddb.describe_table().table_name(&physical).send().await {
             let arn = d.table().and_then(|t| t.table_arn()).unwrap_or_default().to_owned();
             check_owner("table", &physical, &table_tags(c, &arn).await?, t)?;
+            if copy {
+                // `up` only takes the protection off the tables in use
+                backup::table(&c.ddb, &physical, Protection { days: None, lock: Some(false) }, false).await?;
+            }
             ignore_missing(
                 c.ddb.delete_table().table_name(&physical).send().await,
                 |e| e.is_resource_not_found_exception(),
@@ -1095,6 +1345,7 @@ pub async fn down(c: &Clients, t: &TargetSpec, m: &ManifestSpec, delete_data: bo
             let delete = build(aws_sdk_s3::types::Delete::builder().set_objects(Some(keys)).build())?;
             c.s3.delete_objects().bucket(&physical).delete(delete).send().await.map_err(err("DeleteObjects"))?;
         }
+        backup::empty_versions(&c.s3, &physical).await?;
         c.s3.delete_bucket().bucket(&physical).send().await.map_err(err("DeleteBucket"))?;
         log(format!("bucket {physical} (data deleted)"));
     }
@@ -1125,6 +1376,13 @@ mod tests {
             leader: true,
             vars: Default::default(),
             secret_refs: Default::default(),
+            allowed_origins: Default::default(),
+            data: None,
+            lock_data: None,
+            backup_days: None,
+            assets: None,
+            private: false,
+            callees: Default::default(),
         }
     }
 
@@ -1162,12 +1420,33 @@ mod tests {
             ],
             vars: vec![],
             secrets: vec![],
+            calls: vec![],
         };
         let mut t = spec("prod");
         assert_eq!(desired_schedules(&m, &t).len(), 2);
         t.leader = false;
         let names: Vec<&str> = desired_schedules(&m, &t).iter().map(|s| s.name.as_str()).collect();
         assert_eq!(names, ["everywhere"]);
+    }
+
+    #[test]
+    fn calls_are_limited_to_the_declared_apps() {
+        use serde_json::Value;
+        let mut t = spec("prod");
+        let m = |calls: Value| {
+            ManifestSpec::from_json(&json!({ "app": "orders", "tables": [], "buckets": [], "queues": [], "change_handlers": [], "message_handlers": [], "schedules": [], "calls": calls })).unwrap()
+        };
+        let n = Names::new(&t);
+        assert!(!function_policy(&t, &n, &m(json!([])), "111").contains("InvokeFunction"));
+        t.callees.insert("email".into(), rondine::calls::Callee { env: Some("shared".into()), target: Some("main".into()), ..Default::default() });
+        t.callees.insert("rates".into(), rondine::calls::Callee { url: Some("https://rates.example.com".into()), ..Default::default() });
+        let m = m(json!(["billing", "email", "rates"]));
+        let policy: Value = serde_json::from_str(&function_policy(&t, &n, &m, "111")).unwrap();
+        let invoke = policy["Statement"].as_array().unwrap().iter().find(|s| s["Action"][0] == "lambda:InvokeFunction").unwrap();
+        let arn = |f: &str| format!("arn:aws:lambda:{}:111:function:{f}", t.region);
+        assert_eq!(invoke["Resource"], json!([arn("billing-prod-aws-eu"), arn("email-shared-main")]));
+        let calls: Value = serde_json::from_str(&function_env(&t, &n, &m, "111", &BTreeMap::new())[rondine::calls::CALLS_VAR]).unwrap();
+        assert_eq!(calls, json!({ "billing": "lambda:billing-prod-aws-eu", "email": "lambda:email-shared-main", "rates": "https://rates.example.com" }));
     }
 
     #[test]
@@ -1189,6 +1468,7 @@ mod tests {
                 VarSpec { name: "FOOTER".into(), default: Some("thanks".into()) },
             ],
             secrets: vec![SecretSpec { name: "WEBHOOK_TOKEN".into() }, SecretSpec { name: "STRIPE_KEY".into() }],
+            calls: vec![],
         };
         let n = Names::new(&t);
         let env = function_env(&t, &n, &m, "111", &BTreeMap::new());

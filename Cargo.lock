@@ -2602,6 +2602,7 @@ dependencies = [
  "aws-config",
  "clap",
  "getrandom 0.2.17",
+ "rondine",
  "rondine-aws",
  "rondine-azure",
  "rondine-cloudflare",
@@ -2632,6 +2633,7 @@ dependencies = [
  "sha2 0.10.9",
  "tokio",
  "wasm-bindgen",
+ "wasm-bindgen-futures",
  "worker",
 ]
 

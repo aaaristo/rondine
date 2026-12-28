@@ -26,6 +26,37 @@ pub enum SecretSource {
     Fixed(HashMap<String, String>),
 }
 
+impl SecretSource {
+    async fn read(&self, vault_uri: &str, reference: &str) -> Result<Option<String>> {
+        match self {
+            SecretSource::Fixed(values) => Ok(values.get(reference).cloned()),
+            SecretSource::Vault(kv) => kv.get(&secret_url(vault_uri, reference)).await,
+        }
+    }
+}
+
+type SecretCache = Arc<Mutex<HashMap<String, (String, Instant)>>>;
+
+/// The function key in secret `name`. `not`: the called app refused this one, so read it again.
+async fn call_key(secrets: &SecretSource, cache: &SecretCache, vault_uri: &str, name: &str, not: Option<&str>) -> Result<String> {
+    // no declared secret has a name like this
+    let slot = format!("call:{name}");
+    if let Some((v, at)) = cache.lock().unwrap_or_else(|p| p.into_inner()).get(&slot) {
+        if at.elapsed() < SECRET_TTL && Some(v.as_str()) != not {
+            return Ok(v.clone());
+        }
+    }
+    let key = secrets.read(vault_uri, name).await?.ok_or_else(|| Error::internal("no key to call this app; run `rondine up` again"))?;
+    cache.lock().unwrap_or_else(|p| p.into_inner()).insert(slot, (key.clone(), Instant::now()));
+    Ok(key)
+}
+
+fn header(value: &str) -> Result<rondine::http::HeaderValue> {
+    let mut v = rondine::http::HeaderValue::from_str(value).map_err(|_| Error::internal("malformed credential"))?;
+    v.set_sensitive(true);
+    Ok(v)
+}
+
 /// The Azure implementation of [`rondine::Platform`].
 pub struct AzurePlatform {
     bindings: Arc<Bindings>,
@@ -34,9 +65,10 @@ pub struct AzurePlatform {
     queue_store: Arc<AzureQueueStore>,
     queues: Arc<Queues>,
     cosmos: Arc<Cosmos>,
-    secrets: SecretSource,
+    secrets: Arc<SecretSource>,
     vars: Option<HashMap<String, String>>,
-    secret_cache: Mutex<HashMap<String, (String, Instant)>>,
+    secret_cache: SecretCache,
+    credential: Credential,
 }
 
 /// The HTTP client every service client shares (rustls, no OpenSSL).
@@ -78,9 +110,10 @@ impl AzurePlatform {
             queue_store: Arc::new(AzureQueueStore::new(queues.clone(), bindings.clone())),
             queues,
             cosmos,
-            secrets,
+            secrets: Arc::new(secrets),
+            credential,
             vars: None,
-            secret_cache: Mutex::new(HashMap::new()),
+            secret_cache: SecretCache::default(),
             bindings,
         })
     }
@@ -110,6 +143,41 @@ impl AzurePlatform {
 impl Platform for AzurePlatform {
     fn fetch(&self, req: rondine::fetch::FetchRequest) -> rondine::BoxFuture<'static, rondine::Result<rondine::fetch::FetchResponse>> {
         rondine_fetch::fetch(req)
+    }
+    /// `key:<secret>@<url>`: a request with a function key from the Key Vault.
+    /// `entra:<client id>@<url>`: a request with a token of the managed identity for that app
+    /// registration.
+    fn call(&self, address: &str, mut req: rondine::fetch::FetchRequest) -> rondine::BoxFuture<'static, rondine::Result<rondine::fetch::FetchResponse>> {
+        let (secrets, cache, credential) = (self.secrets.clone(), self.secret_cache.clone(), self.credential.clone());
+        let (vault_uri, address) = (self.bindings.vault_uri.clone(), address.to_owned());
+        Box::pin(async move {
+            let unknown = || Error::internal(format!("unknown address `{address}`"));
+            let (how, url) = address.split_once('@').ok_or_else(unknown)?;
+            req.url = format!("{url}{}", req.url);
+            if let Some(client_id) = how.strip_prefix("entra:") {
+                if req.headers.contains_key("authorization") {
+                    return Err(Error::invalid("the called app uses an app registration, which needs the `authorization` header; send yours under another name"));
+                }
+                let token = credential.token(&format!("{client_id}/.default")).await?.token;
+                req.headers.insert("authorization", header(&format!("Bearer {token}"))?);
+                return rondine_fetch::fetch(req).await;
+            }
+            let name = how.strip_prefix("key:").ok_or_else(unknown)?;
+            let key = call_key(&secrets, &cache, &vault_uri, name, None).await?;
+            req.headers.insert("x-functions-key", header(&key)?);
+            let res = rondine_fetch::fetch(req.clone()).await?;
+            if res.status != rondine::http::StatusCode::UNAUTHORIZED {
+                return Ok(res);
+            }
+            // a replaced key is refused before the app runs; without a new one, the 401 is the answer
+            match call_key(&secrets, &cache, &vault_uri, name, Some(&key)).await {
+                Ok(new) if new != key => {
+                    req.headers.insert("x-functions-key", header(&new)?);
+                    rondine_fetch::fetch(req).await
+                }
+                _ => Ok(res),
+            }
+        })
     }
     fn docs(&self) -> Arc<dyn DocStore> {
         self.docs.clone()
@@ -154,13 +222,59 @@ impl Platform for AzurePlatform {
                 .secrets
                 .get(name)
                 .ok_or_else(|| Error::internal(format!("secret `{name}` is not configured for this target")))?;
-            let value = match &self.secrets {
-                SecretSource::Fixed(values) => values.get(reference).cloned(),
-                SecretSource::Vault(kv) => kv.get(&secret_url(&self.bindings.vault_uri, reference)).await?,
-            }
+            let value = self.secrets.read(&self.bindings.vault_uri, reference).await?
             .ok_or_else(|| Error::internal(format!("secret `{name}` has no value yet; run `rondine secret set <env> {name}`")))?;
             self.secret_cache.lock().unwrap_or_else(|p| p.into_inner()).insert(name.to_owned(), (value.clone(), Instant::now()));
             Ok(value)
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Answers 200 if the request has `want` in it, else 401; returns its address.
+    async fn called_app(want: &'static str) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let at = format!("http://{}", l.local_addr().unwrap());
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = l.accept().await {
+                let mut buf = vec![0; 8192];
+                let n = s.read(&mut buf).await.unwrap();
+                let status = if String::from_utf8_lossy(&buf[..n]).contains(want) { "200 OK" } else { "401 Unauthorized" };
+                let _ = s.write_all(format!("HTTP/1.1 {status}\r\ncontent-length: 0\r\nconnection: close\r\n\r\n").as_bytes()).await;
+            }
+        });
+        at
+    }
+
+    #[tokio::test]
+    async fn calls_prove_who_is_calling() {
+        let secrets = SecretSource::Fixed(HashMap::from([("rondine-call-billing".to_owned(), "k-new".to_owned())]));
+        let p = AzurePlatform::with_parts(http_client(), Bindings::default(), Arc::new(crate::auth::StaticToken("tok".into())), secrets).unwrap();
+        let req = || rondine::fetch::FetchRequest {
+            method: rondine::http::Method::GET,
+            url: "/x".into(),
+            headers: Default::default(),
+            body: Default::default(),
+            timeout: Duration::from_secs(5),
+            follow_redirects: false,
+        };
+        let by_key = format!("key:rondine-call-billing@{}", called_app("x-functions-key: k-new").await);
+        assert_eq!(p.call(&by_key, req()).await.unwrap().status, 200);
+        // a key that was replaced since it was read
+        p.secret_cache.lock().unwrap().insert("call:rondine-call-billing".into(), ("k-old".into(), Instant::now()));
+        assert_eq!(p.call(&by_key, req()).await.unwrap().status, 200);
+        // a refusal by the app itself stays one
+        let refuses = format!("key:rondine-call-billing@{}", called_app("never").await);
+        assert_eq!(p.call(&refuses, req()).await.unwrap().status, 401);
+
+        let by_token = format!("entra:cid@{}", called_app("authorization: Bearer tok").await);
+        assert_eq!(p.call(&by_token, req()).await.unwrap().status, 200);
+        let mut own = req();
+        own.headers.insert("authorization", "Bearer mine".parse().unwrap());
+        assert!(p.call(&by_token, own).await.unwrap_err().message().contains("under another name"));
     }
 }

@@ -3,7 +3,7 @@
 //! ```text
 //! host.json                          custom handler, HTTP forwarding, queue settings
 //! handler                            the compiled app (Linux x86_64, executable)
-//! rondine-http/function.json       every HTTP request (route `{*path}`, anonymous)
+//! rondine-http/function.json       every HTTP request (route `{*path}`)
 //! rondine-change-<table>/…         Cosmos DB change feed trigger per watched table
 //! rondine-queue-<queue>/…          queue trigger per consumed queue
 //! rondine-tick-<schedule>/…        timer trigger per schedule that runs on this target
@@ -74,18 +74,18 @@ pub fn host_json(m: &ManifestSpec) -> Value {
 /// Every function: its name (folder) and `function.json`.
 pub fn functions(m: &ManifestSpec, t: &TargetSpec) -> Result<Vec<(String, Value)>> {
     let n = Names::new(t);
+    // with an app registration, App Service checks the caller before the request gets here
+    let auth = if t.private && t.app_registration.is_none() { "function" } else { "anonymous" };
     let mut out = vec![(
         HTTP_FUNCTION.to_owned(),
         json!({ "bindings": [
-            { "type": "httpTrigger", "direction": "in", "name": "req", "authLevel": "anonymous",
+            { "type": "httpTrigger", "direction": "in", "name": "req", "authLevel": auth,
               "methods": ["get", "post", "put", "patch", "delete", "head", "options"], "route": "{*path}" },
             { "type": "http", "direction": "out", "name": "res" }
         ]}),
     )];
     for table in m.change_handlers.iter().map(|h| h.table.clone()).collect::<BTreeSet<_>>() {
-        out.push((
-            function_name(&Trigger::Change(table.clone())),
-            json!({
+        let mut def = json!({
                 "bindings": [{
                     "type": "cosmosDBTrigger", "direction": "in", "name": "documents",
                     "connection": COSMOS_CONNECTION,
@@ -100,8 +100,15 @@ pub fn functions(m: &ManifestSpec, t: &TargetSpec) -> Result<Vec<(String, Value)
                 // a failed batch is retried (at least once, in order) before the lease moves on
                 "retry": { "strategy": "exponentialBackoff", "maxRetryCount": 5,
                            "minimumInterval": "00:00:02", "maximumInterval": "00:01:00" }
-            }),
-        ));
+            });
+        // a restored copy: not everything in it again, and not the progress restored with it
+        if let (Some(copy), Some(since)) = (&t.data, &t.data_since) {
+            let b = &mut def["bindings"][0];
+            b["leaseContainerPrefix"] = json!(format!("{copy}-{table}-"));
+            b["startFromBeginning"] = json!(false);
+            b["startFromTime"] = json!(since);
+        }
+        out.push((function_name(&Trigger::Change(table.clone())), def));
     }
     for queue in m.message_handlers.iter().map(|h| h.queue.clone()).collect::<BTreeSet<_>>() {
         out.push((
@@ -235,6 +242,7 @@ mod tests {
 
     pub(crate) fn manifest() -> ManifestSpec {
         ManifestSpec {
+            calls: vec![],
             app: "orders".into(),
             tables: vec![],
             buckets: vec![],

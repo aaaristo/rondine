@@ -12,8 +12,11 @@
 //! by the core on every target, so portability problems show up locally.
 
 pub mod app;
+pub mod assets;
 pub mod blob;
+pub mod calls;
 pub mod change;
+pub mod cors;
 pub mod ctx;
 pub mod entity;
 pub mod error;
@@ -26,6 +29,7 @@ pub mod names;
 pub mod patch;
 pub mod queue;
 pub mod resource;
+pub mod restore;
 pub mod schedule;
 pub mod store;
 pub mod stream;

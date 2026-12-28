@@ -22,6 +22,13 @@ pub type Response = lambda_runtime::FunctionResponse<Value, futures::stream::Box
 /// `sqs` makes failed queue messages visible again after [`RETRY_DELAY_SECS`] instead of the queue's
 /// long visibility timeout.
 pub async fn invoke(app: &App, ctx: &Ctx, bindings: &Bindings, sqs: Option<&aws_sdk_sqs::Client>, event: Value) -> Result<Response, Error> {
+    // only something allowed to invoke the function itself can send this
+    if event["rondine"] == "call" {
+        let deadline = rondine::limits::RESPONSE_DEADLINE + std::time::Duration::from_secs(5);
+        let late = json!({ "statusCode": 504, "headers": {}, "body": "the request took longer than the portable 25 s" });
+        let res = tokio::time::timeout(deadline, http(app, ctx, &event)).await.unwrap_or(late);
+        return Ok(lambda_runtime::FunctionResponse::BufferedResponse(res));
+    }
     if event["requestContext"]["http"]["method"].is_string() {
         return Ok(http_streaming(app, ctx, &event).await);
     }
@@ -125,12 +132,14 @@ async fn http_streaming(app: &App, ctx: &Ctx, event: &Value) -> Response {
     // the function timeout is long enough for streams, so the portable deadline (until the
     // response starts) is enforced here, a little longer than the app's own code should take
     let deadline = rondine::limits::RESPONSE_DEADLINE + std::time::Duration::from_secs(5);
-    let res = match tokio::time::timeout(deadline, app.handle_http(ctx, request(event))).await {
+    let req = request(event);
+    let cors = rondine::cors::Cors::new(ctx, &req.headers);
+    let res = match tokio::time::timeout(deadline, app.handle_http(ctx, req)).await {
         Ok(res) => res,
-        Err(_) => rondine::http::IntoResponse::into_response(rondine::http::ApiError::new(
+        Err(_) => cors.apply(rondine::http::IntoResponse::into_response(rondine::http::ApiError::new(
             rondine::http::StatusCode::GATEWAY_TIMEOUT,
             "the request took longer than the portable 25 s",
-        )),
+        ))),
     };
     let mut headers = res.headers;
     let cookies = headers
@@ -144,6 +153,63 @@ async fn http_streaming(app: &App, ctx: &Ctx, event: &Value) -> Response {
         metadata_prelude: lambda_runtime::MetadataPrelude { status_code: res.status, headers, cookies },
         stream,
     })
+}
+
+/// The event that carries a call from another app: a function URL request with a marker.
+fn call_event(req: &rondine::fetch::FetchRequest) -> Value {
+    let (path, query) = req.url.split_once('?').unwrap_or((&req.url, ""));
+    let mut headers = Map::new();
+    for name in req.headers.keys() {
+        let all: Vec<&str> = req.headers.get_all(name).iter().filter_map(|v| v.to_str().ok()).collect();
+        headers.insert(name.as_str().to_owned(), Value::String(all.join(", ")));
+    }
+    json!({
+        "rondine": "call",
+        "requestContext": { "http": { "method": req.method.as_str() } },
+        "rawPath": path,
+        "rawQueryString": query,
+        "headers": headers,
+        "body": base64::engine::general_purpose::STANDARD.encode(&req.body),
+        "isBase64Encoded": true,
+    })
+}
+
+fn call_response(v: &Value) -> rondine::Result<rondine::fetch::FetchResponse> {
+    let bad = || rondine::Error::unavailable("the answer is not from a Rondine app");
+    let status = v["statusCode"].as_u64().and_then(|s| rondine::http::StatusCode::from_u16(s as u16).ok()).ok_or_else(bad)?;
+    let mut headers = rondine::http::HeaderMap::new();
+    for (k, v) in v["headers"].as_object().into_iter().flatten() {
+        if let (Ok(k), Some(Ok(v))) = (HeaderName::from_bytes(k.as_bytes()), v.as_str().map(HeaderValue::from_str)) {
+            headers.insert(k, v);
+        }
+    }
+    let body = v["body"].as_str().unwrap_or_default();
+    let body = if v["isBase64Encoded"] == true {
+        base64::engine::general_purpose::STANDARD.decode(body).map_err(|_| bad())?
+    } else {
+        body.as_bytes().to_vec()
+    };
+    Ok(rondine::fetch::FetchResponse { status, headers, body: body.into() })
+}
+
+/// Invokes another app's function (`lambda:<name>`) as this function's role.
+pub(crate) async fn call(lambda: aws_sdk_lambda::Client, address: String, req: rondine::fetch::FetchRequest) -> rondine::Result<rondine::fetch::FetchResponse> {
+    use rondine::Error;
+    let name = address.strip_prefix("lambda:").ok_or_else(|| Error::internal(format!("unknown address `{address}`")))?;
+    let payload = aws_sdk_lambda::primitives::Blob::new(call_event(&req).to_string());
+    let sent = lambda.invoke().function_name(name).payload(payload).send();
+    let out = tokio::time::timeout(req.timeout, sent)
+        .await
+        .map_err(|_| Error::unavailable(format!("no answer within {} ms", req.timeout.as_millis())))?
+        .map_err(|e| match e.as_service_error() {
+            Some(s) if s.is_resource_not_found_exception() => Error::unavailable(format!("function {name} does not exist; deploy that app first")),
+            _ => Error::unavailable(format!("Invoke {name}: {e:?}")),
+        })?;
+    let text = out.payload().map(|p| p.as_ref()).unwrap_or_default();
+    if let Some(kind) = out.function_error() {
+        return Err(Error::unavailable(format!("function {name} failed ({kind}): {}", String::from_utf8_lossy(text).chars().take(200).collect::<String>())));
+    }
+    call_response(&serde_json::from_slice(text).unwrap_or(Value::Null))
 }
 
 /// `arn:aws:dynamodb:eu-west-1:123:table/orders-prod-orders/stream/2026-...` → `orders-prod-orders`.
@@ -210,6 +276,40 @@ async fn sqs_batch(app: &App, ctx: &Ctx, bindings: &Bindings, sqs: Option<&aws_s
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_call_from_another_app_reaches_the_endpoint() {
+        let echo = rondine::app::EndpointDef::new(Method::POST, "/echo/{id}", "echo", |_, req: RawRequest| {
+            Box::pin(async move {
+                assert_eq!((req.param("id"), req.query.as_deref()), (Some("7"), Some("a=1")));
+                rondine::http::RawResponse::new(rondine::http::StatusCode::CREATED)
+                    .with_header("x-kind", req.header_str("content-type").unwrap())
+                    .with_body(req.body)
+            })
+        });
+        let app = App::new("echo").endpoints(vec![echo]);
+        let sdk = aws_config::SdkConfig::builder().behavior_version(aws_config::BehaviorVersion::latest()).region(aws_config::Region::new("eu-west-1")).build();
+        let ctx = Ctx::new(std::sync::Arc::new(crate::platform::AwsPlatform::new(&sdk, Bindings::default())));
+        // text and binary bodies come back unchanged
+        for body in [&b"{\"a\":\"\xc3\xa9\"}"[..], &[0u8, 255, 1, 2][..]] {
+            let mut headers = rondine::http::HeaderMap::new();
+            headers.insert("content-type", HeaderValue::from_static("text/x"));
+            let req = rondine::fetch::FetchRequest {
+                method: Method::POST,
+                url: "/echo/7?a=1".into(),
+                headers,
+                body: body.to_vec().into(),
+                timeout: std::time::Duration::from_secs(1),
+                follow_redirects: false,
+            };
+            let Ok(lambda_runtime::FunctionResponse::BufferedResponse(v)) = invoke(&app, &ctx, &Bindings::default(), None, call_event(&req)).await else {
+                panic!("not a buffered answer")
+            };
+            let res = call_response(&v).unwrap();
+            assert_eq!((res.status.as_u16(), res.header_str("x-kind"), &res.body[..]), (201, Some("text/x"), body));
+        }
+        assert!(call_response(&json!({ "ok": true })).is_err());
+    }
 
     #[test]
     fn arns() {

@@ -3,6 +3,7 @@
 
 use crate::blob::{Bucket, BucketDescriptor};
 use crate::change::{Change, ChangeOrigin, RawChange};
+use crate::cors::Cors;
 use crate::ctx::Ctx;
 use crate::entity::{Entity, TableDescriptor};
 use crate::error::{Error, Result};
@@ -181,6 +182,8 @@ pub struct Manifest {
     pub schedules: Vec<ScheduleInfo>,
     pub vars: Vec<VarDescriptor>,
     pub secrets: Vec<SecretDescriptor>,
+    /// Other apps this one calls.
+    pub calls: Vec<&'static str>,
 }
 
 /// A configuration variable the app reads with `ctx.var(..)`.
@@ -235,6 +238,8 @@ pub struct App {
     schedules: Vec<ScheduleDef>,
     vars: Vec<VarDescriptor>,
     secrets: Vec<SecretDescriptor>,
+    calls: Vec<&'static str>,
+    assets: crate::assets::Assets,
 }
 
 impl App {
@@ -250,6 +255,8 @@ impl App {
             schedules: Vec::new(),
             vars: Vec::new(),
             secrets: Vec::new(),
+            calls: Vec::new(),
+            assets: Default::default(),
         }
     }
 
@@ -358,6 +365,16 @@ impl App {
         &self.buckets
     }
 
+    /// Declares that this app calls another Rondine app, by that app's name; the code then uses
+    /// `ctx.app("billing")`. See [`crate::calls`].
+    pub fn calls(mut self, app: &'static str) -> Self {
+        if self.calls.is_empty() {
+            self = self.on_message(crate::calls::handler());
+        }
+        self.calls.push(app);
+        self
+    }
+
     /// Checks names, routes and references. Adapters call this at startup.
     pub fn validate(&self) -> std::result::Result<(), Vec<String>> {
         let mut errs = Vec::new();
@@ -365,6 +382,17 @@ impl App {
             errs.push(e);
         }
         let mut seen = std::collections::HashSet::new();
+        for c in &self.calls {
+            if let Err(e) = validate_resource_name("called app", c) {
+                errs.push(e);
+            }
+            if !seen.insert(("called app", *c)) {
+                errs.push(format!("called app `{c}` is declared twice"));
+            }
+        }
+        if self.calls.is_empty() && self.queues.iter().any(|q| q.name == crate::calls::QUEUE) {
+            errs.push(format!("queue name `{}` is reserved for calls to other apps", crate::calls::QUEUE));
+        }
         for t in &self.tables {
             if let Err(e) = validate_resource_name("table", t.name) {
                 errs.push(e);
@@ -374,6 +402,9 @@ impl App {
             }
         }
         for b in &self.buckets {
+            if b.name == crate::assets::BUCKET {
+                errs.push(format!("bucket name `{}` is reserved for the app's static files", b.name));
+            }
             if let Err(e) = validate_resource_name("bucket", b.name) {
                 errs.push(e);
             }
@@ -469,21 +500,40 @@ impl App {
                 .collect(),
             vars: self.vars.clone(),
             secrets: self.secrets.clone(),
+            calls: self.calls.clone(),
         }
     }
 
     // ------------------------------------------------------------ dispatch
 
-    /// Routes and runs an HTTP request.
-    pub async fn handle_http(&self, ctx: &Ctx, mut req: RawRequest) -> RawResponse {
+    /// Routes and runs an HTTP request. Also answers browsers' preflight requests and adds the
+    /// CORS headers for the websites the environment allows (see [`crate::cors`]).
+    pub async fn handle_http(&self, ctx: &Ctx, req: RawRequest) -> RawResponse {
+        let cors = Cors::new(ctx, &req.headers);
+        if req.method == Method::OPTIONS {
+            let methods: Vec<Method> =
+                self.endpoints.iter().filter(|e| match_route(e.path, &req.path).is_some()).map(|e| e.method.clone()).collect();
+            // an endpoint the app declares for OPTIONS answers itself
+            if !methods.is_empty() && !methods.contains(&Method::OPTIONS) {
+                if let Some(res) = cors.preflight(&req, &methods) {
+                    return res;
+                }
+            }
+        }
+        cors.apply(self.route_http(ctx, req).await)
+    }
+
+    async fn route_http(&self, ctx: &Ctx, mut req: RawRequest) -> RawResponse {
         if req.body.len() > MAX_BODY_BYTES {
             return ApiError::new(StatusCode::PAYLOAD_TOO_LARGE, "request body is larger than the portable 6 MB")
                 .into_response();
         }
         let mut path_matched = false;
+        let mut has_get = false;
         for e in &self.endpoints {
             if let Some(params) = match_route(e.path, &req.path) {
                 path_matched = true;
+                has_get |= e.method == Method::GET;
                 if e.method == req.method {
                     req.set_params(params);
                     let mut res = (e.handler)(ctx.clone(), req).await;
@@ -496,6 +546,11 @@ impl App {
                     }
                     return res;
                 }
+            }
+        }
+        if !has_get && (req.method == Method::GET || req.method == Method::HEAD) {
+            if let Some(res) = self.assets.serve(ctx, &req).await {
+                return res;
             }
         }
         if path_matched {

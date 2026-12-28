@@ -9,7 +9,9 @@
 //! and function app with a system-assigned managed identity. The identity gets data-plane roles
 //! on exactly these resources.
 
+use super::access::{self, Access};
 use super::arm::Arm;
+use super::restore;
 use super::package::{functions, Artifact, COSMOS_CONNECTION, STORAGE_CONNECTION};
 use super::spec::{hash, ManifestSpec, Names, TargetSpec, DEPLOYMENT_CONTAINER, LEASE_CONTAINER};
 use crate::auth::{Credential, DefaultCredential, ARM_SCOPE};
@@ -17,6 +19,7 @@ use crate::bindings::env_key;
 use crate::keyvault::{secret_url, KeyVault};
 use crate::util::transport;
 use base64::Engine;
+use rondine::cors::{ALLOWED_ORIGINS_VAR, PREFLIGHT_MAX_AGE_SECS};
 use rondine::{Error, Result};
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -24,17 +27,18 @@ use std::fmt;
 use std::sync::Arc;
 use std::time::Duration;
 
-const API_RG: &str = "2021-04-01";
+pub(super) const API_RG: &str = "2021-04-01";
 const API_SUB: &str = "2022-12-01";
 const API_STORAGE: &str = "2023-05-01";
-const API_COSMOS: &str = "2024-11-15";
+pub(super) const API_COSMOS: &str = "2024-11-15";
 const API_VAULT: &str = "2023-07-01";
-const API_WEB: &str = "2024-04-01";
+pub(super) const API_WEB: &str = "2024-04-01";
 const API_AUTH: &str = "2022-04-01";
 
 /// Built-in role definition ids.
 pub mod roles {
     pub const STORAGE_BLOB_DATA_OWNER: &str = "b7e6dc6d-f1e8-4753-8033-0f276bb0955b";
+    pub const STORAGE_BLOB_DATA_CONTRIBUTOR: &str = "ba92f5b4-2d11-453d-a403-e96b0029c9fe";
     pub const STORAGE_QUEUE_DATA_CONTRIBUTOR: &str = "974c5e8b-45b9-4653-ba55-5f855dd0fb88";
     pub const KEY_VAULT_SECRETS_USER: &str = "4633458b-17de-408a-b874-0445c86b69e6";
     pub const KEY_VAULT_SECRETS_OFFICER: &str = "b86a8fe4-44ce-4948-aee5-eccb2c155cd7";
@@ -128,6 +132,28 @@ pub enum SecretStatus {
     Missing,
 }
 
+/// The preview line of the data lock, if it matters.
+fn lock_change(want: Option<bool>, have: bool) -> Option<Change> {
+    match (want, have) {
+        (Some(true), true) => Some(Change::Keep),
+        (Some(true), false) => Some(Change::Create),
+        (Some(false), true) => Some(Change::Delete),
+        (None, true) => Some(Change::Attention("still on; `.allow_data_deletion()` on the environment takes it off".into())),
+        (_, false) => None,
+    }
+}
+
+/// Fails if the data of this target may not be deleted.
+fn check_unlocked(t: &TargetSpec, locked: bool) -> Result<()> {
+    if locked || t.lock_data == Some(true) {
+        return Err(Error::conflict(format!(
+            "the data of `{}` in env `{}` is locked; to delete it, add `.allow_data_deletion()` to the environment and run `rondine up {}` first",
+            t.target, t.env, t.env
+        )));
+    }
+    Ok(())
+}
+
 fn step(kind: &'static str, logical: &str, physical: &str, change: Change) -> Step {
     Step { kind, logical: logical.to_owned(), physical: physical.to_owned(), change }
 }
@@ -144,7 +170,7 @@ pub fn tags(t: &TargetSpec, resource: &str) -> Value {
     })
 }
 
-fn tag_map(resource: &Value) -> HashMap<String, String> {
+pub(super) fn tag_map(resource: &Value) -> HashMap<String, String> {
     resource["tags"]
         .as_object()
         .map(|m| m.iter().filter_map(|(k, v)| Some((k.clone(), v.as_str()?.to_owned()))).collect())
@@ -167,7 +193,7 @@ pub fn check_owner(kind: &str, physical: &str, tags: &HashMap<String, String>, t
 
 /// Signed-in identity check: the target's declared subscription must be the one the
 /// credential reaches (and belong to the declared tenant). Returns the subscription id.
-async fn identity(c: &Clients, t: &TargetSpec) -> Result<String> {
+pub(super) async fn identity(c: &Clients, t: &TargetSpec) -> Result<String> {
     let want = t.account.clone().ok_or_else(|| {
         Error::invalid(format!("target `{}` declares no Azure subscription; add `.subscription(\"<id>\")`", t.target))
     })?;
@@ -249,16 +275,16 @@ pub fn check_manifest(m: &ManifestSpec) -> Result<()> {
 }
 
 /// ARM resource ids of the target.
-struct Ids {
-    sub: String,
-    rg: String,
+pub(super) struct Ids {
+    pub(super) sub: String,
+    pub(super) rg: String,
 }
 
 impl Ids {
-    fn new(sub: &str, n: &Names) -> Self {
+    pub(super) fn new(sub: &str, n: &Names) -> Self {
         Ids { sub: sub.to_owned(), rg: n.resource_group() }
     }
-    fn group(&self) -> String {
+    pub(super) fn group(&self) -> String {
         format!("/subscriptions/{}/resourceGroups/{}", self.sub, self.rg)
     }
     fn resource(&self, kind: &str, name: &str) -> String {
@@ -267,7 +293,7 @@ impl Ids {
     fn storage(&self, n: &Names) -> String {
         self.resource("Microsoft.Storage/storageAccounts", &n.storage_account())
     }
-    fn cosmos(&self, n: &Names) -> String {
+    pub(super) fn cosmos(&self, n: &Names) -> String {
         self.resource("Microsoft.DocumentDB/databaseAccounts", &n.cosmos_account())
     }
     fn vault(&self, n: &Names) -> String {
@@ -276,7 +302,7 @@ impl Ids {
     fn plan(&self, n: &Names) -> String {
         self.resource("Microsoft.Web/serverfarms", &n.plan())
     }
-    fn site(&self, n: &Names) -> String {
+    pub(super) fn site(&self, n: &Names) -> String {
         self.resource("Microsoft.Web/sites", &n.function_app())
     }
     fn role_definition(&self, role: &str) -> String {
@@ -303,8 +329,9 @@ fn secret_ref(t: &TargetSpec, n: &Names, name: &str) -> String {
 }
 
 /// The app settings of the function app: the bindings contract, variables, secret references
-/// and the identity-based connections of the host and the triggers.
-pub fn app_settings(t: &TargetSpec, n: &Names, m: &ManifestSpec) -> BTreeMap<String, String> {
+/// and the identity-based connections of the host and the triggers. `access` says how the apps it
+/// calls are called.
+pub fn app_settings(t: &TargetSpec, n: &Names, m: &ManifestSpec, access: &BTreeMap<String, Access>) -> BTreeMap<String, String> {
     let mut s = BTreeMap::new();
     let mut set = |k: &str, v: String| {
         s.insert(k.to_owned(), v);
@@ -331,6 +358,18 @@ pub fn app_settings(t: &TargetSpec, n: &Names, m: &ManifestSpec) -> BTreeMap<Str
         if let Some(value) = t.vars.get(&v.name).or(v.default.as_ref()) {
             set(&v.name, value.clone());
         }
+    }
+    if let Some(v) = rondine::calls::addresses(&m.calls, &t.callees, |app, at| {
+        let host = format!("{}.azurewebsites.net", Names::new(&t.callee(app, at)).function_app());
+        access.get(app).unwrap_or(&Access::Key).address(app, &host)
+    }) {
+        set(rondine::calls::CALLS_VAR, v);
+    }
+    if let Some(a) = &t.assets {
+        set(rondine::assets::ASSETS_VAR, a.id.clone());
+    }
+    if !t.allowed_origins.is_empty() {
+        set(ALLOWED_ORIGINS_VAR, t.allowed_origins.join(" "));
     }
     // identity-based connections (system-assigned identity: the endpoint is enough)
     set("AzureWebJobsStorage__accountName", n.storage_account());
@@ -491,6 +530,9 @@ pub async fn plan(c: &Clients, t: &TargetSpec, m: &ManifestSpec, artifact_hash: 
         check_owner("resource group", &ids.rg, &tag_map(g), t)?;
     }
     steps.push(step("resource group", "target", &ids.rg, if group.is_some() { Change::Keep } else { Change::Create }));
+    if let Some(change) = lock_change(t.lock_data, group.as_ref().is_some_and(is_locked)) {
+        steps.push(step("lock", "data", &ids.rg, change));
+    }
     let inventory = if group.is_some() { c.arm.list(&format!("{}/resources", ids.group()), API_RG).await? } else { Vec::new() };
     for provider in unregistered(c, &account, &inventory).await? {
         steps.push(step("service", "used by the app", provider, Change::Update("register in this subscription".into())));
@@ -516,6 +558,24 @@ pub async fn plan(c: &Clients, t: &TargetSpec, m: &ManifestSpec, artifact_hash: 
     let have_vault = top("key vault", "Microsoft.KeyVault/vaults", "secrets", n.key_vault())?;
     let _ = top("plan", "Microsoft.Web/serverfarms", "flex consumption", n.plan())?;
 
+    if t.backup_days.is_some_and(|d| d > 0) {
+        let account = if have_cosmos { c.arm.get(&ids.cosmos(&n), API_COSMOS).await?.unwrap_or(Value::Null) } else { Value::Null };
+        let change = if !have_cosmos {
+            Change::Create
+        } else if has_backups(&account, t.backup_days) {
+            Change::Keep
+        } else {
+            Change::Update("continuous backups; this can't be undone".into())
+        };
+        steps.push(step("backups", "documents", &n.cosmos_account(), change));
+    }
+    if let (Some(on), true) = (t.lock_data, have_cosmos && have_storage) {
+        let have = c.arm.get(&lock_path(&ids.cosmos(&n)), API_LOCK).await?.is_some() && c.arm.get(&lock_path(&ids.storage(&n)), API_LOCK).await?.is_some();
+        if have != on {
+            steps.push(step("lock", "accounts", &ids.rg, if on { Change::Create } else { Change::Delete }));
+        }
+    }
+
     // data
     let db = n.database(&m.app);
     let containers = if have_cosmos {
@@ -539,6 +599,13 @@ pub async fn plan(c: &Clients, t: &TargetSpec, m: &ManifestSpec, artifact_hash: 
 
     let (blobs, queues) = if have_storage {
         let sa = ids.storage(&n);
+        let blob_service = c.arm.get(&format!("{sa}/blobServices/default"), API_STORAGE).await?.unwrap_or(Value::Null);
+        if !keeps_files(&blob_service, t.backup_days) {
+            steps.push(step("backups", "files", &n.storage_account(), Change::Update("how long deleted files are kept".into())));
+        }
+        if cors_of(&blob_service) != wanted_cors(t) {
+            steps.push(step("blob service", "browser access", &n.storage_account(), Change::Update("websites that may use presigned URLs".into())));
+        }
         (
             c.arm.list(&format!("{sa}/blobServices/default/containers"), API_STORAGE).await?,
             c.arm.list(&format!("{sa}/queueServices/default/queues"), API_STORAGE).await?,
@@ -581,6 +648,31 @@ pub async fn plan(c: &Clients, t: &TargetSpec, m: &ManifestSpec, artifact_hash: 
         None => None,
     };
     let want_functions = functions(m, t)?;
+    // how this app is protected, and how it calls others
+    let wanted = if t.private { t.app_registration.as_deref() } else { None };
+    let mut registration = None;
+    if let Some(name) = wanted {
+        registration = access::find_registration(c, &tenant_of(c, &account).await?, name).await?;
+        let physical = registration.as_ref().map_or("created if you may", |r| r.client_id.as_str());
+        steps.push(step("app registration", name, physical, if registration.is_some() { Change::Keep } else { Change::Create }));
+    }
+    let called = access::called_apps(c, t, m, &account).await?;
+    let how = access::access_of(called.iter().filter_map(|(_, _, a)| a.as_ref()));
+    for (name, at, app) in &called {
+        let physical = Names::new(at).function_app();
+        let change = match app {
+            None => Change::Attention("not deployed; deploy that app first".into()),
+            Some(a) => {
+                let allowed = match (&a.access, &site) {
+                    (_, None) => false,
+                    (Access::Key, _) => have_vault && access::find_key(c, a, &n).await?.is_some(),
+                    (Access::Registration(_), Some(s)) => access::accepts(c, a, s["identity"]["principalId"].as_str().unwrap_or_default()).await?,
+                };
+                if allowed { Change::Keep } else { Change::Create }
+            }
+        };
+        steps.push(step("call", name, &physical, change));
+    }
     match &site {
         None => {
             steps.push(step("function app", "app", &site_name, Change::Create));
@@ -593,12 +685,15 @@ pub async fn plan(c: &Clients, t: &TargetSpec, m: &ManifestSpec, artifact_hash: 
             let site_tags = tag_map(s);
             check_owner("function app", &site_name, &site_tags, t)?;
             let deployed = site_tags.get("rondine:code").cloned();
+            if site_tags.get(access::REGISTRATION_TAG) != registration.as_ref().map(|r| &r.client_id) {
+                steps.push(step("access", "function app", &site_name, Change::Update("who may call it".into())));
+            }
             let settings = c.arm.post(&format!("{}/config/appsettings/list", ids.site(&n)), API_WEB, None).await?;
             let have: BTreeMap<String, String> = settings["properties"]
                 .as_object()
                 .map(|m| m.iter().filter_map(|(k, v)| Some((k.clone(), v.as_str()?.to_owned()))).collect())
                 .unwrap_or_default();
-            let want = app_settings(t, &n, m);
+            let want = app_settings(t, &n, m, &how);
             let change = if artifact_hash.is_some_and(|h| Some(h) != deployed.as_deref()) {
                 Change::Update("new code".into())
             } else if want.iter().any(|(k, v)| have.get(k) != Some(v)) || have.keys().any(|k| !want.contains_key(k) && k.starts_with("RONDINE_")) {
@@ -656,6 +751,92 @@ pub async fn plan(c: &Clients, t: &TargetSpec, m: &ManifestSpec, artifact_hash: 
 
 // -------------------------------------------------------------------- apply
 
+/// The blob service's CORS rule that lets the allowed websites use presigned URLs; empty if
+/// there are none.
+fn wanted_cors(t: &TargetSpec) -> Value {
+    if t.allowed_origins.is_empty() {
+        return json!([]);
+    }
+    json!([{
+        "allowedOrigins": t.allowed_origins,
+        "allowedMethods": ["GET", "HEAD", "PUT"],
+        "allowedHeaders": ["*"],
+        "exposedHeaders": ["*"],
+        "maxAgeInSeconds": PREFLIGHT_MAX_AGE_SECS,
+    }])
+}
+
+fn cors_of(blob_service: &Value) -> Value {
+    let rules = &blob_service["properties"]["cors"]["corsRules"];
+    if rules.is_array() { rules.clone() } else { json!([]) }
+}
+
+/// Whether deleted and overwritten files are kept as long as wanted.
+fn keeps_files(blob_service: &Value, days: Option<u32>) -> bool {
+    let kept = |k: &str| {
+        let p = &blob_service["properties"][k];
+        if p["enabled"] == true { p["days"].as_u64().unwrap_or(0) as u32 } else { 0 }
+    };
+    days.is_none_or(|d| kept("deleteRetentionPolicy") == d && kept("containerDeleteRetentionPolicy") == d)
+}
+
+/// Point-in-time backups of the documents. An account never goes back from continuous backups.
+fn backup_policy(days: u32) -> Value {
+    json!({ "type": "Continuous", "continuousModeProperties": { "tier": if days > 7 { "Continuous30Days" } else { "Continuous7Days" } } })
+}
+
+fn has_backups(cosmos: &Value, days: Option<u32>) -> bool {
+    let Some(days) = days.filter(|d| *d > 0) else { return true };
+    let (have, want) = (&cosmos["properties"]["backupPolicy"], backup_policy(days));
+    have["type"] == want["type"] && have["continuousModeProperties"]["tier"] == want["continuousModeProperties"]["tier"]
+}
+
+const API_LOCK: &str = "2020-05-01";
+
+/// The management lock on an account that holds data: nobody can delete the account before it is
+/// taken off. It doesn't cover single documents and files.
+fn lock_path(account: &str) -> String {
+    format!("{account}/providers/Microsoft.Authorization/locks/rondine-data")
+}
+
+async fn set_locks(c: &Clients, ids: &Ids, n: &Names, on: bool) -> Result<bool> {
+    let mut changed = false;
+    let mut accounts = vec![(ids.storage(n), API_STORAGE)];
+    // with every restored copy
+    for r in c.arm.list(&format!("{}/resources", ids.group()), API_RG).await? {
+        if r["type"].as_str().is_some_and(|v| v.eq_ignore_ascii_case("Microsoft.DocumentDB/databaseAccounts")) {
+            accounts.extend(r["id"].as_str().map(|id| (id.to_owned(), API_COSMOS)));
+        }
+    }
+    for (account, api) in accounts {
+        let path = lock_path(&account);
+        if c.arm.get(&account, api).await?.is_none() || c.arm.get(&path, API_LOCK).await?.is_some() == on {
+            continue;
+        }
+        if on {
+            let body = json!({ "properties": { "level": "CanNotDelete", "notes": "Production data. Taken off by rondine when the environment allows deleting its data." } });
+            c.arm.put_plain(&path, API_LOCK, &body).await?;
+        } else {
+            c.arm.delete(&path, API_LOCK).await?;
+        }
+        changed = true;
+    }
+    Ok(changed)
+}
+
+/// The blob service settings with other CORS rules: a PUT replaces all of them, so what someone
+/// else set (soft delete, versioning) is sent back unchanged.
+fn with_cors(blob_service: &Value, rules: Value, backup_days: Option<u32>) -> Value {
+    let mut properties = blob_service["properties"].as_object().cloned().unwrap_or_default();
+    properties.insert("cors".into(), json!({ "corsRules": rules }));
+    if let Some(days) = backup_days {
+        let keep = if days > 0 { json!({ "enabled": true, "days": days }) } else { json!({ "enabled": false }) };
+        properties.insert("deleteRetentionPolicy".into(), keep.clone());
+        properties.insert("containerDeleteRetentionPolicy".into(), keep);
+    }
+    json!({ "properties": properties })
+}
+
 fn storage_body(t: &TargetSpec) -> Value {
     json!({
         "location": t.region,
@@ -672,8 +853,8 @@ fn storage_body(t: &TargetSpec) -> Value {
     })
 }
 
-fn cosmos_body(t: &TargetSpec) -> Value {
-    json!({
+pub(super) fn cosmos_body(t: &TargetSpec) -> Value {
+    let mut body = json!({
         "location": t.region,
         "kind": "GlobalDocumentDB",
         "tags": tags(t, "documents"),
@@ -687,7 +868,11 @@ fn cosmos_body(t: &TargetSpec) -> Value {
             "disableLocalAuth": true,
             "minimalTlsVersion": "Tls12"
         }
-    })
+    });
+    if let Some(days) = t.backup_days.filter(|d| *d > 0) {
+        body["properties"]["backupPolicy"] = backup_policy(days);
+    }
+    body
 }
 
 fn container_body(id: &str, pk_path: &str) -> Value {
@@ -723,11 +908,19 @@ fn plan_body(t: &TargetSpec) -> Value {
     })
 }
 
-fn site_body(t: &TargetSpec, n: &Names, ids: &Ids, settings: &BTreeMap<String, String>, code: Option<&str>) -> Value {
-    let mut site_tags = tags(t, "function");
+fn site_tags(t: &TargetSpec, code: Option<&str>, registration: Option<&str>) -> Value {
+    let mut all = tags(t, "function");
     if let Some(h) = code {
-        site_tags["rondine:code"] = json!(h);
+        all["rondine:code"] = json!(h);
     }
+    if let Some(id) = registration {
+        all[access::REGISTRATION_TAG] = json!(id);
+    }
+    all
+}
+
+fn site_body(t: &TargetSpec, n: &Names, ids: &Ids, settings: &BTreeMap<String, String>, code: Option<&str>, registration: Option<&str>) -> Value {
+    let site_tags = site_tags(t, code, registration);
     json!({
         "location": t.region,
         "kind": "functionapp,linux",
@@ -738,6 +931,8 @@ fn site_body(t: &TargetSpec, n: &Names, ids: &Ids, settings: &BTreeMap<String, S
             "httpsOnly": true,
             "siteConfig": {
                 "minTlsVersion": "1.2",
+                // Azure answers browsers' preflight requests itself, so the app never sees them
+                "cors": { "allowedOrigins": t.allowed_origins, "supportCredentials": false },
                 "appSettings": settings.iter().map(|(k, v)| json!({ "name": k, "value": v })).collect::<Vec<_>>()
             },
             "functionAppConfig": {
@@ -753,12 +948,39 @@ fn site_body(t: &TargetSpec, n: &Names, ids: &Ids, settings: &BTreeMap<String, S
     })
 }
 
-async fn ensure_group(c: &Clients, t: &TargetSpec, ids: &Ids) -> Result<()> {
-    if let Some(g) = c.arm.get(&ids.group(), API_RG).await? {
-        check_owner("resource group", &ids.rg, &tag_map(&g), t)?;
+/// The data lock is a tag on the resource group, which a plain `down` leaves behind.
+const LOCK_TAG: &str = "rondine:data-lock";
+
+fn is_locked(group: &Value) -> bool {
+    group["tags"][LOCK_TAG] == "true"
+}
+
+/// The group's tags after `up`: a PUT replaces them all, so what others added is sent back.
+fn group_tags(t: &TargetSpec, group: Option<&Value>) -> Value {
+    let mut all = group.and_then(|g| g["tags"].as_object()).cloned().unwrap_or_default();
+    all.extend(tags(t, "target").as_object().cloned().unwrap_or_default());
+    match t.lock_data {
+        Some(true) => drop(all.insert(LOCK_TAG.into(), "true".into())),
+        Some(false) => drop(all.remove(LOCK_TAG)),
+        None => {}
     }
-    c.arm.put(&ids.group(), API_RG, &json!({ "location": t.region, "tags": tags(t, "target") })).await?;
+    Value::Object(all)
+}
+
+async fn ensure_group(c: &Clients, t: &TargetSpec, ids: &Ids) -> Result<()> {
+    let have = c.arm.get(&ids.group(), API_RG).await?;
+    if let Some(g) = &have {
+        check_owner("resource group", &ids.rg, &tag_map(g), t)?;
+    }
+    c.arm.put(&ids.group(), API_RG, &json!({ "location": t.region, "tags": group_tags(t, have.as_ref()) })).await?;
     Ok(())
+}
+
+/// Whether the data lock is on in the cloud, whatever the deploy crate says now.
+pub async fn data_locked(c: &Clients, t: &TargetSpec, _: &ManifestSpec) -> Result<bool> {
+    let account = identity(c, t).await?;
+    let ids = Ids::new(&account, &Names::new(t));
+    Ok(c.arm.get(&ids.group(), API_RG).await?.is_some_and(|g| is_locked(&g)))
 }
 
 async fn ensure_owned(c: &Clients, t: &TargetSpec, kind: &str, path: &str, api: &str, name: &str) -> Result<Option<Value>> {
@@ -784,7 +1006,7 @@ async fn ensure_vault(c: &Clients, t: &TargetSpec, ids: &Ids, n: &Names, tenant:
 /// Uploads the package. It is several megabytes, so a dropped connection starts it again, `pause`
 /// apart; so does a 409, the answer while the server still works on an upload that was cut off.
 async fn upload(http: &reqwest::Client, base: &str, token: &str, zip: &[u8], pause: Duration) -> Result<()> {
-    const ATTEMPTS: usize = 4;
+    const ATTEMPTS: u32 = 6;
     for attempt in 1.. {
         let sent = http
             .post(format!("{base}/api/publish?RemoteBuild=false&Deployer=rondine"))
@@ -797,15 +1019,17 @@ async fn upload(http: &reqwest::Client, base: &str, token: &str, zip: &[u8], pau
         match sent {
             Ok(res) if res.status().is_success() => return Ok(()),
             Ok(res) if res.status().as_u16() == 409 && (2..ATTEMPTS).contains(&attempt) => {}
+            // the deployment endpoint restarts when the app's settings change
+            Ok(res) if matches!(res.status().as_u16(), 502..=504) && attempt < ATTEMPTS => {}
             Ok(res) => {
                 let status = res.status().as_u16();
-                return Err(Error::unavailable(format!("deployment: HTTP {status}: {}", res.text().await.unwrap_or_default())));
+                return Err(Error::unavailable(format!("deployment: HTTP {status}: {}", res.text().await.unwrap_or_default().chars().take(300).collect::<String>())));
             }
             // too slow for the limit once is too slow again
             Err(e) if attempt == ATTEMPTS || e.is_timeout() && !e.is_connect() => return Err(transport("deployment")(e)),
             Err(_) => {}
         }
-        tokio::time::sleep(pause).await;
+        tokio::time::sleep(pause * attempt).await;
     }
     unreachable!("the last attempt returns")
 }
@@ -839,6 +1063,22 @@ pub async fn apply(c: &Clients, t: &TargetSpec, m: &ManifestSpec, artifact: &Art
     let ids = Ids::new(&account, &n);
     let tenant = tenant_of(c, &account).await?;
 
+    // what this app needs from others comes first: without it, nothing is changed
+    let mut called = Vec::new();
+    for (name, at, app) in access::called_apps(c, t, m, &account).await? {
+        called.push(app.ok_or_else(|| {
+            Error::invalid(format!("this app calls `{name}`, which is not deployed in env `{}`, target `{}`; deploy it first", at.env, at.target))
+        })?);
+    }
+    let registration = match t.app_registration.as_deref().filter(|_| t.private) {
+        Some(name) => {
+            let r = access::ensure_registration(c, t, &tenant, name).await?;
+            log(format!("app registration {name}"));
+            Some(r)
+        }
+        None => None,
+    };
+
     let inventory = c.arm.list(&format!("{}/resources", ids.group()), API_RG).await?;
     let missing = unregistered(c, &account, &inventory).await?;
     if !missing.is_empty() {
@@ -854,6 +1094,12 @@ pub async fn apply(c: &Clients, t: &TargetSpec, m: &ManifestSpec, artifact: &Art
     ensure_owned(c, t, "storage account", &sa, API_STORAGE, &n.storage_account()).await?;
     c.arm.put(&sa, API_STORAGE, &storage_body(t)).await?;
     log(format!("storage account {}", n.storage_account()));
+    let blob_service = format!("{sa}/blobServices/default");
+    let have = c.arm.get(&blob_service, API_STORAGE).await?.unwrap_or(Value::Null);
+    if cors_of(&have) != wanted_cors(t) || !keeps_files(&have, t.backup_days) {
+        c.arm.put_plain(&blob_service, API_STORAGE, &with_cors(&have, wanted_cors(t), t.backup_days)).await?;
+        log("browser access to blobs, and how long deleted files are kept".to_owned());
+    }
     for (_, container) in desired_containers(m, &n) {
         c.arm.put(&format!("{sa}/blobServices/default/containers/{container}"), API_STORAGE, &json!({ "properties": { "publicAccess": "None" } })).await?;
         log(format!("blob container {container}"));
@@ -861,6 +1107,32 @@ pub async fn apply(c: &Clients, t: &TargetSpec, m: &ManifestSpec, artifact: &Art
     for (_, queue) in desired_queues(m, &n) {
         c.arm.put(&format!("{sa}/queueServices/default/queues/{queue}"), API_STORAGE, &json!({ "properties": {} })).await?;
         log(format!("queue {queue}"));
+    }
+
+    if let Some(a) = &t.assets {
+        let container = n.blob_container(rondine::assets::BUCKET);
+        let (oid, kind) = deployer(c).await?;
+        // this account takes no shared keys, so whoever deploys gets access to this one container
+        assign_role(c, &ids, &format!("{sa}/blobServices/default/containers/{container}"), roles::STORAGE_BLOB_DATA_CONTRIBUTOR, &oid, kind).await?;
+        let account = n.storage_account();
+        let bindings = crate::bindings::Bindings { buckets: HashMap::from([(crate::bindings::env_key(rondine::assets::BUCKET), container)]), ..Default::default() };
+        let auth = crate::storage::StorageAuth::Token(c.credential.clone());
+        let storage = crate::storage::Storage::new(c.http.clone(), &account, &format!("https://{account}.blob.core.windows.net"), &format!("https://{account}.queue.core.windows.net"), auth);
+        let store = crate::blobs::AzureBlobStore::new(Arc::new(storage), Arc::new(bindings));
+        // a new role takes up to a few minutes to work
+        let mut attempt = 0;
+        while let Err(e) = rondine::blob::BlobStore::list(&store, rondine::assets::BUCKET, "", None, 1).await {
+            attempt += 1;
+            if attempt == 60 || !e.to_string().contains("403") {
+                return Err(e);
+            }
+            if attempt == 1 {
+                log("waiting for access to the static files (can take a few minutes)".to_owned());
+            }
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        }
+        let new = a.publish(&store).await?;
+        log(format!("static files ({} files, {new} new)", a.index.len()));
     }
 
     // documents
@@ -877,6 +1149,12 @@ pub async fn apply(c: &Clients, t: &TargetSpec, m: &ManifestSpec, artifact: &Art
     }
     c.arm.put(&format!("{cosmos}/sqlDatabases/{db}/containers/{LEASE_CONTAINER}"), API_COSMOS, &container_body(LEASE_CONTAINER, "/id")).await?;
 
+    if let Some(on) = t.lock_data {
+        if set_locks(c, &ids, &n, on).await? {
+            log(format!("deletion locks {}", if on { "on" } else { "off" }));
+        }
+    }
+
     // secrets
     ensure_vault(c, t, &ids, &n, &tenant).await?;
     log(format!("key vault {}", n.key_vault()));
@@ -885,14 +1163,22 @@ pub async fn apply(c: &Clients, t: &TargetSpec, m: &ManifestSpec, artifact: &Art
         assign_role(c, &ids, &ids.vault(&n), roles::KEY_VAULT_SECRETS_OFFICER, &oid, kind).await?;
     }
 
+    // the keys for the apps it calls
+    for a in called.iter().filter(|a| a.access == Access::Key) {
+        let key = access::ensure_key(c, a, &n).await?;
+        let url = secret_url(&vault_uri(&n), &access::key_secret(&a.name));
+        store_secret(c, t, &access::key_secret(&a.name), &url, &key, true).await?;
+        log(format!("key to call {}", a.name));
+    }
+
     // compute
-    let settings = app_settings(t, &n, m);
+    let settings = app_settings(t, &n, m, &access::access_of(&called));
     ensure_owned(c, t, "plan", &ids.plan(&n), API_WEB, &n.plan()).await?;
     c.arm.put(&ids.plan(&n), API_WEB, &plan_body(t)).await?;
     let site_name = n.function_app();
     let existing = ensure_owned(c, t, "function app", &ids.site(&n), API_WEB, &site_name).await?;
     let deployed = existing.as_ref().and_then(|s| tag_map(s).get("rondine:code").cloned());
-    let site = c.arm.put(&ids.site(&n), API_WEB, &site_body(t, &n, &ids, &settings, deployed.as_deref())).await?;
+    let site = c.arm.put(&ids.site(&n), API_WEB, &site_body(t, &n, &ids, &settings, deployed.as_deref(), registration.as_ref().map(|r| r.client_id.as_str()))).await?;
     log(format!("function app {site_name}"));
     let principal = site["identity"]["principalId"].as_str().ok_or_else(|| Error::unavailable("the function app has no managed identity"))?.to_owned();
 
@@ -902,6 +1188,24 @@ pub async fn apply(c: &Clients, t: &TargetSpec, m: &ManifestSpec, artifact: &Art
     }
     c.arm.put(&cosmos_assignment_path(&ids, &n, &principal, &db), API_COSMOS, &cosmos_assignment_body(&ids, &n, &principal, &db)).await?;
     log("permissions".to_owned());
+    for a in called.iter().filter(|a| a.access != Access::Key) {
+        access::accept(c, a, &principal).await?;
+        log(format!("access to {}", a.name));
+    }
+    // on before the code that relies on it, off only after the code that no longer does
+    if registration.is_some() {
+        access::protect(c, &ids.site(&n), &principal, &tenant, registration.as_ref()).await?;
+        log("only its callers may call it".to_owned());
+    }
+
+    // before the app switches: if this stops halfway, the next `up` finishes it
+    if restore::data_in_use(c, t).await? != t.data {
+        let g = c.arm.get(&ids.group(), API_RG).await?.unwrap_or(Value::Null);
+        let mut tags = g["tags"].as_object().cloned().unwrap_or_default();
+        restore::mark_in_use(t, &mut tags);
+        c.arm.put(&ids.group(), API_RG, &json!({ "location": t.region, "tags": tags })).await?;
+        log(format!("tables in use: {}", t.data.as_deref().unwrap_or("original")));
+    }
 
     // configuration (replaces every setting, so removed variables disappear)
     c.arm.put_plain(&format!("{}/config/appsettings", ids.site(&n)), API_WEB, &json!({ "properties": settings })).await?;
@@ -914,10 +1218,12 @@ pub async fn apply(c: &Clients, t: &TargetSpec, m: &ManifestSpec, artifact: &Art
             .map(str::to_owned)
             .unwrap_or_else(|| format!("{site_name}.scm.azurewebsites.net"));
         deploy(c, &scm, artifact).await?;
-        let mut site_tags = tags(t, "function");
-        site_tags["rondine:code"] = json!(artifact.hash);
+        let site_tags = site_tags(t, Some(&artifact.hash), registration.as_ref().map(|r| r.client_id.as_str()));
         c.arm.send(reqwest::Method::PATCH, &ids.site(&n), API_WEB, Some(&json!({ "tags": site_tags }))).await?;
         log(format!("function app {site_name} (new code {})", artifact.hash));
+    }
+    if registration.is_none() && access::protect(c, &ids.site(&n), &principal, &tenant, None).await? {
+        log("app registration no longer used".to_owned());
     }
     let host = site["properties"]["defaultHostName"].as_str().map(|h| format!("https://{h}/"));
     if let Some(u) = &host {
@@ -955,26 +1261,17 @@ pub async fn down(c: &Clients, t: &TargetSpec, m: &ManifestSpec, delete_data: bo
     let ids = Ids::new(&account, &n);
     let Some(group) = c.arm.get(&ids.group(), API_RG).await? else { return Ok(()) };
     check_owner("resource group", &ids.rg, &tag_map(&group), t)?;
+    if delete_data {
+        check_unlocked(t, is_locked(&group))?;
+    }
 
-    if let Some(site) = c.arm.get(&ids.site(&n), API_WEB).await? {
-        check_owner("function app", &n.function_app(), &tag_map(&site), t)?;
-        if let Some(principal) = site["identity"]["principalId"].as_str() {
-            for (scope, role) in function_roles(&ids, &n) {
-                let path = format!("{scope}/providers/Microsoft.Authorization/roleAssignments/{}", assignment_name(&scope, role, principal));
-                c.arm.delete(&path, API_AUTH).await?;
-            }
-            if c.arm.get(&ids.cosmos(&n), API_COSMOS).await?.is_some() {
-                c.arm.delete(&cosmos_assignment_path(&ids, &n, principal, &n.database(&m.app)), API_COSMOS).await?;
-            }
-        }
-        c.arm.delete(&ids.site(&n), API_WEB).await?;
-        log(format!("function app {}", n.function_app()));
+    // the locks also keep permissions on the locked accounts from being removed
+    let relock = set_locks(c, &ids, &n, false).await?;
+    let removed = remove_compute(c, t, m, &account, &ids, &n, log).await;
+    if relock && !delete_data {
+        set_locks(c, &ids, &n, true).await?;
     }
-    if let Some(p) = c.arm.get(&ids.plan(&n), API_WEB).await? {
-        check_owner("plan", &n.plan(), &tag_map(&p), t)?;
-        c.arm.delete(&ids.plan(&n), API_WEB).await?;
-        log(format!("plan {}", n.plan()));
-    }
+    removed?;
     if !delete_data {
         return Ok(());
     }
@@ -983,8 +1280,39 @@ pub async fn down(c: &Clients, t: &TargetSpec, m: &ManifestSpec, delete_data: bo
         let name = r["name"].as_str().unwrap_or_default();
         check_owner(r["type"].as_str().unwrap_or("resource"), name, &tag_map(r), t)?;
     }
+    if let Some(name) = &t.app_registration {
+        if access::delete_registration(c, t, &tenant_of(c, &account).await?, name).await? {
+            log(format!("app registration {name}"));
+        }
+    }
     c.arm.delete(&ids.group(), API_RG).await?;
     log(format!("resource group {} (data deleted; the key vault stays soft-deleted for 7 days and is recovered by the next `up`)", ids.rg));
+    Ok(())
+}
+
+async fn remove_compute(c: &Clients, t: &TargetSpec, m: &ManifestSpec, account: &str, ids: &Ids, n: &Names, log: &(dyn Fn(String) + Sync)) -> Result<()> {
+    if let Some(site) = c.arm.get(&ids.site(n), API_WEB).await? {
+        check_owner("function app", &n.function_app(), &tag_map(&site), t)?;
+        for a in access::called_apps(c, t, m, account).await?.into_iter().filter_map(|(_, _, a)| a) {
+            access::revoke(c, &a, n, site["identity"]["principalId"].as_str()).await?;
+        }
+        if let Some(principal) = site["identity"]["principalId"].as_str() {
+            for (scope, role) in function_roles(ids, n) {
+                let path = format!("{scope}/providers/Microsoft.Authorization/roleAssignments/{}", assignment_name(&scope, role, principal));
+                c.arm.delete(&path, API_AUTH).await?;
+            }
+            if c.arm.get(&ids.cosmos(n), API_COSMOS).await?.is_some() {
+                c.arm.delete(&cosmos_assignment_path(ids, n, principal, &n.database(&m.app)), API_COSMOS).await?;
+            }
+        }
+        c.arm.delete(&ids.site(n), API_WEB).await?;
+        log(format!("function app {}", n.function_app()));
+    }
+    if let Some(p) = c.arm.get(&ids.plan(n), API_WEB).await? {
+        check_owner("plan", &n.plan(), &tag_map(&p), t)?;
+        c.arm.delete(&ids.plan(n), API_WEB).await?;
+        log(format!("plan {}", n.plan()));
+    }
     Ok(())
 }
 
@@ -1022,6 +1350,11 @@ pub async fn secret_set(c: &Clients, t: &TargetSpec, name: &str, value: &str) ->
     let (oid, kind) = deployer(c).await?;
     assign_role(c, &ids, &ids.vault(&n), roles::KEY_VAULT_SECRETS_OFFICER, &oid, kind).await?;
     let url = secret_url(&vault_uri(&n), &n.secret(name));
+    store_secret(c, t, name, &url, value, false).await
+}
+
+/// Writes a secret of this target. `only_if_new`: not if it already has this value.
+async fn store_secret(c: &Clients, t: &TargetSpec, name: &str, url: &str, value: &str, only_if_new: bool) -> Result<String> {
     let kv = vault_client(c);
     let pairs: Vec<(String, String)> = tags(t, name)
         .as_object()
@@ -1030,11 +1363,14 @@ pub async fn secret_set(c: &Clients, t: &TargetSpec, name: &str, value: &str) ->
     // a new role assignment takes up to a few minutes to apply to the data plane
     let mut last = None;
     for _ in 0..24 {
-        match kv.describe(&url).await {
+        match kv.describe(url).await {
             Ok(Some(existing)) => {
                 let tags: HashMap<String, String> =
                     existing.iter().filter_map(|(k, v)| Some((k.clone(), v.as_str()?.to_owned()))).collect();
-                check_owner("secret", &n.secret(name), &tags, t)?;
+                check_owner("secret", &Names::new(t).secret(name), &tags, t)?;
+                if only_if_new && kv.get(url).await?.as_deref() == Some(value) {
+                    return Ok(url.to_owned());
+                }
             }
             Ok(None) => {}
             Err(e) if e.message().contains("access denied") || e.message().contains("HTTP 403") => {
@@ -1044,7 +1380,7 @@ pub async fn secret_set(c: &Clients, t: &TargetSpec, name: &str, value: &str) ->
             }
             Err(e) => return Err(e),
         }
-        return kv.set(&url, value, &pairs).await;
+        return kv.set(url, value, &pairs).await;
     }
     Err(last.unwrap_or_else(|| Error::unavailable("Key Vault did not accept the secret")))
 }
@@ -1054,6 +1390,41 @@ mod tests {
     use super::super::spec::{BucketSpec, QueueSpec, SecretSpec, TableSpec, VarSpec};
     use super::*;
 
+    #[test]
+    fn the_data_lock_stays_until_it_is_taken_off() {
+        let mut t = super::super::spec::tests::target();
+        t.lock_data = Some(true);
+        let mut group = json!({ "tags": { "cost-center": "42" } });
+        group["tags"] = group_tags(&t, Some(&group));
+        assert!(is_locked(&group));
+        assert_eq!(group["tags"]["cost-center"], "42", "other people's tags are kept");
+        // no longer marked as production: still locked
+        t.lock_data = None;
+        group["tags"] = group_tags(&t, Some(&group));
+        assert!(is_locked(&group) && check_unlocked(&t, is_locked(&group)).is_err());
+        assert!(matches!(lock_change(t.lock_data, true), Some(Change::Attention(_))));
+        // allowed in code, but not deployed yet: still locked
+        t.lock_data = Some(false);
+        assert!(check_unlocked(&t, is_locked(&group)).is_err());
+        group["tags"] = group_tags(&t, Some(&group));
+        assert!(!is_locked(&group) && check_unlocked(&t, false).is_ok());
+        // never deployed with the lock, but marked as production
+        t.lock_data = Some(true);
+        assert!(check_unlocked(&t, false).is_err());
+    }
+
+    #[test]
+    fn browser_access_keeps_the_other_blob_settings() {
+        let mut t = super::super::spec::tests::target();
+        assert_eq!(cors_of(&Value::Null), wanted_cors(&t), "nothing to do without allowed websites");
+        t.allowed_origins = vec!["https://app.acme.com".into()];
+        let have = json!({ "properties": { "deleteRetentionPolicy": { "enabled": true, "days": 7 }, "cors": { "corsRules": [] } } });
+        let body = with_cors(&have, wanted_cors(&t), None);
+        assert_eq!(body["properties"]["deleteRetentionPolicy"]["days"], 7);
+        assert_eq!(cors_of(&body), wanted_cors(&t));
+        assert_eq!(cors_of(&body)[0]["allowedOrigins"], json!(["https://app.acme.com"]));
+    }
+
     fn spec(env: &str) -> TargetSpec {
         let mut t = super::super::spec::tests::target();
         t.env = env.into();
@@ -1062,6 +1433,7 @@ mod tests {
 
     fn manifest() -> ManifestSpec {
         ManifestSpec {
+            calls: vec![],
             app: "orders".into(),
             tables: vec![TableSpec { name: "orders".into(), indexes: vec![] }],
             buckets: vec![BucketSpec { name: "invoices".into() }],
@@ -1090,7 +1462,7 @@ mod tests {
         t.secret_refs.insert("STRIPE_KEY".into(), "https://corp.vault.azure.net/secrets/stripe".into());
         let m = manifest();
         let n = Names::new(&t);
-        let s = app_settings(&t, &n, &m);
+        let s = app_settings(&t, &n, &m, &BTreeMap::new());
         assert_eq!(s["SUPPORT_EMAIL"], "help@acme.com");
         assert_eq!(s["FOOTER"], "thanks");
         assert_eq!(s["RONDINE_SECRET_WEBHOOK_TOKEN"], "WEBHOOK-TOKEN");
@@ -1105,6 +1477,19 @@ mod tests {
         assert_eq!(b.container("orders").unwrap(), "orders");
         assert_eq!(b.queue_endpoint, format!("https://{}.queue.core.windows.net", n.storage_account()));
         assert!(!s.values().any(|v| v.contains("help@acme.com") && v.starts_with("https")), "no values leak into refs");
+    }
+
+    #[test]
+    fn backups_of_documents_and_files() {
+        let mut t = spec("prod");
+        assert!(cosmos_body(&t)["properties"].get("backupPolicy").is_none(), "left as it is");
+        t.backup_days = Some(7);
+        let body = cosmos_body(&t);
+        assert_eq!(body["properties"]["backupPolicy"]["continuousModeProperties"]["tier"], "Continuous7Days");
+        assert!(has_backups(&body, Some(7)) && !has_backups(&body, Some(30)) && has_backups(&body, Some(0)));
+        let blobs = with_cors(&json!({}), json!([]), Some(7));
+        assert!(keeps_files(&blobs, Some(7)) && !keeps_files(&blobs, Some(30)) && keeps_files(&blobs, None));
+        assert!(!keeps_files(&blobs, Some(0)) && keeps_files(&json!({}), Some(0)));
     }
 
     #[test]
@@ -1125,13 +1510,14 @@ mod tests {
         assert_eq!(vault_body(&t, "tid", false)["properties"]["enableRbacAuthorization"], true);
         assert_eq!(vault_body(&t, "tid", true)["properties"]["createMode"], "recover");
         assert_eq!(plan_body(&t)["sku"]["tier"], "FlexConsumption");
-        let site = site_body(&t, &n, &ids, &BTreeMap::from([("A".to_owned(), "1".to_owned())]), Some("abc"));
+        let site = site_body(&t, &n, &ids, &BTreeMap::from([("A".to_owned(), "1".to_owned())]), Some("abc"), None);
         assert_eq!(site["identity"]["type"], "SystemAssigned");
         assert_eq!(site["tags"]["rondine:code"], "abc");
         assert_eq!(site["properties"]["functionAppConfig"]["runtime"]["name"], "custom");
         assert_eq!(site["properties"]["functionAppConfig"]["deployment"]["storage"]["authentication"]["type"], "SystemAssignedIdentity");
         assert!(site["properties"]["serverFarmId"].as_str().unwrap().ends_with(&format!("/serverfarms/{}", n.plan())));
         assert_eq!(site["properties"]["siteConfig"]["appSettings"][0], json!({ "name": "A", "value": "1" }));
+        assert_eq!(site["properties"]["siteConfig"]["cors"]["allowedOrigins"], json!(t.allowed_origins));
     }
 
     #[test]

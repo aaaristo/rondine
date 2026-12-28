@@ -1,9 +1,13 @@
+use crate::extension::vars_of;
 use crate::topology::{Env, Environments, Replication, Target};
 use rondine::app::Manifest;
 use serde::Serialize;
+use std::collections::BTreeMap;
 
-/// Version of the CLI ⇄ deploy binary protocol.
-pub const PROTOCOL_VERSION: u32 = 1;
+/// Version of the CLI ⇄ deploy binary protocol. 2 added allowed origins, extensions, static files, private apps and
+/// calls between apps, which an
+/// older CLI would silently leave out.
+pub const PROTOCOL_VERSION: u32 = 2;
 
 /// What `<deploy binary> __rondine describe` prints.
 #[derive(Debug, Serialize)]
@@ -12,6 +16,8 @@ pub struct Describe {
     pub deploy_version: &'static str,
     pub manifest: Manifest,
     pub default_env: Option<String>,
+    /// The folder with the web app's static files.
+    pub assets: Option<String>,
     pub environments: Vec<EnvDescribe>,
     /// Problems found by [`crate::check`]; the CLI refuses to deploy while there are any.
     pub errors: Vec<String>,
@@ -26,16 +32,32 @@ pub struct EnvDescribe {
     pub replication: Option<Replication>,
     pub vars: std::collections::BTreeMap<String, String>,
     pub secrets: std::collections::BTreeSet<String>,
+    pub allowed_origins: std::collections::BTreeSet<String>,
+    pub allow_data_deletion: bool,
+    /// Days of backups to set up; `None` leaves the cloud as it is.
+    pub backup_days: Option<u32>,
+    pub private: bool,
+    pub callees: BTreeMap<String, rondine::calls::Callee>,
+    /// Target → variables its extensions provide.
+    pub extension_vars: BTreeMap<String, BTreeMap<String, String>>,
 }
 
 impl EnvDescribe {
-    fn new(name: &str, e: &Env) -> Self {
-        EnvDescribe { name: name.to_owned(), production: e.production, targets: e.targets.clone(), leader: e.leader.clone(), replication: e.replication.clone(), vars: e.vars.clone(), secrets: e.secrets.clone() }
+    fn new(app: &str, name: &str, e: &Env) -> Self {
+        let extension_vars = e
+            .targets
+            .iter()
+            .map(|t| (t.name().to_owned(), vars_of(app, name, e, t).into_iter().map(|(_, k, v)| (k, v)).collect()))
+            .collect();
+        EnvDescribe { name: name.to_owned(), production: e.production, targets: e.targets.clone(), leader: e.leader.clone(), replication: e.replication.clone(), vars: e.vars.clone(), secrets: e.secrets.clone(), allowed_origins: e.allowed_origins.clone(), allow_data_deletion: e.allow_data_deletion, backup_days: e.wanted_backup_days(), private: e.private, callees: e.callees.clone(), extension_vars }
     }
 }
 
 pub fn describe(app: &rondine::App, envs: &Environments) -> Describe {
-    let manifest = app.manifest();
+    let mut manifest = app.manifest();
+    if envs.assets.is_some() {
+        manifest.buckets.push(rondine::blob::BucketDescriptor { name: rondine::assets::BUCKET, replicate: false });
+    }
     let mut errors: Vec<String> = match app.validate() {
         Ok(()) => Vec::new(),
         Err(errs) => errs.into_iter().map(|e| format!("app: {e}")).collect(),
@@ -46,7 +68,8 @@ pub fn describe(app: &rondine::App, envs: &Environments) -> Describe {
         deploy_version: env!("CARGO_PKG_VERSION"),
         manifest,
         default_env: envs.default_env.clone(),
-        environments: envs.envs.iter().map(|(n, e)| EnvDescribe::new(n, e)).collect(),
+        assets: envs.assets.clone(),
+        environments: envs.envs.iter().map(|(n, e)| EnvDescribe::new(app.name(), n, e)).collect(),
         errors,
     }
 }

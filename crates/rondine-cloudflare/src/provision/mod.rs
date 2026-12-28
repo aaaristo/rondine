@@ -54,11 +54,13 @@
 
 pub mod api;
 pub mod build;
+mod rollback;
 pub mod script;
 mod spec;
 mod target;
 
 pub use api::{Api, Part};
 pub use build::{Bundle, Tools};
+pub use rollback::rollback;
 pub use spec::{BucketSpec, IndexSpec, ManifestSpec, Names, QueueSpec, ScheduleSpec, TableSpec, TargetSpec};
-pub use target::{apply, down, plan, secret_set, secret_status, status, Artifact, Change, Clients, Outputs, Plan, SecretStatus, Status, Step};
+pub use target::{apply, data_locked, down, plan, secret_set, secret_status, status, Artifact, Change, Clients, Outputs, Plan, SecretStatus, Status, Step};

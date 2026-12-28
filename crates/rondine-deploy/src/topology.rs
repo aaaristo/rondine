@@ -1,4 +1,5 @@
 use crate::providers::{aws::AwsTarget, azure::AzureTarget, cloudflare::CloudflareTarget, gcp::GcpTarget, local::LocalTarget};
+pub use rondine::calls::Callee;
 use rondine::{Resource, ResourceKind};
 use serde::Serialize;
 
@@ -79,13 +80,13 @@ impl Target {
         }
     }
 
-    pub(crate) fn generator(&self) -> Option<&crate::generator::GeneratorRef> {
+    pub(crate) fn extensions(&self) -> &[crate::extension::ExtensionRef] {
         match self {
-            Target::Aws(t) => t.generator.as_ref(),
-            Target::Azure(t) => t.generator.as_ref(),
-            Target::Gcp(t) => t.generator.as_ref(),
-            Target::Cloudflare(t) => t.generator.as_ref(),
-            Target::Local(_) => None,
+            Target::Aws(t) => &t.extensions,
+            Target::Azure(t) => &t.extensions,
+            Target::Gcp(t) => &t.extensions,
+            Target::Cloudflare(t) => &t.extensions,
+            Target::Local(_) => &[],
         }
     }
 
@@ -141,6 +142,16 @@ impl TargetName for &Target {
     }
 }
 
+/// A called app by its environment and target (see [`Env::callee`]).
+pub fn callee(env: impl Into<String>, target: impl TargetName) -> Callee {
+    Callee { env: Some(env.into()), target: Some(target.target_name()), ..Default::default() }
+}
+
+/// A called app by its address. The call carries no identity, so the address must be public.
+pub fn callee_url(url: impl Into<String>) -> Callee {
+    Callee { url: Some(url.into()), ..Default::default() }
+}
+
 /// A replication link between two targets.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Link {
@@ -192,6 +203,9 @@ impl Replication {
     }
 }
 
+/// How long production keeps backups by default: the longest that every cloud offers.
+pub const DEFAULT_BACKUP_DAYS: u32 = 7;
+
 /// One environment: its targets, leaders and replication.
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct Env {
@@ -206,15 +220,69 @@ pub struct Env {
     pub vars: std::collections::BTreeMap<String, String>,
     /// Secrets this environment provides; values live in each target's secret store.
     pub secrets: std::collections::BTreeSet<String>,
+    /// Websites that may call the API from a browser and use presigned URLs (CORS).
+    pub allowed_origins: std::collections::BTreeSet<String>,
+    /// Takes the data lock off (see [`Env::allow_data_deletion`]).
+    pub allow_data_deletion: bool,
+    /// Days of backups: 0 for none, `None` for the default ([`DEFAULT_BACKUP_DAYS`] in production).
+    pub backup_days: Option<u32>,
+    /// Only apps that declare a call to this one can reach it (see [`Env::private`]).
+    pub private: bool,
+    /// Where the apps this one calls run.
+    pub callees: std::collections::BTreeMap<String, Callee>,
 }
 
 impl Env {
     pub fn new() -> Self {
         Self::default()
     }
-    /// Marks this environment as production: it gets accounts, subscriptions and projects of its own.
+    /// Marks this environment as production: it gets accounts, subscriptions and projects of its own,
+    /// and `rondine down --delete-data` refuses to delete its data. `rondine up` records that lock in
+    /// the cloud too, so it holds even if this mark is removed later. The cloud's own deletion
+    /// protection is turned on, and backups are kept for 7 days (see [`Env::backups`]).
     pub fn production(mut self) -> Self {
         self.production = true;
+        self
+    }
+    /// Lets `rondine down --delete-data` delete this environment's data although it is, or was,
+    /// production. Takes effect with the next `rondine up`. Remove it again to put the lock back.
+    pub fn allow_data_deletion(mut self) -> Self {
+        self.allow_data_deletion = true;
+        self
+    }
+    /// How long to keep backups, in whole days: `.backups(35.days())`. Tables can be restored to any
+    /// moment in that time, and overwritten or deleted files are kept as long, except on Cloudflare,
+    /// which has no backups of files. Google Cloud offers 7 days, Azure 7 or 30, AWS 1 to 35 and
+    /// Cloudflare always keeps what the account's plan includes. Longer periods cost more.
+    pub fn backups(mut self, keep: std::time::Duration) -> Self {
+        self.backup_days = Some((keep.as_secs() / 86_400) as u32);
+        self
+    }
+    /// Turns backups off, also in production.
+    pub fn no_backups(mut self) -> Self {
+        self.backup_days = Some(0);
+        self
+    }
+    /// The days of backups to set up; `None` leaves the cloud as it is.
+    pub fn wanted_backup_days(&self) -> Option<u32> {
+        self.backup_days.or(self.production.then_some(DEFAULT_BACKUP_DAYS))
+    }
+    /// Takes the app off the internet: only apps that declare a call to it, in the same account,
+    /// reach its endpoints. Queues, schedules, change handlers and presigned URLs keep working.
+    pub fn private(mut self) -> Self {
+        self.private = true;
+        self
+    }
+    /// Where an app that this one calls runs. Without it, that is the environment and target with
+    /// the same names as the caller's. It must be in the same account, and on AWS and Google Cloud
+    /// in the same region.
+    ///
+    /// ```ignore
+    /// .callee("billing", callee("prod", "aws-eu"))
+    /// .callee("billing", callee_url("http://localhost:8701")) // `rondine start`, or any HTTPS API
+    /// ```
+    pub fn callee(mut self, app: impl Into<String>, at: Callee) -> Self {
+        self.callees.insert(app.into(), at);
         self
     }
     pub fn target(mut self, t: impl Into<Target>) -> Self {
@@ -244,6 +312,13 @@ impl Env {
         self.secrets.insert(name.to_owned());
         self
     }
+    /// Lets these websites call the API from a browser, and use presigned URLs to upload and
+    /// download files: `.allow_origins(["https://app.acme.com", "http://localhost:5173"])`.
+    /// `"*"` allows every website. Browsers don't send cookies along; use the `Authorization` header.
+    pub fn allow_origins<S: Into<String>>(mut self, origins: impl IntoIterator<Item = S>) -> Self {
+        self.allowed_origins.extend(origins.into_iter().map(Into::into));
+        self
+    }
 }
 
 /// All environments of an app, for example `dev`, `staging` and `prod`.
@@ -251,6 +326,7 @@ impl Env {
 pub struct Environments {
     pub(crate) envs: Vec<(String, Env)>,
     pub(crate) default_env: Option<String>,
+    pub(crate) assets: Option<String>,
 }
 
 impl Environments {
@@ -259,6 +335,15 @@ impl Environments {
     }
     pub fn env(mut self, name: impl Into<String>, env: Env) -> Self {
         self.envs.push((name.into(), env));
+        self
+    }
+    /// The folder with the built web app, relative to the workspace root, such as `web/dist`. Its
+    /// files are part of every release and are served at the app's own address wherever no endpoint
+    /// matches: `/` is `index.html`, and so is any page the folder doesn't have, unless it has a
+    /// `404.html`. Build the web app before `rondine build` or `rondine up`. Everyone can read these
+    /// files; hidden ones (`.env`) are left out.
+    pub fn assets(mut self, dir: impl Into<String>) -> Self {
+        self.assets = Some(dir.into());
         self
     }
     /// The environment the CLI uses when none is given.

@@ -39,6 +39,8 @@ pub enum ScriptBinding {
     D1 { name: String, database_id: String },
     R2Bucket { name: String, bucket_name: String },
     Queue { name: String, queue_name: String },
+    /// Another Worker of the same account.
+    Service { name: String, service: String },
 }
 
 impl ScriptBinding {
@@ -48,7 +50,8 @@ impl ScriptBinding {
             | ScriptBinding::DurableObjectNamespace { name, .. }
             | ScriptBinding::D1 { name, .. }
             | ScriptBinding::R2Bucket { name, .. }
-            | ScriptBinding::Queue { name, .. } => name,
+            | ScriptBinding::Queue { name, .. }
+            | ScriptBinding::Service { name, .. } => name,
         }
     }
 }
@@ -64,6 +67,9 @@ pub struct Deployment {
     /// Hash of the other bindings, to notice configuration drift.
     #[serde(default)]
     pub config: String,
+    /// The data lock: `down` refuses to delete data. Survives a plain `down`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub locked: bool,
 }
 
 impl Deployment {
@@ -140,6 +146,10 @@ pub fn runtime_bindings(t: &TargetSpec, m: &ManifestSpec, public_url: Option<Str
 
 /// Every binding of the script except secrets (which are set separately and kept across
 /// uploads) and the marker. `index_db` is the D1 database id.
+fn service_binding(app: &str) -> String {
+    format!("APP_{}", app.to_uppercase().replace('-', "_"))
+}
+
 pub fn config_bindings(t: &TargetSpec, m: &ManifestSpec, index_db: Option<&str>, public_url: Option<String>) -> Result<Vec<ScriptBinding>> {
     let n = Names::new(t);
     let rb = runtime_bindings(t, m, public_url);
@@ -165,6 +175,21 @@ pub fn config_bindings(t: &TargetSpec, m: &ManifestSpec, index_db: Option<&str>,
             out.push(ScriptBinding::PlainText { name: v.name.clone(), text: value.clone() });
         }
     }
+    for (app, at) in t.deployed_callees(&m.calls) {
+        out.push(ScriptBinding::Service { name: service_binding(&app), service: Names::new(&at).script() });
+    }
+    if let Some(text) = rondine::calls::addresses(&m.calls, &t.callees, |app, _| format!("service:{}", service_binding(app))) {
+        out.push(ScriptBinding::PlainText { name: rondine::calls::CALLS_VAR.into(), text });
+    }
+    if t.private {
+        out.push(ScriptBinding::PlainText { name: rondine::calls::PRIVATE_VAR.into(), text: "1".into() });
+    }
+    if let Some(a) = &t.assets {
+        out.push(ScriptBinding::PlainText { name: rondine::assets::ASSETS_VAR.into(), text: a.id.clone() });
+    }
+    if !t.allowed_origins.is_empty() {
+        out.push(ScriptBinding::PlainText { name: rondine::cors::ALLOWED_ORIGINS_VAR.into(), text: t.allowed_origins.join(" ") });
+    }
     Ok(out)
 }
 
@@ -175,8 +200,8 @@ pub fn config_hash(bindings: &[ScriptBinding]) -> String {
 }
 
 /// The marker binding for a deployment.
-pub fn marker(t: &TargetSpec, code: &str, config: &str) -> ScriptBinding {
-    let d = Deployment { app: t.app.clone(), env: t.env.clone(), target: t.target.clone(), code: code.to_owned(), config: config.to_owned() };
+pub fn marker(t: &TargetSpec, code: &str, config: &str, locked: bool) -> ScriptBinding {
+    let d = Deployment { app: t.app.clone(), env: t.env.clone(), target: t.target.clone(), code: code.to_owned(), config: config.to_owned(), locked };
     ScriptBinding::PlainText { name: DEPLOYMENT_VAR.into(), text: serde_json::to_string(&d).expect("marker serializes") }
 }
 
@@ -319,6 +344,9 @@ pub fn wrangler_toml(t: &TargetSpec, m: &ManifestSpec, main: &str, public_url: O
     for b in &bindings {
         match b {
             ScriptBinding::PlainText { .. } => {}
+            ScriptBinding::Service { name, service } => {
+                s.push_str(&format!("\n[[services]]\nbinding = {}\nservice = {}\n", toml_str(name), toml_str(service)))
+            }
             ScriptBinding::DurableObjectNamespace { name, class_name } => s.push_str(&format!(
                 "\n[[durable_objects.bindings]]\nname = {}\nclass_name = {}\n\n[[migrations]]\ntag = {}\nnew_sqlite_classes = [{}]\n",
                 toml_str(name),
@@ -392,6 +420,34 @@ mod tests {
     use super::*;
 
     #[test]
+    fn calls_use_service_bindings() {
+        let mut t = super::super::spec::sample_target();
+        let mut m = sample_manifest();
+        m.calls = vec!["pdf-maker".into(), "rates".into()];
+        t.private = true;
+        t.callees.insert("rates".into(), rondine::calls::Callee { url: Some("https://rates.example.com".into()), ..Default::default() });
+        let b = serde_json::to_value(config_bindings(&t, &m, Some("db"), None).unwrap()).unwrap();
+        let find = |name: &str| b.as_array().unwrap().iter().find(|b| b["name"] == name).cloned().unwrap_or_default();
+        assert_eq!(find("APP_PDF_MAKER"), json!({ "type": "service", "name": "APP_PDF_MAKER", "service": "pdf-maker-prod-edge" }));
+        assert!(find("APP_RATES").is_null());
+        assert_eq!(find("RONDINE_CALLS")["text"], r#"{"pdf-maker":"service:APP_PDF_MAKER","rates":"https://rates.example.com"}"#);
+        assert_eq!(find("RONDINE_PRIVATE")["text"], "1");
+    }
+
+    #[test]
+    fn the_marker_carries_the_data_lock() {
+        let t = super::super::spec::sample_target();
+        let read = |locked| {
+            let ScriptBinding::PlainText { text, .. } = marker(&t, "parked", "", locked) else { panic!() };
+            (Deployment::parse(&text).unwrap().locked, text.contains("locked"))
+        };
+        assert_eq!(read(true), (true, true));
+        assert_eq!(read(false), (false, false));
+        // markers written by older versions
+        assert!(!Deployment::parse(r#"{"app":"a","env":"e","target":"t","code":"c"}"#).unwrap().locked);
+    }
+
+    #[test]
     fn bindings_and_metadata() {
         let (t, m) = (sample_target(), sample_manifest());
         let b = config_bindings(&t, &m, Some("db-uuid"), Some("https://orders-prod-edge.acme.workers.dev".into())).unwrap();
@@ -458,7 +514,7 @@ mod tests {
     fn ownership() {
         let t = sample_target();
         let b = config_bindings(&t, &sample_manifest(), Some("x"), None).unwrap();
-        let ScriptBinding::PlainText { text, .. } = marker(&t, "abc", &config_hash(&b)) else { panic!() };
+        let ScriptBinding::PlainText { text, .. } = marker(&t, "abc", &config_hash(&b), false) else { panic!() };
         let d = check_owner(&t, "orders-prod-edge", Some(&text)).unwrap();
         assert_eq!(d.code, "abc");
         let mut other = t.clone();

@@ -13,7 +13,7 @@ rust-version.workspace = true
 [features]
 default = []
 # Idempotent "ensure" functions for tables, buckets and queues (used by the CLI and tests).
-provision = ["dep:aws-sdk-lambda", "dep:aws-sdk-iam", "dep:aws-sdk-scheduler", "dep:aws-sdk-sts", "dep:sha2"]
+provision = ["dep:aws-sdk-iam", "dep:aws-sdk-scheduler", "dep:aws-sdk-sts", "dep:sha2"]
 # Polls DynamoDB Streams and SQS and feeds Lambda-shaped events to the app (tests, emulation).
 pump = ["dep:aws-sdk-dynamodbstreams"]
 
@@ -34,7 +34,7 @@ aws-sdk-s3.workspace = true
 aws-sdk-sqs.workspace = true
 aws-sdk-secretsmanager.workspace = true
 aws-sdk-dynamodbstreams = { workspace = true, optional = true }
-aws-sdk-lambda = { workspace = true, optional = true }
+aws-sdk-lambda.workspace = true
 aws-sdk-iam = { workspace = true, optional = true }
 aws-sdk-scheduler = { workspace = true, optional = true }
 aws-sdk-sts = { workspace = true, optional = true }

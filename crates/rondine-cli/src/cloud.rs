@@ -2,7 +2,10 @@
 //! Each target is handled by its provider's provisioner (AWS, Azure, GCP); this module only
 //! selects targets, builds once per provider, prints plans and asks for confirmation.
 
+use rondine::assets::AssetSet;
+use std::sync::Arc;
 use crate::describe::describe;
+use crate::extension::{self, Phase};
 use crate::project::Project;
 use crate::release::{self, Files, Release};
 use serde_json::Value;
@@ -12,7 +15,10 @@ use std::io::{BufRead, Write};
 pub enum Command {
     /// `artifact`: use this saved release instead of building.
     Preview { artifact: Option<String> },
-    Up { yes: bool, artifact: Option<String> },
+    Up { yes: bool, artifact: Option<String>, data: Option<String> },
+    Restore { to: String, yes: bool },
+    /// `None` undoes the last one.
+    Rollback { to: Option<String>, yes: bool },
     Status,
     Down { yes: bool, delete_data: bool },
     Login,
@@ -68,6 +74,15 @@ struct Env<'a> {
 }
 
 impl Env<'_> {
+    /// What to do with the data lock: on for production, off if the code allows it, else as it is.
+    fn lock_data(&self) -> Option<bool> {
+        if self.json["allow_data_deletion"] == true {
+            Some(false)
+        } else {
+            self.production.then_some(true)
+        }
+    }
+
     fn providers(&self) -> BTreeSet<Provider> {
         self.targets.iter().filter_map(|t| Provider::of(t).ok()).collect()
     }
@@ -235,13 +250,23 @@ fn gcp_token() -> std::sync::Arc<dyn rondine_gcp::rest::TokenSource> {
     rondine_gcp::provision::gcloud_token()
 }
 
-async fn target_ctx(app: &str, env: &Env<'_>, t: &Value) -> Result<TargetCtx, String> {
+fn string_list(v: &Value) -> Vec<String> {
+    v.as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_owned).collect()
+}
+
+async fn target_ctx(app: &str, env: &Env<'_>, t: &Value, assets: Option<Arc<AssetSet>>) -> Result<TargetCtx, String> {
     let name = t["name"].as_str().unwrap_or_default().to_owned();
     let leader = env.leader.as_deref() == Some(name.as_str());
     let region = t["region"].as_str().unwrap_or_default().to_owned();
-    let vars = strings(&env.json["vars"]);
+    let mut vars = strings(&env.json["vars"]);
+    vars.extend(strings(&env.json["extension_vars"][&name]));
     let secret_refs = strings(&t["secret_refs"]);
+    let allowed_origins: Vec<String> = string_list(&env.json["allowed_origins"]);
     let suffix = t["suffix"].as_str().map(str::to_owned);
+    let lock_data = env.lock_data();
+    let backup_days = env.json["backup_days"].as_u64().map(|d| d as u32);
+    let private = env.json["private"] == true;
+    let callees: BTreeMap<String, rondine::calls::Callee> = serde_json::from_value(env.json["callees"].clone()).unwrap_or_default();
     Ok(match Provider::of(t)? {
         Provider::Aws => {
             let spec = rondine_aws::provision::TargetSpec {
@@ -254,6 +279,13 @@ async fn target_ctx(app: &str, env: &Env<'_>, t: &Value) -> Result<TargetCtx, St
                 leader,
                 vars,
                 secret_refs,
+                allowed_origins,
+                data: None,
+                lock_data,
+                backup_days,
+                assets,
+                private,
+                callees,
             };
             let sdk = aws_sdk(app, t).await;
             TargetCtx::Aws(spec, rondine_aws::provision::Clients::new(&sdk, std::env::var("RONDINE_AWS_ENDPOINT").is_ok()))
@@ -271,6 +303,15 @@ async fn target_ctx(app: &str, env: &Env<'_>, t: &Value) -> Result<TargetCtx, St
                 leader,
                 vars,
                 secret_refs,
+                allowed_origins,
+                data: None,
+                data_since: None,
+                lock_data,
+                backup_days,
+                assets,
+                private,
+                app_registration: t["app_registration"].as_str().map(str::to_owned),
+                callees,
             };
             TargetCtx::Azure(spec, rondine_azure::provision::Clients::developer(tenant.as_deref()))
         }
@@ -285,6 +326,13 @@ async fn target_ctx(app: &str, env: &Env<'_>, t: &Value) -> Result<TargetCtx, St
                 leader,
                 vars,
                 secret_refs,
+                allowed_origins,
+                data: None,
+                lock_data,
+                backup_days,
+                assets,
+                private,
+                callees,
             };
             TargetCtx::Gcp(spec, rondine_gcp::provision::Clients::new(gcp_token()))
         }
@@ -298,6 +346,12 @@ async fn target_ctx(app: &str, env: &Env<'_>, t: &Value) -> Result<TargetCtx, St
                 leader,
                 vars,
                 secret_refs,
+                allowed_origins,
+                lock_data,
+                backup_days,
+                assets,
+                private,
+                callees,
                 public_url: None,
             };
             let clients = rondine_cloudflare::provision::Clients::from_env()
@@ -314,10 +368,13 @@ struct Built {
     azure_binary: Option<Vec<u8>>,
     gcp: Option<rondine_gcp::provision::Artifact>,
     cloudflare: Option<rondine_cloudflare::provision::Artifact>,
+    assets: Option<Arc<AssetSet>>,
 }
 
 /// Compiles the app once for each provider and saves the result as a release.
-fn build_release(p: &Project, manifest: &Value, providers: &BTreeSet<Provider>) -> Result<Release, String> {
+fn build_release(p: &Project, d: &Value, providers: &BTreeSet<Provider>) -> Result<Release, String> {
+    // first, because a missing folder should not cost a build
+    let web = d["assets"].as_str().map(|dir| crate::assets::read(&p.root, dir)).transpose()?;
     let mut out = BTreeMap::new();
     for provider in providers {
         let name = provider.name();
@@ -327,7 +384,10 @@ fn build_release(p: &Project, manifest: &Value, providers: &BTreeSet<Provider>) 
         };
         out.insert(name.to_owned(), files);
     }
-    let release = Release::new(manifest.clone(), out);
+    if let Some(files) = web {
+        out.insert(crate::assets::PROVIDER.to_owned(), files);
+    }
+    let release = Release::new(d["manifest"].clone(), out);
     let dir = release.save(&release::store(&p.root))?;
     println!("rondine: release {} saved in {}", release.id, dir.display());
     Ok(release)
@@ -339,6 +399,9 @@ const PROGRAM: &str = "app";
 /// Turns a release into what the environment's provisioners upload.
 fn load_built(release: &Release, dir: &std::path::Path, env: &Env<'_>) -> Result<Built, String> {
     let mut built = Built::default();
+    if let Some(files) = release.providers.get(crate::assets::PROVIDER) {
+        built.assets = Some(Arc::new(crate::assets::from_release(files)?));
+    }
     for provider in env.providers() {
         let name = provider.name();
         let missing = || format!("release {} has no {name} build; run `rondine build {}`", release.id, env.name);
@@ -359,6 +422,10 @@ fn load_built(release: &Release, dir: &std::path::Path, env: &Env<'_>) -> Result
     Ok(built)
 }
 
+fn extension_var<'a>(env: &'a Env<'_>, t: &Value, var: &str) -> Option<&'a str> {
+    env.json["extension_vars"][t["name"].as_str().unwrap_or_default()][var].as_str()
+}
+
 /// A release may be older than the deploy crate, whose checks only cover the current app.
 fn check_release(release: &Release, app: &str, env: &Env<'_>) -> Result<(), String> {
     let id = &release.id;
@@ -369,7 +436,9 @@ fn check_release(release: &Release, app: &str, env: &Env<'_>) -> Result<(), Stri
     let list = |k: &str| release.manifest[k].as_array().cloned().unwrap_or_default();
     for v in list("vars") {
         let name = v["name"].as_str().unwrap_or_default();
-        if v["default"].is_null() && env.json["vars"][name].is_null() {
+        let from_extensions =
+            !env.targets.is_empty() && env.targets.iter().all(|t| extension_var(env, t, name).is_some());
+        if v["default"].is_null() && env.json["vars"][name].is_null() && !from_extensions {
             return Err(format!("release {id} needs the variable `{name}`, which environment `{}` does not set", env.name));
         }
     }
@@ -396,7 +465,7 @@ pub fn build(p: &Project, env: Option<String>) -> Result<(), String> {
     if providers.is_empty() {
         return Err("nothing to build: only local targets".to_owned());
     }
-    let release = build_release(p, &d["manifest"], &providers)?;
+    let release = build_release(p, &d, &providers)?;
     println!("deploy it with: rondine up <env> --artifact {}", release.id);
     Ok(())
 }
@@ -438,6 +507,48 @@ impl TargetCtx {
         match (self, &built.azure_binary) {
             (TargetCtx::Azure(t, _), Some(bin)) => Ok(Some(rondine_azure::provision::package(&m.azure, t, bin).map_err(s)?)),
             _ => Ok(None),
+        }
+    }
+
+    /// Uses the copy of the tables that the cloud says is in use, or `want` (`original` or a copy).
+    async fn use_data(&mut self, m: &Manifests, want: Option<&str>) -> Result<(), String> {
+        let copy = match want {
+            None => None,
+            Some("original") => Some(None),
+            Some(v) if rondine::restore::is_copy_name(v) => Some(Some(v.to_owned())),
+            Some(v) => return Err(format!("`{v}` is not a copy of the tables; use a name that `rondine restore` printed, or `original`")),
+        };
+        macro_rules! use_data {
+            ($t:expr, $c:expr, $adapter:ident, $manifest:expr) => {{
+                $t.data = match copy {
+                    Some(c) => c,
+                    None => $adapter::provision::data_in_use($c, $t).await.map_err(s)?,
+                };
+                // never point an app at tables that aren't there: `up` would create empty ones
+                if want.is_some() || $t.data.is_some() {
+                    $adapter::provision::check_data($c, $t, $manifest).await.map_err(s)?;
+                }
+            }};
+        }
+        match self {
+            TargetCtx::Aws(t, c) => use_data!(t, c, rondine_aws, &m.aws),
+            TargetCtx::Azure(t, c) => {
+                use_data!(t, c, rondine_azure, &m.azure);
+                t.data_since = rondine_azure::provision::data_since(c, t).await.map_err(s)?;
+            }
+            TargetCtx::Gcp(t, c) => use_data!(t, c, rondine_gcp, &m.gcp),
+            TargetCtx::Cloudflare(..) if want.is_some() => return Err(NO_COPIES.to_owned()),
+            TargetCtx::Cloudflare(..) => {}
+        }
+        Ok(())
+    }
+
+    async fn restore(&self, m: &Manifests, to: rondine::Timestamp, log: &(dyn Fn(String) + Sync)) -> Result<(), String> {
+        match self {
+            TargetCtx::Aws(t, c) => rondine_aws::provision::restore(c, t, &m.aws, to, log).await.map_err(s),
+            TargetCtx::Azure(t, c) => rondine_azure::provision::restore(c, t, &m.azure, to, log).await.map_err(s),
+            TargetCtx::Gcp(t, c) => rondine_gcp::provision::restore(c, t, &m.gcp, to, log).await.map_err(s),
+            TargetCtx::Cloudflare(..) => Err(NO_COPIES.to_owned()),
         }
     }
 
@@ -502,6 +613,15 @@ impl TargetCtx {
         }
     }
 
+    async fn data_locked(&self, m: &Manifests) -> Result<bool, String> {
+        match self {
+            TargetCtx::Aws(t, c) => rondine_aws::provision::data_locked(c, t, &m.aws).await.map_err(s),
+            TargetCtx::Azure(t, c) => rondine_azure::provision::data_locked(c, t, &m.azure).await.map_err(s),
+            TargetCtx::Gcp(t, c) => rondine_gcp::provision::data_locked(c, t, &m.gcp).await.map_err(s),
+            TargetCtx::Cloudflare(t, c) => rondine_cloudflare::provision::data_locked(c, t, &m.cloudflare).await.map_err(s),
+        }
+    }
+
     async fn secret_set(&self, name: &str, value: &str) -> Result<String, String> {
         match self {
             TargetCtx::Aws(t, c) => rondine_aws::provision::secret_set(c, t, name, value).await.map_err(s),
@@ -526,6 +646,96 @@ impl TargetCtx {
             }
         })
     }
+}
+
+// --------------------------------------------------------------- extensions
+
+impl TargetCtx {
+    /// The real names of the app's resources, for extensions.
+    fn names(&self, m: &Manifests, account: &str) -> BTreeMap<String, String> {
+        let mut out = BTreeMap::new();
+        let mut add = |k: &str, v: String| {
+            out.insert(k.to_owned(), v);
+        };
+        macro_rules! data {
+            ($m:expr, $table:expr, $bucket:expr, $queue:expr) => {
+                $m.tables.iter().for_each(|x| add(&format!("table/{}", x.name), $table(&x.name)));
+                $m.buckets.iter().for_each(|x| add(&format!("bucket/{}", x.name), $bucket(&x.name)));
+                $m.queues.iter().for_each(|x| add(&format!("queue/{}", x.name), $queue(&x.name)));
+            };
+        }
+        match self {
+            TargetCtx::Aws(t, _) => {
+                let n = rondine_aws::provision::Names::new(t);
+                data!(m.aws, |x: &str| n.table(x), |x: &str| n.bucket(x, account, &t.region), |x: &str| n.queue(x));
+                add("function", n.function());
+                add("identity", n.role());
+            }
+            TargetCtx::Azure(t, _) => {
+                let n = rondine_azure::provision::Names::new(t);
+                data!(m.azure, |x: &str| n.container(x), |x: &str| n.blob_container(x), |x: &str| n.queue(x));
+                add("function", n.function_app());
+                add("resource_group", n.resource_group());
+                add("cosmos_account", n.cosmos_account());
+                add("database", n.database(&t.app));
+                add("storage_account", n.storage_account());
+                add("key_vault", n.key_vault());
+            }
+            TargetCtx::Gcp(t, _) => {
+                let n = rondine_gcp::provision::Names::new(t);
+                let project = t.account.as_deref().unwrap_or(account);
+                data!(m.gcp, |x: &str| n.collection(x), |x: &str| n.bucket(x, project, &t.region), |x: &str| n.topic(x));
+                add("function", n.service());
+                add("identity", format!("{}@{project}.iam.gserviceaccount.com", n.runtime_account()));
+            }
+            TargetCtx::Cloudflare(t, _) => {
+                let n = rondine_cloudflare::provision::Names::new(t);
+                // tables live inside the Worker's Durable Objects, so they have no name of their own
+                m.cloudflare.buckets.iter().for_each(|x| add(&format!("bucket/{}", x.name), n.bucket(&x.name)));
+                m.cloudflare.queues.iter().for_each(|x| add(&format!("queue/{}", x.name), n.queue(&x.name)));
+                add("function", n.script());
+            }
+        }
+        out
+    }
+
+    /// Runs one phase of the target's extensions, if it has any. The status request also checks
+    /// that the credentials belong to the declared account, before any extension runs.
+    async fn extensions(&self, p: &Project, app: &str, env: &Env<'_>, t: &Value, m: &Manifests, phase: Phase) -> Result<Vec<Value>, String> {
+        if t["extensions"].as_array().is_none_or(Vec::is_empty) {
+            return Ok(Vec::new());
+        }
+        let status = self.status().await?;
+        let aws = matches!(self, TargetCtx::Aws(..));
+        let request = extension::Request {
+            env: &env.name,
+            target: self.target(),
+            names: self.names(m, &status.account),
+            url: status.url,
+            profile: aws_profile(app, t).filter(|_| aws),
+            endpoint: std::env::var("RONDINE_AWS_ENDPOINT").ok().filter(|_| aws),
+        };
+        extension::run(p, phase, &request)
+    }
+}
+
+/// Adds the extensions' steps to the preview. Returns whether any of them is a change.
+fn add_extension_steps(plan: &mut PlanView, steps: &[Value]) -> bool {
+    let mut changes = false;
+    for s in steps {
+        let text = |k: &str| s[k].as_str().unwrap_or_default().to_owned();
+        let why = text("why");
+        let (marker, line) = match s["change"].as_str().unwrap_or_default() {
+            "create" => ("+", "create".to_owned()),
+            "update" => ("~", format!("update ({why})")),
+            "delete" => ("-", "delete".to_owned()),
+            "keep" => (" ", "no change".to_owned()),
+            _ => ("!", format!("attention: {why}")),
+        };
+        changes |= matches!(marker, "+" | "~" | "-");
+        plan.steps.push(StepView { kind: text("kind"), logical: text("extension"), physical: text("name"), marker, text: line });
+    }
+    changes
 }
 
 // ------------------------------------------------------------------- helpers
@@ -583,6 +793,8 @@ fn check_secret(declared: &[String], env: &Env<'_>, name: &str) -> Result<(), St
     Ok(())
 }
 
+const NO_COPIES: &str = "Cloudflare can't restore tables into a copy; `rondine rollback` takes the live ones back in place";
+
 // ---------------------------------------------------------------------- run
 
 pub fn run(p: &Project, cmd: Command, sel: Selection) -> Result<(), String> {
@@ -635,7 +847,7 @@ pub fn run(p: &Project, cmd: Command, sel: Selection) -> Result<(), String> {
             let (release, dir) = match artifact {
                 Some(a) => release::load(&p.root, a)?,
                 None => {
-                    let r = build_release(p, manifest, &env.providers())?;
+                    let r = build_release(p, &d, &env.providers())?;
                     release::load(&p.root, &r.id)?
                 }
             };
@@ -644,19 +856,26 @@ pub fn run(p: &Project, cmd: Command, sel: Selection) -> Result<(), String> {
             let manifests = Manifests::from_json(&release.manifest)?;
             let built = load_built(&release, &dir, &env)?;
             println!("rondine: release {}", release.id);
+            let data = match &cmd {
+                Command::Up { data, .. } => data.clone(),
+                _ => None,
+            };
             rt.block_on(async {
                 let mut plans = Vec::new();
                 for t in &env.targets {
-                    let ctx = target_ctx(&app, &env, t).await?;
-                    let plan = ctx.plan(&manifests, &built).await?;
+                    let mut ctx = target_ctx(&app, &env, t, built.assets.clone()).await?;
+                    ctx.use_data(&manifests, data.as_deref()).await?;
+                    let mut plan = ctx.plan(&manifests, &built).await?;
+                    let steps = ctx.extensions(p, &app, &env, t, &manifests, Phase::Plan).await?;
+                    let extend = add_extension_steps(&mut plan, &steps);
                     print_plan(ctx.target(), &plan);
-                    plans.push((ctx, plan));
+                    plans.push((ctx, plan, *t, extend));
                 }
                 let Command::Up { yes, .. } = cmd else {
                     println!("\napply exactly this with: rondine up {} --artifact {}", env.name, release.id);
                     return Ok(());
                 };
-                if !plans.iter().any(|(_, p)| p.changes) {
+                if !plans.iter().any(|(_, p, _, extend)| p.changes || *extend) {
                     println!("\nenvironment `{}` is up to date", env.name);
                     return Ok(());
                 }
@@ -665,24 +884,77 @@ pub fn run(p: &Project, cmd: Command, sel: Selection) -> Result<(), String> {
                 } else {
                     ("\nApply these changes? [y/N]".to_owned(), "y".to_owned())
                 };
+                if let Some(d) = &data {
+                    println!("\nThe app will use the tables of `{d}`. What was written to the ones it uses now stays there.");
+                }
                 if !yes && !confirm(&prompt, &expected) {
                     return Err("cancelled".to_owned());
                 }
-                for (ctx, plan) in &plans {
-                    if !plan.changes {
+                for (ctx, plan, t, extend) in &plans {
+                    if !plan.changes && !extend {
                         continue;
                     }
                     println!("\napplying {}:", ctx.target());
-                    if let Some(url) = ctx.apply(&manifests, &built, &log).await? {
-                        println!("  {} is live at {url}", ctx.target());
+                    if plan.changes {
+                        if let Some(url) = ctx.apply(&manifests, &built, &log).await? {
+                            println!("  {} is live at {url}", ctx.target());
+                        }
                     }
+                    // also when only the app changed: an extension may depend on it
+                    ctx.extensions(p, &app, &env, t, &manifests, Phase::Apply).await?;
                 }
                 Ok(())
             })
         }
+        Command::Rollback { to, yes } => rt.block_on(async {
+            let to = to.map(|t| rondine::restore::parse_time(&t)).transpose().map_err(s)?;
+            let mut targets = Vec::new();
+            for t in &env.targets {
+                match target_ctx(&app, &env, t, None).await? {
+                    TargetCtx::Cloudflare(t, c) => targets.push((t, c)),
+                    ctx => {
+                        return Err(format!("{} can't go back in place; use `rondine restore` and `rondine repoint`, or choose a target with `--target`", ctx.target()))
+                    }
+                }
+            }
+            match to {
+                Some(to) => println!("This takes the live tables of `{}` back to {to}. Everything written since is lost, unless you undo it.", env.name),
+                None => println!("This takes back the last rollback of `{}`. Everything written since that rollback is lost.", env.name),
+            }
+            println!("The app is paused meanwhile: requests get a 503, queue messages wait, and schedules are skipped. Files stay as they are.");
+            if (!yes || env.production) && !confirm(&format!("Type `{}` to continue:", env.name), &env.name) {
+                return Err("cancelled".to_owned());
+            }
+            for (t, c) in &targets {
+                println!("{}:", t.target);
+                rondine_cloudflare::provision::rollback(c, t, to, &log).await.map_err(s)?;
+            }
+            if to.is_some() {
+                println!("\nto take this back: rondine rollback {} --undo", env.name);
+            }
+            Ok(())
+        }),
+        Command::Restore { to, yes } => rt.block_on(async {
+            let to = rondine::restore::parse_time(&to).map_err(s)?;
+            let manifests = Manifests::from_json(manifest)?;
+            let name = rondine::restore::copy_name(to);
+            println!("This restores the tables of `{}`, as they were at {to}, into the new copy `{name}`.", env.name);
+            println!("The app keeps using the tables it has. The copy costs money until you delete it. Files aren't restored.");
+            if !yes && !confirm("Continue? [y/N]", "y") {
+                return Err("cancelled".to_owned());
+            }
+            for t in &env.targets {
+                let mut ctx = target_ctx(&app, &env, t, None).await?;
+                ctx.use_data(&manifests, None).await?;
+                println!("{}:", ctx.target());
+                ctx.restore(&manifests, to, &log).await?;
+            }
+            println!("\nlet the app use it with: rondine repoint {} --data {name}", env.name);
+            Ok(())
+        }),
         Command::Status => rt.block_on(async {
             for t in &env.targets {
-                let ctx = target_ctx(&app, &env, t).await?;
+                let ctx = target_ctx(&app, &env, t, None).await?;
                 let st = ctx.status().await?;
                 println!("{} (account {}):", ctx.target(), st.account);
                 if st.deployed {
@@ -698,17 +970,37 @@ pub fn run(p: &Project, cmd: Command, sel: Selection) -> Result<(), String> {
         Command::Down { yes, delete_data } => rt.block_on(async {
             let manifests = Manifests::from_json(manifest)?;
             let what = if delete_data {
-                "the app, its triggers AND ALL DATA (tables, buckets, queues)"
+                "the app, its triggers, its extensions AND ALL DATA (tables, buckets, queues)"
             } else {
-                "the app and its triggers (data is kept)"
+                "the app, its triggers and its extensions (data is kept)"
             };
+            // every target is checked before anything is removed from any of them
+            if delete_data {
+                let mut locked = env.lock_data() == Some(true);
+                for t in &env.targets {
+                    locked = locked || target_ctx(&app, &env, t, None).await?.data_locked(&manifests).await?;
+                }
+                if locked {
+                    return Err(format!(
+                        "the data of environment `{0}` is locked, because it is or was production; nothing was removed.\n\
+                         To delete the data anyway: add `.allow_data_deletion()` to the environment, run `rondine up {0}`, then \
+                         try again. To remove only the app: `rondine down {0}`",
+                        env.name
+                    ));
+                }
+            }
             println!("This removes {what} of environment `{}`.", env.name);
-            if !yes && !confirm(&format!("Type `{}` to continue:", env.name), &env.name) {
+            // `--yes` is not enough to delete the data of a production environment
+            let must_ask = !yes || (delete_data && env.production);
+            if must_ask && !confirm(&format!("Type `{}` to continue:", env.name), &env.name) {
                 return Err("cancelled".to_owned());
             }
             for t in &env.targets {
-                let ctx = target_ctx(&app, &env, t).await?;
+                let mut ctx = target_ctx(&app, &env, t, None).await?;
+                // a copy that is incomplete must not stop `down`
+                let _ = ctx.use_data(&manifests, None).await;
                 println!("{}:", ctx.target());
+                ctx.extensions(p, &app, &env, t, &manifests, Phase::Down { delete_data }).await?;
                 ctx.down(&manifests, delete_data, &log).await?;
             }
             Ok(())
@@ -718,7 +1010,7 @@ pub fn run(p: &Project, cmd: Command, sel: Selection) -> Result<(), String> {
             let value = read_secret(&format!("value for {name} in `{}`: ", env.name))?;
             rt.block_on(async {
                 for t in &env.targets {
-                    let ctx = target_ctx(&app, &env, t).await?;
+                    let ctx = target_ctx(&app, &env, t, None).await?;
                     let id = ctx.secret_set(&name, &value).await?;
                     println!("{}: stored `{name}` in {id}", ctx.target());
                 }
@@ -727,7 +1019,7 @@ pub fn run(p: &Project, cmd: Command, sel: Selection) -> Result<(), String> {
         }
         Command::SecretList => rt.block_on(async {
             for t in &env.targets {
-                let ctx = target_ctx(&app, &env, t).await?;
+                let ctx = target_ctx(&app, &env, t, None).await?;
                 let refs = strings(&t["secret_refs"]);
                 println!("{}:", ctx.target());
                 for name in &declared_secrets {
@@ -850,7 +1142,7 @@ async fn login(app: &str, env: &Env<'_>, t: &Value) -> Result<(), String> {
              permissions on the target's account) and set CLOUDFLARE_API_TOKEN"
         ));
     }
-    if let Ok(st) = target_ctx(app, env, t).await?.status().await {
+    if let Ok(st) = target_ctx(app, env, t, None).await?.status().await {
         println!("{name}: ✓ signed in, account {}", st.account);
         return Ok(());
     }
@@ -889,7 +1181,7 @@ async fn login(app: &str, env: &Env<'_>, t: &Value) -> Result<(), String> {
             return Err(format!("{name}: the token in CLOUDFLARE_API_TOKEN cannot reach the declared account"));
         }
     }
-    let st = target_ctx(app, env, t)
+    let st = target_ctx(app, env, t, None)
         .await?
         .status()
         .await

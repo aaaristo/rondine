@@ -1,3 +1,4 @@
+use crate::extension::vars_of;
 use crate::topology::{Environments, Mesh, Target};
 use rondine::app::Manifest;
 use rondine::entity::Replicate;
@@ -15,6 +16,13 @@ pub fn check(manifest: &Manifest, envs: &Environments) -> Vec<String> {
     if let Some(d) = &envs.default_env {
         if envs.get(d).is_none() {
             errs.push(format!("default environment `{d}` is not defined"));
+        }
+    }
+    if let Some(dir) = &envs.assets {
+        use std::path::{Component, Path};
+        let inside = Path::new(dir).components().all(|c| matches!(c, Component::Normal(_)));
+        if dir.is_empty() || !inside {
+            errs.push(format!("assets folder `{dir}` must be a folder inside the workspace, such as `web/dist`"));
         }
     }
     let mut env_names = HashSet::new();
@@ -89,8 +97,33 @@ pub fn check(manifest: &Manifest, envs: &Environments) -> Vec<String> {
                 errs.push(p(format!("sets variable `{var}`, which the app does not declare")));
             }
         }
+        let mut from_extensions = Vec::new();
+        for t in &env.targets {
+            let mut ext_names = HashSet::new();
+            for e in t.extensions() {
+                if let Err(e) = validate_resource_name("extension", e.name()) {
+                    errs.push(p(e));
+                }
+                if !ext_names.insert(e.name()) {
+                    errs.push(p(format!("target `{}` has two extensions named `{}`", t.name(), e.name())));
+                }
+            }
+            let mut provided = HashSet::new();
+            for (ext, var, _) in vars_of(&manifest.app, name, env, t) {
+                let who = format!("extension `{ext}` of target `{}` provides `{var}`", t.name());
+                if !manifest.vars.iter().any(|v| v.name == var) {
+                    errs.push(p(format!("{who}, which the app does not declare with `.var(..)`")));
+                }
+                if env.vars.contains_key(&var) || provided.contains(&var) {
+                    errs.push(p(format!("{who}, which is already set")));
+                }
+                provided.insert(var);
+            }
+            from_extensions.push(provided);
+        }
         for v in manifest.vars.iter().filter(|v| v.default.is_none()) {
-            if !env.vars.contains_key(v.name) {
+            let extensions_do = !from_extensions.is_empty() && from_extensions.iter().all(|p| p.contains(v.name));
+            if !env.vars.contains_key(v.name) && !extensions_do {
                 errs.push(p(format!("does not set the required variable `{}`", v.name)));
             }
         }
@@ -102,6 +135,43 @@ pub fn check(manifest: &Manifest, envs: &Environments) -> Vec<String> {
         for s in &manifest.secrets {
             if !env.secrets.contains(s.name) {
                 errs.push(p(format!("does not provide the secret `{}` (add `.secret(\"{}\")`)", s.name, s.name)));
+            }
+        }
+        if let Some(days) = env.wanted_backup_days().filter(|d| *d > 0) {
+            for t in &env.targets {
+                let (ok, offers) = match t.provider() {
+                    "aws" => ((1..=35).contains(&days), "1 to 35 days"),
+                    "azure" => (days == 7 || days == 30, "7 or 30 days"),
+                    "gcp" => (days == 7, "7 days"),
+                    "cloudflare" => (days <= 30, "up to 30 days"),
+                    _ => (true, ""),
+                };
+                if !ok {
+                    errs.push(p(format!("asks for {days} days of backups, but target `{}` ({}) offers {offers}", t.name(), t.provider())));
+                }
+            }
+        }
+        for t in &env.targets {
+            let crate::Target::Azure(a) = t else { continue };
+            let Some(name) = &a.app_registration else { continue };
+            if !env.private {
+                errs.push(p(format!("target `{}` has an app registration, which only a private app uses (add `.private()`)", a.name)));
+            }
+            if name.is_empty() || name.len() > 100 || !name.chars().all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c)) {
+                errs.push(p(format!("app registration `{name}` must be a client ID, or a name of letters, digits, `-`, `_` and `.`")));
+            }
+        }
+        for (app, at) in &env.callees {
+            if !manifest.calls.contains(&app.as_str()) {
+                errs.push(p(format!("says where `{app}` runs, but the app does not call it (add `.calls(\"{app}\")`)")));
+            }
+            if at.url.as_ref().is_some_and(|u| !u.starts_with("https://") && !u.starts_with("http://localhost") && !u.starts_with("http://127.0.0.1")) {
+                errs.push(p(format!("the address of `{app}` must start with `https://` (or be on this computer)")));
+            }
+        }
+        for o in &env.allowed_origins {
+            if let Err(e) = rondine::cors::validate_origin(o) {
+                errs.push(p(e));
             }
         }
         for t in &env.targets {

@@ -1,5 +1,5 @@
 use rondine::prelude::*;
-use rondine_deploy::{aws, azure, check, describe, local, prelude::*};
+use rondine_deploy::{gcp, aws, azure, check, describe, local, prelude::*};
 
 #[derive(Debug, Clone, Serialize, Deserialize, Entity)]
 #[entity(table = "orders", partition_key = id)]
@@ -30,6 +30,60 @@ fn app() -> App {
     App::new("shop").tables(tables![Order, Session]).bucket::<Invoices>().schedule(nightly)
 }
 
+/// Provides the variable `0` with a value made from the place.
+struct Provides(&'static str);
+impl Extension for Provides {
+    fn name(&self) -> &str {
+        "provides"
+    }
+    fn vars(&self, place: &Place) -> Vec<(String, String)> {
+        vec![(self.0.to_owned(), place.name("topic"))]
+    }
+    fn plan(&self, _: &ExtensionCtx) -> ExtensionResult<Vec<Step>> {
+        Ok(Vec::new())
+    }
+    fn apply(&self, _: &ExtensionCtx) -> ExtensionResult<()> {
+        Ok(())
+    }
+    fn down(&self, _: &ExtensionCtx, _: bool) -> ExtensionResult<()> {
+        Ok(())
+    }
+}
+
+#[test]
+fn extensions_provide_declared_variables() {
+    let app = app().var("TOPIC");
+    let target = || aws::target("aws").account("1").region("eu-north-1");
+    let envs = |env: Env| Environments::new().env("test", env);
+    let errors = |env: Env| check(&app.manifest(), &envs(env));
+
+    assert!(errors(Env::new().target(target()))[0].contains("does not set the required variable `TOPIC`"));
+    let good = || Env::new().target(target().extension(Provides("TOPIC")));
+    assert_eq!(errors(good()), Vec::<String>::new());
+    let d = serde_json::to_value(describe(&app, &envs(good()))).unwrap();
+    assert_eq!(d["environments"][0]["extension_vars"]["aws"]["TOPIC"], "shop-test-aws-topic");
+    assert_eq!(d["environments"][0]["targets"][0]["extensions"], serde_json::json!(["provides"]));
+
+    // every target needs the variable
+    let azure = azure::target("azure").subscription("s").region("italynorth");
+    assert!(errors(good().target(azure).leader(targets![target()])).iter().any(|e| e.contains("required variable `TOPIC`")));
+    assert!(errors(good().var("TOPIC", "x")).iter().any(|e| e.contains("already set")));
+    let undeclared = Env::new().var("TOPIC", "x").target(target().extension(Provides("OTHER")));
+    assert!(errors(undeclared).iter().any(|e| e.contains("does not declare")));
+    let twice = Env::new().target(target().extension(Provides("TOPIC")).extension(Provides("TOPIC")));
+    assert!(errors(twice).iter().any(|e| e.contains("two extensions named")));
+}
+
+#[test]
+fn allowed_websites_are_checked_and_described() {
+    let env = |o: &str| Environments::new().env("dev", Env::new().target(local::target()).allow_origins([o]));
+    assert_eq!(check(&app().manifest(), &env("http://localhost:5173")), Vec::<String>::new());
+    let errs = check(&app().manifest(), &env("https://app.acme.com/"));
+    assert!(errs.len() == 1 && errs[0].contains("env `dev`") && errs[0].contains("trailing"), "{errs:?}");
+    let d = serde_json::to_value(describe(&app(), &env("*"))).unwrap();
+    assert_eq!(d["environments"][0]["allowed_origins"], serde_json::json!(["*"]));
+}
+
 #[test]
 fn a_valid_topology_has_no_problems() {
     let a = aws::target("aws-eu").account("111").region("eu-west-1");
@@ -54,7 +108,7 @@ fn a_valid_topology_has_no_problems() {
         .default_env("dev");
     assert_eq!(check(&app().manifest(), &envs), Vec::<String>::new());
     let d = describe(&app(), &envs);
-    assert_eq!(d.protocol, 1);
+    assert_eq!(d.protocol, 2);
     assert_eq!(d.environments.len(), 4);
 }
 
@@ -111,4 +165,49 @@ fn configuration_must_match_what_the_app_declares() {
     ] {
         assert!(errs.contains(expected), "missing problem `{expected}` in:\n{errs}");
     }
+}
+
+#[test]
+fn calls_private_apps_and_assets_are_checked() {
+    let azure = azure::target("azure-eu").tenant("t").subscription("s").region("westeurope");
+    let app = App::new("shop").calls("billing");
+    let ok = Environments::new()
+        .assets("web/dist")
+        .env("dev", Env::new().target(local::target()).callee("billing", callee_url("http://localhost:8701")))
+        .env("prod", Env::new().private().target(aws::target("aws-eu").account("1").region("eu-west-1")).callee("billing", callee("shared", "main")));
+    assert_eq!(check(&app.manifest(), &ok), Vec::<String>::new());
+
+    let bad = Environments::new().assets("../secrets").env(
+        "prod",
+        Env::new().private().target(azure.clone().app_registration("bill ing")).callee("email", callee("prod", "azure-eu")).callee("billing", callee_url("http://billing.acme.com")),
+    )
+    .env("test", Env::new().target(azure::target("azure-us").tenant("t").subscription("s").region("westeurope").app_registration("billing")));
+    let errs = check(&app.manifest(), &bad).join("\n");
+    for expected in [
+        "assets folder `../secrets` must be a folder inside the workspace",
+        "app registration `bill ing` must be a client ID, or a name",
+        "target `azure-us` has an app registration, which only a private app uses",
+        "says where `email` runs, but the app does not call it",
+        "the address of `billing` must start with `https://`",
+    ] {
+        assert!(errs.contains(expected), "missing problem `{expected}` in:\n{errs}");
+    }
+}
+
+#[test]
+fn backups_fit_the_cloud() {
+    use rondine::prelude::*;
+    let app = App::new("shop");
+    let gcp = || gcp::target("gcp-us").project("p").region("us-central1");
+    let aws = || aws::target("aws-eu").account("1").region("eu-west-1");
+    let ok = Environments::new()
+        .env("prod", Env::new().production().target(gcp()))
+        .env("test", Env::new().backups(35.days()).target(aws()));
+    assert_eq!(check(&app.manifest(), &ok), Vec::<String>::new());
+    assert_eq!(Env::new().production().wanted_backup_days(), Some(7));
+    assert_eq!(Env::new().production().no_backups().wanted_backup_days(), Some(0));
+    assert_eq!(Env::new().wanted_backup_days(), None);
+    let bad = Environments::new().env("prod", Env::new().production().backups(35.days()).target(aws()).target(gcp()));
+    let errs = check(&app.manifest(), &bad).join("\n");
+    assert!(errs.contains("asks for 35 days of backups, but target `gcp-us` (gcp) offers 7 days") && !errs.contains("`aws-eu` (aws) offers"), "{errs}");
 }

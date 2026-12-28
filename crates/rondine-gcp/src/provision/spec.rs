@@ -69,6 +69,9 @@ pub struct ManifestSpec {
     pub vars: Vec<VarSpec>,
     #[serde(default)]
     pub secrets: Vec<SecretSpec>,
+    /// Other apps this one calls.
+    #[serde(default)]
+    pub calls: Vec<String>,
 }
 
 impl ManifestSpec {
@@ -113,9 +116,43 @@ pub struct TargetSpec {
     /// Secrets this target takes from an existing Secret Manager secret instead of a managed
     /// one: a secret id, `projects/p/secrets/s` or `projects/p/secrets/s/versions/v`.
     pub secret_refs: BTreeMap<String, String>,
+    /// Websites that may call the API from a browser and use presigned URLs (CORS).
+    pub allowed_origins: Vec<String>,
+    /// The restored copy of the tables in use, as [`rondine::restore::copy_name`]; `None` for the
+    /// original ones.
+    pub data: Option<String>,
+    /// The data lock, which makes `down` refuse to delete data: `Some(true)` puts it on,
+    /// `Some(false)` takes it off, `None` leaves it as it is.
+    pub lock_data: Option<bool>,
+    /// Days of backups to keep: 0 turns them off, `None` leaves them as they are.
+    pub backup_days: Option<u32>,
+    /// The web app's static files; uploaded before the app switches to them.
+    pub assets: Option<std::sync::Arc<rondine::assets::AssetSet>>,
+    /// Only apps that declare a call to this one can reach it.
+    pub private: bool,
+    /// Where called apps run, if not in the environment and target with this one's names.
+    pub callees: std::collections::BTreeMap<String, rondine::calls::Callee>,
 }
 
 impl TargetSpec {
+    /// The target of an app this one calls, to derive its names from.
+    pub(crate) fn callee(&self, app: &str, at: &rondine::calls::Callee) -> TargetSpec {
+        TargetSpec {
+            app: app.to_owned(),
+            env: at.env.clone().unwrap_or_else(|| self.env.clone()),
+            target: at.target.clone().unwrap_or_else(|| self.target.clone()),
+            suffix: at.suffix.clone(),
+            data: None,
+            ..self.clone()
+        }
+    }
+
+    /// The apps this one calls that Rondine deployed, with their targets.
+    pub(crate) fn deployed_callees(&self, calls: &[String]) -> Vec<(String, TargetSpec)> {
+        let at = |name: &String| self.callees.get(name).cloned().unwrap_or_default();
+        calls.iter().filter(|c| at(c).url.is_none()).map(|c| (c.clone(), self.callee(c, &at(c)))).collect()
+    }
+
     pub fn project(&self) -> rondine::Result<&str> {
         self.account.as_deref().filter(|p| !p.is_empty()).ok_or_else(|| {
             rondine::Error::invalid(format!("target `{}` must declare its GCP project with `.project(..)`", self.target))
@@ -143,6 +180,7 @@ pub(crate) fn fit(name: &str, max: usize) -> String {
 #[derive(Debug, Clone)]
 pub struct Names {
     pub base: String,
+    data: Option<String>,
 }
 
 impl Names {
@@ -151,10 +189,18 @@ impl Names {
         if let Some(s) = &t.suffix {
             base = format!("{base}-{s}");
         }
-        Names { base }
+        Names { base, data: t.data.clone() }
     }
 
-    /// Firestore collection of a logical table (in the shared `(default)` database).
+    /// The Firestore database: `(default)`, which all apps in the project share, or a restored copy.
+    pub fn database(&self) -> String {
+        self.data.as_ref().map_or("(default)".to_owned(), |d| format!("{}{d}", self.copies()))
+    }
+    /// The prefix of the names of restored copies.
+    pub(crate) fn copies(&self) -> String {
+        format!("{}-", fit(&self.base, 63 - 12))
+    }
+    /// Firestore collection of a logical table.
     pub fn collection(&self, table: &str) -> String {
         format!("{}-{table}", self.base)
     }
@@ -227,6 +273,13 @@ pub(crate) fn test_target(app: &str, env: &str, name: &str) -> TargetSpec {
         leader: true,
         vars: Default::default(),
         secret_refs: Default::default(),
+        allowed_origins: Default::default(),
+        data: None,
+        lock_data: None,
+        backup_days: None,
+        assets: None,
+        private: false,
+        callees: Default::default(),
     }
 }
 

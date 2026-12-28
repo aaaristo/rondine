@@ -18,6 +18,8 @@ the last section too.
 6. Never put a secret value in code. Declare its name with `.secret("NAME")`.
 7. Don't run `rondine up`, `rondine down` or `rondine secret set` unless the user asks: they change
    real cloud accounts. `rondine down --delete-data` destroys data.
+   For production it refuses until `.allow_data_deletion()` is added and deployed: never add that
+   unless the user asks for the data to be deleted.
 
 ## Work loop
 
@@ -269,6 +271,41 @@ all of them to the client). Use presigned requests for anything that may exceed 
 **Outbound HTTP:** `ctx.fetch(Method::POST, url).bearer(&token).json(&body).await?`, then
 `.error_for_status()?` and `.json::<T>()?`. In tests, `LocalRuntime::builder(app).fetch_handler(..)`
 answers instead of the network.
+
+**Websites:** to serve a web app from the API's own address, add `.assets("web/dist")` to
+`Environments::new()` in the deploy crate (path from the workspace root). Put endpoints under `/api`:
+they win over files, and unknown pages show `index.html`. Build the web app before `rondine up`.
+Everything in the folder except hidden files becomes public. The bucket name `web-assets` is reserved.
+
+**Backups and restore:** `.production()` turns on 7 days of backups; `.backups(30.days())` changes it.
+`rondine restore <env> --to "<UTC time>"` makes a copy of the tables and changes nothing else;
+`rondine repoint <env> --data <copy>` makes the app use it. Never run either for production unless the
+user asked for exactly that. Cloudflare has `rondine rollback <env> --to "<UTC time>"` instead: it changes
+the live tables in place and pauses the app, so the same rule applies.
+
+**Calling another Rondine app:** declare it with `App::new("orders").calls("billing")`, then
+`ctx.app("billing").post("/invoices").json(&x).await?` waits for the answer (an error status is still
+`Ok`; use `.error_for_status()?`), and `.send_later().await?` queues it with retries. A call sent later
+can arrive twice: the called endpoint must be idempotent, for example by storing the
+`rondine-call-id` header. Don't use `ctx.fetch` or a shared secret between Rondine apps. Where the
+other app runs belongs in the deploy crate (`Env::callee`). `Env::private()` closes an app to
+everyone but its callers (on Azure with function keys, or `azure::target(..).app_registration("name")`). In tests use `LocalRuntime::builder(app).called_app("billing", other)`.
+
+**Browsers (CORS):** if a website on another address calls the API, list it per environment in the
+deploy crate: `Env::new().allow_origins(["https://app.acme.com"])` (scheme, host and port only, no
+trailing `/`; `"*"` allows every website). Preflights, error responses and presigned URLs are covered:
+don't write `OPTIONS` endpoints or CORS headers. Cookies aren't sent across websites; use an
+`Authorization` header.
+
+**Something Rondine doesn't set up** (a topic, an alarm, an extra permission): write an `Extension` in
+the deploy crate and attach it with `.extension(..)` on the target; never create it by hand or from the
+app. `plan` must not change anything, `apply` must accept what already exists, and `down` must keep
+data unless `delete_data` is set. Get names from `cx` (`cx.table::<T>()?`, `cx.function()?`,
+`cx.identity()?`, `cx.name("topic")` for your own resources), and call the cloud with
+`cx.cloud(&["sns", "create-topic", ..])`. For a value the app needs, declare `.var("TOPIC_ARN")` in the
+app and return it from `vars`. Remove an extension's resources with `down` before deleting its code:
+afterwards Rondine no longer knows about them. On AWS, remove extra policies you put on the app's role
+in `down`, or the role can't be deleted.
 
 **Configuration:** `.var("NAME")`, `.var_or("NAME", "default")` and `.secret("NAME")` on `App`; read
 them with `ctx.var("NAME")` and `ctx.secret("NAME").await?`. Every environment in the deploy crate

@@ -68,7 +68,11 @@ impl LocalRuntime {
                 raw.headers = parts.headers;
                 raw.body = collected.to_bytes();
                 if raw.path.starts_with(BLOB_PREFIX) {
-                    self.handle_presigned(raw).await
+                    let cors = self.cors(&raw.headers);
+                    match cors.preflight(&raw, &[rondine::http::Method::GET, rondine::http::Method::PUT]) {
+                        Some(res) => res,
+                        None => cors.apply(self.handle_presigned(raw).await),
+                    }
                 } else if raw.path.starts_with(REPLICATE_PREFIX) {
                     self.handle_replicate(raw).await
                 } else {

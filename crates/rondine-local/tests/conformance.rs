@@ -81,6 +81,7 @@ async fn conformance_in_memory() {
             LocalRuntime::builder(app)
                 .manual_clock(start())
                 .secret(rondine_conformance::SECRET_NAME, rondine_conformance::SECRET_VALUE)
+                .var(rondine::cors::ALLOWED_ORIGINS_VAR, rondine_conformance::ALLOWED_ORIGIN)
                 .build()
                 .expect("valid app"),
         )
@@ -106,7 +107,7 @@ async fn conformance_on_disk() {
         )
         .expect("secrets file");
         async move {
-            Local::new(LocalRuntime::builder(app).data_dir(dir).secrets_file(secrets).manual_clock(start()).build().expect("valid app"))
+            Local::new(LocalRuntime::builder(app).data_dir(dir).secrets_file(secrets).var(rondine::cors::ALLOWED_ORIGINS_VAR, rondine_conformance::ALLOWED_ORIGIN).manual_clock(start()).build().expect("valid app"))
                 .await
         }
     })

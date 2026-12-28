@@ -49,6 +49,7 @@
 pub mod bindings;
 pub mod cron;
 pub mod presign;
+pub mod rollback;
 pub mod wire;
 
 #[cfg(target_arch = "wasm32")]

@@ -1,7 +1,7 @@
 //! Typed target builders, one module per provider. Provider-specific options live
 //! only on that provider's target, so `azure::Network` cannot end up on an AWS target.
 
-use crate::generator::GeneratorRef;
+use crate::extension::ExtensionRef;
 use crate::topology::ResourceRef;
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -15,9 +15,10 @@ pub struct Binding {
 
 macro_rules! common_target_methods {
     () => {
-        /// Uses a custom generator for this target's infrastructure.
-        pub fn generator(mut self, g: impl crate::Generator + 'static) -> Self {
-            self.generator = Some(crate::generator::GeneratorRef::new(g));
+        /// Sets up something Rondine doesn't know about, with `preview`, `up` and `down`
+        /// (see [`crate::extension`]). Extensions are applied in the order they are added.
+        pub fn extension(mut self, e: impl crate::Extension + 'static) -> Self {
+            self.extensions.push(ExtensionRef::new(e));
             self
         }
     };
@@ -42,7 +43,7 @@ pub mod aws {
         pub bindings: Vec<Binding>,
         /// Secret name → existing Secrets Manager secret (name or ARN).
         pub secret_refs: std::collections::BTreeMap<String, String>,
-        pub generator: Option<GeneratorRef>,
+        pub extensions: Vec<ExtensionRef>,
     }
 
     pub fn target(name: &str) -> AwsTarget {
@@ -57,7 +58,7 @@ pub mod aws {
             vpc: None,
             bindings: Vec::new(),
             secret_refs: Default::default(),
-            generator: None,
+            extensions: Vec::new(),
         }
     }
 
@@ -169,9 +170,11 @@ pub mod azure {
         pub network: Option<Network>,
         pub identity: Option<String>,
         pub bindings: Vec<Binding>,
+        /// The app registration that protects a private app (a name or a client ID); function keys if not set.
+        pub app_registration: Option<String>,
         /// Secret name → existing Key Vault secret (name in the target's vault, or a secret URI).
         pub secret_refs: std::collections::BTreeMap<String, String>,
-        pub generator: Option<GeneratorRef>,
+        pub extensions: Vec<ExtensionRef>,
     }
 
     pub fn target(name: &str) -> AzureTarget {
@@ -181,11 +184,12 @@ pub mod azure {
             tenant: None,
             subscription: None,
             resource_group: None,
+            app_registration: None,
             network: None,
             identity: None,
             bindings: Vec::new(),
             secret_refs: Default::default(),
-            generator: None,
+            extensions: Vec::new(),
         }
     }
 
@@ -211,6 +215,15 @@ pub mod azure {
         }
         pub fn resource_group(mut self, name: &str) -> Self {
             self.resource_group = Some(name.to_owned());
+            self
+        }
+        /// Protects a private app (`Env::private`) with an Entra ID app registration instead of
+        /// function keys: its callers send tokens of their managed identities. `name` is looked up
+        /// in the tenant (Application ID URI `api://<tenant ID>/<name>`) and created if it doesn't
+        /// exist and you may create it; otherwise an administrator can create it beforehand. A
+        /// client ID is used as it is, without looking it up.
+        pub fn app_registration(mut self, name: &str) -> Self {
+            self.app_registration = Some(name.to_owned());
             self
         }
         pub fn network(mut self, n: Network) -> Self {
@@ -299,7 +312,7 @@ pub mod gcp {
         pub bindings: Vec<Binding>,
         /// Secret name → existing Secret Manager secret (`name`, `projects/p/secrets/s[/versions/v]`).
         pub secret_refs: std::collections::BTreeMap<String, String>,
-        pub generator: Option<GeneratorRef>,
+        pub extensions: Vec<ExtensionRef>,
     }
 
     pub fn target(name: &str) -> GcpTarget {
@@ -310,7 +323,7 @@ pub mod gcp {
             service_account: None,
             bindings: Vec::new(),
             secret_refs: Default::default(),
-            generator: None,
+            extensions: Vec::new(),
         }
     }
 
@@ -358,11 +371,11 @@ pub mod cloudflare {
         pub name: String,
         pub account: Option<String>,
         pub bindings: Vec<Binding>,
-        pub generator: Option<GeneratorRef>,
+        pub extensions: Vec<ExtensionRef>,
     }
 
     pub fn target(name: &str) -> CloudflareTarget {
-        CloudflareTarget { name: name.to_owned(), account: None, bindings: Vec::new(), generator: None }
+        CloudflareTarget { name: name.to_owned(), account: None, bindings: Vec::new(), extensions: Vec::new() }
     }
 
     impl CloudflareTarget {

@@ -68,6 +68,9 @@ pub struct ManifestSpec {
     pub vars: Vec<VarSpec>,
     #[serde(default)]
     pub secrets: Vec<SecretSpec>,
+    /// Other apps this one calls.
+    #[serde(default)]
+    pub calls: Vec<String>,
 }
 
 impl ManifestSpec {
@@ -96,6 +99,22 @@ pub struct TargetSpec {
     pub vars: std::collections::BTreeMap<String, String>,
     /// Secrets this target takes from an existing secret instead of a managed one (name or ARN).
     pub secret_refs: std::collections::BTreeMap<String, String>,
+    /// Websites that may call the API from a browser and use presigned URLs (CORS).
+    pub allowed_origins: Vec<String>,
+    /// The restored copy of the tables in use, as [`rondine::restore::copy_name`]; `None` for the
+    /// original ones.
+    pub data: Option<String>,
+    /// The data lock, which makes `down` refuse to delete data: `Some(true)` puts it on,
+    /// `Some(false)` takes it off, `None` leaves it as it is.
+    pub lock_data: Option<bool>,
+    /// Days of backups to keep: 0 turns them off, `None` leaves them as they are.
+    pub backup_days: Option<u32>,
+    /// The web app's static files; uploaded before the app switches to them.
+    pub assets: Option<std::sync::Arc<rondine::assets::AssetSet>>,
+    /// Only apps that declare a call to this one can reach it.
+    pub private: bool,
+    /// Where called apps run, if not in the environment and target with this one's names.
+    pub callees: std::collections::BTreeMap<String, rondine::calls::Callee>,
 }
 
 fn hash6(s: &str) -> String {
@@ -110,10 +129,31 @@ pub(crate) fn fit(name: &str, max: usize) -> String {
     format!("{}-{}", name[..max - 7].trim_end_matches('-'), hash6(name))
 }
 
+impl TargetSpec {
+    /// The target of an app this one calls, to derive its names from.
+    pub(crate) fn callee(&self, app: &str, at: &rondine::calls::Callee) -> TargetSpec {
+        TargetSpec {
+            app: app.to_owned(),
+            env: at.env.clone().unwrap_or_else(|| self.env.clone()),
+            target: at.target.clone().unwrap_or_else(|| self.target.clone()),
+            suffix: at.suffix.clone(),
+            data: None,
+            ..self.clone()
+        }
+    }
+
+    /// The apps this one calls that Rondine deployed, with their targets.
+    pub(crate) fn deployed_callees(&self, calls: &[String]) -> Vec<(String, TargetSpec)> {
+        let at = |name: &String| self.callees.get(name).cloned().unwrap_or_default();
+        calls.iter().filter(|c| at(c).url.is_none()).map(|c| (c.clone(), self.callee(c, &at(c)))).collect()
+    }
+}
+
 /// Deterministic physical names. Together with the tags they are the deployment state.
 #[derive(Debug, Clone)]
 pub struct Names {
     pub base: String,
+    data: Option<String>,
 }
 
 impl Names {
@@ -122,10 +162,16 @@ impl Names {
         if let Some(s) = &t.suffix {
             base = format!("{base}-{s}");
         }
-        Names { base }
+        Names { base, data: t.data.clone() }
+    }
+    /// The prefix of the names of restored copies. Logical names never contain `--`.
+    pub(crate) fn copies(&self) -> String {
+        format!("{}--", self.base)
     }
     pub fn table(&self, logical: &str) -> String {
-        fit(&format!("{}-{logical}", self.base), 255)
+        let of = self.data.as_ref().map(|d| format!("-{d}-")).unwrap_or_default();
+        let base = if of.is_empty() { format!("{}-", self.base) } else { format!("{}-{of}", self.base) };
+        fit(&format!("{base}{logical}"), 255)
     }
     /// S3 names are global across all accounts, so they also carry a hash of account and region.
     pub fn bucket(&self, logical: &str, account: &str, region: &str) -> String {
@@ -172,6 +218,13 @@ mod tests {
             leader: true,
             vars: Default::default(),
             secret_refs: Default::default(),
+            allowed_origins: Default::default(),
+            data: None,
+            lock_data: None,
+            backup_days: None,
+            assets: None,
+            private: false,
+            callees: Default::default(),
         };
         let n = Names::new(&t);
         assert_eq!(n.secret("WEBHOOK_TOKEN"), "rondine/orders-prod-aws-eu/WEBHOOK_TOKEN");

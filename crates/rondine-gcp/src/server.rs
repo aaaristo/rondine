@@ -84,9 +84,10 @@ impl Service {
             return ApiError::not_found(format!("no route for {}", req.path)).into_response();
         }
         // a little longer than the portable deadline, which the app's own code should meet
+        let cors = rondine::cors::Cors::new(&self.ctx, &req.headers);
         match tokio::time::timeout(RESPONSE_DEADLINE + Duration::from_secs(5), self.app.handle_http(&self.ctx, req)).await {
             Ok(res) => res,
-            Err(_) => ApiError::new(StatusCode::GATEWAY_TIMEOUT, "the request took longer than the portable 25 s").into_response(),
+            Err(_) => cors.apply(ApiError::new(StatusCode::GATEWAY_TIMEOUT, "the request took longer than the portable 25 s").into_response()),
         }
     }
 
