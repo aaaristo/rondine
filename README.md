@@ -106,6 +106,7 @@ enforced locally, and tests need no cloud account.
 | `rondine preview <env> [--artifact <id>]` | Builds and shows what would change; changes nothing |
 | `rondine up <env> [--artifact <id>]` | Shows the changes, asks, then applies them |
 | `rondine status <env>` | Shows what is deployed |
+| `rondine metrics <env> [--since 2h]` | Shows runs, failures, durations and queues, as each cloud measures them |
 | `rondine logs <env> [--since 2h] [--level error] [--trace <id>] [--follow]` | Shows the log lines of every target, in order of time |
 | `rondine restore <env> --to "2026-12-28 14:00"` | Restores the tables, as they were then (UTC), into a new copy |
 | `rondine repoint <env> --data <copy>` | Makes the app use a restored copy; `--data original` goes back |
@@ -373,6 +374,10 @@ sends them to one you already have, and `.no_logs()` keeps none.
 | Cloudflare | up to 7 days | |
 
 `rondine down` leaves the logs on AWS and Azure; `--delete-data` deletes them too.
+
+`rondine metrics prod --since 2h` shows what each cloud measures by itself, with nothing to set up: how
+often the app ran, failures, durations, and what waits in the queues or was given up. Clouds only see the
+app as a whole, so the numbers per endpoint and handler below come from the log lines.
 
 ## Extensions
 

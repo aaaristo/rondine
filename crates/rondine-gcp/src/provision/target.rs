@@ -39,6 +39,7 @@ pub const REQUIRED_APIS: &[&str] = &[
     "artifactregistry.googleapis.com",
     "cloudresourcemanager.googleapis.com",
     "logging.googleapis.com",
+    "monitoring.googleapis.com",
 ];
 
 /// API base URLs (overridable, e.g. for a recording proxy).
@@ -57,6 +58,7 @@ pub struct Apis {
     pub eventarc: String,
     pub artifactregistry: String,
     pub logging: String,
+    pub monitoring: String,
 }
 
 impl Default for Apis {
@@ -76,6 +78,7 @@ impl Default for Apis {
             eventarc: g("eventarc"),
             artifactregistry: g("artifactregistry"),
             logging: g("logging"),
+            monitoring: g("monitoring"),
         }
     }
 }

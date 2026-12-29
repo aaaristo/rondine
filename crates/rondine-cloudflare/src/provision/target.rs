@@ -162,7 +162,7 @@ async fn bucket_exists(c: &Clients, account: &str, name: &str) -> Result<bool> {
 }
 
 /// Queue name → queue object (with `queue_id` and `consumers`).
-async fn queues(c: &Clients, account: &str) -> Result<BTreeMap<String, Value>> {
+pub(super) async fn queues(c: &Clients, account: &str) -> Result<BTreeMap<String, Value>> {
     Ok(c.api
         .list(&format!("/accounts/{account}/queues"))
         .await?
@@ -171,7 +171,7 @@ async fn queues(c: &Clients, account: &str) -> Result<BTreeMap<String, Value>> {
         .collect())
 }
 
-fn queue_id(q: &Value) -> Result<&str> {
+pub(super) fn queue_id(q: &Value) -> Result<&str> {
     q["queue_id"].as_str().ok_or_else(|| Error::internal("queue without queue_id"))
 }
 

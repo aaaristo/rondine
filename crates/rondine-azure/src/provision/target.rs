@@ -31,7 +31,7 @@ use std::time::Duration;
 
 pub(super) const API_RG: &str = "2021-04-01";
 const API_SUB: &str = "2022-12-01";
-const API_STORAGE: &str = "2023-05-01";
+pub(super) const API_STORAGE: &str = "2023-05-01";
 pub(super) const API_COSMOS: &str = "2024-11-15";
 const API_VAULT: &str = "2023-07-01";
 pub(super) const API_WEB: &str = "2024-04-01";
@@ -293,7 +293,7 @@ impl Ids {
     fn resource(&self, kind: &str, name: &str) -> String {
         format!("{}/providers/{kind}/{name}", self.group())
     }
-    fn storage(&self, n: &Names) -> String {
+    pub(super) fn storage(&self, n: &Names) -> String {
         self.resource("Microsoft.Storage/storageAccounts", &n.storage_account())
     }
     pub(super) fn cosmos(&self, n: &Names) -> String {

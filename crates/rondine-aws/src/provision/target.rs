@@ -26,6 +26,7 @@ pub struct Clients {
     pub sts: aws_sdk_sts::Client,
     pub secrets: aws_sdk_secretsmanager::Client,
     pub logs: aws_sdk_cloudwatchlogs::Client,
+    pub cloudwatch: aws_sdk_cloudwatch::Client,
 }
 
 impl Clients {
@@ -41,6 +42,7 @@ impl Clients {
             sts: aws_sdk_sts::Client::new(sdk),
             secrets: aws_sdk_secretsmanager::Client::new(sdk),
             logs: aws_sdk_cloudwatchlogs::Client::new(sdk),
+            cloudwatch: aws_sdk_cloudwatch::Client::new(sdk),
         }
     }
 }
@@ -276,7 +278,7 @@ pub async fn secret_set(c: &Clients, t: &TargetSpec, name: &str, value: &str) ->
     Ok(id)
 }
 
-async fn existing_queue_url(c: &Clients, name: &str) -> Result<Option<String>> {
+pub(super) async fn existing_queue_url(c: &Clients, name: &str) -> Result<Option<String>> {
     match c.sqs.get_queue_url().queue_name(name).send().await {
         Ok(o) => Ok(o.queue_url),
         Err(e) if e.as_service_error().is_some_and(|s| s.is_queue_does_not_exist()) => Ok(None),

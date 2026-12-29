@@ -26,6 +26,7 @@ pub mod id;
 pub mod key;
 pub mod limits;
 pub mod log;
+pub mod metrics;
 pub mod names;
 pub mod patch;
 pub mod queue;

@@ -96,6 +96,13 @@ impl Api {
         Ok(self.send(&format!("GET {path}"), self.http.get(self.url(path))).await?.map(|b| b["result"].clone()))
     }
 
+    /// The whole answer of the GraphQL Analytics API; its errors come with status 200.
+    pub async fn graphql(&self, query: &str, variables: &Value) -> Result<Value> {
+        let body = serde_json::json!({ "query": query, "variables": variables });
+        let req = self.http.post(self.url("/graphql")).header("content-type", "application/json").body(body.to_string());
+        self.send("POST /graphql", req).await?.ok_or_else(|| Error::unavailable("Cloudflare API: no GraphQL endpoint"))
+    }
+
     /// Every `result` item of a paginated list endpoint (`page`/`per_page`).
     pub async fn list(&self, path: &str) -> Result<Vec<Value>> {
         let mut out = Vec::new();

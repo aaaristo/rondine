@@ -6,6 +6,7 @@ use rondine::assets::AssetSet;
 use std::sync::Arc;
 use crate::describe::describe;
 use crate::logs;
+use crate::metrics;
 use crate::extension::{self, Phase};
 use crate::project::Project;
 use crate::release::{self, Files, Release};
@@ -22,6 +23,7 @@ pub enum Command {
     Rollback { to: Option<String>, yes: bool },
     Status,
     Logs(logs::Options),
+    Metrics { since: String },
     Down { yes: bool, delete_data: bool },
     Login,
     SecretSet { name: String },
@@ -631,6 +633,15 @@ impl TargetCtx {
         }
     }
 
+    async fn metrics(&self, m: &Manifests, w: rondine::metrics::Window) -> Result<rondine::metrics::Metrics, String> {
+        match self {
+            TargetCtx::Aws(t, c) => rondine_aws::provision::metrics(c, t, &m.aws, w).await.map_err(s),
+            TargetCtx::Azure(t, c) => rondine_azure::provision::metrics(c, t, &m.azure, w).await.map_err(s),
+            TargetCtx::Gcp(t, c) => rondine_gcp::provision::metrics(c, t, &m.gcp, w).await.map_err(s),
+            TargetCtx::Cloudflare(t, c) => rondine_cloudflare::provision::metrics(c, t, &m.cloudflare, w).await.map_err(s),
+        }
+    }
+
     async fn down(&self, m: &Manifests, delete_data: bool, log: &(dyn Fn(String) + Sync)) -> Result<(), String> {
         match self {
             TargetCtx::Aws(t, c) => rondine_aws::provision::down(c, t, &m.aws, delete_data, log).await.map_err(s),
@@ -999,6 +1010,53 @@ pub fn run(p: &Project, cmd: Command, sel: Selection) -> Result<(), String> {
             }
             Ok(())
         }),
+        Command::Metrics { since } => {
+            let until = now();
+            let w = rondine::metrics::Window { since: until - logs::parse_since(&since)?, until };
+            rt.block_on(async {
+                let manifests = Manifests::from_json(manifest)?;
+                let mut targets = Vec::new();
+                for t in &env.targets {
+                    targets.push(target_ctx(&app, &env, t, None).await?);
+                }
+                let read = targets.iter().map(|t| async {
+                    let q = rondine::log::Query { since: w.since, trace: None };
+                    let lines = async { if t.keeps_logs() { Some(t.logs(&q, until).await) } else { None } };
+                    futures::join!(t.metrics(&manifests, w), lines)
+                });
+                let mut failed = 0;
+                for (t, (cloud, lines)) in targets.iter().zip(futures::future::join_all(read).await) {
+                    println!("{} (last {since}):", t.target());
+                    match cloud {
+                        Ok(m) => metrics::from_cloud(&m).iter().for_each(|l| println!("{}", l.trim_end())),
+                        // one cloud's trouble doesn't hide the others
+                        Err(e) => {
+                            println!("  {e}");
+                            failed += 1;
+                        }
+                    }
+                    println!();
+                    match lines {
+                        Some(Ok(lines)) => {
+                            let rows = metrics::from_logs(&lines);
+                            rows.iter().for_each(|l| println!("{}", l.trim_end()));
+                            if let (true, Some(a), Some(b)) = (lines.len() >= rondine::log::MAX_STORED, lines.first(), lines.last()) {
+                                println!("  only from {} lines, {} to {}; the numbers above are complete", lines.len(), a.time, b.time);
+                            }
+                            if !rows.is_empty() {
+                                println!();
+                            }
+                        }
+                        Some(Err(e)) => println!("  could not read the logs: {e}\n"),
+                        None => {}
+                    }
+                }
+                if failed > 0 {
+                    return Err(format!("cannot read the metrics of {failed} of {} targets", targets.len()));
+                }
+                Ok(())
+            })
+        }
         Command::Logs(o) => {
             let level = o.level.as_deref().map(logs::parse_level).transpose()?;
             let trace = o.trace.as_deref().map(logs::parse_trace).transpose()?;

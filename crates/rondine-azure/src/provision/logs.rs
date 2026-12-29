@@ -155,8 +155,13 @@ pub async fn logs(c: &Clients, t: &TargetSpec, q: &Query) -> Result<Vec<Stored>>
     let account = identity(c, t).await?;
     let n = Names::new(t);
     let ids = Ids::new(&account, &n);
+    stored(&ask(c, t, &ids, &n, |only| query(q, only)).await?)
+}
+
+/// The answer to a query of the workspace. `kql` gets the function app if others write there too.
+pub(super) async fn ask(c: &Clients, t: &TargetSpec, ids: &Ids, n: &Names, kql: impl FnOnce(Option<&str>) -> String) -> Result<Value> {
     let none = || Error::invalid(format!("target `{}` keeps no logs yet; run `rondine up {}` first", t.target, t.env));
-    let component = component(t, &ids, &n).ok_or_else(|| Error::invalid(format!("logs of target `{}` are turned off", t.target)))?;
+    let component = component(t, ids, n).ok_or_else(|| Error::invalid(format!("logs of target `{}` are turned off", t.target)))?;
     let insights = c.arm.get(&component, API_INSIGHTS).await?.ok_or_else(none)?;
     let shared = t.logs != Logs::Managed;
     if !shared {
@@ -178,7 +183,7 @@ pub async fn logs(c: &Clients, t: &TargetSpec, q: &Query) -> Result<Vec<Stored>>
         .bearer_auth(token)
         .header("content-type", "application/json")
         .timeout(Duration::from_secs(60))
-        .body(json!({ "query": query(q, shared.then(|| n.function_app()).as_deref()) }).to_string())
+        .body(json!({ "query": kql(shared.then(|| n.function_app()).as_deref()) }).to_string())
         .send()
         .await
         .map_err(transport("Log Analytics"))?;
@@ -196,7 +201,7 @@ pub async fn logs(c: &Clients, t: &TargetSpec, q: &Query) -> Result<Vec<Stored>>
             e["message"].as_str().unwrap_or_default()
         )));
     }
-    stored(&answer)
+    Ok(answer)
 }
 
 #[cfg(test)]
