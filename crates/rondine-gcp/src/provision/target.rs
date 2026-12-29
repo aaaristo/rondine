@@ -374,9 +374,6 @@ pub(crate) fn service_env(x: &Target<'_>, m: &ManifestSpec) -> BTreeMap<String, 
             set(name.into(), value.clone());
         }
     }
-    if let Some(secs) = t.compute.timeout_secs {
-        set(rondine::compute::TIMEOUT_VAR.into(), secs.to_string());
-    }
     if t.private {
         set(rondine::calls::PRIVATE_VAR.into(), "1".into());
     }
@@ -1959,14 +1956,13 @@ mod tests {
         assert_eq!(env_of(&body), env);
         assert_eq!(body["template"]["containers"][0]["resources"]["limits"], json!({ "cpu": "1", "memory": "512Mi" }));
 
-        t.compute = Compute { memory_mb: Some(8192), max_instances: Some(5), requests_per_instance: Some(10), always_on: Some(1), timeout_secs: Some(60) };
+        t.compute = Compute { memory_mb: Some(8192), max_instances: Some(5), requests_per_instance: Some(10), always_on: Some(1) };
         let x = target(&t);
         let body = service_body(&x, &manifest(), "img@sha256:abc", "f");
-        assert_eq!(body["labels"][COMPUTE_LABEL], "m8192-i5-r10-a1-t60");
+        assert_eq!(body["labels"][COMPUTE_LABEL], "m8192-i5-r10-a1");
         assert_eq!(body["template"]["scaling"], json!({ "minInstanceCount": 1, "maxInstanceCount": 5 }));
         assert_eq!(body["template"]["maxInstanceRequestConcurrency"], 10);
         assert_eq!(body["template"]["containers"][0]["resources"]["limits"], json!({ "cpu": "2", "memory": "8192Mi" }));
-        assert_eq!(env_of(&body)[rondine::compute::TIMEOUT_VAR], "60");
     }
 
     #[test]

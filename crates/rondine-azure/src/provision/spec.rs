@@ -137,7 +137,7 @@ pub struct TargetSpec {
     pub log_days: Option<u32>,
     /// The web app's static files; uploaded before the app switches to them.
     pub assets: Option<std::sync::Arc<rondine::assets::AssetSet>>,
-    /// Memory, scaling and timeout of the function.
+    /// Memory and scaling of the function.
     pub compute: rondine::compute::Compute,
     /// Only apps that declare a call to this one can reach it.
     pub private: bool,

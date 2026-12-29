@@ -202,9 +202,6 @@ fn function_env(
             env.insert(name.to_owned(), value.clone());
         }
     }
-    if let Some(secs) = t.compute.timeout_secs {
-        env.insert(rondine::compute::TIMEOUT_VAR.to_owned(), secs.to_string());
-    }
     if t.private {
         env.insert(rondine::calls::PRIVATE_VAR.to_owned(), "1".to_owned());
     }

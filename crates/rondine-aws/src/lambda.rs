@@ -24,8 +24,8 @@ pub type Response = lambda_runtime::FunctionResponse<Value, futures::stream::Box
 pub async fn invoke(app: &App, ctx: &Ctx, bindings: &Bindings, sqs: Option<&aws_sdk_sqs::Client>, event: Value) -> Result<Response, Error> {
     // only something allowed to invoke the function itself can send this
     if event["rondine"] == "call" {
-        let deadline = rondine::compute::deadline(&**ctx.platform());
-        let late = json!({ "statusCode": 504, "headers": {}, "body": rondine::compute::too_late(deadline) });
+        let deadline = app.deadline(&request(&event));
+        let late = json!({ "statusCode": 504, "headers": {}, "body": rondine::app::too_late(deadline) });
         let res = tokio::time::timeout(deadline + std::time::Duration::from_secs(5), http(app, ctx, &event)).await.unwrap_or(late);
         app.flush(ctx).await;
         return Ok(lambda_runtime::FunctionResponse::BufferedResponse(res));
@@ -141,14 +141,14 @@ async fn http_streaming(app: &App, ctx: &Ctx, event: &Value) -> Response {
     use futures::StreamExt;
     // the function timeout is long enough for streams, so the deadline (until the
     // response starts) is enforced here, a little longer than the app's own code should take
-    let deadline = rondine::compute::deadline(&**ctx.platform());
     let req = request(event);
+    let deadline = app.deadline(&req);
     let cors = rondine::cors::Cors::new(ctx, &req.headers);
     let res = match tokio::time::timeout(deadline + std::time::Duration::from_secs(5), app.handle_http(ctx, req)).await {
         Ok(res) => res,
         Err(_) => cors.apply(rondine::http::IntoResponse::into_response(rondine::http::ApiError::new(
             rondine::http::StatusCode::GATEWAY_TIMEOUT,
-            rondine::compute::too_late(deadline),
+            rondine::app::too_late(deadline),
         ))),
     };
     let res = app.flush_with(ctx, res).await;

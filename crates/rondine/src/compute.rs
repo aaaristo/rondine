@@ -1,12 +1,7 @@
-//! The size and limits of the function an app runs in, as each target of the deploy crate sets them.
+//! The size and scaling of the function an app runs in, as a target of the deploy crate sets them.
 
-use crate::ctx::Platform;
-use crate::limits::RESPONSE_DEADLINE;
 use serde::{Deserialize, Serialize};
-use std::time::Duration;
 
-/// Carries [`Compute::timeout_secs`] to the app.
-pub const TIMEOUT_VAR: &str = "RONDINE_TIMEOUT";
 /// The memory of a Cloudflare Worker, which can't be changed.
 pub const WORKER_MEMORY_MB: u32 = 128;
 /// What a deployed function is tagged with if nothing is set.
@@ -21,13 +16,11 @@ pub struct Compute {
     pub requests_per_instance: Option<u32>,
     /// Instances that are kept ready.
     pub always_on: Option<u32>,
-    /// How long a request may take until the response starts.
-    pub timeout_secs: Option<u32>,
 }
 
 impl Compute {
-    fn fields(&self) -> [(&'static str, Option<u32>); 5] {
-        [("m", self.memory_mb), ("i", self.max_instances), ("r", self.requests_per_instance), ("a", self.always_on), ("t", self.timeout_secs)]
+    fn fields(&self) -> [(&'static str, Option<u32>); 4] {
+        [("m", self.memory_mb), ("i", self.max_instances), ("r", self.requests_per_instance), ("a", self.always_on)]
     }
 
     /// The settings as one word, which provisioners tag the function with: `m1024-i10`.
@@ -47,20 +40,18 @@ impl Compute {
                 "i" => c.max_instances = v,
                 "r" => c.requests_per_instance = v,
                 "a" => c.always_on = v,
-                "t" => c.timeout_secs = v,
                 _ => {}
             }
         }
         c
     }
 
-    fn words(&self) -> [(&'static str, Option<String>); 5] {
+    fn words(&self) -> [(&'static str, Option<String>); 4] {
         [
             ("memory", self.memory_mb.map(|v| format!("{v} MB"))),
             ("maximum instances", self.max_instances.map(|v| v.to_string())),
             ("requests per instance", self.requests_per_instance.map(|v| v.to_string())),
             ("always on", self.always_on.map(|v| v.to_string())),
-            ("timeout", self.timeout_secs.map(|v| format!("{v} s"))),
         ]
     }
 
@@ -103,17 +94,6 @@ impl Compute {
     }
 }
 
-/// How long a request may take on this target until the response starts.
-pub fn deadline(platform: &dyn Platform) -> Duration {
-    let set = platform.var(TIMEOUT_VAR).and_then(|v| v.parse().ok()).filter(|s| *s > 0);
-    set.map_or(RESPONSE_DEADLINE, Duration::from_secs)
-}
-
-/// The message of the 504 after `deadline`.
-pub fn too_late(deadline: Duration) -> String {
-    format!("the request took longer than {} s", deadline.as_secs())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -121,13 +101,13 @@ mod tests {
     #[test]
     fn labels_and_changes() {
         let none = Compute::default();
-        let c = Compute { memory_mb: Some(1024), always_on: Some(1), timeout_secs: Some(60), ..none.clone() };
-        assert_eq!((c.label().as_str(), none.label().as_str()), ("m1024-a1-t60", "default"));
+        let c = Compute { memory_mb: Some(1024), always_on: Some(1), ..none.clone() };
+        assert_eq!((c.label().as_str(), none.label().as_str()), ("m1024-a1", "default"));
         assert_eq!(Compute::from_label(Some(&c.label())), c);
         assert_eq!(Compute::from_label(None), none);
         assert_eq!(Compute::from_label(Some("default")), none);
         assert_eq!(c.changes_from(&c), None);
-        assert_eq!(none.changes_from(&Compute { always_on: None, timeout_secs: None, ..c.clone() }).unwrap(), "memory: 1024 MB → default");
+        assert_eq!(none.changes_from(&Compute { always_on: None, ..c.clone() }).unwrap(), "memory: 1024 MB → default");
         assert_eq!((none.new_code(&none).as_str(), c.new_code(&none).starts_with("new code, memory")), ("new code", true));
         assert_eq!(c.notes("gcp").len(), 2);
         assert!(none.notes("aws").is_empty());

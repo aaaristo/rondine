@@ -298,22 +298,20 @@ mod documented_durations {
 }
 
 #[test]
-fn memory_scaling_and_timeouts() {
-    use std::time::Duration;
+fn memory_and_scaling() {
     let errors = |env: Env| check(&app().manifest(), &Environments::new().env("test", env));
     let on_aws = || aws::target("aws").account("1").region("eu-north-1");
     let on_azure = || azure::target("azure").subscription("s").region("italynorth");
     let edge = || cloudflare::target("edge").account("c");
     let none: [String; 0] = [];
 
-    let all = on_aws().memory_mb(1024).max_instances(10).always_on(2).timeout(Duration::from_secs(60));
+    let all = on_aws().memory_mb(1024).max_instances(10).always_on(2);
     assert_eq!(errors(Env::new().target(all.clone())), none);
-    assert_eq!(all.compute.label(), "m1024-i10-a2-t60");
+    assert_eq!(all.compute.label(), "m1024-i10-a2");
     assert!(errors(Env::new().target(all).private())[0].contains("the app is private"));
     assert!(errors(Env::new().target(on_aws().memory_mb(64)))[0].contains("128 to 10240 MB"));
     assert!(errors(Env::new().target(on_aws().max_instances(1).always_on(2)))[0].contains("`always_on` is 2, but 1 to 1"));
     assert!(errors(Env::new().target(on_azure().memory_mb(1024)))[0].contains("only 512, 2048 or 4096 MB"));
-    assert!(errors(Env::new().target(on_azure().timeout(Duration::from_secs(300))))[0].contains("1 to 225 seconds"));
 
     let both = || Env::new().target(on_aws().memory_mb(1024)).target(edge()).leader(vec![on_aws().into()]);
     assert!(errors(both())[0].contains("Cloudflare always has 128 MB"));

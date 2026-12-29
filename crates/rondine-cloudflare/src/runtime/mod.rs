@@ -130,13 +130,13 @@ impl Runtime {
         raw.body = body.into();
         let ctx = Ctx::new(Arc::new(platform));
         let cors = Cors::new(&ctx, &raw.headers);
+        let deadline = self.app.deadline(&raw);
         let handled = Box::pin(self.app.handle_http(&ctx, raw));
-        let deadline = rondine::compute::deadline(&**ctx.platform());
         let res = match select(handled, worker::Delay::from(deadline)).await {
             Either::Left((res, _)) => res,
             Either::Right(_) => {
                 worker::console_error!("rondine: {} {} exceeded the {} s deadline", req.method(), url.path(), deadline.as_secs());
-                let res = Response::error(rondine::compute::too_late(deadline), StatusCode::GATEWAY_TIMEOUT.as_u16())?;
+                let res = Response::error(rondine::app::too_late(deadline), StatusCode::GATEWAY_TIMEOUT.as_u16())?;
                 return with_cors(&cors, res);
             }
         };

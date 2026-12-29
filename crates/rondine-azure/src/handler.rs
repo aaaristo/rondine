@@ -256,11 +256,11 @@ impl Handler {
         }
         // the function timeout is long enough for streams, so the deadline (until the
         // response starts) is enforced here, a little longer than the app's own code should take
-        let deadline = rondine::compute::deadline(&**self.ctx.platform());
+        let deadline = self.app.deadline(&req);
         let cors = rondine::cors::Cors::new(&self.ctx, &req.headers);
         match tokio::time::timeout(deadline + std::time::Duration::from_secs(5), self.app.handle_http(&self.ctx, req)).await {
             Ok(res) => res,
-            Err(_) => cors.apply(ApiError::new(StatusCode::GATEWAY_TIMEOUT, rondine::compute::too_late(deadline)).into_response()),
+            Err(_) => cors.apply(ApiError::new(StatusCode::GATEWAY_TIMEOUT, rondine::app::too_late(deadline)).into_response()),
         }
     }
 

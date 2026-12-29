@@ -29,20 +29,6 @@ macro_rules! common_target_methods {
     };
 }
 
-macro_rules! timeout_method {
-    ($most:literal) => {
-        /// How long a request may take until its response starts: `.timeout(60.seconds())`. It is 25 seconds
-        /// otherwise, which every cloud allows; at most
-        #[doc = $most]
-        /// here. An outbound request may wait as long. Schedules, queue messages and streams have
-        /// their own limits.
-        pub fn timeout(mut self, d: std::time::Duration) -> Self {
-            self.compute.timeout_secs = Some(d.as_secs().min(u32::MAX as u64) as u32);
-            self
-        }
-    };
-}
-
 macro_rules! scale_methods {
     ($memory:literal, $max:literal, $on:literal) => {
         #[doc = $memory]
@@ -96,7 +82,7 @@ pub mod aws {
         pub secret_refs: std::collections::BTreeMap<String, String>,
         /// Days to keep logs; `None` leaves the cloud as it is.
         pub log_days: Option<u32>,
-        /// Memory, scaling and timeout of the function.
+        /// Memory and scaling of the function.
         pub compute: Compute,
         pub extensions: Vec<ExtensionRef>,
     }
@@ -180,7 +166,6 @@ pub mod aws {
             "At most this many instances, each with one request at a time. AWS reserves them for this app, taking them from what the project's other functions can use.",
             "On AWS the app then has a second address, which `up` prints, and only requests to that one use them."
         );
-        timeout_method!("14 minutes");
         common_target_methods!();
     }
 
@@ -246,7 +231,7 @@ pub mod azure {
         pub log_days: Option<u32>,
         /// Secret name → existing Key Vault secret (name in the target's vault, or a secret URI).
         pub secret_refs: std::collections::BTreeMap<String, String>,
-        /// Memory, scaling and timeout of the function.
+        /// Memory and scaling of the function.
         pub compute: Compute,
         pub extensions: Vec<ExtensionRef>,
     }
@@ -364,7 +349,6 @@ pub mod azure {
             "On Azure they only serve requests, not queues or schedules."
         );
         concurrency_method!("How many requests an instance works on at once, 1 to 1000. Azure decides otherwise, by the memory.");
-        timeout_method!("225 seconds");
         common_target_methods!();
     }
 
@@ -427,7 +411,7 @@ pub mod gcp {
         pub bindings: Vec<Binding>,
         /// Secret name → existing Secret Manager secret (`name`, `projects/p/secrets/s[/versions/v]`).
         pub secret_refs: std::collections::BTreeMap<String, String>,
-        /// Memory, scaling and timeout of the function.
+        /// Memory and scaling of the function.
         pub compute: Compute,
         pub extensions: Vec<ExtensionRef>,
     }
@@ -475,7 +459,6 @@ pub mod gcp {
             "On Google Cloud they serve everything the app does."
         );
         concurrency_method!("How many requests an instance works on at once, 1 to 1000. 80 otherwise.");
-        timeout_method!("14 minutes");
         common_target_methods!();
     }
 
@@ -496,13 +479,11 @@ pub mod cloudflare {
         pub name: String,
         pub account: Option<String>,
         pub bindings: Vec<Binding>,
-        /// Memory, scaling and timeout of the function.
-        pub compute: Compute,
         pub extensions: Vec<ExtensionRef>,
     }
 
     pub fn target(name: &str) -> CloudflareTarget {
-        CloudflareTarget { name: name.to_owned(), account: None, bindings: Vec::new(), compute: Compute::default(), extensions: Vec::new() }
+        CloudflareTarget { name: name.to_owned(), account: None, bindings: Vec::new(), extensions: Vec::new() }
     }
 
     impl CloudflareTarget {
@@ -515,7 +496,6 @@ pub mod cloudflare {
             self.bindings.push(Binding { resource: ResourceRef::of::<B>(), existing: json!({ "bucket": b.0 }) });
             self
         }
-        timeout_method!("14 minutes");
         common_target_methods!();
     }
 
@@ -538,16 +518,13 @@ pub mod local {
         pub regions: u32,
         /// Port of the first region; the others use the next ports.
         pub port: u16,
-        /// Only the timeout matters here.
-        pub compute: Compute,
     }
 
     pub fn target() -> LocalTarget {
-        LocalTarget { name: "local".to_owned(), regions: 1, port: 8700, compute: Compute::default() }
+        LocalTarget { name: "local".to_owned(), regions: 1, port: 8700 }
     }
 
     impl LocalTarget {
-        timeout_method!("14 minutes");
         pub fn regions(mut self, n: u32) -> Self {
             self.regions = n.max(1);
             self

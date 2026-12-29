@@ -162,12 +162,12 @@ rondine up prod --artifact <id>
 CI can pass it between jobs and use `--artifact path/to/folder`; changed files are refused.
 Accounts, regions and variables always come from the current deploy crate.
 
-### Memory, scaling and timeouts
+### Memory and scaling
 
 Each target can size its function:
 
 ```rust
-aws::target("aws").memory_mb(1024).max_instances(20).always_on(1).timeout(60.seconds())
+aws::target("aws").memory_mb(1024).max_instances(20).always_on(1)
 ```
 
 | | AWS | Azure | Google Cloud | Cloudflare |
@@ -176,10 +176,7 @@ aws::target("aws").memory_mb(1024).max_instances(20).always_on(1).timeout(60.sec
 | `max_instances` | yes | yes, default 100 | yes | no limit to set |
 | `requests_per_instance` | always 1 | yes | yes, default 80 | Cloudflare decides |
 | `always_on` | yes | yes | yes | not needed |
-| `timeout`, default 25 s | up to 14 minutes | up to 225 s | up to 14 minutes | up to 14 minutes |
 
-- `timeout` is how long a request may take until its response starts. Schedules, queue messages and streams
-  keep their own limits. `local::target()` has it too.
 - `always_on` instances answer without a start-up delay, and cost money also while nobody uses the app. On AWS
   they get an address of their own, which `rondine up` prints; the first one keeps working without them.
 - On AWS, `max_instances` reserves them for this app, and AWS refuses if too few remain for other functions.
@@ -486,7 +483,7 @@ paused with the reason, and `resume` continues it once that is fixed. `wf.since(
 runs that were already past that place, and `testing::replay` checks new code against a saved history in
 your tests.
 
-Inputs and results can have 128 KB, results of steps 350 KB, events 64 KB; a step can take 4 minutes. Finished
+Inputs and results can have 128 KB, results of steps 350 KB, events 64 KB; a step can take 9 minutes. Finished
 runs are kept for 30 days. A run stays in the region that started it.
 
 ## Extensions
@@ -526,7 +523,7 @@ strictest value, and the core enforces it on every target. Your own machine has 
 | What | Limit | Set by |
 |---|---|---|
 | Request and buffered response bodies | 6 MB | AWS Lambda |
-| Time to start a response | 25 s, unless the target [sets another](#memory-scaling-and-timeouts) | AWS API Gateway and Cloudflare Workers, with margin |
+| Time to start a response | 25 s, or up to 225 s with `#[endpoint(GET "/report", timeout = 120)]` | Azure, with margin |
 | Streaming response | 14 minutes, 20 MB | AWS Lambda |
 | Scheduled run | 14 minutes | AWS Lambda, with margin |
 | Document, including its keys | 400 KB | AWS DynamoDB |
@@ -537,7 +534,7 @@ strictest value, and the core enforces it on every target. Your own machine has 
 | Queue message | 64 KB | Azure Storage Queues |
 | Queue delivery delay | 15 minutes | AWS SQS |
 | Presigned URL validity | 7 days | AWS S3 |
-| Outbound HTTP | 25 s timeout (10 s default), or as long as a request may take if that is longer; 20 MB responses | Rondine |
+| Outbound HTTP | 225 s timeout (10 s default), 20 MB responses | Rondine |
 
 Schedules use 5-field cron in UTC, and idle SSE streams get a keep-alive every 15 s. All values are in
 `crates/rondine/src/limits.rs`.

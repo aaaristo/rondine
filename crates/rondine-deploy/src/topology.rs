@@ -48,14 +48,13 @@ impl Target {
         }
     }
 
-    /// Memory, scaling and timeout of the function.
-    pub fn compute(&self) -> &rondine::compute::Compute {
+    /// Memory and scaling of the function, where the provider has such settings.
+    pub fn compute(&self) -> Option<&rondine::compute::Compute> {
         match self {
-            Target::Aws(t) => &t.compute,
-            Target::Azure(t) => &t.compute,
-            Target::Gcp(t) => &t.compute,
-            Target::Cloudflare(t) => &t.compute,
-            Target::Local(t) => &t.compute,
+            Target::Aws(t) => Some(&t.compute),
+            Target::Azure(t) => Some(&t.compute),
+            Target::Gcp(t) => Some(&t.compute),
+            Target::Cloudflare(_) | Target::Local(_) => None,
         }
     }
 

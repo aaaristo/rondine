@@ -18,8 +18,6 @@ fn compute_problems(provider: &str, c: &rondine::compute::Compute) -> Vec<String
             out.push(format!("{what} is {v}{unit}, but {min} to {max}{unit} are possible"));
         }
     };
-    let timeout = if provider == "azure" { 225 } else { 840 };
-    within("the timeout", c.timeout_secs, 1, timeout, " seconds");
     within("`max_instances`", c.max_instances, 1, 1000, "");
     within("`requests_per_instance`", c.requests_per_instance, 1, 1000, "");
     within("`always_on`", c.always_on, 1, c.max_instances.unwrap_or(1000), "");
@@ -193,13 +191,14 @@ pub fn check(manifest: &Manifest, envs: &Environments) -> Vec<String> {
             }
         }
         for t in &env.targets {
-            for e in compute_problems(t.provider(), t.compute()) {
+            let Some(compute) = t.compute() else { continue };
+            for e in compute_problems(t.provider(), compute) {
                 errs.push(p(format!("target `{}` ({}): {e}", t.name(), t.provider())));
             }
-            if t.provider() == "aws" && env.private && t.compute().always_on.is_some() {
+            if t.provider() == "aws" && env.private && compute.always_on.is_some() {
                 errs.push(p(format!("target `{}`: `always_on` has no use here, because on AWS it only serves requests from the internet and the app is private", t.name())));
             }
-            let too_big = t.compute().memory_mb.filter(|m| *m > rondine::compute::WORKER_MEMORY_MB);
+            let too_big = compute.memory_mb.filter(|m| *m > rondine::compute::WORKER_MEMORY_MB);
             if let (Some(m), false, true) = (too_big, env.memory_may_differ, env.targets.iter().any(|t| t.provider() == "cloudflare")) {
                 errs.push(p(format!(
                     "target `{}` has {m} MB of memory, but Cloudflare always has {} MB; if the app fits there too, add `.memory_may_differ()`",

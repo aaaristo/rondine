@@ -296,11 +296,11 @@ impl LocalRuntime {
     /// Handles one HTTP request in-process, with the response deadline.
     pub async fn call(&self, req: RawRequest) -> RawResponse {
         let cors = Cors::new(&self.inner.ctx, &req.headers);
-        let deadline = rondine::compute::deadline(&**self.inner.ctx.platform());
+        let deadline = self.inner.app.deadline(&req);
         match tokio::time::timeout(deadline, self.inner.app.handle_http(&self.inner.ctx, req)).await {
             Ok(res) => res,
             Err(_) => cors.apply(
-                ApiError::new(StatusCode::GATEWAY_TIMEOUT, rondine::compute::too_late(deadline)).into_response(),
+                ApiError::new(StatusCode::GATEWAY_TIMEOUT, rondine::app::too_late(deadline)).into_response(),
             ),
         }
     }

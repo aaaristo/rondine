@@ -82,7 +82,7 @@ impl Wf {
     /// Does something once and saves its result: `wf.step("charge", move |s| charge(s, order.clone())).await?`.
     ///
     /// If the process stops in the middle, the step runs again, so a step may run more than once. Give
-    /// [`StepCtx::key`] to services that recognise repeats. A step may take up to 4 minutes, and its
+    /// [`StepCtx::key`] to services that recognise repeats. A step may take up to 9 minutes, and its
     /// result, or error, up to 350 KB. The name must stay the same as long as runs are under way.
     pub fn step<T, F, Fut>(&self, name: &str, f: F) -> Step<T>
     where
@@ -380,7 +380,7 @@ impl<T> Step<T> {
         (self.first, self.longest) = (first, longest.max(first));
         self
     }
-    /// How long one attempt may take, at most 4 minutes.
+    /// How long one attempt may take, at most 9 minutes.
     pub fn timeout(mut self, d: Duration) -> Self {
         self.timeout = d.min(MAX_STEP);
         self

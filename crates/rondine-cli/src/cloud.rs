@@ -382,7 +382,6 @@ async fn target_ctx(app: &str, env: &Env<'_>, t: &Value, assets: Option<Arc<Asse
                 backup_days,
                 assets,
                 private,
-                compute: compute.clone(),
                 callees,
                 public_url: None,
             };

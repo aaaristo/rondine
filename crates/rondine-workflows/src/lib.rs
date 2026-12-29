@@ -62,8 +62,8 @@ use std::time::Duration;
 
 /// How long finished runs are kept.
 pub const KEEP_FINISHED: Duration = Duration::from_secs(30 * 86_400);
-/// The longest a step may take. With [`SLICE`] it stays below the 5 minutes that Google Cloud waits.
-pub(crate) const MAX_STEP: Duration = Duration::from_secs(240);
+/// The longest a step may take. With [`SLICE`] it stays below the 10 minutes that Google Cloud waits.
+pub(crate) const MAX_STEP: Duration = Duration::from_secs(540);
 /// No new step starts later than this in one invocation.
 pub(crate) const SLICE: Duration = Duration::from_secs(45);
 /// A worker that is silent for this long has lost its run.

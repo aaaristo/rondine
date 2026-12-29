@@ -291,9 +291,9 @@ On an Azure target you can also use `.application_insights("<resource ID>")` or 
 `Env::telemetry(otlp("https://..").header_secret("api-key", "NAME"))` also sends logs, traces and metrics to an
 OpenTelemetry service. The secret belongs to the environment, so don't declare it in the app.
 
-**Memory, scaling and timeouts:** on a target in the deploy crate: `.memory_mb(1024)`, `.max_instances(20)`,
-`.requests_per_instance(10)` (Azure and Google Cloud), `.always_on(1)` and `.timeout(60.seconds())`; Cloudflare
-only has `timeout`. `always_on` costs money all the time, so only add it if the user asked. Prefer the defaults:
+**Memory and scaling:** on a target in the deploy crate: `.memory_mb(1024)`, `.max_instances(20)`,
+`.requests_per_instance(10)` (Azure and Google Cloud) and `.always_on(1)`; Cloudflare
+has none of them. `always_on` costs money all the time, so only add it if the user asked. Prefer the defaults:
 more than 128 MB of memory means the app may not fit on Cloudflare.
 
 **Backups and restore:** `.production()` turns on 7 days of backups; `.backups(30.days())` changes it.
@@ -358,7 +358,7 @@ other. Kinds: `NotFound`, `Conflict`, `PreconditionFailed`, `Invalid`, `LimitExc
 
 ## Limits, enforced locally too
 
-6 MB bodies, 25 s to start a response (`.timeout(60.seconds())` on a target changes it), 400 KB documents, 1023-byte keys, 64 KB messages, 15 minutes
+6 MB bodies, 25 s to start a response (up to 225 s with `#[endpoint(GET "/report", timeout = 120)]`), 400 KB documents, 1023-byte keys, 64 KB messages, 15 minutes
 of message delay, 14 minutes for a schedule or stream. All of them:
 [`limits.rs`](https://github.com/aaaristo/rondine/blob/main/crates/rondine/src/limits.rs).
 

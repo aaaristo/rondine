@@ -78,9 +78,6 @@ fn make_plan(d: &Value, opts: &Options) -> Result<Plan, String> {
     if !origins.is_empty() {
         vars.push(("RONDINE_ALLOWED_ORIGINS".to_owned(), origins.join(" ")));
     }
-    if let Some(secs) = crate::cloud::compute_of(local).timeout_secs {
-        vars.push((rondine::compute::TIMEOUT_VAR.to_owned(), secs.to_string()));
-    }
     Ok(Plan { env, regions, vars })
 }
 

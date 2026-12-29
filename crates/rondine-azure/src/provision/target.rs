@@ -376,9 +376,6 @@ pub fn app_settings(t: &TargetSpec, n: &Names, m: &ManifestSpec, access: &BTreeM
             set(name, value.clone());
         }
     }
-    if let Some(secs) = t.compute.timeout_secs {
-        set(rondine::compute::TIMEOUT_VAR, secs.to_string());
-    }
     if t.private {
         set(rondine::calls::PRIVATE_VAR, "1".to_owned());
     }
@@ -1508,7 +1505,7 @@ mod tests {
     #[test]
     fn sizes() {
         assert_eq!(scale(&Compute::default()), json!({ "maximumInstanceCount": 100, "instanceMemoryMB": 2048, "alwaysReady": [] }));
-        let c = Compute { memory_mb: Some(4096), max_instances: Some(5), requests_per_instance: Some(8), always_on: Some(2), timeout_secs: None };
+        let c = Compute { memory_mb: Some(4096), max_instances: Some(5), requests_per_instance: Some(8), always_on: Some(2) };
         assert_eq!(scale(&c)["alwaysReady"], json!([{ "name": "http", "instanceCount": 2 }]));
         assert_eq!(scale(&c)["triggers"]["http"]["perInstanceConcurrency"], 8);
     }

@@ -243,7 +243,7 @@ impl SubscriptionSpec {
             push,
             dead_letter: Some((dead_letter_topic.to_owned(), max_attempts.clamp(5, 100))),
             // longer than any event handler may take (handlers drain the outbox for a few minutes at most)
-            ack_deadline_secs: 300,
+            ack_deadline_secs: 600,
             retry_backoff_secs: (10, 600),
         }
     }

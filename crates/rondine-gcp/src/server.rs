@@ -93,12 +93,12 @@ impl Service {
         if req.path.starts_with("/_rondine/") {
             return ApiError::not_found(format!("no route for {}", req.path)).into_response();
         }
-        let deadline = rondine::compute::deadline(&**self.ctx.platform());
+        let deadline = self.app.deadline(&req);
         // a little longer than the deadline, which the app's own code should meet
         let cors = rondine::cors::Cors::new(&self.ctx, &req.headers);
         match tokio::time::timeout(deadline + Duration::from_secs(5), self.app.handle_http(&self.ctx, req)).await {
             Ok(res) => res,
-            Err(_) => cors.apply(ApiError::new(StatusCode::GATEWAY_TIMEOUT, rondine::compute::too_late(deadline)).into_response()),
+            Err(_) => cors.apply(ApiError::new(StatusCode::GATEWAY_TIMEOUT, rondine::app::too_late(deadline)).into_response()),
         }
     }
 
