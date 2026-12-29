@@ -26,6 +26,7 @@ rondine-cloudflare = { workspace = true, features = ["provision"] }
 aws-config = { workspace = true, features = ["credentials-login"] }
 tokio = { workspace = true, features = ["signal"] }
 sha2.workspace = true
+flate2 = "1.1.10"
 clap.workspace = true
 serde.workspace = true
 serde_json.workspace = true
