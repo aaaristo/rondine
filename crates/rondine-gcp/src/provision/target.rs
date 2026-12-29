@@ -1107,7 +1107,14 @@ async fn ensure_tasks_queue(c: &Clients, x: &Target<'_>) -> Result<()> {
         "name": name,
         "retryConfig": { "maxAttempts": 100, "maxRetryDuration": "86400s", "minBackoff": "1s", "maxBackoff": "300s" },
     });
-    create(c, &format!("{}/v2/{}/queues", c.apis.tasks, x.location()), &body, "create Cloud Tasks queue").await?;
+    let made = create(c, &format!("{}/v2/{}/queues", c.apis.tasks, x.location()), &body, "create Cloud Tasks queue").await;
+    made.map_err(|e| match e.message().contains("existed too recently") {
+        true => Error::invalid(format!(
+            "Google Cloud keeps the name of a deleted tasks queue for about 7 days, and `{}` was deleted recently. Try again later, or give the environment or the target another name",
+            x.n.tasks_queue()
+        )),
+        false => e,
+    })?;
     Ok(())
 }
 
