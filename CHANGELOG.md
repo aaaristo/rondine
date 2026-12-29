@@ -4,6 +4,13 @@ All notable changes to this project are documented in this file. All crates shar
 
 ## [Unreleased]
 
+## [0.0.6](https://github.com/aaaristo/rondine/compare/v0.0.5...v0.0.6) - 2026-12-29
+
+### Added
+
+- rondine workflows commands, memory and scaling per target, and longer requests ([#11](https://github.com/aaaristo/rondine/pull/11))
+- *(cloudflare)* rondine login signs in with cf, Cloudflare's new CLI ([#9](https://github.com/aaaristo/rondine/pull/9))
+
 ## [0.0.5](https://github.com/aaaristo/rondine/compare/v0.0.4...v0.0.5) - 2026-12-29
 
 ### Added
