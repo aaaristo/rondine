@@ -106,7 +106,7 @@ enforced locally, and tests need no cloud account.
 | `rondine preview <env> [--artifact <id>]` | Builds and shows what would change; changes nothing |
 | `rondine up <env> [--artifact <id>]` | Shows the changes, asks, then applies them |
 | `rondine status <env>` | Shows what is deployed |
-| `rondine logs <env> [--since 2h] [--level error] [--trace <id>] [--follow]` | Shows the log lines of every target, in order of time (not on Azure yet) |
+| `rondine logs <env> [--since 2h] [--level error] [--trace <id>] [--follow]` | Shows the log lines of every target, in order of time |
 | `rondine restore <env> --to "2026-12-28 14:00"` | Restores the tables, as they were then (UTC), into a new copy |
 | `rondine repoint <env> --data <copy>` | Makes the app use a restored copy; `--data original` goes back |
 | `rondine rollback <env> --to "2026-12-28 14:00"` | Cloudflare: takes the live tables back in place; `--undo` reverses it |
@@ -348,6 +348,10 @@ apps it calls, so `rondine logs prod --trace <id>` shows the whole story. Answer
 `rondine-trace-id` header. Handlers for table changes start a trace of their own.
 
 `Env::new().log_level(Level::Debug)` changes the lowest level written; it is `Info` otherwise.
+
+On Azure the lines go to an Application Insights resource that `rondine up` creates; you pay for the
+amount of logs. `azure::target("azure-eu").application_insights("/subscriptions/../components/shared")`
+sends them to one you already have, and `.no_logs()` keeps none.
 
 ## Extensions
 

@@ -195,6 +195,20 @@ fn calls_private_apps_and_assets_are_checked() {
 }
 
 #[test]
+fn an_existing_application_insights_is_named_by_its_id() {
+    let on = |t: azure::AzureTarget| Environments::new().env("prod", Env::new().target(t.tenant("t").subscription("s").region("westeurope")));
+    let app = App::new("shop");
+    let id = "/subscriptions/s-1/resourceGroups/my_group (eu)/providers/microsoft.insights/components/shared";
+    for ok in [azure::target("azure-eu").no_logs(), azure::target("azure-eu").application_insights(&id.replace(' ', "."))] {
+        assert_eq!(check(&app.manifest(), &on(ok)), Vec::<String>::new());
+    }
+    for bad in ["shared", "InstrumentationKey=1", id, "/subscriptions//resourceGroups/g/providers/microsoft.insights/components/x", "/subscriptions/s/resourceGroups/g/providers/Microsoft.Web/sites/x"] {
+        let errs = check(&app.manifest(), &on(azure::target("azure-eu").application_insights(bad))).join("\n");
+        assert!(errs.contains("is not the ID of an Application Insights resource"), "{bad}: {errs}");
+    }
+}
+
+#[test]
 fn backups_fit_the_cloud() {
     use rondine::prelude::*;
     let app = App::new("shop");

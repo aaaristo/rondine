@@ -153,6 +153,18 @@ pub fn check(manifest: &Manifest, envs: &Environments) -> Vec<String> {
         }
         for t in &env.targets {
             let crate::Target::Azure(a) = t else { continue };
+            if let crate::azure::Logs::Existing(id) = &a.logs {
+                let parts: Vec<String> = id.split('/').map(str::to_lowercase).collect();
+                let shape = matches!(&parts[..], [e, s, _, g, _, p, k, c, _] if [e, s, g, p, k, c] == ["", "subscriptions", "resourcegroups", "providers", "microsoft.insights", "components"]);
+                let plain = |c: char| c.is_alphanumeric() || "-_.()/".contains(c);
+                if !shape || !id.chars().all(plain) || parts[1..].iter().any(String::is_empty) {
+                    errs.push(p(format!(
+                        "target `{}`: `{id}` is not the ID of an Application Insights resource; it looks like \
+                         `/subscriptions/<id>/resourceGroups/<group>/providers/Microsoft.Insights/components/<name>`",
+                        a.name
+                    )));
+                }
+            }
             let Some(name) = &a.app_registration else { continue };
             if !env.private {
                 errs.push(p(format!("target `{}` has an app registration, which only a private app uses (add `.private()`)", a.name)));

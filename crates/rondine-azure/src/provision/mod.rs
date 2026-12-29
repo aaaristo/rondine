@@ -32,7 +32,8 @@
 //!   that everything in it is ours.
 //! - **Permissions:** the function app's system-assigned identity gets Storage Blob Data Owner
 //!   and Storage Queue Data Contributor on the target's storage account, Key Vault Secrets User
-//!   on its vault and Cosmos DB Built-in Data Contributor on its database. The deploying identity
+//!   on its vault, Cosmos DB Built-in Data Contributor on its database and Monitoring Metrics
+//!   Publisher on its Application Insights component. The deploying identity
 //!   gets Key Vault Secrets Officer on the vault (for `secret_set`). Deploying needs Owner, or
 //!   Contributor plus User Access Administrator, on the subscription.
 //! - **Compute:** Flex Consumption runs Linux on x86_64; [`package`] refuses other binaries.
@@ -40,6 +41,7 @@
 mod access;
 mod arm;
 mod cron;
+mod logs;
 mod package;
 mod restore;
 mod spec;
@@ -48,9 +50,10 @@ mod target;
 pub use access::Access;
 pub use arm::{Arm, ARM_ENDPOINT};
 pub use cron::to_ncrontab;
+pub use logs::logs;
 pub use package::{check_binary, functions, host_json, package, Artifact, HANDLER_EXECUTABLE};
 pub use restore::{check_data, data_in_use, data_since, restore};
-pub use spec::{ManifestSpec, Names, ScheduleSpec, TableSpec, TargetSpec, DEPLOYMENT_CONTAINER, LEASE_CONTAINER};
+pub use spec::{Logs, ManifestSpec, Names, ScheduleSpec, TableSpec, TargetSpec, DEPLOYMENT_CONTAINER, LEASE_CONTAINER};
 pub use target::{
     app_settings, apply, data_locked, assignment_name, check_manifest, check_owner, down, plan, roles, secret_set, secret_status, status, tags,
     Change, Clients, Outputs, Plan, SecretStatus, Status, Step,

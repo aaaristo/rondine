@@ -317,6 +317,8 @@ async fn target_ctx(app: &str, env: &Env<'_>, t: &Value, assets: Option<Arc<Asse
                 assets,
                 private,
                 app_registration: t["app_registration"].as_str().map(str::to_owned),
+                // a deploy crate built with an older version doesn't say
+                logs: serde_json::from_value(t["logs"].clone()).unwrap_or_default(),
                 callees,
             };
             TargetCtx::Azure(spec, rondine_azure::provision::Clients::developer(tenant.as_deref()))
@@ -610,12 +612,16 @@ impl TargetCtx {
         })
     }
 
+    fn keeps_logs(&self) -> bool {
+        !matches!(self, TargetCtx::Azure(t, _) if t.logs == rondine_azure::provision::Logs::Off)
+    }
+
     async fn logs(&self, q: &rondine::log::Query, now: rondine::Timestamp) -> Result<Vec<rondine::log::Stored>, String> {
         match self {
             TargetCtx::Aws(t, c) => rondine_aws::provision::logs(c, t, q).await.map_err(s),
             TargetCtx::Gcp(t, c) => rondine_gcp::provision::logs(c, t, q).await.map_err(s),
             TargetCtx::Cloudflare(t, c) => rondine_cloudflare::provision::logs(c, t, q, now).await.map_err(s),
-            TargetCtx::Azure(..) => Err("`rondine logs` does not work on Azure yet".to_owned()),
+            TargetCtx::Azure(t, c) => rondine_azure::provision::logs(c, t, q).await.map_err(s),
         }
     }
 
@@ -994,7 +1000,15 @@ pub fn run(p: &Project, cmd: Command, sel: Selection) -> Result<(), String> {
             rt.block_on(async {
                 let mut targets = Vec::new();
                 for t in &env.targets {
-                    targets.push(target_ctx(&app, &env, t, None).await?);
+                    let t = target_ctx(&app, &env, t, None).await?;
+                    if t.keeps_logs() {
+                        targets.push(t);
+                    } else {
+                        eprintln!("{}: logs are turned off (`.no_logs()`)", t.target());
+                    }
+                }
+                if targets.is_empty() {
+                    return Err("no target of this environment keeps logs".to_owned());
                 }
                 let width = targets.iter().map(|t| t.target().len()).max().unwrap_or(0);
                 let (mut printer, mut since, mut first) = (logs::Printer::default(), start, true);

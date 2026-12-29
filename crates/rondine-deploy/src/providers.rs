@@ -172,9 +172,22 @@ pub mod azure {
         pub bindings: Vec<Binding>,
         /// The app registration that protects a private app (a name or a client ID); function keys if not set.
         pub app_registration: Option<String>,
+        pub logs: Logs,
         /// Secret name → existing Key Vault secret (name in the target's vault, or a secret URI).
         pub secret_refs: std::collections::BTreeMap<String, String>,
         pub extensions: Vec<ExtensionRef>,
+    }
+
+    /// Where log lines go.
+    #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+    #[serde(rename_all = "snake_case")]
+    pub enum Logs {
+        /// An Application Insights resource Rondine creates.
+        #[default]
+        Managed,
+        /// An existing Application Insights resource, by its resource ID.
+        Existing(String),
+        Off,
     }
 
     pub fn target(name: &str) -> AzureTarget {
@@ -185,6 +198,7 @@ pub mod azure {
             subscription: None,
             resource_group: None,
             app_registration: None,
+            logs: Logs::Managed,
             network: None,
             identity: None,
             bindings: Vec::new(),
@@ -224,6 +238,19 @@ pub mod azure {
         /// client ID is used as it is, without looking it up.
         pub fn app_registration(mut self, name: &str) -> Self {
             self.app_registration = Some(name.to_owned());
+            self
+        }
+        /// Sends log lines to an existing Application Insights resource instead of one that Rondine
+        /// creates. `resource_id` is its full ID, `/subscriptions/../components/<name>`; it may be in
+        /// another subscription. The app gets the right to write to it, so whoever deploys must be
+        /// allowed to assign roles there.
+        pub fn application_insights(mut self, resource_id: &str) -> Self {
+            self.logs = Logs::Existing(resource_id.trim_end_matches('/').to_owned());
+            self
+        }
+        /// Keeps no logs: no Application Insights, and `rondine logs` has nothing to show.
+        pub fn no_logs(mut self) -> Self {
+            self.logs = Logs::Off;
             self
         }
         pub fn network(mut self, n: Network) -> Self {
