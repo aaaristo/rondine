@@ -459,9 +459,22 @@ pub(crate) async fn wake(defs: &[Def], ctx: &Ctx, workflow: &str, id: &str) -> R
 /// Works on a run until it waits or ends. The lease is ours.
 async fn work(def: &Def, ctx: &Ctx, started: Timestamp, mut run: Run, mut etag: String) -> Result<()> {
     loop {
-        let (history, events) = futures::try_join!(history(ctx, &run), async {
+        let read = futures::try_join!(history(ctx, &run), async {
             if run.inbox > 0 { events(ctx, &run_key(&run.workflow, &run.id)).await } else { Ok(Vec::new()) }
-        })?;
+        });
+        let (history, events) = match read {
+            Ok(r) => r,
+            Err(e) => {
+                // let the next delivery start at once; a lease that is left behind would count as a crash
+                let s = Shared::new(ctx.clone(), started, Core::new(run.clone(), etag, Vec::new(), Vec::new()));
+                {
+                    let mut c = s.core();
+                    (c.open, c.marks, c.status) = (run.open.clone(), run.marks.clone(), run.status.clone());
+                }
+                let _ = s.write(None, false, |r| (r.lease, r.ready) = (None, true)).await;
+                return Err(e);
+            }
+        };
         let s = Shared::new(ctx.clone(), started, Core::new(run.clone(), etag.clone(), history, events));
         let end = if run.cancel.is_some() {
             End::Stopped(Fatal::Cancelled)

@@ -26,6 +26,8 @@ enum Fault {
     AnswerIsLost,
     DiesBefore,
     DiesAfter,
+    /// Not once: reading lists fails for a while, as with new permissions on Google Cloud.
+    ListsFail,
 }
 
 struct Queued {
@@ -53,6 +55,9 @@ struct Sim(Arc<World>);
 
 impl Sim {
     async fn op<T>(&self, f: impl Future<Output = Result<T>>) -> Result<T> {
+        if self.0.fault == Fault::ListsFail {
+            return f.await;
+        }
         let hit = self.0.left.fetch_sub(1, SeqCst) == 1;
         match self.0.fault {
             Fault::FailsBefore if hit => return Err(Error::unavailable("planned")),
@@ -86,6 +91,9 @@ impl DocStore for Sim {
         self.op(self.0.docs.batch(ops)).await
     }
     async fn query(&self, q: QueryRequest) -> Result<QueryPage> {
+        if self.0.fault == Fault::ListsFail && self.0.left.fetch_sub(1, SeqCst) > 0 {
+            return Err(Error::internal("planned"));
+        }
         self.op(self.0.docs.query(q)).await
     }
     async fn apply_replicated(&self, w: ReplicatedWrite) -> Result<bool> {
@@ -293,6 +301,13 @@ fn quiet() {
 #[tokio::test]
 async fn an_operation_fails() {
     every_operation(Fault::FailsBefore).await;
+}
+#[tokio::test]
+async fn lists_fail_for_a_while() {
+    // more often than the crashes that pause a run
+    for control in [false, true] {
+        assert!(scenario(Fault::ListsFail, 12, control).await);
+    }
 }
 #[tokio::test]
 async fn an_answer_is_lost() {
