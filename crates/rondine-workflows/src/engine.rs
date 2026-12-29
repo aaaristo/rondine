@@ -23,6 +23,8 @@ pub(crate) enum Fatal {
     /// Another worker has the run.
     Lost,
     Cancelled,
+    /// Someone asked to pause the run.
+    Held,
     Pause(String),
     /// The store or the queue failed; the message is delivered again.
     Engine(Error),
@@ -44,6 +46,7 @@ pub(crate) struct Core {
     /// What the code waits for or works on, also if it isn't polling it at the moment.
     pub open: BTreeMap<String, Open>,
     pub marks: BTreeMap<String, bool>,
+    pub status: Option<Value>,
     /// Events that wait, with their rows.
     pub events: Vec<(String, Event)>,
     /// Results the code offers to save, with the event they came from.
@@ -69,6 +72,7 @@ impl Core {
         Core {
             marks: run.marks.clone(),
             open: run.open.clone(),
+            status: run.status.clone(),
             run,
             etag,
             history,
@@ -202,6 +206,7 @@ impl Shared {
                 let mut run = c.run.clone();
                 run.open = c.open.clone();
                 run.marks = c.marks.clone();
+                run.status = c.status.clone();
                 (run, c.etag.clone())
             };
             let token = run.lease.as_ref().map(|l| l.token.clone()).unwrap_or_default();
@@ -209,12 +214,7 @@ impl Shared {
             run.commits += 1;
             run.inbox -= u32::from(event.is_some() && run.inbox > 0);
             change(&mut run);
-            let mut page = None;
-            if serde_json::to_vec(&run.tail).map_or(0, |v| v.len()) > MAX_TAIL {
-                let part = page_part(run.round, run.pages);
-                page = Some(Row { run: run_key(&run.workflow, &run.id), part, body: Body::Page(std::mem::take(&mut run.tail)), expires: None });
-                run.pages += 1;
-            }
+            let page = split_tail(&mut run);
             let row = Doc::new(run.row(), known(etag, self.ctx.now()));
             let key = row.run.clone();
             let done = if page.is_none() && event.is_none() {
@@ -333,7 +333,7 @@ impl Shared {
                     c.live = true;
                     c.wake_all();
                 }
-                (Poll::Pending, _) if c.dirty || !c.saves.is_empty() => return Poll::Ready(Turn::Save),
+                (Poll::Pending, _) if c.dirty || !c.saves.is_empty() || c.status != c.run.status => return Poll::Ready(Turn::Save),
                 (Poll::Pending, _) if c.busy() => return Poll::Pending,
                 (Poll::Pending, Some(next)) => {
                     return Poll::Ready(Turn::Stopped(Fatal::Pause(format!("`{next}` is finished, but the code doesn't wait for it any more"))));
@@ -342,6 +342,16 @@ impl Shared {
             }
         })
     }
+}
+
+/// Moves the recent history out of the state if it has become too long. The page must be saved with it.
+pub(crate) fn split_tail(run: &mut Run) -> Option<Row> {
+    if serde_json::to_vec(&run.tail).map_or(0, |v| v.len()) <= MAX_TAIL {
+        return None;
+    }
+    let part = page_part(run.round, run.pages);
+    run.pages += 1;
+    Some(Row { run: run_key(&run.workflow, &run.id), part, body: Body::Page(std::mem::take(&mut run.tail)), expires: None })
 }
 
 /// For a conditional write only the etag matters.
@@ -360,13 +370,21 @@ async fn rows(ctx: &Ctx, key: &str, prefix: &str) -> Result<Vec<Row>> {
     all.map_ok(Doc::into_inner).try_collect().await
 }
 
+/// The rows with the older history of this round, in order. A retried run may have left more than it has
+/// now; they are overwritten when it gets there.
+pub(crate) async fn pages(ctx: &Ctx, run: &Run) -> Result<Vec<Row>> {
+    rows(ctx, &run_key(&run.workflow, &run.id), &format!("page/{:012}/", run.round)).await
+}
+
 pub(crate) async fn history(ctx: &Ctx, run: &Run) -> Result<Vec<Record>> {
     let mut out = Vec::new();
     if run.pages > 0 {
-        for (n, row) in rows(ctx, &run_key(&run.workflow, &run.id), &format!("page/{:012}/", run.round)).await?.into_iter().enumerate() {
-            match row.body {
-                Body::Page(p) if row.part == page_part(run.round, n as u32) => out.extend(p),
-                _ => return Err(Error::internal(format!("history page {} is missing", page_part(run.round, n as u32)))),
+        let mut rows = pages(ctx, run).await?.into_iter();
+        for n in 0..run.pages {
+            let part = page_part(run.round, n);
+            match rows.next().map(|r| (r.part == part, r.body)) {
+                Some((true, Body::Page(p))) => out.extend(p),
+                _ => return Err(Error::internal(format!("history page {part} is missing"))),
             }
         }
     }
@@ -417,7 +435,7 @@ pub(crate) async fn wake(defs: &[Def], ctx: &Ctx, workflow: &str, id: &str) -> R
             // most likely it is being worked on; if that worker is gone, this message comes back
             return wake_at(ctx, &run, l.until + Duration::from_secs(1)).await;
         }
-        if !(cancelled || run.ready || run.inbox > 0 || run.lease.is_some() || run.due().is_some_and(|d| d <= now)) {
+        if !(cancelled || run.pause.is_some() || run.ready || run.inbox > 0 || run.lease.is_some() || run.due().is_some_and(|d| d <= now)) {
             // too early, or a repeated message
             return match run.due() {
                 Some(d) => wake_at(ctx, &run, d).await,
@@ -441,12 +459,27 @@ pub(crate) async fn wake(defs: &[Def], ctx: &Ctx, workflow: &str, id: &str) -> R
 /// Works on a run until it waits or ends. The lease is ours.
 async fn work(def: &Def, ctx: &Ctx, started: Timestamp, mut run: Run, mut etag: String) -> Result<()> {
     loop {
-        let (history, events) = futures::try_join!(history(ctx, &run), async {
+        let read = futures::try_join!(history(ctx, &run), async {
             if run.inbox > 0 { events(ctx, &run_key(&run.workflow, &run.id)).await } else { Ok(Vec::new()) }
-        })?;
+        });
+        let (history, events) = match read {
+            Ok(r) => r,
+            Err(e) => {
+                // let the next delivery start at once; a lease that is left behind would count as a crash
+                let s = Shared::new(ctx.clone(), started, Core::new(run.clone(), etag, Vec::new(), Vec::new()));
+                {
+                    let mut c = s.core();
+                    (c.open, c.marks, c.status) = (run.open.clone(), run.marks.clone(), run.status.clone());
+                }
+                let _ = s.write(None, false, |r| (r.lease, r.ready) = (None, true)).await;
+                return Err(e);
+            }
+        };
         let s = Shared::new(ctx.clone(), started, Core::new(run.clone(), etag.clone(), history, events));
         let end = if run.cancel.is_some() {
             End::Stopped(Fatal::Cancelled)
+        } else if run.pause.is_some() {
+            End::Stopped(Fatal::Held)
         } else if run.crashes >= MAX_CRASHES {
             End::Stopped(Fatal::Pause(format!("the function stopped {MAX_CRASHES} times without any progress, while working on {:?}", run.open.keys().collect::<Vec<_>>())))
         } else {
@@ -532,15 +565,41 @@ async fn work(def: &Def, ctx: &Ctx, started: Timestamp, mut run: Run, mut etag: 
                     Err(_) => Ok(()),
                 }
             }
+            Fatal::Held => {
+                // what was running is saved, so what is open is as the code left it
+                let written = s
+                    .write(None, true, |r| {
+                        r.lease = None;
+                        match r.pause.take() {
+                            Some(why) => (r.state, r.error, r.check_at) = (State::Paused, Some(paused(&why)), ctx.now()),
+                            // resumed before it was paused
+                            None => (r.ready, r.check_at) = (true, ctx.now() + crate::GRACE),
+                        }
+                    })
+                    .await;
+                let run = s.core().run.clone();
+                match written {
+                    Err(Fatal::Engine(e)) => Err(e),
+                    // a cancellation came in between; it left a message
+                    Err(_) => Ok(()),
+                    Ok(()) if run.state == State::Paused => {
+                        rondine::warn!(ctx, about("is paused"), run = run.id, reason = run.error.map(|e| e.message).unwrap_or_default());
+                        Ok(())
+                    }
+                    Ok(()) => wake_at(ctx, &run, ctx.now()).await,
+                }
+            }
             Fatal::Pause(why) => {
                 rondine::error!(ctx, about("is paused"), run = run.id, reason = why);
                 {
                     let mut c = s.core();
                     c.open = c.run.open.clone();
                     c.marks = c.run.marks.clone();
+                    c.status = c.run.status.clone();
                 }
-                let error = SavedError { kind: "Paused".into(), message: why };
-                match s.write(None, true, |r| (r.state, r.error, r.lease, r.check_at) = (State::Paused, Some(error.clone()), None, ctx.now())).await {
+                let error = paused(&why);
+                let pause = |r: &mut Run| (r.state, r.error, r.lease, r.check_at, r.pause) = (State::Paused, Some(error.clone()), None, ctx.now(), None);
+                match s.write(None, true, pause).await {
                     Err(Fatal::Engine(e)) => Err(e),
                     // a cancellation came in between; it left a message
                     _ => Ok(()),
@@ -548,6 +607,10 @@ async fn work(def: &Def, ctx: &Ctx, started: Timestamp, mut run: Run, mut etag: 
             }
         };
     }
+}
+
+pub(crate) fn paused(why: &str) -> SavedError {
+    SavedError { kind: "Paused".into(), message: why.chars().take(1000).collect() }
 }
 
 enum End {
@@ -603,10 +666,13 @@ async fn drive(def: &Def, s: &Arc<Shared>) -> End {
             Some(Turn::Stopped(f)) => break End::Stopped(f),
             Some(Turn::Replayed) => {}
             Some(Turn::Idle) => {
-                let (due, yielding) = {
+                let (due, yielding, held) = {
                     let c = s.core();
-                    (c.due(), c.yielding)
+                    (c.due(), c.yielding, c.run.pause.is_some())
                 };
+                if held {
+                    break End::Stopped(Fatal::Held);
+                }
                 let now = ctx.now();
                 if let Some(d) = due.filter(|_| !yielding) {
                     if d <= now {
@@ -705,24 +771,24 @@ async fn close(ctx: &Ctx, etag: String, mut run: Run) -> Result<()> {
             _ => {}
         }
     }
-    if let Some(p) = &run.parent {
-        let out = match (&run.output, &run.error) {
-            (Some(v), _) => Outcome::Ok(v.clone()),
-            (None, Some(e)) => Outcome::Err(e.clone()),
-            (None, None) => Outcome::Ok(Value::Null),
-        };
-        let event = Event { name: p.key.clone(), value: serde_json::to_value(out)?, round: Some(p.round) };
-        crate::client::tell(ctx, &p.workflow, &p.id, event, Some(format!("event/child/{:012}/{}", p.round, p.key))).await?;
-    }
+    crate::client::tell_parent(ctx, &run).await?;
     let expires = run.finished.unwrap_or(ctx.now()) + crate::KEEP_FINISHED;
     for mut page in rows(ctx, &key, "page/").await? {
         page.expires = Some(expires);
         table.put(&page).await?;
     }
-    for e in rows(ctx, &key, "event/").await? {
-        table.delete(&Key::from_parts(e.run, e.part)).await?;
+    let mut kept = 0;
+    for mut row in rows(ctx, &key, "event/").await? {
+        // a failed run may be retried, and then waits for them again
+        if run.state == State::Failed && matches!(&row.body, Body::Event(e) if e.round.is_none()) {
+            kept += 1;
+            row.expires = Some(expires);
+            table.put(&row).await?;
+        } else {
+            table.delete(&Key::from_parts(row.run, row.part)).await?;
+        }
     }
-    (run.closing, run.inbox) = (false, 0);
+    (run.closing, run.inbox) = (false, kept);
     run.open.clear();
     let row = Doc::new(run.row(), known(etag, ctx.now()));
     match table.replace(&row).await {
@@ -744,7 +810,7 @@ pub(crate) async fn sweep(defs: &[Def], ctx: &Ctx, deadline: Timestamp) -> Resul
                 if ctx.now() > deadline {
                     return Ok(());
                 }
-                let due = if run.ready || run.closing || run.inbox > 0 { ctx.now() } else { run.due().unwrap_or(ctx.now()) };
+                let due = if run.ready || run.closing || run.inbox > 0 || run.pause.is_some() { ctx.now() } else { run.due().unwrap_or(ctx.now()) };
                 wake_at(ctx, &run, due).await?;
                 run.check_at = due.max(ctx.now()) + crate::GRACE;
                 match ctx.table::<Row>().replace(&Doc::new(run.row(), doc.meta().clone())).await {

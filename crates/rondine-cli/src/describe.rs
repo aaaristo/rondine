@@ -3,7 +3,7 @@ use serde_json::Value;
 use std::process::{Command, Stdio};
 
 /// The newest protocol this CLI speaks; it also understands older ones.
-const PROTOCOL: u64 = 3;
+const PROTOCOL: u64 = 4;
 
 /// Builds the deploy crate and asks it to describe the app and its environments.
 pub fn describe(p: &Project) -> Result<Value, String> {
@@ -79,9 +79,17 @@ pub fn run(p: &Project, json: bool) -> Result<(), String> {
         };
         println!("  {name}{marker}: {}", targets.join(", "));
         for t in e["targets"].as_array().into_iter().flatten() {
+            let compute = crate::cloud::compute_of(t);
+            let name = t["name"].as_str().unwrap_or("?");
+            if compute != Default::default() {
+                println!("    settings of {name}: {}", compute.describe().join(", "));
+            }
+            for n in compute.notes(t["provider"].as_str().unwrap_or_default()) {
+                println!("    note on {name}: {n}");
+            }
             let x: Vec<&str> = t["extensions"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
             if !x.is_empty() {
-                println!("    extensions of {}: {}", t["name"].as_str().unwrap_or("?"), x.join(", "));
+                println!("    extensions of {name}: {}", x.join(", "));
             }
         }
         if let Some(l) = e["leader"].as_array().filter(|l| !l.is_empty()) {

@@ -18,6 +18,7 @@ use crate::schedule::{Cron, RunPolicy, Tick};
 use crate::BoxFuture;
 use serde::Serialize;
 use std::sync::Arc;
+use std::time::Duration;
 
 type HttpHandler = Arc<dyn Fn(Ctx, RawRequest) -> BoxFuture<'static, RawResponse> + Send + Sync>;
 type ChangeFn = Arc<dyn Fn(Ctx, RawChange) -> BoxFuture<'static, Result<()>> + Send + Sync>;
@@ -39,12 +40,19 @@ impl<E: Into<Error>> HandlerResult for std::result::Result<(), E> {
     }
 }
 
+/// The message of the 504 when a request took longer than `deadline`.
+pub fn too_late(deadline: Duration) -> String {
+    format!("the request took longer than {} s", deadline.as_secs())
+}
+
 /// An HTTP endpoint. Created by `#[endpoint]`.
 #[derive(Clone)]
 pub struct EndpointDef {
     pub method: Method,
     pub path: &'static str,
     pub name: &'static str,
+    /// How long it may take until the response starts.
+    pub timeout: Duration,
     handler: HttpHandler,
 }
 
@@ -54,7 +62,14 @@ impl EndpointDef {
     where
         F: Fn(Ctx, RawRequest) -> BoxFuture<'static, RawResponse> + Send + Sync + 'static,
     {
-        EndpointDef { method, path, name, handler: Arc::new(handler) }
+        EndpointDef { method, path, name, timeout: crate::limits::RESPONSE_DEADLINE, handler: Arc::new(handler) }
+    }
+
+    /// At most [`MAX_RESPONSE_DEADLINE`](crate::limits::MAX_RESPONSE_DEADLINE).
+    #[doc(hidden)]
+    pub fn timeout(mut self, d: Duration) -> Self {
+        self.timeout = d;
+        self
     }
 }
 
@@ -243,6 +258,7 @@ pub struct App {
     calls: Vec<&'static str>,
     assets: crate::assets::Assets,
     sensitive: Vec<&'static str>,
+    pub(crate) operations: Vec<(&'static str, crate::operate::Handler)>,
     otel: Arc<Otel>,
 }
 
@@ -262,6 +278,7 @@ impl App {
             calls: Vec::new(),
             assets: Default::default(),
             sensitive: Vec::new(),
+            operations: Vec::new(),
             otel: Default::default(),
         }
     }
@@ -465,6 +482,9 @@ impl App {
             if let Err(msg) = parse_route(e.path) {
                 errs.push(format!("endpoint `{}`: {msg}", e.name));
             }
+            if e.timeout.is_zero() || e.timeout > crate::limits::MAX_RESPONSE_DEADLINE {
+                errs.push(format!("endpoint `{}`: the timeout must be 1 to {} seconds", e.name, crate::limits::MAX_RESPONSE_DEADLINE.as_secs()));
+            }
             let shape: Vec<String> = e
                 .path
                 .split('/')
@@ -522,7 +542,7 @@ impl App {
 
     /// The context of one piece of work; it notices what the work does if telemetry or the log level
     /// asks for it.
-    async fn work(&self, ctx: &Ctx, trace: Option<Trace>) -> Ctx {
+    pub(crate) async fn work(&self, ctx: &Ctx, trace: Option<Trace>) -> Ctx {
         let otel = self.otel.config(&**ctx.platform()).map(|_| self.otel.clone());
         let ctx = ctx.for_work(trace, otel);
         let lines = ctx.logs(Level::Debug);
@@ -564,6 +584,12 @@ impl App {
             self.flush(ctx).await;
         }
         self.flush_after_stream(ctx, res)
+    }
+
+    /// How long this request may take until its response starts. Adapters stop it after that.
+    pub fn deadline(&self, req: &RawRequest) -> Duration {
+        let endpoint = self.endpoints.iter().find(|e| e.method == req.method && match_route(e.path, &req.path).is_some());
+        endpoint.map_or(crate::limits::RESPONSE_DEADLINE, |e| e.timeout)
     }
 
     /// Routes and runs an HTTP request. Also answers browsers' preflight requests and adds the

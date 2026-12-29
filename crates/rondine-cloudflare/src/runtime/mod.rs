@@ -16,7 +16,7 @@ use crate::cron::{same_cron, to_cloudflare_cron};
 use crate::presign::BLOB_ROUTE;
 use rondine::cors::Cors;
 use rondine::http::{HeaderName, HeaderValue, Method as HttpMethod, RawRequest, StatusCode};
-use rondine::limits::{MAX_BODY_BYTES, RESPONSE_DEADLINE};
+use rondine::limits::MAX_BODY_BYTES;
 use rondine::schedule::Tick;
 use rondine::{App, Ctx, Error, Timestamp};
 use futures::future::{select, Either};
@@ -85,7 +85,7 @@ impl Runtime {
         }
     }
 
-    /// The `fetch` event: presigned blob requests, then the app's endpoints (25 s deadline).
+    /// The `fetch` event: presigned blob requests, then the app's endpoints, with a deadline.
     pub async fn fetch(&self, mut req: Request, env: Env) -> worker::Result<Response> {
         let url = req.url()?;
         if let Some(key) = rollback::key(&env) {
@@ -103,6 +103,9 @@ impl Runtime {
         };
         if url.path().starts_with(BLOB_ROUTE) {
             return self.presigned(platform, req).await;
+        }
+        if url.path() == rondine::operate::ROUTE {
+            return self.operate(platform, req).await;
         }
         use rondine::Platform;
         if platform.var(rondine::calls::PRIVATE_VAR).is_some_and(|v| v == "1") && url.host_str() != Some(platform::INTERNAL_HOST) {
@@ -127,13 +130,13 @@ impl Runtime {
         raw.body = body.into();
         let ctx = Ctx::new(Arc::new(platform));
         let cors = Cors::new(&ctx, &raw.headers);
+        let deadline = self.app.deadline(&raw);
         let handled = Box::pin(self.app.handle_http(&ctx, raw));
-        let deadline = worker::Delay::from(RESPONSE_DEADLINE);
-        let res = match select(handled, deadline).await {
+        let res = match select(handled, worker::Delay::from(deadline)).await {
             Either::Left((res, _)) => res,
             Either::Right(_) => {
-                worker::console_error!("rondine: {} {} exceeded the 25 s deadline", req.method(), url.path());
-                let res = Response::error("the request took longer than the portable 25 s", StatusCode::GATEWAY_TIMEOUT.as_u16())?;
+                worker::console_error!("rondine: {} {} exceeded the {} s deadline", req.method(), url.path(), deadline.as_secs());
+                let res = Response::error(rondine::app::too_late(deadline), StatusCode::GATEWAY_TIMEOUT.as_u16())?;
                 return with_cors(&cors, res);
             }
         };
@@ -155,6 +158,32 @@ impl Runtime {
             }
         };
         Ok(response.with_status(res.status.as_u16()).with_headers(headers))
+    }
+
+    /// What the `rondine` command asks (see [`rondine::operate`]).
+    async fn operate(&self, platform: CloudflarePlatform, mut req: Request) -> worker::Result<Response> {
+        let mut raw = RawRequest::new(HttpMethod::from_bytes(req.method().to_string().as_bytes()).unwrap_or_default(), rondine::operate::ROUTE);
+        raw.headers = header_map(&req);
+        let mut allowed = false;
+        if let (Some(key), Some(db)) = (rondine::operate::key(&raw), &platform.bindings().index) {
+            use sha2::Digest;
+            let hash: String = sha2::Sha256::digest(key.as_bytes()).iter().map(|b| format!("{b:02x}")).collect();
+            let find = platform.env().d1(db)?.prepare("SELECT until FROM rn_operate WHERE hash = ?1").bind(&[hash.as_str().into()])?;
+            // without the table there are no tickets
+            let until = find.first::<f64>(Some("until")).await.ok().flatten().unwrap_or(0.0) as i64;
+            allowed = rondine::operate::Ticket { hash: hash.clone(), until }.allows(&hash, Timestamp::from_millis(worker::Date::now().as_millis() as i64));
+        }
+        let res = if allowed {
+            raw.body = req.bytes().await?.into();
+            self.app.handle_operation_http(&Ctx::new(Arc::new(platform)), &raw).await
+        } else {
+            rondine::operate::refused()
+        };
+        let body = match res.body {
+            rondine::http::Body::Full(b) => b.to_vec(),
+            rondine::http::Body::Stream(_) => Vec::new(),
+        };
+        Ok(Response::from_bytes(body)?.with_status(res.status.as_u16()))
     }
 
     /// A presigned blob request, including the preflight a browser sends before it.

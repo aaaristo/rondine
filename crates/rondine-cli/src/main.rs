@@ -14,6 +14,7 @@ mod metrics;
 mod project;
 mod release;
 mod start;
+mod workflows;
 
 use clap::{Parser, Subcommand};
 use std::path::PathBuf;
@@ -180,6 +181,11 @@ enum Cmd {
         #[arg(long, short)]
         follow: bool,
     },
+    /// List, inspect, pause, resume, retry and cancel the runs of durable workflows in a deployed app.
+    Workflows {
+        #[command(subcommand)]
+        cmd: workflows::Cmd,
+    },
     /// Remove an environment's function and triggers; data is kept unless --delete-data.
     Down {
         env: String,
@@ -259,6 +265,10 @@ fn main() -> ExitCode {
         Cmd::Metrics { env, target, since } => cloud_cmd(cli.deploy, cloud::Command::Metrics { since }, env, target),
         Cmd::Logs { env, target, since, level, trace, follow } => {
             cloud_cmd(cli.deploy, cloud::Command::Logs(logs::Options { since, level, trace, follow }), env, target)
+        }
+        Cmd::Workflows { cmd } => {
+            let (env, target, ask) = cmd.split();
+            cloud_cmd(cli.deploy, cloud::Command::Workflows(ask), env, target)
         }
         Cmd::Down { env, target, delete_data, yes } => {
             cloud_cmd(cli.deploy, cloud::Command::Down { yes, delete_data }, Some(env), target)

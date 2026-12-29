@@ -375,6 +375,10 @@ pub const INDEX_SCHEMA: &[&str] = &[
     "CREATE INDEX IF NOT EXISTS rn_index_query ON rn_index (tbl, idx, ipk, isk, pk, sk)",
 ];
 
+/// Tickets that let the `rondine` command operate the app (see [`rondine::operate`]). Only the command
+/// creates this table.
+pub const OPERATE_SCHEMA: &str = "CREATE TABLE IF NOT EXISTS rn_operate (hash TEXT PRIMARY KEY, until INTEGER NOT NULL)";
+
 /// One statement for D1.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Stmt {

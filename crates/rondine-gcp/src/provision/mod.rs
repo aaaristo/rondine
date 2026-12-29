@@ -67,7 +67,7 @@ pub use metrics::metrics;
 pub use restore::{check_data, data_in_use, restore};
 pub use spec::{IndexSpec, ManifestSpec, Names, QueueSpec, ScheduleSpec, TableSpec, TargetSpec};
 pub use target::{
-    apply, data_locked, desired_indexes, down, plan, secret_set, secret_status, status, Apis, Artifact, Change, Clients, IndexDef, Outputs, Plan,
+    apply, data_locked, desired_indexes, down, operate, plan, secret_set, secret_status, status, Apis, Artifact, Change, Clients, IndexDef, Outputs, Plan,
     SecretStatus, Status, Step, REQUIRED_APIS,
 };
 pub use token::{adc_token, gcloud_token, service_account_token};
@@ -243,7 +243,7 @@ impl SubscriptionSpec {
             push,
             dead_letter: Some((dead_letter_topic.to_owned(), max_attempts.clamp(5, 100))),
             // longer than any event handler may take (handlers drain the outbox for a few minutes at most)
-            ack_deadline_secs: 300,
+            ack_deadline_secs: 600,
             retry_backoff_secs: (10, 600),
         }
     }

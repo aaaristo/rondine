@@ -30,7 +30,7 @@ pub use logs::{ensure_retention, logs, retention};
 pub use metrics::metrics;
 pub use restore::{check_data, data_in_use, restore};
 pub use spec::{ManifestSpec, Names, TableSpec, TargetSpec};
-pub use target::{apply, data_locked, down, plan, secret_set, secret_status, status, Artifact, Change, Clients, Outputs, Plan, SecretStatus, Status, Step};
+pub use target::{apply, data_locked, down, operate, plan, secret_set, secret_status, status, Artifact, Change, Clients, Outputs, Plan, SecretStatus, Status, Step};
 
 /// Ownership tags: `rondine:app`, `rondine:env`, `rondine:target`, `rondine:resource`.
 #[derive(Debug, Clone)]

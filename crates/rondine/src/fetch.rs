@@ -158,7 +158,7 @@ impl Fetch {
         Ok(req)
     }
 
-    /// At most [`MAX_FETCH_TIMEOUT`].
+    /// At most [`MAX_FETCH_TIMEOUT`]. A request to the app still ends with its endpoint's own timeout.
     pub fn timeout(mut self, d: Duration) -> Self {
         self.req.timeout = d;
         self

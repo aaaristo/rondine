@@ -79,3 +79,25 @@ async fn an_allowed_website_can_use_presigned_urls() {
     let res = rt.ctx().fetch(Method::PUT, put.url.clone()).header("origin", site).body("hi").await.unwrap();
     assert_eq!((res.status, res.header_str("access-control-allow-origin")), (StatusCode::OK, Some(site)));
 }
+
+/// Longer than the usual 25 seconds.
+#[endpoint(GET "/report", timeout = 60)]
+async fn report(_ctx: Ctx) -> ApiResult<NoContent> {
+    tokio::time::sleep(Duration::from_secs(40)).await;
+    Ok(NoContent)
+}
+
+#[endpoint(GET "/slow")]
+async fn too_slow(_ctx: Ctx) -> ApiResult<NoContent> {
+    tokio::time::sleep(Duration::from_secs(40)).await;
+    Ok(NoContent)
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_endpoint_can_take_longer() {
+    use rondine::http::{Method, RawRequest};
+    let rt = LocalRuntime::builder(App::new("slow").endpoints(endpoints![report, too_slow])).build().unwrap();
+    let get = |path: &'static str| rt.call(RawRequest::new(Method::GET, path));
+    assert_eq!(get("/report").await.status.as_u16(), 204);
+    assert_eq!(get("/slow").await.status.as_u16(), 504);
+}

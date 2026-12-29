@@ -35,7 +35,8 @@ pub fn derive_message(input: TokenStream) -> TokenStream {
     emit(derives::message(parse_macro_input!(input as DeriveInput)))
 }
 
-/// Turns an async function into an HTTP endpoint: `#[endpoint(POST "/customers/{id}/orders")]`.
+/// Turns an async function into an HTTP endpoint: `#[endpoint(POST "/customers/{id}/orders")]`. Its
+/// response must start within 25 seconds, or `#[endpoint(POST "/reports", timeout = 120)]`, at most 225.
 #[proc_macro_attribute]
 pub fn endpoint(attr: TokenStream, item: TokenStream) -> TokenStream {
     emit(handlers::endpoint(attr.into(), item.into()))

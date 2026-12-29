@@ -113,6 +113,8 @@ pub struct TargetSpec {
     pub log_days: Option<u32>,
     /// The web app's static files; uploaded before the app switches to them.
     pub assets: Option<std::sync::Arc<rondine::assets::AssetSet>>,
+    /// Memory and scaling of the function.
+    pub compute: rondine::compute::Compute,
     /// Only apps that declare a call to this one can reach it.
     pub private: bool,
     /// Where called apps run, if not in the environment and target with this one's names.
@@ -228,6 +230,7 @@ mod tests {
             assets: None,
             private: false,
             callees: Default::default(),
+            compute: Default::default(),
         };
         let n = Names::new(&t);
         assert_eq!(n.secret("WEBHOOK_TOKEN"), "rondine/orders-prod-aws-eu/WEBHOOK_TOKEN");

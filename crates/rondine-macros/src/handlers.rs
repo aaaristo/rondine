@@ -9,16 +9,33 @@ use syn::{Error, Expr, FnArg, GenericArgument, Ident, ItemFn, LitStr, Meta, Path
 struct EndpointArgs {
     method: Ident,
     path: LitStr,
+    /// Seconds.
+    timeout: Option<u64>,
 }
 
 impl Parse for EndpointArgs {
     fn parse(input: ParseStream) -> Result<Self> {
         let method: Ident = input.parse()?;
         let path: LitStr = input.parse()?;
+        let mut timeout = None;
         if !input.is_empty() {
-            return Err(input.error("expected `#[endpoint(METHOD \"/path\")]`"));
+            let expected = "expected `#[endpoint(METHOD \"/path\")]` or `#[endpoint(METHOD \"/path\", timeout = 60)]`";
+            input.parse::<Token![,]>().map_err(|e| Error::new(e.span(), expected))?;
+            let key: Ident = input.parse()?;
+            if key != "timeout" {
+                return Err(Error::new_spanned(key, expected));
+            }
+            input.parse::<Token![=]>()?;
+            let secs: syn::LitInt = input.parse()?;
+            match secs.base10_parse::<u64>()? {
+                n @ 1..=225 => timeout = Some(n),
+                _ => return Err(Error::new_spanned(secs, "the timeout is 1 to 225 seconds, which is what every cloud allows")),
+            }
+            if !input.is_empty() {
+                return Err(input.error(expected));
+            }
         }
-        Ok(EndpointArgs { method, path })
+        Ok(EndpointArgs { method, path, timeout })
     }
 }
 
@@ -121,6 +138,7 @@ pub fn endpoint(attr: TokenStream, item: TokenStream) -> Result<TokenStream> {
         }
     });
     let def = struct_and_call(&func);
+    let timeout = args.timeout.map(|s| quote!(.timeout(::std::time::Duration::from_secs(#s))));
 
     Ok(quote! {
         #def
@@ -139,6 +157,7 @@ pub fn endpoint(attr: TokenStream, item: TokenStream) -> Result<TokenStream> {
                         })
                     },
                 )
+                #timeout
             }
         }
     })

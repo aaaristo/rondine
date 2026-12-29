@@ -939,7 +939,7 @@ async fn fetch_outbound(h: Arc<dyn Harness>) -> R {
     let body: serde_json::Value = res.json().map_err(e2s)?;
     ensure!(body["greeting"] == "hello", "fetch got {body}");
     kind(ctx.fetch(Method::GET, "ftp://example.com").await, ErrorKind::Invalid)?;
-    kind(ctx.fetch(Method::GET, &url).timeout(Duration::from_secs(60)).await, ErrorKind::Invalid)?;
+    kind(ctx.fetch(Method::GET, &url).timeout(rondine::limits::MAX_FETCH_TIMEOUT + Duration::from_secs(1)).await, ErrorKind::Invalid)?;
     Ok(Outcome::Passed)
 }
 

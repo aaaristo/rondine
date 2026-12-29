@@ -41,8 +41,8 @@ pub(crate) enum Body {
 pub enum State {
     /// Working, or waiting for a time, an event or a child.
     Running,
-    /// Stopped because going on would be a guess: the code no longer fits what was saved, or the function
-    /// kept crashing. Goes on with `resume`.
+    /// Stopped by hand, or because going on would be a guess: the code no longer fits what was saved, or
+    /// the function kept crashing. Goes on with `resume`.
     Paused,
     Completed,
     Failed,
@@ -103,6 +103,9 @@ pub(crate) struct Record {
     pub kind: Kind,
     pub at: Timestamp,
     pub out: Outcome,
+    /// The row of the event, to put it back there when the run is retried from before it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub event: Option<String>,
 }
 
 /// Something that isn't done yet.
@@ -192,12 +195,18 @@ pub(crate) struct Run {
     pub marks: BTreeMap<String, bool>,
     #[serde(default)]
     pub parent: Option<Parent>,
+    /// What the code says about its progress.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<Value>,
     // ---- written by others than the worker, see `merge`
     /// Events that wait, and the number of the next one.
     pub inbox: u32,
     pub next_event: u64,
     #[serde(default)]
     pub cancel: Option<String>,
+    /// Asks the worker to pause the run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pause: Option<String>,
 }
 
 pub(crate) fn run_key(workflow: &str, id: &str) -> String {
@@ -252,6 +261,7 @@ impl Run {
         self.inbox = fresh.inbox;
         self.next_event = fresh.next_event;
         self.cancel = fresh.cancel.clone();
+        self.pause = fresh.pause.clone();
     }
 }
 

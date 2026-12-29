@@ -24,11 +24,17 @@ pub type Response = lambda_runtime::FunctionResponse<Value, futures::stream::Box
 pub async fn invoke(app: &App, ctx: &Ctx, bindings: &Bindings, sqs: Option<&aws_sdk_sqs::Client>, event: Value) -> Result<Response, Error> {
     // only something allowed to invoke the function itself can send this
     if event["rondine"] == "call" {
-        let deadline = rondine::limits::RESPONSE_DEADLINE + std::time::Duration::from_secs(5);
-        let late = json!({ "statusCode": 504, "headers": {}, "body": "the request took longer than the portable 25 s" });
-        let res = tokio::time::timeout(deadline, http(app, ctx, &event)).await.unwrap_or(late);
+        let deadline = app.deadline(&request(&event));
+        let late = json!({ "statusCode": 504, "headers": {}, "body": rondine::app::too_late(deadline) });
+        let res = tokio::time::timeout(deadline + std::time::Duration::from_secs(5), http(app, ctx, &event)).await.unwrap_or(late);
         app.flush(ctx).await;
         return Ok(lambda_runtime::FunctionResponse::BufferedResponse(res));
+    }
+    if event["rondine"] == "operate" {
+        let op = serde_json::from_value(event["operation"].clone())?;
+        let answer = app.handle_operation(ctx, op).await;
+        app.flush(ctx).await;
+        return Ok(lambda_runtime::FunctionResponse::BufferedResponse(serde_json::to_value(answer)?));
     }
     if event["requestContext"]["http"]["method"].is_string() {
         return Ok(http_streaming(app, ctx, &event).await);
@@ -133,16 +139,16 @@ async fn http(app: &App, ctx: &Ctx, event: &Value) -> Value {
 /// as the app produces it.
 async fn http_streaming(app: &App, ctx: &Ctx, event: &Value) -> Response {
     use futures::StreamExt;
-    // the function timeout is long enough for streams, so the portable deadline (until the
+    // the function timeout is long enough for streams, so the deadline (until the
     // response starts) is enforced here, a little longer than the app's own code should take
-    let deadline = rondine::limits::RESPONSE_DEADLINE + std::time::Duration::from_secs(5);
     let req = request(event);
+    let deadline = app.deadline(&req);
     let cors = rondine::cors::Cors::new(ctx, &req.headers);
-    let res = match tokio::time::timeout(deadline, app.handle_http(ctx, req)).await {
+    let res = match tokio::time::timeout(deadline + std::time::Duration::from_secs(5), app.handle_http(ctx, req)).await {
         Ok(res) => res,
         Err(_) => cors.apply(rondine::http::IntoResponse::into_response(rondine::http::ApiError::new(
             rondine::http::StatusCode::GATEWAY_TIMEOUT,
-            "the request took longer than the portable 25 s",
+            rondine::app::too_late(deadline),
         ))),
     };
     let res = app.flush_with(ctx, res).await;
@@ -338,6 +344,21 @@ mod tests {
             }
         });
         (config, paths)
+    }
+
+    #[tokio::test]
+    async fn only_an_invocation_operates_the_app() {
+        let app = App::new("hello").on_operation("echo", |_, v| async move { Ok(v) });
+        let sdk = aws_config::SdkConfig::builder().behavior_version(aws_config::BehaviorVersion::latest()).region(aws_config::Region::new("eu-west-1")).build();
+        let ctx = Ctx::new(std::sync::Arc::new(crate::platform::AwsPlatform::new(&sdk, Bindings::default())));
+        let event = json!({ "rondine": "operate", "operation": { "name": "echo", "input": 7 } });
+        match invoke(&app, &ctx, &Bindings::default(), None, event.clone()).await.unwrap() {
+            lambda_runtime::FunctionResponse::BufferedResponse(v) => assert_eq!(v, json!({ "ok": 7 })),
+            _ => panic!("a stream"),
+        }
+        // what a request to the function URL carries is in its body, never at the top
+        let request = json!({ "requestContext": { "http": { "method": "POST" } }, "rawPath": rondine::operate::ROUTE, "body": event.to_string() });
+        assert_eq!(http(&app, &ctx, &request).await["statusCode"], 404);
     }
 
     #[tokio::test]

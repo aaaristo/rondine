@@ -26,6 +26,8 @@ enum Fault {
     AnswerIsLost,
     DiesBefore,
     DiesAfter,
+    /// Not once: reading lists fails for a while, as with new permissions on Google Cloud.
+    ListsFail,
 }
 
 struct Queued {
@@ -44,6 +46,8 @@ struct World {
     left: AtomicI64,
     fault: Fault,
     steps: Mutex<BTreeMap<String, u32>>,
+    /// The step of the child fails this many times for good.
+    fails: AtomicI64,
 }
 
 #[derive(Clone)]
@@ -51,6 +55,9 @@ struct Sim(Arc<World>);
 
 impl Sim {
     async fn op<T>(&self, f: impl Future<Output = Result<T>>) -> Result<T> {
+        if self.0.fault == Fault::ListsFail {
+            return f.await;
+        }
         let hit = self.0.left.fetch_sub(1, SeqCst) == 1;
         match self.0.fault {
             Fault::FailsBefore if hit => return Err(Error::unavailable("planned")),
@@ -84,6 +91,9 @@ impl DocStore for Sim {
         self.op(self.0.docs.batch(ops)).await
     }
     async fn query(&self, q: QueryRequest) -> Result<QueryPage> {
+        if self.0.fault == Fault::ListsFail && self.0.left.fetch_sub(1, SeqCst) > 0 {
+            return Err(Error::internal("planned"));
+        }
         self.op(self.0.docs.query(q)).await
     }
     async fn apply_replicated(&self, w: ReplicatedWrite) -> Result<bool> {
@@ -146,9 +156,12 @@ impl Platform for Sim {
 
 /// Steps report to the world they run in.
 static WORLDS: Mutex<BTreeMap<String, Arc<World>>> = Mutex::new(BTreeMap::new());
-fn did(s: &StepCtx) {
+fn world_of(s: &StepCtx) -> Arc<World> {
     let run = s.key().split('/').nth(1).unwrap().trim_end_matches("-child").to_owned();
-    let world = WORLDS.lock().unwrap()[&run].clone();
+    WORLDS.lock().unwrap()[&run].clone()
+}
+fn did(s: &StepCtx) {
+    let world = world_of(s);
     *world.steps.lock().unwrap().entry(s.key().to_owned()).or_default() += 1;
 }
 
@@ -167,12 +180,20 @@ async fn main_flow(wf: Wf, n: i64) -> Result<i64> {
 #[workflow]
 async fn sub_flow(wf: Wf, n: i64) -> Result<i64> {
     wf.sleep("short", 5.minutes()).await;
-    wf.step("sub", move |s| async move { did(&s); Ok(n * 2) }).await
+    wf.step("sub", move |s| async move {
+        if world_of(&s).fails.fetch_sub(1, SeqCst) > 0 {
+            return Err(Error::invalid("fails once"));
+        }
+        did(&s);
+        Ok(n * 2)
+    })
+    .await
 }
 
-/// Runs everything with operation `at` broken. `false` if there were fewer operations.
-async fn scenario(fault: Fault, at: i64) -> bool {
-    let id = format!("{fault:?}-{at}");
+/// Runs everything with operation `at` broken. `false` if there were fewer operations. With `control` the
+/// run is also paused, resumed, and retried after its child has failed.
+async fn scenario(fault: Fault, at: i64, control: bool) -> bool {
+    let id = format!("{fault:?}-{at}-{control}");
     let app = || App::new("flows").workflows(workflows![main_flow, sub_flow]);
     let local = LocalRuntime::builder(app()).in_memory().manual_clock(Timestamp::from_millis(1_800_000_000_000)).build().unwrap();
     let inner = local.ctx().platform().clone();
@@ -184,6 +205,7 @@ async fn scenario(fault: Fault, at: i64) -> bool {
         left: AtomicI64::new(i64::MAX),
         fault,
         steps: Mutex::default(),
+        fails: AtomicI64::new(i64::from(control)),
     });
     WORLDS.lock().unwrap().insert(id.clone(), world.clone());
     let (app, ctx) = (app(), Ctx::new(Arc::new(Sim(world.clone()))));
@@ -195,6 +217,7 @@ async fn scenario(fault: Fault, at: i64) -> bool {
     world.left.store(at, SeqCst);
     let mut next_tick = world.now.load(SeqCst) + 600_000;
     let mut info = None;
+    let mut paused = !control;
     for _ in 0..600 {
         // the next message or scheduled run, whichever is first
         let next = {
@@ -221,6 +244,23 @@ async fn scenario(fault: Fault, at: i64) -> bool {
         let armed = world.left.swap(i64::MAX, SeqCst);
         info = flow.get(&id).await.unwrap();
         world.left.store(armed, SeqCst);
+        let state = info.as_ref().map(|i| i.state);
+        if control {
+            // like a person, who tries again when it didn't work
+            let asked = match state {
+                Some(State::Running) if !paused => {
+                    paused = true;
+                    AssertUnwindSafe(flow.pause(&id, "by hand")).catch_unwind().await
+                }
+                Some(State::Paused) => AssertUnwindSafe(flow.resume(&id)).catch_unwind().await,
+                Some(State::Failed) => AssertUnwindSafe(flow.retry(&id)).catch_unwind().await,
+                _ => Ok(Ok(())),
+            };
+            let _ = asked;
+            if matches!(state, Some(State::Paused | State::Failed)) {
+                continue;
+            }
+        }
         if info.as_ref().is_some_and(|i| i.state != State::Running) {
             break;
         }
@@ -240,12 +280,14 @@ async fn scenario(fault: Fault, at: i64) -> bool {
 }
 
 async fn every_operation(fault: Fault) {
-    let mut at = 0;
-    while scenario(fault, at + 1).await {
-        at += 1;
+    for control in [false, true] {
+        let mut at = 0;
+        while scenario(fault, at + 1, control).await {
+            at += 1;
+        }
+        assert!(at > 40, "only {at} operations");
+        eprintln!("{fault:?}: {at} operations, control {control}");
     }
-    assert!(at > 40, "only {at} operations");
-    eprintln!("{fault:?}: {at} operations");
 }
 
 fn quiet() {
@@ -259,6 +301,13 @@ fn quiet() {
 #[tokio::test]
 async fn an_operation_fails() {
     every_operation(Fault::FailsBefore).await;
+}
+#[tokio::test]
+async fn lists_fail_for_a_while() {
+    // more often than the crashes that pause a run
+    for control in [false, true] {
+        assert!(scenario(Fault::ListsFail, 12, control).await);
+    }
 }
 #[tokio::test]
 async fn an_answer_is_lost() {

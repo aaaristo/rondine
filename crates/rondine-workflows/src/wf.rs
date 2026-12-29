@@ -82,7 +82,7 @@ impl Wf {
     /// Does something once and saves its result: `wf.step("charge", move |s| charge(s, order.clone())).await?`.
     ///
     /// If the process stops in the middle, the step runs again, so a step may run more than once. Give
-    /// [`StepCtx::key`] to services that recognise repeats. A step may take up to 4 minutes, and its
+    /// [`StepCtx::key`] to services that recognise repeats. A step may take up to 9 minutes, and its
     /// result, or error, up to 350 KB. The name must stay the same as long as runs are under way.
     pub fn step<T, F, Fut>(&self, name: &str, f: F) -> Step<T>
     where
@@ -196,6 +196,18 @@ impl Wf {
         new
     }
 
+    /// Says how far the workflow is, for [`Client::get`](crate::Client::get) and `rondine workflows`:
+    /// `wf.status(&format!("{done} of {all} shipped"))?`. Replaces what it said before, and stays when the
+    /// workflow has ended. Anything that is JSON, up to 16 KB.
+    pub fn status<T: Serialize + ?Sized>(&self, status: &T) -> Result<()> {
+        let value = serde_json::to_value(status)?;
+        if value.to_string().len() > crate::MAX_STATUS {
+            return Err(Error::limit_exceeded("the status of a workflow is larger than 16 KB"));
+        }
+        self.shared.core().status = Some(value);
+        Ok(())
+    }
+
     // ------------------------------------------------------------------ inside
 
     /// The saved result, in its turn: results return in the order in which they were saved, so code that
@@ -293,7 +305,8 @@ impl Wf {
             }
             c.saves.retain(|(r, _)| r.key != key);
             if let Some((out, event)) = offer(&c, now) {
-                c.saves.push_back((Record { key: key.to_owned(), kind, at: now, out }, event));
+                let row = event.clone().filter(|_| kind == Kind::Event);
+                c.saves.push_back((Record { key: key.to_owned(), kind, at: now, out, event: row }, event));
             }
             c.wait(key, cx);
             Poll::Pending
@@ -367,7 +380,7 @@ impl<T> Step<T> {
         (self.first, self.longest) = (first, longest.max(first));
         self
     }
-    /// How long one attempt may take, at most 4 minutes.
+    /// How long one attempt may take, at most 9 minutes.
     pub fn timeout(mut self, d: Duration) -> Self {
         self.timeout = d.min(MAX_STEP);
         self
@@ -393,6 +406,10 @@ impl<T: Serialize + DeserializeOwned + Send + 'static> Step<T> {
         wf.open(&key, Open::new(Kind::Step, None));
         loop {
             wf.until_due(&key).await;
+            if s.core().run.pause.is_some() {
+                // the run is paused once everything else is done
+                return forever().await;
+            }
             if s.ctx.now().millis_since(s.started) > SLICE.as_millis() as i64 {
                 // the rest in a new invocation, so every step has the same time
                 s.core().yielding = true;

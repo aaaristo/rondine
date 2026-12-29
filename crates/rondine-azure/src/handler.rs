@@ -112,6 +112,18 @@ fn number(v: &Value) -> Option<u64> {
     v.as_u64().or_else(|| v.as_str().and_then(|s| s.trim_matches('"').parse().ok()))
 }
 
+/// Azure's front end puts these on every request from outside, and a client can't take them away. The
+/// host calls triggers directly, so an invocation has none of them.
+const OUTSIDE: [&str; 7] = ["x-forwarded-for", "x-forwarded-host", "x-forwarded-proto", "x-arr-log-id", "x-arr-ssl", "client-ip", "disguised-host"];
+
+/// The function a request from the host invokes. Requests from outside reach this server with their own
+/// path, so without this check anyone could send queue messages, ticks and changes.
+fn invoked<'a>(method: &rondine::http::Method, path: &'a str, headers: &rondine::http::HeaderMap) -> Option<&'a str> {
+    let function = path.trim_start_matches('/');
+    let ours = method == rondine::http::Method::POST && !OUTSIDE.iter().any(|h| headers.contains_key(*h)) && parse_function(function).is_some();
+    ours.then_some(function)
+}
+
 /// The app plus everything it runs with.
 pub struct Handler {
     pub app: Arc<App>,
@@ -220,8 +232,7 @@ impl Handler {
 
     /// Routes one request from the Functions host: a trigger invocation or a forwarded HTTP request.
     pub async fn route(&self, req: RawRequest) -> RawResponse {
-        let function = req.path.trim_start_matches('/');
-        if req.method == rondine::http::Method::POST && parse_function(function).is_some() {
+        if let Some(function) = invoked(&req.method, &req.path, &req.headers) {
             let payload: Value = match serde_json::from_slice(&req.body) {
                 Ok(v) => v,
                 Err(e) => return ApiError::bad_request(format!("invalid invocation payload: {e}")).into_response(),
@@ -233,20 +244,30 @@ impl Handler {
         if req.body.len() > MAX_BODY_BYTES {
             return ApiError::new(StatusCode::PAYLOAD_TOO_LARGE, "request body is larger than the portable 6 MB").into_response();
         }
-        // the function timeout is long enough for streams, so the portable deadline (until the
+        if let Some(key) = rondine::operate::key(&req) {
+            return match self.platform.may_operate(key, self.ctx.now()).await {
+                Ok(true) => self.app.handle_operation_http(&self.ctx, &req).await,
+                Ok(false) => rondine::operate::refused(),
+                Err(e) => {
+                    rondine::warn!(self.ctx, "could not check who sends a `rondine` command", error = e.message());
+                    rondine::operate::refused()
+                }
+            };
+        }
+        // the function timeout is long enough for streams, so the deadline (until the
         // response starts) is enforced here, a little longer than the app's own code should take
-        let deadline = rondine::limits::RESPONSE_DEADLINE + std::time::Duration::from_secs(5);
+        let deadline = self.app.deadline(&req);
         let cors = rondine::cors::Cors::new(&self.ctx, &req.headers);
-        match tokio::time::timeout(deadline, self.app.handle_http(&self.ctx, req)).await {
+        match tokio::time::timeout(deadline + std::time::Duration::from_secs(5), self.app.handle_http(&self.ctx, req)).await {
             Ok(res) => res,
-            Err(_) => cors.apply(ApiError::new(StatusCode::GATEWAY_TIMEOUT, "the request took longer than the portable 25 s").into_response()),
+            Err(_) => cors.apply(ApiError::new(StatusCode::GATEWAY_TIMEOUT, rondine::app::too_late(deadline)).into_response()),
         }
     }
 
     async fn handle_hyper(&self, req: hyper::Request<hyper::body::Incoming>) -> hyper::Response<ResBody> {
         let (parts, body) = req.into_parts();
         let uri = parts.uri.path_and_query().map(|p| p.as_str().to_owned()).unwrap_or_else(|| "/".to_owned());
-        let invocation = parts.method == hyper::Method::POST && parse_function(parts.uri.path().trim_start_matches('/')).is_some();
+        let invocation = invoked(&parts.method, parts.uri.path(), &parts.headers).is_some();
         let limit = if invocation { MAX_INVOCATION_BYTES } else { MAX_BODY_BYTES };
         let res = match Limited::new(body, limit).collect().await {
             Ok(collected) => {
@@ -321,6 +342,19 @@ mod tests {
         }
         assert_eq!(parse_function("customers"), None);
         assert_eq!(parse_function(HTTP_FUNCTION), None);
+    }
+
+    #[test]
+    fn requests_from_outside_invoke_nothing() {
+        use rondine::http::{HeaderMap, HeaderValue, Method};
+        let none = HeaderMap::new();
+        assert_eq!(invoked(&Method::POST, "/rondine-tick-expire", &none), Some("rondine-tick-expire"));
+        assert_eq!(invoked(&Method::GET, "/rondine-tick-expire", &none), None);
+        assert_eq!(invoked(&Method::POST, "/customers", &none), None);
+        for h in OUTSIDE {
+            let headers = HeaderMap::from_iter([(h.parse().unwrap(), HeaderValue::from_static(""))]);
+            assert_eq!(invoked(&Method::POST, "/rondine-queue-render-invoice", &headers), None, "{h}");
+        }
     }
 
     #[test]

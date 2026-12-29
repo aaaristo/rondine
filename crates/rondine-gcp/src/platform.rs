@@ -86,6 +86,16 @@ impl GcpPlatform {
         &self.bindings
     }
 
+    /// Whether the key of a request for [`rondine::operate`] is one the `rondine` command stored just now.
+    pub(crate) async fn may_operate(&self, key: &str, now: rondine::Timestamp) -> Result<bool> {
+        let Some(collection) = &self.bindings.operate else { return Ok(false) };
+        let hash = crate::rest::sha256_hex(key.as_bytes());
+        let fs = Firestore::new(self.rest.clone(), &self.bindings.endpoints.firestore, self.bindings.documents_root());
+        let doc = fs.get(collection, &hash).await.map_err(|e| e.into_error("read ticket"))?;
+        let until = doc.and_then(|d| crate::firestore::get_int(&d.fields, "until")).unwrap_or(0);
+        Ok(rondine::operate::Ticket { hash: hash.clone(), until }.allows(&hash, now))
+    }
+
     pub(crate) fn firestore_docs(&self) -> &Arc<FirestoreDocs> {
         &self.docs
     }

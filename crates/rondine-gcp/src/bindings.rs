@@ -71,6 +71,7 @@ impl Endpoints {
 /// | `RONDINE_DEADLETTER_<NAME>` | its dead-letter topic |
 /// | `RONDINE_SECRET_<NAME>` | Secret Manager version (`projects/p/secrets/s/versions/latest`) |
 /// | `RONDINE_OUTBOX` | collection id of the change-feed outbox (unset: no change feed) |
+/// | `RONDINE_OPERATE` | collection id of the tickets that let the `rondine` command operate the app |
 /// | `RONDINE_CHANGE_TABLES` | comma-separated logical tables that feed the outbox (unset: all) |
 /// | `RONDINE_TASKS_QUEUE` | Cloud Tasks queue for delayed messages (`projects/p/locations/r/queues/q`) |
 /// | `RONDINE_SERVICE_URL` | the service's own URL (target of delayed messages) |
@@ -95,6 +96,8 @@ pub struct Bindings {
     /// Logical tables whose writes go to the outbox; `None` means every table.
     pub change_tables: Option<BTreeSet<String>>,
     pub tasks_queue: Option<String>,
+    /// Collection with the tickets of [`rondine::operate`].
+    pub operate: Option<String>,
     pub service_url: Option<String>,
     pub service_account: Option<String>,
     pub events_invoker: Option<String>,
@@ -135,6 +138,7 @@ impl Bindings {
             change_tables: get("RONDINE_CHANGE_TABLES")
                 .map(|v| v.split(',').map(|s| s.trim().to_owned()).filter(|s| !s.is_empty()).collect()),
             tasks_queue: get("RONDINE_TASKS_QUEUE"),
+            operate: get("RONDINE_OPERATE"),
             service_url: get("RONDINE_SERVICE_URL"),
             service_account: get("RONDINE_SERVICE_ACCOUNT"),
             events_invoker: get("RONDINE_EVENTS_INVOKER"),
