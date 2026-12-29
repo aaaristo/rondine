@@ -10,7 +10,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 
 CRATES=(
-  rondine-macros rondine rondine-fetch rondine-conformance rondine-deploy rondine-local
+  rondine-macros rondine rondine-fetch rondine-workflows rondine-conformance rondine-deploy rondine-local
   rondine-aws rondine-azure rondine-gcp rondine-cloudflare rondine-cli
 )
 

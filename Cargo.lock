@@ -2907,6 +2907,7 @@ dependencies = [
  "async-trait",
  "futures",
  "rondine",
+ "rondine-workflows",
  "serde",
  "serde_json",
 ]
@@ -2989,6 +2990,20 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 2.0.119",
+]
+
+[[package]]
+name = "rondine-workflows"
+version = "0.0.3"
+dependencies = [
+ "async-trait",
+ "futures",
+ "rondine",
+ "rondine-local",
+ "rondine-macros",
+ "serde",
+ "serde_json",
+ "tokio",
 ]
 
 [[package]]
