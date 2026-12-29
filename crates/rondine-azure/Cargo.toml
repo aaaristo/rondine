@@ -13,7 +13,7 @@ rust-version.workspace = true
 [features]
 default = []
 # The reconciler for one Azure target (ARM REST) and the deployment package builder (used by the CLI).
-provision = ["dep:crc32fast"]
+provision = ["dep:crc32fast", "dep:flate2"]
 # Reads the Cosmos DB change feed and Storage Queues and feeds Functions-shaped invocations to the
 # handler (tests, emulation).
 pump = []
@@ -36,6 +36,7 @@ hyper-util.workspace = true
 http-body-util.workspace = true
 reqwest = { version = "0.13", default-features = false, features = ["rustls", "query"] }
 crc32fast = { version = "1.5", optional = true }
+flate2 = { version = "1.1.10", optional = true }
 
 [dev-dependencies]
 rondine-azure = { path = ".", features = ["provision", "pump"] }

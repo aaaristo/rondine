@@ -4,6 +4,18 @@ All notable changes to this project are documented in this file. All crates shar
 
 ## [Unreleased]
 
+## [0.0.9](https://github.com/aaaristo/rondine/compare/v0.0.8...v0.0.9) - 2026-12-29
+
+### Added
+
+- *(workflows)* steps that run at most once, and a limit for parallel work ([#19](https://github.com/aaaristo/rondine/pull/19))
+
+### Fixed
+
+- a slow message no longer holds up the others delivered with it ([#19](https://github.com/aaaristo/rondine/pull/19))
+- *(aws, azure)* compress the package, so that large programs can be uploaded ([#19](https://github.com/aaaristo/rondine/pull/19))
+- *(workflows)* a run no longer pauses wrongly after a crash during a `select` ([#19](https://github.com/aaaristo/rondine/pull/19))
+
 ## [0.0.8](https://github.com/aaaristo/rondine/compare/v0.0.7...v0.0.8) - 2026-12-29
 
 ### Fixed

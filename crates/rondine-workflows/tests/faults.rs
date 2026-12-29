@@ -14,7 +14,7 @@ use rondine_local::LocalRuntime;
 use rondine_workflows::prelude::*;
 use rondine_workflows::{State, SCHEDULE};
 use std::collections::BTreeMap;
-use std::future::Future;
+use std::future::{Future, IntoFuture};
 use std::panic::AssertUnwindSafe;
 use std::sync::atomic::{AtomicI64, Ordering::SeqCst};
 use std::sync::{Arc, Mutex};
@@ -26,6 +26,8 @@ enum Fault {
     AnswerIsLost,
     DiesBefore,
     DiesAfter,
+    /// This many operations in a row. After 2 a worker gives up.
+    Fail(i64),
     /// Not once: reading lists fails for a while, as with new permissions on Google Cloud.
     ListsFail,
 }
@@ -60,6 +62,7 @@ impl Sim {
         }
         let hit = self.0.left.fetch_sub(1, SeqCst) == 1;
         match self.0.fault {
+            Fault::Fail(n) if (1 - n..=0).contains(&self.0.left.load(SeqCst)) => return Err(Error::unavailable("planned")),
             Fault::FailsBefore if hit => return Err(Error::unavailable("planned")),
             Fault::DiesBefore if hit => panic!("planned"),
             _ => {}
@@ -142,7 +145,10 @@ impl Platform for Sim {
     fn sleep(&self, d: Duration) -> BoxFuture<'static, ()> {
         let world = self.0.clone();
         Box::pin(async move {
-            tokio::task::yield_now().await;
+            // the time limit of a step is the last thing to happen
+            for _ in 0..if d > Duration::from_secs(60) { 50 } else { 1 } {
+                tokio::task::yield_now().await;
+            }
             world.now.fetch_add(d.as_millis() as i64, SeqCst);
         })
     }
@@ -190,11 +196,8 @@ async fn sub_flow(wf: Wf, n: i64) -> Result<i64> {
     .await
 }
 
-/// Runs everything with operation `at` broken. `false` if there were fewer operations. With `control` the
-/// run is also paused, resumed, and retried after its child has failed.
-async fn scenario(fault: Fault, at: i64, control: bool) -> bool {
-    let id = format!("{fault:?}-{at}-{control}");
-    let app = || App::new("flows").workflows(workflows![main_flow, sub_flow]);
+fn world(fault: Fault, id: &str, fails: i64) -> (Arc<World>, App, Ctx) {
+    let app = || App::new("flows").workflows(workflows![main_flow, sub_flow, mail_flow]);
     let local = LocalRuntime::builder(app()).in_memory().manual_clock(Timestamp::from_millis(1_800_000_000_000)).build().unwrap();
     let inner = local.ctx().platform().clone();
     let world = Arc::new(World {
@@ -205,10 +208,45 @@ async fn scenario(fault: Fault, at: i64, control: bool) -> bool {
         left: AtomicI64::new(i64::MAX),
         fault,
         steps: Mutex::default(),
-        fails: AtomicI64::new(i64::from(control)),
+        fails: AtomicI64::new(fails),
     });
-    WORLDS.lock().unwrap().insert(id.clone(), world.clone());
-    let (app, ctx) = (app(), Ctx::new(Arc::new(Sim(world.clone()))));
+    WORLDS.lock().unwrap().insert(id.to_owned(), world.clone());
+    let ctx = Ctx::new(Arc::new(Sim(world.clone())));
+    (world, app(), ctx)
+}
+
+impl World {
+    async fn next(&self, app: &App, ctx: &Ctx, next_tick: &mut i64) {
+        // the next message or scheduled run, whichever is first
+        let next = {
+            let mut q = self.queue.lock().unwrap();
+            let first = q.iter().enumerate().min_by_key(|(_, m)| m.due).map(|(i, m)| (i, m.due));
+            first.filter(|(_, due)| *due < *next_tick).map(|(i, _)| q.remove(i))
+        };
+        match next {
+            Some(m) => {
+                self.now.fetch_max(m.due, SeqCst);
+                let raw = RawMessage { queue: "workflow-wake".into(), id: "m".into(), body: m.body.clone(), attempt: m.attempt };
+                let done = AssertUnwindSafe(app.handle_message(ctx, raw)).catch_unwind().await;
+                if !matches!(done, Ok(Ok(()))) && m.attempt < 10 {
+                    let due = self.now.load(SeqCst) + 1000;
+                    self.queue.lock().unwrap().push(Queued { due, attempt: m.attempt + 1, body: m.body });
+                }
+            }
+            None => {
+                self.now.fetch_max(*next_tick, SeqCst);
+                *next_tick += 600_000;
+                let _ = AssertUnwindSafe(app.handle_tick(ctx, Tick::new(SCHEDULE.to_owned(), ctx.now()))).catch_unwind().await;
+            }
+        }
+    }
+}
+
+/// Runs everything with operation `at` broken. `false` if there were fewer operations. With `control` the
+/// run is also paused, resumed, and retried after its child has failed.
+async fn scenario(fault: Fault, at: i64, control: bool) -> bool {
+    let id = format!("{fault:?}-{at}-{control}");
+    let (world, app, ctx) = world(fault, &id, i64::from(control));
     let flow = ctx.workflow(main_flow);
     flow.start(&id, &1).await.unwrap();
     flow.send(&id, "add", &100).await.unwrap();
@@ -219,28 +257,7 @@ async fn scenario(fault: Fault, at: i64, control: bool) -> bool {
     let mut info = None;
     let mut paused = !control;
     for _ in 0..600 {
-        // the next message or scheduled run, whichever is first
-        let next = {
-            let mut q = world.queue.lock().unwrap();
-            let first = q.iter().enumerate().min_by_key(|(_, m)| m.due).map(|(i, m)| (i, m.due));
-            first.filter(|(_, due)| *due < next_tick).map(|(i, _)| q.remove(i))
-        };
-        match next {
-            Some(m) => {
-                world.now.fetch_max(m.due, SeqCst);
-                let raw = RawMessage { queue: "workflow-wake".into(), id: "m".into(), body: m.body.clone(), attempt: m.attempt };
-                let done = AssertUnwindSafe(app.handle_message(&ctx, raw)).catch_unwind().await;
-                if !matches!(done, Ok(Ok(()))) && m.attempt < 10 {
-                    let due = world.now.load(SeqCst) + 1000;
-                    world.queue.lock().unwrap().push(Queued { due, attempt: m.attempt + 1, body: m.body });
-                }
-            }
-            None => {
-                world.now.fetch_max(next_tick, SeqCst);
-                next_tick += 600_000;
-                let _ = AssertUnwindSafe(app.handle_tick(&ctx, Tick::new(SCHEDULE.to_owned(), ctx.now()))).catch_unwind().await;
-            }
-        }
+        world.next(&app, &ctx, &mut next_tick).await;
         let armed = world.left.swap(i64::MAX, SeqCst);
         info = flow.get(&id).await.unwrap();
         world.left.store(armed, SeqCst);
@@ -322,4 +339,78 @@ async fn the_process_dies_before_an_operation() {
 async fn the_process_dies_after_an_operation() {
     quiet();
     every_operation(Fault::DiesAfter).await;
+}
+
+/// What must not be repeated, in every way it can be interrupted. Says which of them are known to be done.
+#[workflow]
+async fn mail_flow(wf: Wf, _: ()) -> Result<Vec<bool>> {
+    let mail = |name: &str| wf.step(name, |s| async move { did(&s); Ok(()) }).at_most_once().if_known();
+    let one = mail("one").await?.is_some();
+    let normal = wf.step("normal", |s| async move { did(&s); Ok(()) });
+    let (two, three, _) = futures::try_join!(mail("two"), mail("three"), normal.into_future())?;
+    // the other one has started when this one is done, and is dropped
+    let quick = wf.step("quick", |s| async move {
+        while !world_of(&s).steps.lock().unwrap().contains_key(&s.key().replace("quick", "dropped")) {
+            s.sleep(Duration::from_millis(1)).await;
+        }
+        Ok(())
+    });
+    let dropped = wf.step("dropped", |s| async move { did(&s); std::future::pending::<Result<()>>().await }).at_most_once();
+    let _ = futures::future::select(quick.into_future(), dropped.into_future()).await;
+    wf.sleep("pause", 1.minutes()).await;
+    let bulk = (0..3).map(|_| wf.step("bulk", |s| async move { did(&s); Ok(()) }).at_most_once());
+    // an interrupted one is an error, which is fine here
+    let _ = wf.all(bulk).at_once(2).await;
+    Ok(vec![one, two.is_some(), three.is_some(), mail("four").await?.is_some()])
+}
+
+/// `false` if there were fewer than `at` operations.
+async fn at_most_once(fault: Fault, at: i64) -> bool {
+    let id = format!("mail-{fault:?}-{at}");
+    let (world, app, ctx) = world(fault, &id, 0);
+    let flow = ctx.workflow(mail_flow);
+    flow.start(&id, &()).await.unwrap();
+    world.left.store(at, SeqCst);
+    let mut next_tick = world.now.load(SeqCst) + 600_000;
+    let mut info = None;
+    for _ in 0..100 {
+        world.next(&app, &ctx, &mut next_tick).await;
+        let armed = world.left.swap(i64::MAX, SeqCst);
+        info = flow.get(&id).await.unwrap();
+        world.left.store(armed, SeqCst);
+        if info.as_ref().is_some_and(|i| i.state != State::Running) {
+            break;
+        }
+    }
+    let broke = world.left.load(SeqCst) <= 0;
+    let info = info.unwrap();
+    assert_eq!(info.state, State::Completed, "{id}: {:?} open {:?}", info.error, info.open);
+    let steps = world.steps.lock().unwrap();
+    let times = |name: &str| steps.get(&format!("mail-flow/{id}/0/{name}")).copied().unwrap_or(0);
+    let known = info.output.unwrap();
+    for (name, known) in ["one", "two", "three", "four"].iter().zip(&known) {
+        assert!(times(name) <= 1, "{id}: {name} was repeated: {steps:?}");
+        assert!(!known || times(name) == 1, "{id}: {name} was not done: {steps:?}");
+        // a worker that gives up in good order says what it hasn't started
+        assert!(*known || fault != Fault::Fail(2) || times(name) == 1, "{id}: {name} could have been done: {steps:?}");
+    }
+    assert!(["bulk", "bulk#2", "bulk#3"].iter().all(|n| times(n) <= 1), "{id}: {steps:?}");
+    assert!(times("dropped") <= 1 && (broke || times("dropped") == 1), "{id}: {steps:?}");
+    if !broke || matches!(fault, Fault::FailsBefore | Fault::AnswerIsLost) {
+        assert_eq!(known, [true; 4], "{id}: one fault that the process survives makes nothing unclear");
+    }
+    broke
+}
+
+#[tokio::test]
+async fn what_runs_at_most_once_is_never_repeated() {
+    quiet();
+    for fault in [Fault::FailsBefore, Fault::AnswerIsLost, Fault::DiesBefore, Fault::DiesAfter, Fault::Fail(2), Fault::Fail(8)] {
+        let mut at = 0;
+        while at_most_once(fault, at + 1).await {
+            at += 1;
+        }
+        assert!(at > 12, "only {at} operations");
+        eprintln!("{fault:?}: {at} operations");
+    }
 }

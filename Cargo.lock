@@ -1023,7 +1023,7 @@ dependencies = [
 
 [[package]]
 name = "chat"
-version = "0.0.8"
+version = "0.0.9"
 dependencies = [
  "rondine",
  "rondine-local",
@@ -1035,7 +1035,7 @@ dependencies = [
 
 [[package]]
 name = "chat-deploy"
-version = "0.0.8"
+version = "0.0.9"
 dependencies = [
  "chat",
  "rondine-deploy",
@@ -2308,7 +2308,7 @@ dependencies = [
 
 [[package]]
 name = "orders"
-version = "0.0.8"
+version = "0.0.9"
 dependencies = [
  "rondine",
  "rondine-local",
@@ -2319,7 +2319,7 @@ dependencies = [
 
 [[package]]
 name = "orders-deploy"
-version = "0.0.8"
+version = "0.0.9"
 dependencies = [
  "orders",
  "rondine-deploy",
@@ -2805,7 +2805,7 @@ dependencies = [
 
 [[package]]
 name = "rondine"
-version = "0.0.8"
+version = "0.0.9"
 dependencies = [
  "async-trait",
  "bytes",
@@ -2819,7 +2819,7 @@ dependencies = [
 
 [[package]]
 name = "rondine-aws"
-version = "0.0.8"
+version = "0.0.9"
 dependencies = [
  "async-trait",
  "aws-config",
@@ -2856,12 +2856,13 @@ dependencies = [
 
 [[package]]
 name = "rondine-azure"
-version = "0.0.8"
+version = "0.0.9"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
  "bytes",
  "crc32fast",
+ "flate2",
  "futures",
  "getrandom 0.2.17",
  "hmac 0.12.1",
@@ -2881,10 +2882,11 @@ dependencies = [
 
 [[package]]
 name = "rondine-cli"
-version = "0.0.8"
+version = "0.0.9"
 dependencies = [
  "aws-config",
  "clap",
+ "flate2",
  "futures",
  "getrandom 0.2.17",
  "rondine",
@@ -2901,7 +2903,7 @@ dependencies = [
 
 [[package]]
 name = "rondine-cloudflare"
-version = "0.0.8"
+version = "0.0.9"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -2925,7 +2927,7 @@ dependencies = [
 
 [[package]]
 name = "rondine-conformance"
-version = "0.0.8"
+version = "0.0.9"
 dependencies = [
  "async-trait",
  "futures",
@@ -2937,7 +2939,7 @@ dependencies = [
 
 [[package]]
 name = "rondine-deploy"
-version = "0.0.8"
+version = "0.0.9"
 dependencies = [
  "rondine",
  "serde",
@@ -2946,7 +2948,7 @@ dependencies = [
 
 [[package]]
 name = "rondine-fetch"
-version = "0.0.8"
+version = "0.0.9"
 dependencies = [
  "futures",
  "reqwest 0.12.28",
@@ -2956,7 +2958,7 @@ dependencies = [
 
 [[package]]
 name = "rondine-gcp"
-version = "0.0.8"
+version = "0.0.9"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -2983,7 +2985,7 @@ dependencies = [
 
 [[package]]
 name = "rondine-local"
-version = "0.0.8"
+version = "0.0.9"
 dependencies = [
  "async-trait",
  "bytes",
@@ -3009,7 +3011,7 @@ dependencies = [
 
 [[package]]
 name = "rondine-macros"
-version = "0.0.8"
+version = "0.0.9"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -3018,7 +3020,7 @@ dependencies = [
 
 [[package]]
 name = "rondine-models"
-version = "0.0.8"
+version = "0.0.9"
 dependencies = [
  "futures",
  "rondine",
@@ -3031,7 +3033,7 @@ dependencies = [
 
 [[package]]
 name = "rondine-workflows"
-version = "0.0.8"
+version = "0.0.9"
 dependencies = [
  "async-trait",
  "futures",

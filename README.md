@@ -460,7 +460,9 @@ nothing runs. It needs no extra service: only Rondine's tables, queues and sched
 same on every target and in tests, where you control the clock.
 
 - `wf.step(name, ..)` tries again after temporary errors: 8 times by default, or `.attempts(3)`,
-  `.backoff(first, longest)`, `.timeout(d)`. `wf.all(steps)` runs several at the same time.
+  `.backoff(first, longest)`, `.timeout(d)`. `wf.all(steps)` runs several at the same time,
+  and `wf.all(steps).at_once(20)` no more than 20 of them. Children work too.
+- `wf.step(name, ..).at_most_once()` is for what must never be repeated silently: see below.
 - `wf.sleep(name, 30.days())`, `wf.event::<T>(name)`, and `wf.child(other_workflow, id, &input)`.
 - `return wf.restart(&state)` starts again with an empty history, for workflows that run for years.
 - `wf.status(&"3 of 8 shipped")?` says how far it is.
@@ -485,6 +487,45 @@ other clouds it stores a key in the app's own database or key vault that is vali
 **Outside of steps the code must always decide the same,** because it runs again: use `wf.now()` and
 `wf.ulid()`, and read or change anything else in a step. If the process stops in the middle of a step,
 that step runs again; give `s.key()` to services that can recognise repeats.
+
+**Some things must never be repeated silently,** such as an email, a comment, or a payment to a service that
+doesn't recognise repeats:
+
+```rust
+wf.step("email", move |s| send_email(s, to.clone())).at_most_once().await?;
+```
+
+The run saves that the step is about to start, and never starts it a second time by itself. If the process
+stops in the middle, or the step takes too long, nobody can know whether the email was sent: the step ends
+with an error that says so. With `?` the run fails and a person can check. To decide in the code instead,
+`.at_most_once().if_known().await?` returns `None` in that case. An error the step returns isn't tried again
+either. `retry` refuses to repeat such a step, and keeps its result when it tries something before it again;
+only naming the step, `retry_from(id, "email")`, runs it again.
+
+**Heavy or long work.** The steps of a run share one function instance, and a step ends after 9 minutes.
+There are three ways to work outside of it:
+
+- **A child workflow** gets its own instance: `wf.all(ids.iter().map(|id| wf.child(render, id, &()))).at_once(20)`.
+- **Another app**, for example a PDF service, called in a step. The run waits for the answer, up to 225 s:
+  `wf.step("pdf", |s| async move { s.app("pdf").post("/render").json(&doc).timeout(..).await?.. })`.
+- **A message to a handler of your own**, or `.send_later()` to another app, which reports back with an event.
+  Nothing runs while the workflow waits:
+
+```rust
+let done = format!("rendered/{report}");           // a name of its own, as the work may be done twice
+let job = Render { report, run: wf.id(), done: done.clone() };
+wf.step("render", move |s| { let job = job.clone(); async move { s.send(job).await } }).await?;
+let pdf = wf.event::<PdfKey>(&done).timeout(1.hours()).await?;   // `None` if it never came
+
+#[on_message]
+async fn render(ctx: Ctx, job: Render) -> Result<()> {
+    let key = make_pdf(&ctx, &job.report).await?;
+    ctx.workflow(reports).send(&job.run, &job.done, &key).await
+}
+```
+
+A run reads its whole history each time it goes on. After 2000 finished operations it logs a warning: go on
+with `wf.restart(&state)`, or move parts to children.
 
 **Changing a workflow while runs are under way:** if new code doesn't fit what a run has saved, the run is
 paused with the reason, and `resume` continues it once that is fixed. `wf.since("new-check")` is `false` for
@@ -586,6 +627,9 @@ strictest value, and the core enforces it on every target. Your own machine has 
 | Queue delivery delay | 15 minutes | AWS SQS |
 | Presigned URL validity | 7 days | AWS S3 |
 | Outbound HTTP | 225 s timeout (10 s default), 20 MB responses | Rondine |
+
+An instance can handle several messages of a queue at the same time (up to 10 on AWS and Cloudflare, 16 on
+Azure and locally), so handlers share its memory.
 
 Schedules use 5-field cron in UTC, and idle SSE streams get a keep-alive every 15 s. All values are in
 `crates/rondine/src/limits.rs`.

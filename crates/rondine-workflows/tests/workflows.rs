@@ -667,3 +667,180 @@ fn handles_are_send() {
     send::<rondine_workflows::Step<String>>();
     send::<Client<chain>>();
 }
+
+#[workflow]
+async fn first_of_two(wf: Wf, _: ()) -> Result<()> {
+    select(wf.sleep("short", 1.hours()), wf.sleep("long", 2.hours())).await;
+    wf.event::<()>("go").await
+}
+
+/// The worker stops right after the first one was saved: when it runs again, the second one is dropped without
+/// having been polled.
+#[tokio::test]
+async fn the_loser_of_a_select_does_not_pause_a_run_after_a_crash() {
+    let rt = runtime(App::new("flows").workflows(workflows![first_of_two]));
+    let c = client(&rt, first_of_two);
+    c.start("crash", &()).await.unwrap();
+    pass(&rt, 30.minutes()).await;
+    let waiting = serde_json::to_value(c.history("crash").await.unwrap().unwrap()).unwrap();
+    pass(&rt, 1.hours()).await;
+    let mut crashed = serde_json::to_value(c.history("crash").await.unwrap().unwrap()).unwrap();
+    crashed["run"]["open"] = serde_json::json!({ "long": waiting["run"]["open"]["long"] });
+    assert!(waiting["run"]["open"]["long"].is_object(), "{waiting}");
+    testing::replay(rt.ctx(), first_of_two, &serde_json::from_value(crashed).unwrap()).await.unwrap();
+}
+
+// ------------------------------------------------------------------ limits, and work elsewhere
+
+static AT_ONCE: AtomicU32 = AtomicU32::new(3);
+static BUSY: AtomicU32 = AtomicU32::new(0);
+static MOST: AtomicU32 = AtomicU32::new(0);
+
+async fn busy(ms: u64) {
+    MOST.fetch_max(BUSY.fetch_add(1, SeqCst) + 1, SeqCst);
+    tokio::time::sleep(Duration::from_millis(ms)).await;
+    BUSY.fetch_sub(1, SeqCst);
+}
+
+#[workflow]
+async fn limited(wf: Wf, n: u64) -> Result<Vec<u64>> {
+    let limit = AT_ONCE.load(SeqCst) as usize;
+    // the first is the slowest and doesn't hold up the others; one of them fails first
+    let steps = (0..n).map(|i| {
+        wf.step("part", move |s| async move {
+            busy(if i == 0 { 60 } else { 5 }).await;
+            did(&s, i);
+            if i == 1 && s.attempt() < 3 { Err(Error::unavailable("later")) } else { Ok(i) }
+        })
+        .backoff(1.minutes(), 1.minutes())
+    });
+    wf.all(steps).at_once(limit).await
+}
+
+#[tokio::test]
+async fn only_so_many_run_at_once() {
+    let rt = runtime(App::new("flows").workflows(workflows![limited]));
+    let c = client(&rt, limited);
+    c.start("many", &12).await.unwrap();
+    rt.drain().await.unwrap();
+    // one waits for its next attempt; the others are done
+    let first = c.history("many").await.unwrap().unwrap();
+    pass(&rt, 40.minutes()).await;
+    assert_eq!(result(&rt, limited, "many").await.1.unwrap(), (0..12).collect::<Vec<_>>());
+    assert_eq!(MOST.load(SeqCst), 3);
+    assert_eq!(done("many").len(), 14, "{:?}", done("many"));
+    // another limit agrees with runs that are under way, and with finished ones
+    for limit in [1, 2, 100] {
+        AT_ONCE.store(limit, SeqCst);
+        testing::replay(rt.ctx(), limited, &first).await.unwrap();
+        testing::replay(rt.ctx(), limited, &c.history("many").await.unwrap().unwrap()).await.unwrap();
+    }
+    // and a run goes on with it, also when more were open than it allows
+    AT_ONCE.store(3, SeqCst);
+    c.start("fewer", &12).await.unwrap();
+    rt.drain().await.unwrap();
+    AT_ONCE.store(1, SeqCst);
+    pass(&rt, 40.minutes()).await;
+    assert_eq!(result(&rt, limited, "fewer").await.1.unwrap().len(), 12);
+}
+
+#[workflow]
+async fn small(wf: Wf, n: u64) -> Result<u64> {
+    wf.sleep("a while", 10.minutes()).await;
+    Ok(n * 2)
+}
+
+#[workflow]
+async fn few_at_once(wf: Wf, n: u64) -> Result<u64> {
+    let id = wf.id();
+    let all = (0..n).map(|i| wf.child(small, &format!("{id}-{i}"), &i));
+    Ok(wf.all(all).at_once(2).await?.iter().sum())
+}
+
+#[tokio::test]
+async fn children_with_a_limit_start_one_after_the_other() {
+    let rt = runtime(App::new("flows").workflows(workflows![few_at_once, small]));
+    let c = client(&rt, few_at_once);
+    c.start("p", &5).await.unwrap();
+    let started = async || {
+        let mut n = 0;
+        for i in 0..5 {
+            n += usize::from(client(&rt, small).get(&format!("p-{i}")).await.unwrap().is_some());
+        }
+        n
+    };
+    rt.drain().await.unwrap();
+    assert_eq!(started().await, 2);
+    pass(&rt, 15.minutes()).await;
+    assert_eq!(started().await, 4);
+    pass(&rt, 1.hours()).await;
+    assert_eq!(result(&rt, few_at_once, "p").await.1, Some(20));
+}
+
+/// Work that takes long, in a handler of its own; the pattern from the README.
+#[derive(serde::Serialize, serde::Deserialize, Message)]
+#[message(queue = "render", max_attempts = 3)]
+struct Render {
+    report: String,
+    /// Which run waits, and the event it waits for.
+    run: String,
+    done: String,
+}
+
+#[on_message]
+async fn render(ctx: Ctx, job: Render) -> Result<()> {
+    ctx.workflow(reports).send(&job.run, &job.done, &format!("{}.pdf", job.report)).await
+}
+
+#[workflow]
+async fn reports(wf: Wf, names: Vec<String>) -> Result<Vec<Option<String>>> {
+    let run = wf.id();
+    let mut out = Vec::new();
+    for report in names {
+        let done = format!("rendered/{report}");
+        let job = (report.clone(), run.clone(), done.clone());
+        wf.step("render", move |s| {
+            let (report, run, done) = job.clone();
+            async move { s.send(Render { report, run, done }).await }
+        })
+        .await?;
+        out.push(wf.event::<String>(&done).timeout(1.hours()).await?);
+    }
+    Ok(out)
+}
+
+#[tokio::test]
+async fn work_in_a_handler_of_its_own_reports_back() {
+    let rt = runtime(App::new("flows").workflows(workflows![reports]).on_message(render));
+    client(&rt, reports).start("r", &vec!["may".into(), "june".into()]).await.unwrap();
+    pass(&rt, 10.minutes()).await;
+    assert_eq!(result(&rt, reports, "r").await.1.unwrap(), [Some("may.pdf".to_owned()), Some("june.pdf".to_owned())]);
+}
+
+#[workflow]
+async fn long(wf: Wf, n: u64) -> Result<u64> {
+    for _ in 0..n {
+        wf.step("one", |_| async { Ok(()) }).await?;
+    }
+    Ok(n)
+}
+
+#[tokio::test]
+async fn a_long_history_is_worth_a_warning() {
+    let warnings = Arc::new(AtomicU32::new(0));
+    let seen = warnings.clone();
+    let rt = LocalRuntime::builder(App::new("flows").workflows(workflows![long]))
+        .in_memory()
+        .on_log(move |line| {
+            seen.fetch_add(u32::from(format!("{line:?}").contains("long history")), SeqCst);
+        })
+        .build()
+        .unwrap();
+    client(&rt, long).start("short", &100).await.unwrap();
+    rt.drain().await.unwrap();
+    assert_eq!(warnings.load(SeqCst), 0);
+    client(&rt, long).start("long", &2100).await.unwrap();
+    rt.drain().await.unwrap();
+    assert_eq!(result(&rt, long, "long").await.1, Some(2100));
+    assert_eq!(warnings.load(SeqCst), 1);
+}

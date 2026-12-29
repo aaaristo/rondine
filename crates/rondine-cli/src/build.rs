@@ -158,38 +158,49 @@ fn crc32(data: &[u8]) -> u32 {
     !crc
 }
 
-/// A zip archive with one stored (uncompressed) file and Unix permissions, as Lambda needs
-/// `bootstrap` to be executable.
+/// The zip method number.
+const DEFLATE: u16 = 8;
+
+fn deflate(data: &[u8]) -> Vec<u8> {
+    use std::io::Write;
+    let mut out = flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::default());
+    out.write_all(data).and_then(|()| out.finish()).expect("writing to memory doesn't fail")
+}
+
+/// A zip archive with one compressed file and Unix permissions, as Lambda needs
+/// `bootstrap` to be executable. Lambda takes packages of up to 50 MB.
 fn zip_single(name: &str, data: &[u8], mode: u32) -> Vec<u8> {
     let crc = crc32(data);
     let size = data.len() as u32;
+    let packed = deflate(data);
+    let packed_size = packed.len() as u32;
     let name_b = name.as_bytes();
-    let mut out = Vec::with_capacity(data.len() + 200);
+    let mut out = Vec::with_capacity(packed.len() + 200);
     // local file header
     out.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
     out.extend_from_slice(&20u16.to_le_bytes()); // version needed
     out.extend_from_slice(&0u16.to_le_bytes()); // flags
-    out.extend_from_slice(&0u16.to_le_bytes()); // stored
+    out.extend_from_slice(&DEFLATE.to_le_bytes());
     out.extend_from_slice(&0u16.to_le_bytes()); // time
     out.extend_from_slice(&0x21u16.to_le_bytes()); // date 1980-01-01
     out.extend_from_slice(&crc.to_le_bytes());
-    out.extend_from_slice(&size.to_le_bytes());
+    out.extend_from_slice(&packed_size.to_le_bytes());
     out.extend_from_slice(&size.to_le_bytes());
     out.extend_from_slice(&(name_b.len() as u16).to_le_bytes());
     out.extend_from_slice(&0u16.to_le_bytes());
     out.extend_from_slice(name_b);
-    out.extend_from_slice(data);
+    out.extend_from_slice(&packed);
     // central directory
     let cd_start = out.len() as u32;
     out.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
     out.extend_from_slice(&((3u16 << 8) | 20).to_le_bytes()); // made by Unix
     out.extend_from_slice(&20u16.to_le_bytes());
     out.extend_from_slice(&0u16.to_le_bytes());
-    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&DEFLATE.to_le_bytes());
     out.extend_from_slice(&0u16.to_le_bytes());
     out.extend_from_slice(&0x21u16.to_le_bytes());
     out.extend_from_slice(&crc.to_le_bytes());
-    out.extend_from_slice(&size.to_le_bytes());
+    out.extend_from_slice(&packed_size.to_le_bytes());
     out.extend_from_slice(&size.to_le_bytes());
     out.extend_from_slice(&(name_b.len() as u16).to_le_bytes());
     out.extend_from_slice(&0u16.to_le_bytes()); // extra
@@ -241,8 +252,16 @@ mod tests {
     #[test]
     fn crc_and_zip() {
         assert_eq!(crc32(b"123456789"), 0xCBF4_3926);
-        let z = zip_single("bootstrap", b"hello", 0o755);
+        let data = b"hello".repeat(1000);
+        let z = zip_single("bootstrap", &data, 0o755);
+        assert!(z.len() < 300, "compressed");
         assert_eq!(&z[..4], b"PK\x03\x04");
         assert_eq!(&z[z.len() - 22..z.len() - 18], b"PK\x05\x06");
+        let mut back = Vec::new();
+        std::io::Read::read_to_end(&mut flate2::read::DeflateDecoder::new(&z[30 + "bootstrap".len()..]), &mut back).unwrap();
+        assert_eq!(back, data);
+        if let Some(path) = std::env::var_os("ZIP_OUT") {
+            std::fs::write(path, &z).unwrap();
+        }
     }
 }
