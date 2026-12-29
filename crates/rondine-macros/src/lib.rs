@@ -59,3 +59,11 @@ pub fn on_message(attr: TokenStream, item: TokenStream) -> TokenStream {
 pub fn schedule(attr: TokenStream, item: TokenStream) -> TokenStream {
     emit(handlers::schedule(attr.into(), item.into()))
 }
+
+/// Turns an async function into a durable workflow (crate `rondine-workflows`): `#[workflow]`. Its saved
+/// name is the function's, with `-` for `_`; `#[workflow(name = "checkout")]` keeps it when you rename the
+/// function.
+#[proc_macro_attribute]
+pub fn workflow(attr: TokenStream, item: TokenStream) -> TokenStream {
+    emit(handlers::workflow(attr.into(), item.into()))
+}

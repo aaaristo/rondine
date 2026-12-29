@@ -1,0 +1,24 @@
+[package]
+name = "rondine-workflows"
+description = "Durable workflows for Rondine apps: functions that save their progress, survive crashes and wait for days without running"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+readme.workspace = true
+keywords = ["workflow", "durable", "serverless", "multi-cloud", "orchestration"]
+categories = ["asynchronous", "web-programming"]
+rust-version.workspace = true
+
+[dependencies]
+rondine.workspace = true
+rondine-macros.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+futures.workspace = true
+
+[dev-dependencies]
+# without a version, so that publishing doesn't need it: its own tests use this crate
+rondine-local = { path = "../rondine-local" }
+tokio.workspace = true
+async-trait.workspace = true

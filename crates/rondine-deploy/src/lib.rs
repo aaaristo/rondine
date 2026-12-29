@@ -41,6 +41,7 @@ pub mod prelude {
     pub use crate::extension::{Extension, ExtensionCtx, ExtensionResult, Place, Step};
     pub use crate::targets;
     pub use rondine::log::Level;
+    pub use rondine::DurationExt;
 }
 
 /// Turns typed targets into a list: `targets![&aws_eu, &azure_eu]`.

@@ -185,7 +185,7 @@ enum Cmd {
         env: String,
         #[arg(long)]
         target: Option<String>,
-        /// Also delete tables, buckets and queues, with everything in them.
+        /// Also delete tables, buckets, queues and secrets, with everything in them.
         #[arg(long)]
         delete_data: bool,
         #[arg(long)]

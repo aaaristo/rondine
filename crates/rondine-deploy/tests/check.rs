@@ -286,3 +286,13 @@ fn telemetry() {
         assert!(errs.contains(why), "{why}: {errs}");
     }
 }
+
+/// What the documentation writes must work with the deploy prelude alone.
+mod documented_durations {
+    use rondine_deploy::{aws, prelude::*};
+
+    #[test]
+    fn days_need_no_other_import() {
+        let _ = Env::new().backups(30.days()).target(aws::target("aws").account("111111111111").region("eu-west-1").keep_logs(30.days()));
+    }
+}

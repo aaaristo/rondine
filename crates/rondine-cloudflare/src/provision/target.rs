@@ -27,6 +27,11 @@ impl Clients {
         Clients { api }
     }
 
+    /// With the token from `CLOUDFLARE_API_TOKEN`, or else the user's Wrangler login.
+    pub fn developer(tools: &super::build::Tools) -> Result<Self> {
+        Ok(Clients { api: Api::developer(tools)? })
+    }
+
     /// With the token from `CLOUDFLARE_API_TOKEN`.
     pub fn from_env() -> Result<Self> {
         Ok(Clients { api: Api::from_env()? })
@@ -131,24 +136,20 @@ fn step(kind: &'static str, logical: &str, physical: &str, change: Change) -> St
 
 // ------------------------------------------------------------------ reading
 
-/// Verifies the token and that it can reach the target's declared account.
+/// Checks that the token, or the Wrangler login, reaches the target's declared account. There is no other
+/// check that works for both: Cloudflare's `tokens/verify` only knows API tokens.
 pub(super) async fn identity(c: &Clients, t: &TargetSpec) -> Result<String> {
     let account = t.account()?.to_owned();
-    let active = |v: &Option<Value>| v.as_ref().is_some_and(|v| v["status"] == "active");
-    let user = c.api.get("/user/tokens/verify").await;
-    if !matches!(&user, Ok(v) if active(v)) {
-        // account-owned tokens verify under the account
-        let acct = c.api.get(&format!("/accounts/{account}/tokens/verify")).await;
-        if !matches!(&acct, Ok(v) if active(v)) {
-            return Err(Error::invalid("the Cloudflare API token is not valid or not active; run `rondine login`"));
-        }
-    }
     match c.api.get(&format!("/accounts/{account}")).await {
         Ok(Some(_)) => Ok(account),
-        _ => Err(Error::invalid(format!(
-            "the Cloudflare API token cannot access account {account}, which target `{}` deploys to; refusing to continue",
-            t.target
-        ))),
+        Err(e) if e.kind() == rondine::ErrorKind::Unavailable => Err(e),
+        other => {
+            let why = other.err().map(|e| format!(": {}", e.message())).unwrap_or_default();
+            Err(Error::invalid(format!(
+                "this Cloudflare sign-in cannot access account {account}, which target `{}` deploys to; refusing to continue{why}",
+                t.target
+            )))
+        }
     }
 }
 

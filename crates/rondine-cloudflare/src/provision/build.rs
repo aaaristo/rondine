@@ -110,6 +110,31 @@ impl Tools {
         Ok(bin)
     }
 
+    /// `wrangler <args>` as the user, with the login they made with `wrangler login`.
+    pub fn users_wrangler(&self) -> Result<Command> {
+        let mut cmd = Command::new(self.ensure_wrangler()?);
+        cmd.env("WRANGLER_SEND_METRICS", "false");
+        for name in ["CLOUDFLARE_API_TOKEN", "CLOUDFLARE_API_KEY", "CLOUDFLARE_EMAIL", "CLOUDFLARE_ACCOUNT_ID"] {
+            cmd.env_remove(name);
+        }
+        Ok(cmd)
+    }
+
+    /// The token of the user's Wrangler login. Wrangler renews it first if it has expired.
+    pub fn wrangler_token(&self) -> Result<String> {
+        // two at once would both renew it, and only one of the new ones is valid
+        static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _one = ONE.lock().unwrap_or_else(|p| p.into_inner());
+        let out = self
+            .users_wrangler()?
+            .args(["auth", "token", "--json"])
+            .stdin(std::process::Stdio::null())
+            .output()
+            .map_err(|e| Error::unavailable(format!("cannot run wrangler: {e}")))?;
+        parse_wrangler_token(&out.stdout)
+            .ok_or_else(|| Error::invalid("not signed in to Cloudflare: run `rondine login <env>` or `wrangler login`, or set CLOUDFLARE_API_TOKEN"))
+    }
+
     /// `wrangler <args>` with an isolated home, no telemetry and no update checks.
     pub fn wrangler_command(&self) -> Result<Command> {
         let bin = self.ensure_wrangler()?;
@@ -125,6 +150,13 @@ impl Tools {
             .env_remove("CLOUDFLARE_ACCOUNT_ID");
         Ok(cmd)
     }
+}
+
+/// The token in the answer of `wrangler auth token --json`. An API key with an email address isn't one.
+fn parse_wrangler_token(stdout: &[u8]) -> Option<String> {
+    let v: serde_json::Value = serde_json::from_slice(stdout).ok()?;
+    let usable = matches!(v["type"].as_str(), Some("oauth" | "api_token"));
+    v["token"].as_str().filter(|t| usable && !t.is_empty()).map(str::to_owned)
 }
 
 /// The `wasm-bindgen` version in a `Cargo.lock` (the CLI must match it exactly).
@@ -245,6 +277,13 @@ pub fn build(crate_dir: &Path, target_dir: &Path, tools: &Tools) -> Result<Bundl
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wrangler_tokens() {
+        assert_eq!(parse_wrangler_token(br#"{"type":"oauth","token":"abc"}"#).as_deref(), Some("abc"));
+        assert_eq!(parse_wrangler_token(br#"{"type":"api_key","key":"k","email":"e"}"#), None);
+        assert_eq!(parse_wrangler_token(b"Not logged in"), None);
+    }
 
     #[test]
     fn lockfile_version() {

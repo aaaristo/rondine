@@ -242,8 +242,7 @@ async fn stream(app: &App, ctx: &Ctx, bindings: &Bindings, records: &[Value]) ->
                 continue;
             }
         };
-        if let Err(e) = app.handle_change(ctx, RawChange { table, doc }).await {
-            eprintln!("rondine-aws: change handler failed: {e}");
+        if app.handle_change(ctx, RawChange { table, doc }).await.is_err() {
             // retry from this record, keeping per-partition order
             return fail();
         }
@@ -263,8 +262,7 @@ async fn sqs_batch(app: &App, ctx: &Ctx, bindings: &Bindings, sqs: Option<&aws_s
         };
         let attempt = r["attributes"]["ApproximateReceiveCount"].as_str().and_then(|n| n.parse().ok()).unwrap_or(1);
         let body = r["body"].as_str().unwrap_or_default().as_bytes().to_vec().into();
-        if let Err(e) = app.handle_message(ctx, RawMessage { queue: queue.clone(), id: id.clone(), body, attempt }).await {
-            eprintln!("rondine-aws: message {id} failed (attempt {attempt}): {e}");
+        if app.handle_message(ctx, RawMessage { queue: queue.clone(), id: id.clone(), body, attempt }).await.is_err() {
             failures.push(json!({ "itemIdentifier": id }));
             // the queue's visibility timeout is as long as the function timeout; retry sooner
             if let (Some(sqs), Ok(url), Some(receipt)) = (sqs, bindings.queue_url(&queue), r["receiptHandle"].as_str()) {

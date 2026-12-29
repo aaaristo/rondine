@@ -137,8 +137,9 @@ file: deterministic names and `rondine:*` tags on every resource are the state. 
 binaries are compiled for Linux in a container (arm64 for Lambda, amd64 for Azure
 Functions and Cloud Run), so Docker is needed for `preview` and `up`; Cloudflare Workers
 are built natively to WASM with tools installed under `.rondine/tools`. Sign-in uses
-each provider's own tool (`aws login` or `aws sso login`, `az login`, `gcloud auth login`); Cloudflare
-uses an API token in `CLOUDFLARE_API_TOKEN`.
+each provider's own tool (`aws login` or `aws sso login`, `az login`, `gcloud auth login`, `wrangler login`). For
+Cloudflare you can also set `CLOUDFLARE_API_TOKEN`, for example in CI, or for permissions that a Wrangler
+login doesn't have, such as `Workers Observability: Read` for `rondine logs`.
 
 ### Build once, deploy the same release everywhere
 
@@ -393,6 +394,53 @@ logs stay as they are. On AWS and Google Cloud the data is sent before the answe
 is stopped after it, so every request waits for it: normally some milliseconds, and up to 3 seconds if the
 service doesn't answer. After a failure Rondine leaves the service alone for a minute; what can't be sent is lost.
 
+## Durable workflows
+
+Add the crate `rondine-workflows` for work that takes many steps, or days:
+
+```rust
+use rondine_workflows::prelude::*;
+
+#[workflow]
+async fn checkout(wf: Wf, order: Order) -> Result<Receipt> {
+    let o = order.clone();
+    let receipt = wf.step("charge", move |s| charge(s, o.clone())).await?;
+    if wf.event::<Shipped>("shipped").timeout(7.days()).await?.is_none() {
+        wf.step("refund", move |s| refund(s, order.clone())).await?;
+    }
+    Ok(receipt)
+}
+
+App::new("shop").workflows(workflows![checkout])
+
+// in any handler
+ctx.workflow(checkout).start(&order.id, &order).await?;
+ctx.workflow(checkout).send(&order.id, "shipped", &Shipped {}).await?;
+```
+
+Every finished step is saved. After a crash, a deployment or a week of waiting, the function runs again
+from the start, finished steps return their saved result, and it goes on where it was. While it waits,
+nothing runs. It needs no extra service: only Rondine's tables, queues and schedules, so it works the
+same on every target and in tests, where you control the clock.
+
+- `wf.step(name, ..)` tries again after temporary errors: 8 times by default, or `.attempts(3)`,
+  `.backoff(first, longest)`, `.timeout(d)`. `wf.all(steps)` runs several at the same time.
+- `wf.sleep(name, 30.days())`, `wf.event::<T>(name)`, and `wf.child(other_workflow, id, &input)`.
+- `return wf.restart(&state)` starts again with an empty history, for workflows that run for years.
+- `ctx.workflow(w)` also has `get`, `list`, `cancel`, `resume`, `remove` and `history`.
+
+**Outside of steps the code must always decide the same,** because it runs again: use `wf.now()` and
+`wf.ulid()`, and read or change anything else in a step. If the process stops in the middle of a step,
+that step runs again; give `s.key()` to services that can recognise repeats.
+
+**Changing a workflow while runs are under way:** if new code doesn't fit what a run has saved, the run is
+paused with the reason, and `resume` continues it once that is fixed. `wf.since("new-check")` is `false` for
+runs that were already past that place, and `testing::replay` checks new code against a saved history in
+your tests.
+
+Inputs and results can have 128 KB, results of steps 350 KB, events 64 KB; a step can take 4 minutes. Finished
+runs are kept for 30 days. A run stays in the region that started it.
+
 ## Extensions
 
 When an app needs something Rondine doesn't set up, add it yourself in the deploy crate. An
@@ -465,6 +513,7 @@ Schedules use 5-field cron in UTC, and idle SSE streams get a keep-alive every 1
 |---|---|
 | `crates/rondine` | Core types, traits and limits. The only rondine dependency of app code. No provider SDKs, no web framework, no async runtime. |
 | `crates/rondine-macros` | `#[derive(Entity, KeyPart, Bucket, Message)]`, `#[endpoint]`, `#[on_change]`, `#[on_message]`, `#[schedule]` |
+| `crates/rondine-workflows` | Durable workflows, built only on what `crates/rondine` offers |
 | `crates/rondine-local` | Local adapter: one process per region, SQLite and the filesystem, replication between local regions, chaos mode. In-memory mode for tests. |
 | `crates/rondine-conformance` | Behaviour every adapter must show. A feature joins the core only when every adapter passes. |
 | `crates/rondine-deploy` | Topology in Rust: targets, bindings to existing infrastructure, replication links, leaders, extensions |

@@ -1,0 +1,491 @@
+//! What a workflow function can do.
+
+use crate::engine::{Core, Fatal, Shared};
+use crate::model::{Event, Kind, Open, Outcome, Record};
+use crate::{Workflow, MAX_STEP, SLICE};
+use futures::future::{select, Either};
+use rondine::{BoxFuture, Ctx, Error, ErrorKind, Result, Timestamp, Ulid};
+use serde::de::DeserializeOwned;
+use serde::Serialize;
+use serde_json::Value;
+use std::future::{poll_fn, Future, IntoFuture};
+use std::marker::PhantomData;
+use std::ops::Deref;
+use std::sync::Arc;
+use std::task::Poll;
+use std::time::Duration;
+
+/// The handle a workflow function gets.
+///
+/// The function runs again from the start whenever the workflow goes on, and everything that is already
+/// done returns its saved result at once. So outside of steps it must always decide the same: take the
+/// time, IDs and random values from here, and do everything with an effect, or whose answer may change, in
+/// a [`Wf::step`].
+#[derive(Clone)]
+pub struct Wf {
+    pub(crate) shared: Arc<Shared>,
+}
+
+/// Exists as long as the code keeps an operation. What it was waiting for is forgotten when it is done, or
+/// when the code drops it, such as the loser of a `select`.
+struct Kept(Arc<Shared>, String);
+impl Drop for Kept {
+    fn drop(&mut self) {
+        let mut c = self.0.core();
+        if !c.frozen {
+            c.open.remove(&self.1);
+            c.running.remove(&self.1);
+            c.saves.retain(|(r, _)| r.key != self.1);
+        }
+    }
+}
+
+async fn forever<T>() -> T {
+    std::future::pending().await
+}
+
+impl Wf {
+    /// The ID the run was started with.
+    pub fn id(&self) -> String {
+        self.shared.core().run.id.clone()
+    }
+
+    /// How often the workflow has restarted itself with [`Wf::restart`]; 0 the first time.
+    pub fn round(&self) -> u64 {
+        self.shared.core().run.round
+    }
+
+    /// The time, always the same for the same place in the code: when the last finished operation ended.
+    pub fn now(&self) -> Timestamp {
+        let c = self.shared.core();
+        c.cursor.checked_sub(1).map_or(c.run.round_started, |i| c.history[i].at)
+    }
+
+    /// A new ID, always the same for the same place in the code. It can be guessed; create anything
+    /// that must be secret in a step.
+    pub fn ulid(&self) -> Ulid {
+        let now = self.now();
+        let mut c = self.shared.core();
+        c.ids += 1;
+        let seed = format!("{}/{}/{}/{}", c.run.workflow, c.run.id, c.run.round, c.ids);
+        // two differently started FNV-1a hashes with a final mix
+        let half = |start: u64| {
+            let mut h = seed.bytes().fold(start, |h, b| (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3));
+            h = (h ^ (h >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            h = (h ^ (h >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            h ^ (h >> 31)
+        };
+        let random = u128::from(half(0xcbf2_9ce4_8422_2325)) << 64 | u128::from(half(0x9e37_79b9_7f4a_7c15));
+        Ulid::from_parts(now.as_millis().max(0) as u64, random)
+    }
+
+    /// Does something once and saves its result: `wf.step("charge", move |s| charge(s, order.clone())).await?`.
+    ///
+    /// If the process stops in the middle, the step runs again, so a step may run more than once. Give
+    /// [`StepCtx::key`] to services that recognise repeats. A step may take up to 4 minutes, and its
+    /// result, or error, up to 350 KB. The name must stay the same as long as runs are under way.
+    pub fn step<T, F, Fut>(&self, name: &str, f: F) -> Step<T>
+    where
+        T: Serialize + DeserializeOwned + Send + 'static,
+        F: Fn(StepCtx) -> Fut + Send + 'static,
+        Fut: Future<Output = Result<T>> + Send + 'static,
+    {
+        Step {
+            wf: self.clone(),
+            key: self.shared.core().key(name),
+            run: Box::new(move |s| Box::pin(f(s))),
+            attempts: 8,
+            first: Duration::from_secs(1),
+            longest: Duration::from_secs(300),
+            timeout: MAX_STEP,
+            _t: PhantomData,
+        }
+    }
+
+    /// Waits, for seconds or months, without running: `wf.sleep("reminder", 30.days()).await`.
+    pub fn sleep(&self, name: &str, d: Duration) -> BoxFuture<'static, ()> {
+        let until = self.shared.ctx.now() + d;
+        self.wait(name, until)
+    }
+
+    /// Waits until a time that the code always calculates the same, for example from [`Wf::now`].
+    pub fn sleep_until(&self, name: &str, until: Timestamp) -> BoxFuture<'static, ()> {
+        self.wait(name, until)
+    }
+
+    fn wait(&self, name: &str, until: Timestamp) -> BoxFuture<'static, ()> {
+        let (wf, key) = (self.clone(), self.shared.core().key(name));
+        Box::pin(async move {
+            let _kept = wf.keep(&key);
+            if wf.recorded(&key, Kind::Sleep).await.is_some() {
+                return;
+            }
+            wf.open(&key, Open::new(Kind::Sleep, Some(until)));
+            wf.until_due(&key).await;
+            wf.save(&key, Kind::Sleep, Outcome::Ok(Value::Null)).await;
+        })
+    }
+
+    /// Waits for something sent with [`Run::send`](crate::Client::send):
+    /// `wf.event::<Approval>("approved").await?`. Events that arrive earlier wait, in order.
+    pub fn event<T: DeserializeOwned + Send + 'static>(&self, name: &str) -> EventWait<T> {
+        EventWait { wf: self.clone(), key: self.shared.core().key(name), name: name.to_owned(), _t: PhantomData }
+    }
+
+    /// Starts another workflow and waits for its result. `id` is that run's ID; if it already exists and
+    /// this call didn't start it, that is a `Conflict`.
+    pub fn child<W: Workflow>(&self, _: W, id: &str, input: &W::Input) -> BoxFuture<'static, Result<W::Output>> {
+        let (wf, id, input) = (self.clone(), id.to_owned(), serde_json::to_value(input));
+        let key = self.shared.core().key(&format!("{}/{id}", W::NAME));
+        Box::pin(async move {
+            let _kept = wf.keep(&key);
+            if let Some(r) = wf.recorded(&key, Kind::Child).await {
+                return wf.decode(&key, r.out).await;
+            }
+            let mut open = Open::new(Kind::Child, None);
+            open.child = Some((W::NAME.to_owned(), id.clone()));
+            wf.open(&key, open);
+            let started = match input {
+                Ok(v) => wf.running(&key, wf.shared.start_child(W::NAME, &id, v, &key)).await,
+                Err(e) => Err(e.into()),
+            };
+            let out = match started {
+                Err(e) if matches!(e.kind(), ErrorKind::Unavailable | ErrorKind::Internal) => {
+                    wf.shared.stop(Fatal::Engine(e));
+                    return forever().await;
+                }
+                Err(e) => wf.save(&key, Kind::Child, Outcome::Err((&e).into())).await,
+                Ok(()) => {
+                    let result = |e: &Event| serde_json::from_value(e.value.clone()).unwrap_or_else(|e| Outcome::Err((&Error::internal(e.to_string())).into()));
+                    wf.arrive(&key, Kind::Child, |e, round| e.round == Some(round) && e.name == key, result).await
+                }
+            };
+            wf.decode(&key, out).await
+        })
+    }
+
+    /// Runs steps at the same time and returns all results, or the first error:
+    /// `wf.all(ids.iter().map(|id| wf.step(..))).await?`. For different types use `futures::try_join!`.
+    pub fn all<T>(&self, steps: impl IntoIterator<Item = Step<T>>) -> BoxFuture<'static, Result<Vec<T>>>
+    where
+        T: Serialize + DeserializeOwned + Send + 'static,
+    {
+        Box::pin(futures::future::try_join_all(steps.into_iter().map(IntoFuture::into_future).collect::<Vec<_>>()))
+    }
+
+    /// Ends this round and starts the workflow from the beginning with a new input, an empty history and
+    /// the latest code: `return wf.restart(&state)`. This is how a workflow can run for years. Events that
+    /// haven't been handled are kept.
+    pub fn restart<T, I: Serialize>(&self, input: &I) -> Result<T> {
+        let input = serde_json::to_value(input)?;
+        self.shared.core().restart = Some(input);
+        Err(Error::internal("the workflow restarts; return this from the workflow function"))
+    }
+
+    /// For changing a workflow while runs are under way: `true` for runs that get to this place for the
+    /// first time with the new code, `false` for those that were already past it. Keep the old way in the
+    /// `else` until they are finished.
+    pub fn since(&self, change: &str) -> bool {
+        let mut c = self.shared.core();
+        if let Some(known) = c.marks.get(change) {
+            return *known;
+        }
+        // otherwise something after this place was done, or is waiting
+        let new = c.live || c.cursor == c.history.len() && c.run.open.is_empty();
+        c.marks.insert(change.to_owned(), new);
+        new
+    }
+
+    // ------------------------------------------------------------------ inside
+
+    /// The saved result, in its turn: results return in the order in which they were saved, so code that
+    /// depends on what finished first decides the same. `None` once everything saved has returned.
+    async fn recorded(&self, key: &str, kind: Kind) -> Option<Record> {
+        poll_fn(|cx| {
+            let mut c = self.shared.core();
+            c.requested.insert(key.to_owned());
+            match c.history.get(c.cursor) {
+                Some(r) if r.key == key && r.kind == kind => {
+                    let r = r.clone();
+                    c.cursor += 1;
+                    c.wake_all();
+                    c.progress = true;
+                    Poll::Ready(Some(r))
+                }
+                None if c.live => Poll::Ready(None),
+                _ => {
+                    c.wait(key, cx);
+                    Poll::Pending
+                }
+            }
+        })
+        .await
+    }
+
+    fn keep(&self, key: &str) -> Kept {
+        Kept(self.shared.clone(), key.to_owned())
+    }
+
+    /// Registers what is not done yet, or continues it with the times it already had.
+    fn open(&self, key: &str, new: Open) {
+        self.shared.core().open.entry(key.to_owned()).or_insert(new);
+    }
+
+    /// The run isn't suspended while this is under way, unless the code has stopped polling it.
+    async fn running<T>(&self, key: &str, f: impl Future<Output = T>) -> T {
+        self.shared.core().running.insert(key.to_owned());
+        let mut f = std::pin::pin!(f);
+        poll_fn(|cx| {
+            self.shared.core().wait(key, cx);
+            let polled = f.as_mut().poll(cx);
+            if polled.is_ready() {
+                self.shared.core().running.remove(key);
+            }
+            polled
+        })
+        .await
+    }
+
+    async fn until_due(&self, key: &str) {
+        poll_fn(|cx| {
+            let now = self.shared.ctx.now();
+            let mut c = self.shared.core();
+            match c.open.get(key).and_then(|o| o.due) {
+                Some(due) if due > now => {
+                    c.wait(key, cx);
+                    Poll::Pending
+                }
+                _ => Poll::Ready(()),
+            }
+        })
+        .await
+    }
+
+    /// Waits for the first event that fits, or the time limit if there is one, and saves it.
+    async fn arrive(&self, key: &str, kind: Kind, fits: impl Fn(&Event, u64) -> bool, out: impl Fn(&Event) -> Outcome) -> Outcome {
+        self.saved(key, kind, |c, now| {
+            let claimed = |part: &String| c.saves.iter().any(|(_, p)| p.as_ref() == Some(part));
+            if let Some((part, e)) = c.events.iter().find(|(part, e)| fits(e, c.run.round) && !claimed(part)) {
+                return Some((out(e), Some(part.clone())));
+            }
+            c.open.get(key).and_then(|o| o.due).filter(|d| *d <= now).map(|_| (Outcome::TimedOut, None))
+        })
+        .await
+    }
+
+    async fn save(&self, key: &str, kind: Kind, out: Outcome) -> Outcome {
+        self.saved(key, kind, |_, _| Some((out.clone(), None))).await
+    }
+
+    /// Offers a result to the driver, which saves one at a time, and returns it in its turn like any saved
+    /// one. The offer is made again after every save, so that nothing is saved for code that doesn't look at
+    /// it any more. Only the driver writes: a write must not stop halfway because this future was dropped.
+    async fn saved(&self, key: &str, kind: Kind, offer: impl Fn(&Core, Timestamp) -> Option<(Outcome, Option<String>)>) -> Outcome {
+        poll_fn(|cx| {
+            let now = self.shared.ctx.now();
+            let mut c = self.shared.core();
+            if let Some(r) = c.history.get(c.cursor).filter(|r| r.key == key) {
+                let out = r.out.clone();
+                c.cursor += 1;
+                c.wake_all();
+                c.progress = true;
+                return Poll::Ready(out);
+            }
+            c.saves.retain(|(r, _)| r.key != key);
+            if let Some((out, event)) = offer(&c, now) {
+                c.saves.push_back((Record { key: key.to_owned(), kind, at: now, out }, event));
+            }
+            c.wait(key, cx);
+            Poll::Pending
+        })
+        .await
+    }
+
+    async fn decode<T: DeserializeOwned>(&self, key: &str, out: Outcome) -> Result<T> {
+        match out {
+            Outcome::Err(e) => Err((&e).into()),
+            Outcome::TimedOut => Err(Error::internal("this operation has no time limit")),
+            Outcome::Ok(v) => match serde_json::from_value(v) {
+                Ok(v) => Ok(v),
+                Err(e) => {
+                    self.shared.stop(Fatal::Pause(format!("the saved result of `{key}` does not fit its type any more: {e}")));
+                    forever().await
+                }
+            },
+        }
+    }
+}
+
+/// What a step gets: everything a [`Ctx`] can do, and what identifies the step.
+#[derive(Clone)]
+pub struct StepCtx {
+    ctx: Ctx,
+    key: String,
+    attempt: u32,
+}
+
+impl StepCtx {
+    /// The same for every attempt of this step, and different for every other step of every run. Use it as
+    /// idempotency key.
+    pub fn key(&self) -> &str {
+        &self.key
+    }
+    /// 1 the first time.
+    pub fn attempt(&self) -> u32 {
+        self.attempt
+    }
+}
+impl Deref for StepCtx {
+    type Target = Ctx;
+    fn deref(&self) -> &Ctx {
+        &self.ctx
+    }
+}
+
+/// A step that is about to run; `.await` it. By default errors that may go away (`Unavailable` and
+/// `Internal`) are tried 8 times, after 1, 2, 4… seconds. Other errors are the result at once.
+#[must_use = "a step only runs when it is awaited"]
+pub struct Step<T> {
+    wf: Wf,
+    key: String,
+    run: Box<dyn Fn(StepCtx) -> BoxFuture<'static, Result<T>> + Send>,
+    attempts: u32,
+    first: Duration,
+    longest: Duration,
+    timeout: Duration,
+    _t: PhantomData<fn() -> T>,
+}
+
+impl<T> Step<T> {
+    /// How often to try, 1 for only once.
+    pub fn attempts(mut self, n: u32) -> Self {
+        self.attempts = n.max(1);
+        self
+    }
+    /// How long to wait after the first failure, doubling up to `longest`.
+    pub fn backoff(mut self, first: Duration, longest: Duration) -> Self {
+        (self.first, self.longest) = (first, longest.max(first));
+        self
+    }
+    /// How long one attempt may take, at most 4 minutes.
+    pub fn timeout(mut self, d: Duration) -> Self {
+        self.timeout = d.min(MAX_STEP);
+        self
+    }
+}
+
+impl<T: Serialize + DeserializeOwned + Send + 'static> IntoFuture for Step<T> {
+    type Output = Result<T>;
+    type IntoFuture = BoxFuture<'static, Result<T>>;
+    fn into_future(self) -> Self::IntoFuture {
+        Box::pin(self.go())
+    }
+}
+
+impl<T: Serialize + DeserializeOwned + Send + 'static> Step<T> {
+    async fn go(self) -> Result<T> {
+        let (wf, key) = (self.wf.clone(), self.key.clone());
+        let _kept = wf.keep(&key);
+        if let Some(r) = wf.recorded(&key, Kind::Step).await {
+            return wf.decode(&key, r.out).await;
+        }
+        let s = &wf.shared;
+        wf.open(&key, Open::new(Kind::Step, None));
+        loop {
+            wf.until_due(&key).await;
+            if s.ctx.now().millis_since(s.started) > SLICE.as_millis() as i64 {
+                // the rest in a new invocation, so every step has the same time
+                s.core().yielding = true;
+                return forever().await;
+            }
+            let failed = s.core().open.get(&key).map_or(0, |o| o.failed);
+            let ctx = StepCtx { ctx: s.ctx.clone(), key: s.step_key(&key), attempt: failed + 1 };
+            let started = s.ctx.now();
+            let done = match wf.running(&key, select((self.run)(ctx), s.ctx.platform().sleep(self.timeout))).await {
+                Either::Left((done, _)) => done,
+                Either::Right(_) => Err(Error::unavailable(format!("the step took longer than {} s", self.timeout.as_secs()))),
+            };
+            let done = done.and_then(|v| {
+                let value = serde_json::to_value(&v)?;
+                let size = value.to_string().len();
+                if size > crate::MAX_RESULT {
+                    return Err(Error::limit_exceeded(format!("the result of step `{key}` is {size} bytes, more than 350 KB; store it in a bucket")));
+                }
+                Ok(value)
+            });
+            let again = match &done {
+                Err(e) => matches!(e.kind(), ErrorKind::Unavailable | ErrorKind::Internal) && failed + 1 < self.attempts,
+                Ok(_) => false,
+            };
+            s.log_step(&key, failed + 1, started, done.as_ref().err(), again);
+            let out = match done {
+                Ok(v) => Outcome::Ok(v),
+                Err(e) if again => {
+                    let wait = self.first.saturating_mul(1 << failed.min(20)).min(self.longest);
+                    let due = s.ctx.now() + wait;
+                    let mut c = s.core();
+                    if let Some(o) = c.open.get_mut(&key) {
+                        (o.failed, o.due, o.error) = (failed + 1, Some(due), Some((&e).into()));
+                    }
+                    c.dirty = true;
+                    continue;
+                }
+                Err(e) => Outcome::Err((&e).into()),
+            };
+            let out = wf.save(&key, Kind::Step, out).await;
+            return wf.decode(&key, out).await;
+        }
+    }
+}
+
+/// Waiting for an event; `.await` it, or set a time limit first.
+#[must_use = "awaiting it waits for the event"]
+pub struct EventWait<T> {
+    wf: Wf,
+    key: String,
+    name: String,
+    _t: PhantomData<fn() -> T>,
+}
+
+impl<T: DeserializeOwned + Send + 'static> EventWait<T> {
+    /// `None` if nothing arrived in this time.
+    pub fn timeout(self, d: Duration) -> BoxFuture<'static, Result<Option<T>>> {
+        let due = self.wf.shared.ctx.now() + d;
+        Box::pin(self.go(Some(due)))
+    }
+
+    async fn go(self, due: Option<Timestamp>) -> Result<Option<T>> {
+        let (wf, key, name) = (self.wf, self.key, self.name);
+        let _kept = wf.keep(&key);
+        let out = match wf.recorded(&key, Kind::Event).await {
+            Some(r) => r.out,
+            None => {
+                wf.open(&key, Open::new(Kind::Event, due));
+                wf.arrive(&key, Kind::Event, |e, _| e.round.is_none() && e.name == name, |e| Outcome::Ok(e.value.clone())).await
+            }
+        };
+        match out {
+            Outcome::TimedOut => Ok(None),
+            Outcome::Err(e) => Err((&e).into()),
+            // it came from outside, so the workflow decides what to do with it
+            Outcome::Ok(v) => serde_json::from_value(v).map(Some).map_err(|e| Error::invalid(format!("event `{name}` does not fit its type: {e}"))),
+        }
+    }
+}
+
+impl<T: DeserializeOwned + Send + 'static> IntoFuture for EventWait<T> {
+    type Output = Result<T>;
+    type IntoFuture = BoxFuture<'static, Result<T>>;
+    fn into_future(self) -> Self::IntoFuture {
+        Box::pin(async move { self.go(None).await?.ok_or_else(|| Error::internal("the event has no time limit")) })
+    }
+}
+
+impl Core {
+    /// Names may repeat, for example in a loop: `ship`, `ship#2`, …
+    fn key(&mut self, name: &str) -> String {
+        let n = self.names.entry(name.to_owned()).or_default();
+        *n += 1;
+        if *n == 1 { name.to_owned() } else { format!("{name}#{n}") }
+    }
+}

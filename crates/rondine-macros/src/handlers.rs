@@ -289,3 +289,43 @@ pub fn schedule(attr: TokenStream, item: TokenStream) -> Result<TokenStream> {
         }
     })
 }
+
+/// `Result<T>` or `Result<T, E>` → `T`.
+fn ok_type(func: &ItemFn) -> Result<Type> {
+    let wrong = "a workflow returns `Result<T>`";
+    let syn::ReturnType::Type(_, ty) = &func.sig.output else { return Err(Error::new_spanned(&func.sig, wrong)) };
+    generic_of(ty, "Result").cloned().ok_or_else(|| Error::new_spanned(ty, wrong))
+}
+
+pub fn workflow(attr: TokenStream, item: TokenStream) -> Result<TokenStream> {
+    let func: ItemFn = syn::parse2(item)?;
+    let tys = handler_args(&func, "workflow")?;
+    two_args(&func, &tys, "workflow", "input: YourInput")?;
+    let name = &func.sig.ident;
+    let mut stored = LitStr::new(&name.to_string().replace('_', "-"), name.span());
+    if !attr.is_empty() {
+        let nv: syn::MetaNameValue = syn::parse2(attr)?;
+        match (&nv.value, nv.path.is_ident("name")) {
+            (Expr::Lit(syn::ExprLit { lit: syn::Lit::Str(s), .. }), true) => stored = s.clone(),
+            _ => return Err(Error::new_spanned(nv, "expected `name = \"...\"`")),
+        }
+    }
+    let valid = |b: u8| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-';
+    if !(1..=40).contains(&stored.value().len()) || !stored.value().bytes().all(valid) {
+        return Err(Error::new_spanned(&stored, "a workflow name has 1 to 40 characters of [a-z0-9-]"));
+    }
+    let (wf, input, output) = (&tys[0], &tys[1], ok_type(&func)?);
+    let def = struct_and_call(&func);
+    Ok(quote! {
+        #def
+
+        impl ::rondine_workflows::Workflow for #name {
+            const NAME: &'static str = #stored;
+            type Input = #input;
+            type Output = #output;
+            fn run(wf: #wf, input: Self::Input) -> ::rondine::BoxFuture<'static, ::rondine::Result<Self::Output>> {
+                ::std::boxed::Box::pin(async move { #name::call(wf, input).await.map_err(::std::convert::Into::into) })
+            }
+        }
+    })
+}

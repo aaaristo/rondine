@@ -50,10 +50,7 @@ pub async fn dispatch(app: &App, ctx: &Ctx, platform: &GcpPlatform, path: &str, 
         match app.handle_tick(ctx, Tick::new(schedule.clone(), scheduled_at)).await {
             Ok(()) => status(StatusCode::NO_CONTENT, ""),
             Err(e) if e.kind() == ErrorKind::NotFound => status(StatusCode::NOT_FOUND, e.message()),
-            Err(e) => {
-                eprintln!("rondine-gcp: schedule {schedule} failed: {e}");
-                status(StatusCode::INTERNAL_SERVER_ERROR, "schedule failed")
-            }
+            Err(_) => status(StatusCode::INTERNAL_SERVER_ERROR, "schedule failed"),
         }
     } else {
         status(StatusCode::NOT_FOUND, format!("no event route {path}"))
@@ -80,11 +77,10 @@ async fn queue_push(app: &App, ctx: &Ctx, platform: &GcpPlatform, queue: &str, b
     let attempt = envelope["deliveryAttempt"].as_u64().map_or(1, |a| a.max(1) as u32);
     let max = app.max_attempts(queue);
     let raw = RawMessage { queue: queue.to_owned(), id: id.clone(), body: data.clone().into(), attempt };
-    let err = match app.handle_message(ctx, raw).await {
-        Ok(()) => return status(StatusCode::NO_CONTENT, ""),
-        Err(e) => e,
-    };
-    eprintln!("rondine-gcp: message {id} on {queue} failed (attempt {attempt} of {max}): {err}");
+    // the app has logged a failure
+    if app.handle_message(ctx, raw).await.is_ok() {
+        return status(StatusCode::NO_CONTENT, "");
+    }
     if attempt < max {
         return status(StatusCode::INTERNAL_SERVER_ERROR, "handler failed; retry");
     }
@@ -153,7 +149,8 @@ async fn change(app: &App, ctx: &Ctx, platform: &GcpPlatform, headers: &HeaderMa
         Ok(Drained::Busy) => status(StatusCode::TOO_MANY_REQUESTS, "partition is being delivered; retry"),
         Ok(Drained::More(_)) => status(StatusCode::SERVICE_UNAVAILABLE, "more changes pending; retry"),
         Err(e) => {
-            eprintln!("rondine-gcp: change handler failed for {table} partition {pk}: {e}");
+            // not always the handler, whose failures are logged already: reading the changes can fail too
+            eprintln!("rondine-gcp: delivering changes of {table} partition {pk} failed: {e}");
             status(StatusCode::INTERNAL_SERVER_ERROR, "change handler failed; retry")
         }
     }

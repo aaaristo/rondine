@@ -6,7 +6,8 @@ the last section too.
 
 ## Rules
 
-1. The app crate depends on `rondine` and `serde`, plus pure-logic crates if needed. Never add a
+1. The app crate depends on `rondine` and `serde`, `rondine-workflows` if it has workflows, plus pure-logic
+   crates if needed. Never add a
    cloud SDK, a web framework, an HTTP client or `tokio` to it. `tokio` and `rondine-local` are
    dev-dependencies, for tests.
 2. Register everything in `app()`. A handler or table that isn't registered does nothing.
@@ -303,6 +304,21 @@ can arrive twice: the called endpoint must be idempotent, for example by storing
 `rondine-call-id` header. Don't use `ctx.fetch` or a shared secret between Rondine apps. Where the
 other app runs belongs in the deploy crate (`Env::callee`). `Env::private()` closes an app to
 everyone but its callers (on Azure with function keys, or `azure::target(..).app_registration("name")`). In tests use `LocalRuntime::builder(app).called_app("billing", other)`.
+
+**Durable workflows:** for several steps that must all happen, or for waiting longer than 15 minutes, use the
+crate `rondine-workflows` (`use rondine_workflows::prelude::*;`) instead of status fields and schedules.
+`#[workflow] async fn checkout(wf: Wf, input: Order) -> Result<Receipt>`, registered with
+`.workflows(workflows![checkout])`, all in one call; started with `ctx.workflow(checkout).start(id, &input).await?`
+(`start_once` in handlers that can run twice). The function runs again from the start each time it goes on, so:
+- everything with an effect, and every read of a table, bucket or service, goes into
+  `wf.step("name", move |s| async move { .. }).await?`; `s` is a `Ctx`, and `s.key()` an idempotency key;
+- outside of steps use `wf.now()` and `wf.ulid()`, never `ctx`, and iterate only over things with a fixed order;
+- wait with `wf.sleep("name", d)`, `wf.event::<T>("name").timeout(d)` or `wf.child(w, id, &input)`, never with
+  `ctx.sleep` or by polling;
+- don't rename, remove or reorder operations of a workflow that is deployed: put changes behind
+  `if wf.since("what-changed") { new } else { old }`;
+- a loop without end finishes each round with `return wf.restart(&state)`.
+In tests: `rt.advance(d)`, `rt.tick(rondine_workflows::SCHEDULE).await?`, `rt.drain().await?`.
 
 **Browsers (CORS):** if a website on another address calls the API, list it per environment in the
 deploy crate: `Env::new().allow_origins(["https://app.acme.com"])` (scheme, host and port only, no

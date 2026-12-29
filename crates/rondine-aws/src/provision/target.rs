@@ -1282,7 +1282,7 @@ async fn delete_role(c: &Clients, name: &str, t: &TargetSpec) -> Result<bool> {
     Ok(true)
 }
 
-/// Removes the function and everything around it. Tables, buckets and queues are kept
+/// Removes the function and everything around it. Tables, buckets, queues and secrets are kept
 /// unless `delete_data` is set. Only resources tagged for this app, env and target are touched.
 pub async fn down(c: &Clients, t: &TargetSpec, m: &ManifestSpec, delete_data: bool, log: &(dyn Fn(String) + Sync)) -> Result<()> {
     let account = identity(c, t).await?;
@@ -1390,6 +1390,23 @@ pub async fn down(c: &Clients, t: &TargetSpec, m: &ManifestSpec, delete_data: bo
                 log(format!("queue {name} (messages deleted)"));
             }
         }
+    }
+    for s in m.secrets.iter().filter(|s| !t.secret_refs.contains_key(&s.name)) {
+        let id = n.secret(&s.name);
+        let d = match c.secrets.describe_secret().secret_id(&id).send().await {
+            Ok(d) => d,
+            Err(e) if e.as_service_error().is_some_and(|s| s.is_resource_not_found_exception()) => continue,
+            Err(e) => return Err(err("DescribeSecret")(e)),
+        };
+        let tags = d.tags().iter().filter_map(|t| Some((t.key()?.to_owned(), t.value()?.to_owned()))).collect();
+        check_owner("secret", &id, &tags, t)?;
+        // at once: a secret waiting to be deleted would block the next `rondine secret set`
+        ignore_missing(
+            c.secrets.delete_secret().secret_id(&id).force_delete_without_recovery(true).send().await,
+            |e| e.is_resource_not_found_exception(),
+            "DeleteSecret",
+        )?;
+        log(format!("secret {id} (deleted)"));
     }
     Ok(())
 }
