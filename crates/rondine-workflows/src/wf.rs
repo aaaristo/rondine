@@ -8,11 +8,13 @@ use rondine::{BoxFuture, Ctx, Error, ErrorKind, Result, Timestamp, Ulid};
 use serde::de::DeserializeOwned;
 use serde::Serialize;
 use serde_json::Value;
+use std::collections::HashSet;
 use std::future::{poll_fn, Future, IntoFuture};
 use std::marker::PhantomData;
 use std::ops::Deref;
-use std::sync::Arc;
-use std::task::Poll;
+use std::pin::Pin;
+use std::sync::{Arc, OnceLock};
+use std::task::{Context, Poll};
 use std::time::Duration;
 
 /// The handle a workflow function gets.
@@ -102,6 +104,7 @@ impl Wf {
             longest: Duration::from_secs(300),
             timeout: MAX_STEP,
             once: false,
+            limit: None,
             _t: PhantomData,
         }
     }
@@ -140,15 +143,18 @@ impl Wf {
 
     /// Starts another workflow and waits for its result. `id` is that run's ID; if it already exists and
     /// this call didn't start it, that is a `Conflict`.
-    pub fn child<W: Workflow>(&self, _: W, id: &str, input: &W::Input) -> BoxFuture<'static, Result<W::Output>> {
+    pub fn child<W: Workflow>(&self, _: W, id: &str, input: &W::Input) -> Child<W::Output> {
         let (wf, id, input) = (self.clone(), id.to_owned(), serde_json::to_value(input));
         let key = self.shared.core().key(&format!("{}/{id}", W::NAME));
         let kept = self.keep(&key);
-        Box::pin(async move {
+        let limit = Arc::new(OnceLock::<Arc<Limit>>::new());
+        let (key_, limit_) = (key.clone(), limit.clone());
+        let run = Box::pin(async move {
             let _kept = kept;
             if let Some(r) = wf.recorded(&key, Kind::Child).await {
                 return wf.decode(&key, r.out).await;
             }
+            wf.turn_comes(&key, limit_.get()).await;
             let mut open = Open::new(Kind::Child, None);
             open.child = Some((W::NAME.to_owned(), id.clone()));
             wf.open(&key, open);
@@ -168,17 +174,17 @@ impl Wf {
                 }
             };
             wf.decode(&key, out).await
-        })
+        });
+        Child { key: key_, limit, run }
     }
 
-    /// Runs steps at the same time and returns all results, or the first error:
+    /// Runs steps, or children, at the same time and returns all results, or the first error:
     /// `wf.all(ids.iter().map(|id| wf.step(..))).await?`. For different types use `futures::try_join!`.
-    pub fn all<T, S>(&self, steps: impl IntoIterator<Item = S>) -> BoxFuture<'static, Result<Vec<T>>>
-    where
-        T: Send + 'static,
-        S: IntoFuture<Output = Result<T>, IntoFuture = BoxFuture<'static, Result<T>>>,
-    {
-        Box::pin(futures::future::try_join_all(steps.into_iter().map(IntoFuture::into_future).collect::<Vec<_>>()))
+    ///
+    /// All of them start at once; with many, set a limit with [`All::at_once`]. Steps share the memory of one
+    /// instance. For work that needs an instance of its own use a child.
+    pub fn all<S: Parallel>(&self, steps: impl IntoIterator<Item = S>) -> All<S> {
+        All { steps: steps.into_iter().collect(), limit: None }
     }
 
     /// Ends this round and starts the workflow from the beginning with a new input, an empty history and
@@ -296,6 +302,21 @@ impl Wf {
             return forever().await;
         }
         self.shared.core().starting.remove(key);
+    }
+
+    /// Returns when fewer than the allowed number are open. Those that were open before a crash go first, so
+    /// what is saved doesn't depend on the limit, and it can be changed while runs are under way.
+    async fn turn_comes(&self, key: &str, limit: Option<&Arc<Limit>>) {
+        let Some(limit) = limit else { return };
+        poll_fn(|cx| {
+            let mut c = self.shared.core();
+            if c.open.contains_key(key) || c.open.keys().filter(|k| limit.keys.contains(*k)).count() < limit.at_once {
+                return Poll::Ready(());
+            }
+            c.wait(key, cx);
+            Poll::Pending
+        })
+        .await
     }
 
     /// The run isn't suspended while this is under way, unless the code has stopped polling it.
@@ -424,6 +445,7 @@ pub struct Step<T> {
     longest: Duration,
     timeout: Duration,
     once: bool,
+    limit: Option<Arc<Limit>>,
     _t: PhantomData<fn() -> T>,
 }
 
@@ -510,6 +532,7 @@ impl<T: Serialize + DeserializeOwned + Send + 'static> Step<T> {
             return r.out;
         }
         let s = &wf.shared;
+        wf.turn_comes(&key, self.limit.as_ref()).await;
         wf.open(&key, Open::new(Kind::Step, None));
         if let Some(out) = self.once.then(|| wf.once(&key)).flatten() {
             return wf.save(&key, Kind::Step, out).await;
@@ -569,6 +592,96 @@ impl<T: Serialize + DeserializeOwned + Send + 'static> Step<T> {
             };
             return wf.save(&key, Kind::Step, out).await;
         }
+    }
+}
+
+/// How many operations of one [`All`] may be open at the same time.
+#[doc(hidden)]
+#[derive(Debug)]
+pub struct Limit {
+    keys: HashSet<String>,
+    at_once: usize,
+}
+
+/// What [`Wf::all`] takes: steps, also those that run at most once, and children.
+pub trait Parallel: IntoFuture<Output = Result<Self::Value>, IntoFuture: Send + 'static> {
+    type Value: Send + 'static;
+    #[doc(hidden)]
+    fn key(&self) -> &str;
+    #[doc(hidden)]
+    fn limit(&mut self, limit: Arc<Limit>);
+}
+
+impl<T: Serialize + DeserializeOwned + Send + 'static> Parallel for Step<T> {
+    type Value = T;
+    fn key(&self) -> &str {
+        &self.key
+    }
+    fn limit(&mut self, limit: Arc<Limit>) {
+        self.limit = Some(limit);
+    }
+}
+
+impl<T: Serialize + DeserializeOwned + Send + 'static> Parallel for OnceStep<T> {
+    type Value = T;
+    fn key(&self) -> &str {
+        &self.0.key
+    }
+    fn limit(&mut self, limit: Arc<Limit>) {
+        self.0.limit(limit);
+    }
+}
+
+impl<T: Send + 'static> Parallel for Child<T> {
+    type Value = T;
+    fn key(&self) -> &str {
+        &self.key
+    }
+    fn limit(&mut self, limit: Arc<Limit>) {
+        let _ = self.limit.set(limit);
+    }
+}
+
+/// Another workflow this one waits for; see [`Wf::child`].
+#[must_use = "a child only starts when it is awaited"]
+pub struct Child<T> {
+    key: String,
+    limit: Arc<OnceLock<Arc<Limit>>>,
+    run: BoxFuture<'static, Result<T>>,
+}
+
+impl<T> Future for Child<T> {
+    type Output = Result<T>;
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        self.run.as_mut().poll(cx)
+    }
+}
+
+/// Several operations at the same time; `.await` them, or set a limit first. See [`Wf::all`].
+#[must_use = "nothing runs until this is awaited"]
+pub struct All<S> {
+    steps: Vec<S>,
+    limit: Option<usize>,
+}
+
+impl<S: Parallel> All<S> {
+    /// How many may be under way at the same time; the next one starts when one has finished. One that
+    /// waits to be tried again counts too. The number can be changed while runs are under way.
+    pub fn at_once(mut self, n: usize) -> Self {
+        self.limit = Some(n.max(1));
+        self
+    }
+}
+
+impl<S: Parallel> IntoFuture for All<S> {
+    type Output = Result<Vec<S::Value>>;
+    type IntoFuture = BoxFuture<'static, Self::Output>;
+    fn into_future(mut self) -> Self::IntoFuture {
+        if let Some(at_once) = self.limit {
+            let limit = Arc::new(Limit { keys: self.steps.iter().map(|s| s.key().to_owned()).collect(), at_once });
+            self.steps.iter_mut().for_each(|s| s.limit(limit.clone()));
+        }
+        Box::pin(futures::future::try_join_all(self.steps.into_iter().map(IntoFuture::into_future).collect::<Vec<_>>()))
     }
 }
 

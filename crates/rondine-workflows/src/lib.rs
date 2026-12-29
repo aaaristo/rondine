@@ -50,7 +50,7 @@ pub use operate::{Ask, Details, Done, Summary};
 pub use client::{Client, History, Info, WorkflowCtx};
 pub use model::{SavedError, State};
 pub use rondine_macros::workflow;
-pub use wf::{EventWait, OnceStep, Step, StepCtx, Wf};
+pub use wf::{All, Child, EventWait, OnceStep, Parallel, Step, StepCtx, Wf};
 
 use model::Row;
 use rondine::app::{MessageHandlerDef, ScheduleDef};
@@ -76,6 +76,8 @@ pub(crate) const INLINE_WAIT: Duration = Duration::from_secs(2);
 pub(crate) const SWEEP: Duration = Duration::from_secs(12 * 60);
 /// How late a message may be before the schedule sends another one.
 pub(crate) const GRACE: Duration = Duration::from_secs(5 * 60);
+/// Every time a run wakes up it reads its whole history, so a long one gets slow; it warns at every multiple.
+pub(crate) const LONG_HISTORY: usize = 2000;
 pub(crate) const MAX_CRASHES: u32 = 5;
 pub(crate) const MAX_RESULT: usize = 350 * 1024;
 pub(crate) const MAX_INPUT: usize = 128 * 1024;

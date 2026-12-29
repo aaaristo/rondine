@@ -212,8 +212,15 @@ impl Shared {
             }
         })
         .await?;
+        let saved = record.is_some();
         let mut c = self.core();
         c.history.extend(record);
+        let long = saved && c.history.len().is_multiple_of(crate::LONG_HISTORY);
+        if long {
+            let (workflow, run, done) = (c.run.workflow.clone(), c.run.id.clone(), c.history.len());
+            let text = format!("workflow {workflow} has a long history, which makes it slow; start a new one with `wf.restart(..)`, or move parts to children");
+            rondine::warn!(self.ctx, text, workflow = workflow, run = run, done = done);
+        }
         c.events.retain(|(part, _)| event.as_ref() != Some(part));
         c.wake_all();
         Ok(())

@@ -358,6 +358,9 @@ async fn mail_flow(wf: Wf, _: ()) -> Result<Vec<bool>> {
     let dropped = wf.step("dropped", |s| async move { did(&s); std::future::pending::<Result<()>>().await }).at_most_once();
     let _ = futures::future::select(quick.into_future(), dropped.into_future()).await;
     wf.sleep("pause", 1.minutes()).await;
+    let bulk = (0..3).map(|_| wf.step("bulk", |s| async move { did(&s); Ok(()) }).at_most_once());
+    // an interrupted one is an error, which is fine here
+    let _ = wf.all(bulk).at_once(2).await;
     Ok(vec![one, two.is_some(), three.is_some(), mail("four").await?.is_some()])
 }
 
@@ -391,6 +394,7 @@ async fn at_most_once(fault: Fault, at: i64) -> bool {
         // a worker that gives up in good order says what it hasn't started
         assert!(*known || fault != Fault::Fail(2) || times(name) == 1, "{id}: {name} could have been done: {steps:?}");
     }
+    assert!(["bulk", "bulk#2", "bulk#3"].iter().all(|n| times(n) <= 1), "{id}: {steps:?}");
     assert!(times("dropped") <= 1 && (broke || times("dropped") == 1), "{id}: {steps:?}");
     if !broke || matches!(fault, Fault::FailsBefore | Fault::AnswerIsLost) {
         assert_eq!(known, [true; 4], "{id}: one fault that the process survives makes nothing unclear");
