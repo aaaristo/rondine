@@ -166,9 +166,21 @@ pub fn xml_text(xml: &str, tag: &str) -> Option<String> {
     xml_all(xml, tag).first().map(|s| xml_unescape(s))
 }
 
+/// reqwest names the reason (a timeout, a closed connection) only in the causes.
+fn with_causes(e: &dyn std::error::Error) -> String {
+    let mut out = e.to_string();
+    let mut next = e.source();
+    while let Some(cause) = next {
+        out.push_str(&format!(": {cause}"));
+        next = cause.source();
+    }
+    out
+}
+
 /// Maps a transport error to `Unavailable` (retrying may help).
 pub fn transport(what: &str) -> impl Fn(reqwest::Error) -> Error + '_ {
-    move |e| Error::unavailable(format!("{what}: {e}"))
+    // Azure's addresses can be long and signed
+    move |e: reqwest::Error| Error::unavailable(format!("{what}: {}", with_causes(&e.without_url())))
 }
 
 #[cfg(test)]

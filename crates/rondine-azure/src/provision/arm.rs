@@ -43,6 +43,11 @@ impl Response {
     }
 }
 
+/// Sending the request twice does the same as sending it once.
+fn repeatable(method: &Method) -> bool {
+    *method != Method::POST
+}
+
 fn arm_error(what: &str, r: &Response) -> Error {
     let msg = format!("{what}: HTTP {}: {}", r.status, r.error_text());
     match r.status {
@@ -87,7 +92,15 @@ impl Arm {
                 // hyper leaves the length out when there is no body, and Azure answers 411
                 req = req.header("content-length", "0");
             }
-            let res = req.send().await.map_err(transport("Azure Resource Manager"))?;
+            let res = match req.send().await {
+                Ok(res) => res,
+                // a deletion is polled for many minutes: one lost connection must not end it
+                Err(e) if attempt < 5 && (e.is_connect() || repeatable(&method)) => {
+                    tokio::time::sleep(Duration::from_secs(1 << attempt)).await;
+                    continue;
+                }
+                Err(e) => return Err(transport("Azure Resource Manager")(e)),
+            };
             let status = res.status().as_u16();
             let header = |n: &str| res.headers().get(n).and_then(|v| v.to_str().ok()).map(str::to_owned);
             let (async_operation, location) = (header("azure-asyncoperation"), header("location"));
@@ -224,5 +237,47 @@ impl Arm {
             200..=299 => self.wait(&what, &r).await,
             _ => Err(arm_error(&what, &r)),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::auth::StaticToken;
+    use std::io::{BufRead, BufReader, Write};
+    use std::sync::{Arc, Mutex};
+
+    /// Closes the first connection without an answer, then answers every request. Notes the methods.
+    fn unreliable() -> (String, Arc<Mutex<Vec<String>>>) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let (base, seen) = (format!("http://{}", listener.local_addr().unwrap()), Arc::new(Mutex::new(vec![])));
+        let log = seen.clone();
+        std::thread::spawn(move || {
+            for s in listener.incoming() {
+                let mut s = s.unwrap();
+                let head: Vec<String> =
+                    BufReader::new(s.try_clone().unwrap()).lines().map_while(std::result::Result::ok).take_while(|l| !l.is_empty()).collect();
+                let mut log = log.lock().unwrap();
+                log.push(head[0].split(' ').next().unwrap().to_owned());
+                if log.len() > 1 {
+                    write!(s, "HTTP/1.1 200 OK\r\nconnection: close\r\ncontent-length: 2\r\n\r\n{{}}").unwrap();
+                }
+            }
+        });
+        (base, seen)
+    }
+
+    #[tokio::test]
+    async fn a_lost_connection_is_not_the_end() {
+        let arm = |base: &str| Arm::new(reqwest::Client::new(), Arc::new(StaticToken("t".into()))).with_endpoint(base);
+        let (base, seen) = unreliable();
+        assert!(arm(&base).get("/x", "1").await.unwrap().is_some());
+        assert_eq!(*seen.lock().unwrap(), ["GET", "GET"]);
+
+        // a POST may have been carried out: it isn't sent again
+        let (base, seen) = unreliable();
+        let failed = arm(&base).send(Method::POST, "/secret-part", "1", None).await.unwrap_err();
+        assert!(!failed.message().contains("secret-part"), "{failed}");
+        assert_eq!(*seen.lock().unwrap(), ["POST"]);
     }
 }
