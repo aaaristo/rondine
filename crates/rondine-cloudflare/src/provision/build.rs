@@ -127,6 +127,11 @@ impl Tools {
         self.cf().exists() && super::cf::signed_in(self.users_cf(account))
     }
 
+    /// Whether the user's `cf` login may create the temporary API tokens that Rondine works with.
+    pub fn cf_creates_tokens(&self, account: &str) -> bool {
+        super::cf::creates_tokens(self.users_cf(account))
+    }
+
     pub fn ensure_wrangler(&self) -> Result<PathBuf> {
         self.npm_install("wrangler", WRANGLER_VERSION, self.wrangler())
     }

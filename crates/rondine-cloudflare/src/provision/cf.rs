@@ -150,6 +150,15 @@ pub(super) fn signed_in(mut whoami: Command) -> bool {
     cf_json(whoami.args(["auth", "whoami", "--json"])).is_ok_and(|v| v["authenticated"] == true)
 }
 
+/// Whether the login has the permission to create API tokens, which is off unless the user turns it on.
+pub(super) fn creates_tokens(mut whoami: Command) -> bool {
+    cf_json(whoami.args(["auth", "whoami", "--json"])).is_ok_and(|v| has_token_scope(&v))
+}
+
+fn has_token_scope(whoami: &Value) -> bool {
+    whoami["scopes"].as_array().is_some_and(|s| s.iter().any(|s| s == "account_api_tokens:create"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -175,6 +184,13 @@ mod tests {
     #[test]
     fn expiry_has_no_milliseconds() {
         assert_eq!(expiry(1_136_073_600), "2006-01-01T00:00:00Z");
+    }
+
+    #[test]
+    fn token_scope() {
+        assert!(has_token_scope(&json!({ "scopes": ["d1:write", "account_api_tokens:create"] })));
+        assert!(!has_token_scope(&json!({ "scopes": ["d1:write"] })));
+        assert!(!has_token_scope(&json!({})));
     }
 
     #[test]

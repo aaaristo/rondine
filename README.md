@@ -141,8 +141,8 @@ each provider's own tool (`aws login` or `aws sso login`, `az login`, `gcloud au
 
 For Cloudflare, `rondine login` installs its CLI `cf` under `.rondine/tools`. Each command then has `cf` create an
 API token for the target's account, with only the permissions Rondine needs, and deletes it at the end; it expires
-after an hour in any case. Creating tokens takes the Super Administrator role or the API Token Provisioning
-capability. Without that, or with Node.js older than 22.19, Rondine uses a Wrangler login, which can't read stored
+after an hour in any case. When you sign in to `cf`, turn on the permission to create account API tokens; your role
+must be Super Administrator or have the API Token Provisioning capability. Without that, or with Node.js older than 22.19, Rondine uses a Wrangler login, which can't read stored
 logs for `rondine logs`. In CI, set `CLOUDFLARE_API_TOKEN`, which always comes first.
 
 ### Build once, deploy the same release everywhere

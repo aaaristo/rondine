@@ -1295,14 +1295,19 @@ fn cloudflare_login(name: &str, env: &Env<'_>, t: &Value) -> Result<(), String> 
         println!("{name}: cannot use cf, so trying Wrangler instead: {}", e.message());
         return Ok(());
     }
-    if tools.cf_signed_in(account) {
-        return Ok(());
+    if !tools.cf_signed_in(account) {
+        println!("{name}: signing in with cf. In the browser, also turn on the permission to create account API tokens…");
+        if !tools.users_cf(account).args(["auth", "login"]).status().map_err(s)?.success() {
+            return Err(format!("{name}: `cf auth login` failed"));
+        }
     }
-    println!("{name}: signing in with cf…");
-    match tools.users_cf(account).args(["auth", "login"]).status().map_err(s)?.success() {
-        true => Ok(()),
-        false => Err(format!("{name}: `cf auth login` failed")),
+    if !tools.cf_creates_tokens(account) {
+        println!(
+            "{name}: the cf login may not create account API tokens, which Rondine needs. To change that, run `{} auth login --force` and turn that permission on in the browser",
+            tools.cf().display()
+        );
     }
+    Ok(())
 }
 
 /// Checks that the signed-in identity reaches the declared account (each provisioner's status
