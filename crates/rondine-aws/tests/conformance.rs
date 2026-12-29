@@ -6,7 +6,7 @@ use async_trait::async_trait;
 use aws_config::{BehaviorVersion, Region};
 use rondine::schedule::Tick;
 use rondine::{App, Ctx, Result};
-use rondine_aws::provision::{bucket_cors, ensure_bucket, ensure_bucket_cors, ensure_queue, ensure_table, ManifestSpec, Tags};
+use rondine_aws::provision::{ensure_retention, retention, bucket_cors, ensure_bucket, ensure_bucket_cors, ensure_queue, ensure_table, ManifestSpec, Tags};
 use rondine_aws::pump::Pump;
 use rondine_aws::{AwsPlatform, Bindings};
 use rondine::http::RawRequest;
@@ -166,4 +166,25 @@ async fn conformance_localstack() {
         eprintln!("conformance: passed {name}");
     }
     report.assert_all_passed();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn log_retention() {
+    let Ok(endpoint) = std::env::var("RONDINE_TEST_LOCALSTACK") else {
+        eprintln!("skipped: set RONDINE_TEST_LOCALSTACK=http://localhost:4566 to run");
+        return;
+    };
+    let sdk = sdk(&endpoint).await;
+    let logs = aws_sdk_cloudwatchlogs::Client::new(&sdk);
+    let id = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+    let group = format!("/aws/lambda/rn-{id}");
+    // a longer name with the same start is another group
+    ensure_retention(&logs, &format!("{group}-b"), 7).await.unwrap();
+    assert_eq!(retention(&logs, &group).await.unwrap(), None);
+    logs.create_log_group().log_group_name(&group).send().await.unwrap();
+    assert_eq!(retention(&logs, &group).await.unwrap(), Some(None));
+    assert!(ensure_retention(&logs, &group, 30).await.unwrap());
+    assert!(!ensure_retention(&logs, &group, 30).await.unwrap());
+    assert_eq!(retention(&logs, &group).await.unwrap(), Some(Some(30)));
+    assert_eq!(retention(&logs, &format!("{group}-b")).await.unwrap(), Some(Some(7)));
 }

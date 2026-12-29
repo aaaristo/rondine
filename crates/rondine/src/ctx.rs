@@ -5,10 +5,13 @@ use crate::http::Method;
 use crate::error::{Error, Result};
 use crate::id::Ulid;
 use crate::limits::{MAX_MESSAGE_BYTES, MAX_MESSAGE_DELAY};
+use crate::log::{Level, Trace};
+use crate::otel::Otel;
 use crate::queue::{Message, QueueStore};
 use crate::store::DocStore;
 use crate::table::Table;
 use crate::time::Timestamp;
+use crate::watch::{Hide, Watch};
 use crate::BoxFuture;
 use std::sync::Arc;
 use std::time::Duration;
@@ -25,6 +28,10 @@ pub trait Platform: Send + Sync + 'static {
     fn now(&self) -> Timestamp;
     fn random_u128(&self) -> u128;
     fn sleep(&self, d: Duration) -> BoxFuture<'static, ()>;
+    /// Writes a log line where this target keeps them. The core has already checked the level.
+    fn log(&self, line: &crate::log::Line) {
+        println!("{}", line.json());
+    }
     /// Configuration value for the target (defaults declared by the app applied).
     fn var(&self, name: &str) -> Option<String>;
     /// A secret's value from the target's secret store. `Internal` if it is not configured
@@ -47,16 +54,53 @@ pub trait Platform: Send + Sync + 'static {
 #[derive(Clone)]
 pub struct Ctx {
     platform: Arc<dyn Platform>,
+    trace: Trace,
+    /// What caused this work, if it is known.
+    pub(crate) parent: Option<Trace>,
+    pub(crate) otel: Option<Arc<Otel>>,
+    pub(crate) watch: Option<Watch>,
 }
 
 impl Ctx {
     pub fn new(platform: Arc<dyn Platform>) -> Self {
-        Ctx { platform }
+        let trace = Trace::new(platform.random_u128());
+        Ctx { platform, trace, parent: None, otel: None, watch: None }
+    }
+
+    /// The same, for one piece of work: in the trace it came with, or in a new one.
+    pub(crate) fn for_work(&self, parent: Option<Trace>, otel: Option<Arc<Otel>>) -> Self {
+        let random = self.platform.random_u128();
+        Ctx { platform: self.platform.clone(), trace: parent.map_or_else(|| Trace::new(random), |t| t.child(random)), parent, otel, watch: None }
+    }
+
+    /// Notices everything this work does: for telemetry, and with `lines` for the log. `hide` adds the
+    /// contents to the log.
+    pub(crate) fn watched(self, lines: bool, hide: Option<Hide>) -> Self {
+        let watch = Watch::new(self.platform, self.trace, self.otel.clone(), lines, hide.map(Arc::new));
+        Ctx { platform: watch.clone().platform(), watch: Some(watch), ..self }
+    }
+
+    /// The trace this work belongs to; see [`crate::log`].
+    pub fn trace(&self) -> Trace {
+        self.trace
+    }
+
+    /// Whether lines of this level are written.
+    pub fn logs(&self, level: Level) -> bool {
+        level >= crate::watch::lowest(&*self.platform)
+    }
+
+    #[doc(hidden)]
+    pub fn write(&self, line: crate::log::Line) {
+        if let Some(o) = &self.otel {
+            o.line(self.trace, &line);
+        }
+        self.platform.log(&line);
     }
 
     /// Typed access to the table of `T`.
     pub fn table<T: Entity>(&self) -> Table<T> {
-        Table::new(self.platform.docs())
+        Table::new(self.platform.docs(), Some(self.trace.traceparent()))
     }
 
     /// Typed access to bucket `B`.
@@ -82,6 +126,7 @@ impl Ctx {
                 body.len()
             )));
         }
+        let body = crate::log::into_message(self.trace, body);
         self.platform.queues().send(M::QUEUE, body.into(), delay).await
     }
 

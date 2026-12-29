@@ -226,6 +226,12 @@ pub struct Env {
     pub allow_data_deletion: bool,
     /// Days of backups: 0 for none, `None` for the default ([`DEFAULT_BACKUP_DAYS`] in production).
     pub backup_days: Option<u32>,
+    /// The lowest level of log lines that is written; `None` is `info`.
+    pub log_level: Option<rondine::log::Level>,
+    /// Until when contents are logged (see [`Env::log_payloads_until`]).
+    pub log_payloads_until: Option<String>,
+    /// Where telemetry goes, besides the cloud's own logs (see [`Env::telemetry`]).
+    pub telemetry: Option<rondine::otel::Config>,
     /// Only apps that declare a call to this one can reach it (see [`Env::private`]).
     pub private: bool,
     /// Where the apps this one calls run.
@@ -312,6 +318,38 @@ impl Env {
         self.secrets.insert(name.to_owned());
         self
     }
+    /// The lowest level of log lines the app writes: `.log_level(Level::Debug)`. It is `Info` otherwise.
+    pub fn log_level(mut self, level: rondine::log::Level) -> Self {
+        self.log_level = Some(level);
+        self
+    }
+    /// Also sends logs, traces and metrics to a service that takes OpenTelemetry's protocol (OTLP), such
+    /// as New Relic, Grafana, Datadog or your own collector. The cloud's own logs stay as they are, and
+    /// contents logged with [`Env::log_payloads_until`] are never sent. See [`rondine::otel`].
+    ///
+    /// ```ignore
+    /// .telemetry(otlp("https://otlp.eu01.nr-data.net").header_secret("api-key", "NEW_RELIC_KEY"))
+    /// ```
+    ///
+    /// Then run `rondine secret set prod NEW_RELIC_KEY`. On AWS and Google Cloud it is sent before the
+    /// answer is complete, as the function is stopped after it; that takes some milliseconds.
+    pub fn telemetry(mut self, to: rondine::otel::Config) -> Self {
+        self.telemetry = Some(to);
+        self
+    }
+    /// The secrets to set up: the app's, and those of [`Env::telemetry`].
+    pub fn wanted_secrets(&self) -> std::collections::BTreeSet<String> {
+        let telemetry = self.telemetry.iter().flat_map(|t| t.secret_headers.values().cloned());
+        self.secrets.iter().cloned().chain(telemetry).collect()
+    }
+    /// To find a problem: until this time, at most 7 days ahead, logs everything that goes in and out,
+    /// with its contents: `.log_payloads_until("2027-01-05T18:00:00Z")`. Secrets, credentials and the
+    /// fields named with `App::sensitive` are hidden; other personal data is not, and more logs cost
+    /// more. The app stops by itself at that time.
+    pub fn log_payloads_until(mut self, time: &str) -> Self {
+        self.log_payloads_until = Some(time.to_owned());
+        self
+    }
     /// Lets these websites call the API from a browser, and use presigned URLs to upload and
     /// download files: `.allow_origins(["https://app.acme.com", "http://localhost:5173"])`.
     /// `"*"` allows every website. Browsers don't send cookies along; use the `Authorization` header.
@@ -319,6 +357,12 @@ impl Env {
         self.allowed_origins.extend(origins.into_iter().map(Into::into));
         self
     }
+}
+
+/// A service that takes OpenTelemetry's protocol over HTTP, by the address before `/v1/logs`, for
+/// [`Env::telemetry`].
+pub fn otlp(endpoint: &str) -> rondine::otel::Config {
+    rondine::otel::Config { endpoint: endpoint.to_owned(), ..Default::default() }
 }
 
 /// All environments of an app, for example `dev`, `staging` and `prod`.

@@ -101,6 +101,10 @@ pub struct Meta {
     pub origin: String,
     pub updated_at: Timestamp,
     pub deleted: bool,
+    /// The `traceparent` of the work that made this version, for its change handlers. Only the
+    /// change feed must deliver it; reads may leave it out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trace: Option<String>,
 }
 
 impl Meta {

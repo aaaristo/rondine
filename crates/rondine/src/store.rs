@@ -49,6 +49,8 @@ pub struct WriteOp {
     pub condition: Condition,
     pub indexes: Vec<IndexKey>,
     pub expires_at: Option<Timestamp>,
+    /// Goes into the new version's [`Meta::trace`].
+    pub trace: Option<String>,
 }
 
 /// A write replicated from another region, applied with last-writer-wins.
@@ -89,6 +91,7 @@ pub struct QueryPage {
 /// - The change feed delivers, at least once and in order per partition, the latest version of
 ///   every changed document (deletes included). Intermediate versions of the same document may
 ///   be skipped when it changes quickly (Cosmos DB's change feed works this way).
+/// - A change carries the [`Meta::trace`] of the write that made that version.
 /// - `batch` is atomic and only touches one partition.
 /// - `apply_replicated` applies a write only if its `(version, origin)` is newer than the
 ///   stored one, keeps the write's origin (so it is never relayed again) and appends a change.

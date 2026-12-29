@@ -18,6 +18,7 @@ pub const HLC_MS: &str = "_rn_hlc_ms";
 pub const HLC_C: &str = "_rn_hlc_c";
 pub const ORIGIN: &str = "_rn_origin";
 pub const UPDATED: &str = "_rn_upd";
+pub const TRACE: &str = "_rn_trace";
 pub const DELETED: &str = "_rn_del";
 /// Epoch seconds, the attribute DynamoDB TTL deletes on (eventually).
 pub const EXP: &str = "_rn_exp";
@@ -147,6 +148,9 @@ pub fn build_item(
     item.insert(ORIGIN.into(), Av::S(meta.origin.clone()));
     item.insert(UPDATED.into(), Av::N(meta.updated_at.as_millis().to_string()));
     item.insert(DELETED.into(), Av::Bool(meta.deleted));
+    if let Some(t) = &meta.trace {
+        item.insert(TRACE.into(), Av::S(t.clone()));
+    }
     if let Some(exp) = expires_at {
         item.insert(EXP.into(), Av::N((exp.as_millis().div_euclid(1000)).to_string()));
         item.insert(EXP_MS.into(), Av::N(exp.as_millis().to_string()));
@@ -200,6 +204,7 @@ pub fn doc_from_item(item: &Item) -> Result<StoredDoc> {
         origin: s(item, ORIGIN)?.to_owned(),
         updated_at: Timestamp::from_millis(n(item, UPDATED)?),
         deleted,
+        trace: s(item, TRACE).ok().map(str::to_owned),
     };
     let body = if deleted {
         None
@@ -230,6 +235,7 @@ mod tests {
             origin: "aws-eu".into(),
             updated_at: Timestamp::from_millis(10),
             deleted: false,
+            trace: Some("t".into()),
         };
         let ix = vec![IndexKey { index: "by_x".into(), pk: "p".into(), sk: "".into() }];
         let item = build_item("pk1", "", Some(&body), &meta, &ix, None).unwrap();

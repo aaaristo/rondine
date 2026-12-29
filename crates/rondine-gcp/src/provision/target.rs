@@ -38,6 +38,8 @@ pub const REQUIRED_APIS: &[&str] = &[
     "iamcredentials.googleapis.com",
     "artifactregistry.googleapis.com",
     "cloudresourcemanager.googleapis.com",
+    "logging.googleapis.com",
+    "monitoring.googleapis.com",
 ];
 
 /// API base URLs (overridable, e.g. for a recording proxy).
@@ -55,6 +57,8 @@ pub struct Apis {
     pub secretmanager: String,
     pub eventarc: String,
     pub artifactregistry: String,
+    pub logging: String,
+    pub monitoring: String,
 }
 
 impl Default for Apis {
@@ -73,6 +77,8 @@ impl Default for Apis {
             secretmanager: g("secretmanager"),
             eventarc: g("eventarc"),
             artifactregistry: g("artifactregistry"),
+            logging: g("logging"),
+            monitoring: g("monitoring"),
         }
     }
 }
@@ -360,6 +366,14 @@ pub(crate) fn service_env(x: &Target<'_>, m: &ManifestSpec) -> BTreeMap<String, 
         if let Some(value) = t.vars.get(&v.name).or(v.default.as_ref()) {
             set(v.name.clone(), value.clone());
         }
+    }
+    for name in rondine::log::SETTINGS {
+        if let Some(value) = t.vars.get(name) {
+            set(name.into(), value.clone());
+        }
+    }
+    if t.private {
+        set(rondine::calls::PRIVATE_VAR.into(), "1".into());
     }
     let of = |app: &str, at: &rondine::calls::Callee| x.beside(&t.callee(app, at)).service_url();
     if let Some(v) = rondine::calls::addresses(&m.calls, &t.callees, |app, at| format!("run:{}", of(app, at))) {

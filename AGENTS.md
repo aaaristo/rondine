@@ -277,6 +277,19 @@ answers instead of the network.
 they win over files, and unknown pages show `index.html`. Build the web app before `rondine up`.
 Everything in the folder except hidden files becomes public. The bucket name `web-assets` is reserved.
 
+**Logs:** `info!(ctx, "order paid", order = id)`, also `debug!`, `warn!`, `error!`; field values are
+anything that serializes. Never log secrets or personal data. Rondine already logs every request,
+message, change and scheduled run with its duration and error, so don't add lines for those. In tests,
+`LocalRuntime::builder(app).on_log(|line| ..)` gets the lines. `rondine logs <env> --trace <id>` follows
+one trace; it is read-only. `keep_logs(30.days())` on an AWS or Azure target sets how long logs are kept;
+`.log_level(Level::Debug)` adds a line per table, bucket, queue and outbound operation. To see contents, use
+`rondine start --payloads` locally. In the cloud, `.log_payloads_until("<UTC time>")` puts personal data in the
+logs, so never add it unless the user asked; name confidential fields with `App::sensitive([..])`.
+On an Azure target you can also use `.application_insights("<resource ID>")` or `.no_logs()`.
+`rondine metrics <env>` shows runs, failures, durations and queues as the cloud measures them; it is read-only.
+`Env::telemetry(otlp("https://..").header_secret("api-key", "NAME"))` also sends logs, traces and metrics to an
+OpenTelemetry service. The secret belongs to the environment, so don't declare it in the app.
+
 **Backups and restore:** `.production()` turns on 7 days of backups; `.backups(30.days())` changes it.
 `rondine restore <env> --to "<UTC time>"` makes a copy of the tables and changes nothing else;
 `rondine repoint <env> --data <copy>` makes the app use it. Never run either for production unless the

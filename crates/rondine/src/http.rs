@@ -86,11 +86,14 @@ pub struct RawResponse {
     pub status: StatusCode,
     pub headers: HeaderMap,
     pub body: Body,
+    /// What went wrong, for the log only: clients get a generic message.
+    #[doc(hidden)]
+    pub cause: Option<String>,
 }
 
 impl RawResponse {
     pub fn new(status: StatusCode) -> Self {
-        RawResponse { status, headers: HeaderMap::new(), body: Body::empty() }
+        RawResponse { status, headers: HeaderMap::new(), body: Body::empty(), cause: None }
     }
     pub fn json<T: Serialize + ?Sized>(status: StatusCode, value: &T) -> Self {
         match serde_json::to_vec(value) {
@@ -136,7 +139,7 @@ impl RawResponse {
     /// Buffers a streaming body (handy in tests).
     pub async fn collect(self) -> Result<RawResponse, Error> {
         let body = self.body.collect().await?;
-        Ok(RawResponse { status: self.status, headers: self.headers, body: Body::Full(body) })
+        Ok(RawResponse { status: self.status, headers: self.headers, body: Body::Full(body), cause: self.cause })
     }
 }
 
@@ -145,13 +148,16 @@ impl RawResponse {
 pub struct ApiError {
     pub status: StatusCode,
     pub detail: String,
+    /// What went wrong, for the log only.
+    #[doc(hidden)]
+    pub cause: Option<String>,
 }
 
 pub type ApiResult<T> = Result<T, ApiError>;
 
 impl ApiError {
     pub fn new(status: StatusCode, detail: impl Into<String>) -> Self {
-        ApiError { status, detail: detail.into() }
+        ApiError { status, detail: detail.into(), cause: None }
     }
     pub fn bad_request(detail: impl Into<String>) -> Self {
         Self::new(StatusCode::BAD_REQUEST, detail)
@@ -192,14 +198,15 @@ impl From<Error> for ApiError {
             ErrorKind::Unavailable => StatusCode::SERVICE_UNAVAILABLE,
             ErrorKind::Internal => StatusCode::INTERNAL_SERVER_ERROR,
         };
+        let mut cause = None;
         let detail = if e.kind() == ErrorKind::Internal {
             // clients get a generic message; the details go to the platform's logs
-            eprintln!("rondine: internal error: {}", e.message());
+            cause = Some(e.message().to_owned());
             "internal error".to_owned()
         } else {
             e.message().to_owned()
         };
-        ApiError { status, detail }
+        ApiError { status, detail, cause }
     }
 }
 
@@ -409,7 +416,9 @@ impl IntoResponse for ApiError {
             "status": self.status.as_u16(),
             "detail": self.detail,
         });
-        RawResponse::json(self.status, &body).with_header("content-type", "application/problem+json")
+        let mut res = RawResponse::json(self.status, &body).with_header("content-type", "application/problem+json");
+        res.cause = self.cause;
+        res
     }
 }
 impl IntoResponse for Error {

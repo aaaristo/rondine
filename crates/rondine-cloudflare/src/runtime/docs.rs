@@ -40,6 +40,7 @@ fn to_wire(op: &WriteOp) -> WireOp {
         condition: WireCondition::from(&op.condition),
         indexes: op.indexes.clone(),
         expires_at: op.expires_at.map(|t| t.as_millis()),
+        trace: op.trace.clone(),
     }
 }
 

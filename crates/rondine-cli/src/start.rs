@@ -17,6 +17,7 @@ pub struct Options {
     pub chaos: bool,
     pub watch: bool,
     pub fresh: bool,
+    pub payloads: bool,
 }
 
 struct Plan {
@@ -62,6 +63,17 @@ fn make_plan(d: &Value, opts: &Options) -> Result<Plan, String> {
     }
     if let Some(dir) = d["assets"].as_str() {
         vars.push((rondine::assets::ASSETS_DIR_VAR.to_owned(), dir.to_owned()));
+    }
+    if let Some(level) = e["log_level"].as_str() {
+        vars.push((rondine::log::LEVEL_VAR.to_owned(), level.to_owned()));
+    }
+    if e["telemetry"].is_object() {
+        vars.push((rondine::otel::OTLP_VAR.to_owned(), e["telemetry"].to_string()));
+    }
+    // on this computer it needs no end
+    let until = if opts.payloads { Some("9999-12-31T00:00:00Z") } else { e["log_payloads_until"].as_str() };
+    if let Some(until) = until {
+        vars.push((rondine::watch::PAYLOADS_VAR.to_owned(), until.to_owned()));
     }
     if !origins.is_empty() {
         vars.push(("RONDINE_ALLOWED_ORIGINS".to_owned(), origins.join(" ")));

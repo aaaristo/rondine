@@ -108,7 +108,7 @@ fn a_valid_topology_has_no_problems() {
         .default_env("dev");
     assert_eq!(check(&app().manifest(), &envs), Vec::<String>::new());
     let d = describe(&app(), &envs);
-    assert_eq!(d.protocol, 2);
+    assert_eq!(d.protocol, rondine_deploy::PROTOCOL_VERSION);
     assert_eq!(d.environments.len(), 4);
 }
 
@@ -195,6 +195,20 @@ fn calls_private_apps_and_assets_are_checked() {
 }
 
 #[test]
+fn an_existing_application_insights_is_named_by_its_id() {
+    let on = |t: azure::AzureTarget| Environments::new().env("prod", Env::new().target(t.tenant("t").subscription("s").region("westeurope")));
+    let app = App::new("shop");
+    let id = "/subscriptions/s-1/resourceGroups/my_group (eu)/providers/microsoft.insights/components/shared";
+    for ok in [azure::target("azure-eu").no_logs(), azure::target("azure-eu").application_insights(&id.replace(' ', "."))] {
+        assert_eq!(check(&app.manifest(), &on(ok)), Vec::<String>::new());
+    }
+    for bad in ["shared", "InstrumentationKey=1", id, "/subscriptions//resourceGroups/g/providers/microsoft.insights/components/x", "/subscriptions/s/resourceGroups/g/providers/Microsoft.Web/sites/x"] {
+        let errs = check(&app.manifest(), &on(azure::target("azure-eu").application_insights(bad))).join("\n");
+        assert!(errs.contains("is not the ID of an Application Insights resource"), "{bad}: {errs}");
+    }
+}
+
+#[test]
 fn backups_fit_the_cloud() {
     use rondine::prelude::*;
     let app = App::new("shop");
@@ -210,4 +224,65 @@ fn backups_fit_the_cloud() {
     let bad = Environments::new().env("prod", Env::new().production().backups(35.days()).target(aws()).target(gcp()));
     let errs = check(&app.manifest(), &bad).join("\n");
     assert!(errs.contains("asks for 35 days of backups, but target `gcp-us` (gcp) offers 7 days") && !errs.contains("`aws-eu` (aws) offers"), "{errs}");
+}
+
+#[test]
+fn logs_are_kept_as_long_as_the_cloud_can() {
+    use rondine::prelude::*;
+    let app = App::new("shop");
+    let errs = |days: u64, azure: fn(azure::AzureTarget) -> azure::AzureTarget| {
+        let env = Env::new()
+            .target(aws::target("aws-eu").account("1").region("eu-west-1").keep_logs(std::time::Duration::from_secs(days * 86_400)))
+            .target(azure(azure::target("azure-eu").tenant("t").subscription("s").region("westeurope")).keep_logs(std::time::Duration::from_secs(days * 86_400)));
+        check(&app.manifest(), &Environments::new().env("prod", env)).join("\n")
+    };
+    assert_eq!(errs(30, |t| t), "");
+    let bad = errs(31, |t| t);
+    assert!(bad.contains("keeps logs for 31 days, but target `aws-eu` (aws) offers [1, 3,") && !bad.contains("azure-eu"), "{bad}");
+    assert!(errs(3, |t| t).contains("target `azure-eu` (azure) offers 4 to 730 days"));
+    assert!(errs(30, |t| t.no_logs()).contains("`keep_logs` only works with"));
+}
+
+#[test]
+fn payloads_are_logged_for_a_limited_time() {
+    let app = App::new("shop");
+    let errs = |until: &str| check(&app.manifest(), &Environments::new().env("dev", Env::new().target(local::target()).log_payloads_until(until))).join("\n");
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as i64;
+    let ahead = |days: i64| rondine::Timestamp::from_millis(now + days * 86_400_000).to_string();
+    assert_eq!(errs(&ahead(6)), "");
+    assert_eq!(errs(&ahead(-6)), "", "an old one does nothing");
+    assert!(errs(&ahead(8)).contains("at most 7 days ahead"));
+    assert!(errs("tomorrow").contains("is not a time"));
+}
+
+#[test]
+fn the_log_level_is_described() {
+    let level = |e: Env| describe(&app(), &Environments::new().env("dev", e)).environments[0].log_level;
+    assert_eq!((level(Env::new()), level(Env::new().log_level(Level::Debug))), (None, Some(Level::Debug)));
+}
+
+#[test]
+fn telemetry() {
+    let app = App::new("shop");
+    let with = |t: rondine::otel::Config| Environments::new().env("dev", Env::new().target(local::target()).telemetry(t));
+    let good = with(otlp("https://otlp.eu01.nr-data.net").header_secret("api-key", "NEW_RELIC_KEY"));
+    assert_eq!(check(&app.manifest(), &good), Vec::<String>::new());
+    let d = describe(&app, &good);
+    let e = &d.environments[0];
+    assert!(e.secrets.contains("NEW_RELIC_KEY"), "`rondine secret set` accepts it");
+    assert_eq!(e.telemetry.as_ref().unwrap().environment, "dev");
+    assert_eq!(check(&app.manifest(), &with(otlp("http://localhost:4318").header("x-team", "a"))), Vec::<String>::new());
+    for (bad, why) in [
+        (otlp("http://otlp.example.com"), "https://"),
+        (otlp("https://"), "https://"),
+        (otlp("https://otlp.example.com/v1/logs/"), "leave `/v1/...` out"),
+        (otlp("https://user:pw@otlp.example.com"), "no credentials"),
+        (otlp("https://otlp.example.com").header("a b", "1"), "not a valid header"),
+        (otlp("https://otlp.example.com").header("Content-Type", "x"), "can't be changed"),
+        (otlp("https://otlp.example.com").header("Api-Key", "x").header_secret("api-key", "K"), "set twice"),
+        (otlp("https://otlp.example.com").header_secret("api-key", "new relic"), "secret"),
+    ] {
+        let errs = check(&app.manifest(), &with(bad)).join("\n");
+        assert!(errs.contains(why), "{why}: {errs}");
+    }
 }

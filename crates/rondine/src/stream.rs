@@ -139,6 +139,14 @@ impl Stream for BodyStream {
     }
 }
 
+impl BodyStream {
+    /// Runs `last` after the last chunk, before the client sees the end.
+    pub(crate) fn then(self, last: crate::BoxFuture<'static, ()>) -> Self {
+        let end = futures::stream::once(last).filter_map(|()| async { None });
+        BodyStream { inner: self.inner.chain(end).boxed(), keep_alive: self.keep_alive }
+    }
+}
+
 /// Applies the portable stream limits. Called by [`App::handle_http`](crate::App::handle_http)
 /// on every streaming response, so adapters only have to forward chunks.
 pub(crate) fn enforce_limits(ctx: &Ctx, body: BodyStream) -> BodyStream {

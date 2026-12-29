@@ -202,6 +202,16 @@ impl Platform for CloudflarePlatform {
     fn sleep(&self, d: Duration) -> BoxFuture<'static, ()> {
         Box::pin(send(worker::Delay::from(d)))
     }
+    fn log(&self, line: &rondine::log::Line) {
+        use rondine::log::Level;
+        let json = line.json();
+        match line.level {
+            Level::Debug => worker::console_debug!("{json}"),
+            Level::Info => worker::console_log!("{json}"),
+            Level::Warn => worker::console_warn!("{json}"),
+            Level::Error => worker::console_error!("{json}"),
+        }
+    }
     fn var(&self, name: &str) -> Option<String> {
         match self.env.var(name) {
             Ok(v) => Some(v.to_string()),

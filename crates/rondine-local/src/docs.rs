@@ -59,6 +59,7 @@ impl Row {
                 origin: self.origin,
                 updated_at: Timestamp::from_millis(self.updated_at),
                 deleted: self.deleted,
+                trace: None,
             },
         })
     }
@@ -163,6 +164,7 @@ impl SqliteDocStore {
             origin: self.region.clone(),
             updated_at: now,
             deleted: deleting,
+            trace: op.trace.clone(),
         };
         let body = match &op.kind {
             WriteKind::Put(v) => Some(serde_json::to_string(v)?),
@@ -406,6 +408,7 @@ impl DocStore for SqliteDocStore {
             condition: Condition::Etag(etag),
             indexes,
             expires_at: expires_at.map(Timestamp::from_millis),
+            trace: op.trace.clone(),
         };
         let meta = self.apply(&tx, &write, now)?;
         tx.commit().map_err(sql)?;

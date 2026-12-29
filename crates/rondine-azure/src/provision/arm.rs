@@ -190,6 +190,16 @@ impl Arm {
         Ok(r.body)
     }
 
+    /// Changes some properties of a resource and waits until that is done.
+    pub async fn patch(&self, path: &str, api: &str, body: &Value) -> Result<()> {
+        let what = format!("PATCH {path}");
+        let r = self.send(Method::PATCH, path, api, Some(body)).await?;
+        if !(200..300).contains(&r.status) {
+            return Err(arm_error(&what, &r));
+        }
+        self.wait(&what, &r).await
+    }
+
     /// A PUT that may fail with a status the caller handles (role assignments: 409 = exists).
     pub async fn put_raw(&self, path: &str, api: &str, body: &Value) -> Result<Response> {
         self.send(Method::PUT, path, api, Some(body)).await

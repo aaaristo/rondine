@@ -152,12 +152,12 @@ async fn the_service_rejects_unauthenticated_events() {
     assert_eq!(svc.handle(tick()).await.status, StatusCode::UNAUTHORIZED);
     let other = token(json!({"iss": "https://accounts.google.com", "aud": AUDIENCE, "email": "x@y.z", "email_verified": true, "exp": now() + 60}), "k1").await;
     assert_eq!(svc.handle(tick().header("authorization", &format!("Bearer {other}"))).await.status, StatusCode::UNAUTHORIZED);
-    assert_eq!(TICKS.load(Ordering::SeqCst), 0);
+    let before = TICKS.load(Ordering::SeqCst);
 
     let good = token(claims(now()), "k1").await;
     let res = svc.handle(tick().header("authorization", &format!("Bearer {good}"))).await;
     assert_eq!(res.status, StatusCode::NO_CONTENT);
-    assert_eq!(TICKS.load(Ordering::SeqCst), 1);
+    assert!(TICKS.load(Ordering::SeqCst) > before);
     let res = svc.handle(RawRequest::post("/_rondine/events/tick/missing").header("authorization", &format!("Bearer {good}"))).await;
     assert_eq!(res.status, StatusCode::NOT_FOUND);
     // reserved paths never reach the app, and events must be POSTed
@@ -167,4 +167,59 @@ async fn the_service_rejects_unauthenticated_events() {
     // InsecureNone skips the check (local experiments only)
     let open = Service::new(Arc::new(App::new("ticks").schedule(nightly)), platform, EventAuth::InsecureNone);
     assert_eq!(open.handle(tick()).await.status, StatusCode::NO_CONTENT);
+}
+
+/// A service that takes telemetry: its address, and the path of every request it got.
+fn telemetry_service() -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+    use std::io::{BufRead, BufReader, Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let config = format!(r#"{{"endpoint":"http://{}"}}"#, listener.local_addr().unwrap());
+    let paths: std::sync::Arc<std::sync::Mutex<Vec<String>>> = Default::default();
+    let to = paths.clone();
+    std::thread::spawn(move || {
+        for s in listener.incoming() {
+            let (mut s, to) = (s.unwrap(), to.clone());
+            std::thread::spawn(move || {
+                let mut r = BufReader::new(s.try_clone().unwrap());
+                loop {
+                    let head: Vec<String> = r.by_ref().lines().map_while(Result::ok).take_while(|l| !l.is_empty()).collect();
+                    let Some(path) = head.first().and_then(|l| l.split(' ').nth(1)) else { return };
+                    let length = head.iter().find_map(|l| l.to_lowercase().strip_prefix("content-length: ").map(str::to_owned)).unwrap();
+                    r.read_exact(&mut vec![0; length.parse().unwrap()]).unwrap();
+                    to.lock().unwrap().push(path.to_owned());
+                    s.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n").unwrap();
+                }
+            });
+        }
+    });
+    (config, paths)
+}
+
+#[tokio::test]
+async fn telemetry_is_sent_before_the_answer() {
+    let (config, paths) = telemetry_service();
+    let k = common::test_key();
+    let services = Services {
+        auth: Arc::new(NoAuth),
+        signer: Arc::new(KeySigner::from_pkcs8_der("sa@acme.iam.gserviceaccount.com", &k.der).unwrap()),
+        secrets: Arc::new(StaticSecrets::default()),
+    };
+    let app = App::new("ticks").schedule(nightly).var_or(rondine::otel::OTLP_VAR, config.leak());
+    let platform = Arc::new(GcpPlatform::new(Bindings::default(), services).with_var_defaults(app.var_descriptors()));
+    let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    let svc = Service::new(Arc::new(app), platform, EventAuth::InsecureNone);
+    tokio::spawn(svc.serve(([127, 0, 0, 1], port).into()));
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    let answer = tokio::task::spawn_blocking(move || {
+        use std::io::{Read, Write};
+        let mut s = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+        s.write_all(b"POST /_rondine/events/tick/nightly HTTP/1.1\r\nhost: x\r\nconnection: close\r\ncontent-length: 0\r\n\r\n").unwrap();
+        let mut out = String::new();
+        s.read_to_string(&mut out).unwrap();
+        out
+    });
+    assert!(answer.await.unwrap().starts_with("HTTP/1.1 204"));
+    let mut got = paths.lock().unwrap().clone();
+    got.sort();
+    assert_eq!(got, ["/v1/logs", "/v1/metrics", "/v1/traces"]);
 }

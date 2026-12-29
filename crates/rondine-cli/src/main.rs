@@ -9,6 +9,8 @@ mod cloud;
 mod describe;
 mod extension;
 mod init;
+mod logs;
+mod metrics;
 mod project;
 mod release;
 mod start;
@@ -69,6 +71,9 @@ enum Cmd {
         /// Delete local data before starting.
         #[arg(long)]
         fresh: bool,
+        /// Log everything that goes in and out, with its contents (secrets are hidden).
+        #[arg(long)]
+        payloads: bool,
     },
     /// Run the workspace tests (`cargo test --workspace`).
     Test {
@@ -148,6 +153,33 @@ enum Cmd {
         #[arg(long)]
         target: Option<String>,
     },
+    /// Show how often the app ran, failures, durations and queues, as each cloud measures them.
+    Metrics {
+        env: Option<String>,
+        #[arg(long)]
+        target: Option<String>,
+        /// How far to look back: 15m, 2h, 3d.
+        #[arg(long, default_value = "1h")]
+        since: String,
+    },
+    /// Show the log lines of every target of an environment, in order of time.
+    Logs {
+        env: Option<String>,
+        #[arg(long)]
+        target: Option<String>,
+        /// How far to look back: 90s, 15m, 2h, 3d.
+        #[arg(long, default_value = "1h")]
+        since: String,
+        /// The lowest level to show: debug, info, warn or error.
+        #[arg(long)]
+        level: Option<String>,
+        /// Only this trace: the `rondine-trace-id` header of an answer.
+        #[arg(long)]
+        trace: Option<String>,
+        /// Keep showing new lines until Ctrl+C.
+        #[arg(long, short)]
+        follow: bool,
+    },
     /// Remove an environment's function and triggers; data is kept unless --delete-data.
     Down {
         env: String,
@@ -199,8 +231,8 @@ fn main() -> ExitCode {
     let result = match cli.cmd {
         Cmd::Init { dir, name, rondine_path, rondine_git } => init::init(&dir, name, rondine_path, rondine_git),
         Cmd::Describe { json } => project::discover(cli.deploy.as_deref()).and_then(|p| describe::run(&p, json)),
-        Cmd::Start { env, regions, port, chaos, no_watch, fresh } => project::discover(cli.deploy.as_deref())
-            .and_then(|p| start::run(&p, start::Options { env, regions, port, chaos, watch: !no_watch, fresh })),
+        Cmd::Start { env, regions, port, chaos, no_watch, fresh, payloads } => project::discover(cli.deploy.as_deref())
+            .and_then(|p| start::run(&p, start::Options { env, regions, port, chaos, watch: !no_watch, fresh, payloads })),
         Cmd::Test { args } => project::discover(cli.deploy.as_deref()).and_then(|p| {
             let status = std::process::Command::new("cargo")
                 .arg("test")
@@ -224,6 +256,10 @@ fn main() -> ExitCode {
             cloud_cmd(cli.deploy, cloud::Command::Up { yes, artifact, data: Some(data) }, Some(env), target)
         }
         Cmd::Status { env, target } => cloud_cmd(cli.deploy, cloud::Command::Status, env, target),
+        Cmd::Metrics { env, target, since } => cloud_cmd(cli.deploy, cloud::Command::Metrics { since }, env, target),
+        Cmd::Logs { env, target, since, level, trace, follow } => {
+            cloud_cmd(cli.deploy, cloud::Command::Logs(logs::Options { since, level, trace, follow }), env, target)
+        }
         Cmd::Down { env, target, delete_data, yes } => {
             cloud_cmd(cli.deploy, cloud::Command::Down { yes, delete_data }, Some(env), target)
         }

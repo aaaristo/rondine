@@ -5,6 +5,8 @@
 use rondine::assets::AssetSet;
 use std::sync::Arc;
 use crate::describe::describe;
+use crate::logs;
+use crate::metrics;
 use crate::extension::{self, Phase};
 use crate::project::Project;
 use crate::release::{self, Files, Release};
@@ -20,6 +22,8 @@ pub enum Command {
     /// `None` undoes the last one.
     Rollback { to: Option<String>, yes: bool },
     Status,
+    Logs(logs::Options),
+    Metrics { since: String },
     Down { yes: bool, delete_data: bool },
     Login,
     SecretSet { name: String },
@@ -209,6 +213,7 @@ fn print_plan(target: &str, plan: &PlanView) {
 // ------------------------------------------------------------- per-provider glue
 
 /// One target, in its provider's terms, with clients.
+#[allow(clippy::large_enum_variant)] // there are only a few, never many
 enum TargetCtx {
     Aws(rondine_aws::provision::TargetSpec, rondine_aws::provision::Clients),
     Azure(rondine_azure::provision::TargetSpec, rondine_azure::provision::Clients),
@@ -260,11 +265,21 @@ async fn target_ctx(app: &str, env: &Env<'_>, t: &Value, assets: Option<Arc<Asse
     let region = t["region"].as_str().unwrap_or_default().to_owned();
     let mut vars = strings(&env.json["vars"]);
     vars.extend(strings(&env.json["extension_vars"][&name]));
+    if let Some(level) = env.json["log_level"].as_str() {
+        vars.insert(rondine::log::LEVEL_VAR.to_owned(), level.to_owned());
+    }
+    if let Some(until) = env.json["log_payloads_until"].as_str() {
+        vars.insert(rondine::watch::PAYLOADS_VAR.to_owned(), until.to_owned());
+    }
+    if env.json["telemetry"].is_object() {
+        vars.insert(rondine::otel::OTLP_VAR.to_owned(), env.json["telemetry"].to_string());
+    }
     let secret_refs = strings(&t["secret_refs"]);
     let allowed_origins: Vec<String> = string_list(&env.json["allowed_origins"]);
     let suffix = t["suffix"].as_str().map(str::to_owned);
     let lock_data = env.lock_data();
     let backup_days = env.json["backup_days"].as_u64().map(|d| d as u32);
+    let log_days = t["log_days"].as_u64().map(|d| d as u32);
     let private = env.json["private"] == true;
     let callees: BTreeMap<String, rondine::calls::Callee> = serde_json::from_value(env.json["callees"].clone()).unwrap_or_default();
     Ok(match Provider::of(t)? {
@@ -282,6 +297,7 @@ async fn target_ctx(app: &str, env: &Env<'_>, t: &Value, assets: Option<Arc<Asse
                 allowed_origins,
                 data: None,
                 lock_data,
+                log_days,
                 backup_days,
                 assets,
                 private,
@@ -307,10 +323,13 @@ async fn target_ctx(app: &str, env: &Env<'_>, t: &Value, assets: Option<Arc<Asse
                 data: None,
                 data_since: None,
                 lock_data,
+                log_days,
                 backup_days,
                 assets,
                 private,
                 app_registration: t["app_registration"].as_str().map(str::to_owned),
+                // a deploy crate built with an older version doesn't say
+                logs: serde_json::from_value(t["logs"].clone()).unwrap_or_default(),
                 callees,
             };
             TargetCtx::Azure(spec, rondine_azure::provision::Clients::developer(tenant.as_deref()))
@@ -604,6 +623,28 @@ impl TargetCtx {
         })
     }
 
+    fn keeps_logs(&self) -> bool {
+        !matches!(self, TargetCtx::Azure(t, _) if t.logs == rondine_azure::provision::Logs::Off)
+    }
+
+    async fn logs(&self, q: &rondine::log::Query, now: rondine::Timestamp) -> Result<Vec<rondine::log::Stored>, String> {
+        match self {
+            TargetCtx::Aws(t, c) => rondine_aws::provision::logs(c, t, q).await.map_err(s),
+            TargetCtx::Gcp(t, c) => rondine_gcp::provision::logs(c, t, q).await.map_err(s),
+            TargetCtx::Cloudflare(t, c) => rondine_cloudflare::provision::logs(c, t, q, now).await.map_err(s),
+            TargetCtx::Azure(t, c) => rondine_azure::provision::logs(c, t, q).await.map_err(s),
+        }
+    }
+
+    async fn metrics(&self, m: &Manifests, w: rondine::metrics::Window) -> Result<rondine::metrics::Metrics, String> {
+        match self {
+            TargetCtx::Aws(t, c) => rondine_aws::provision::metrics(c, t, &m.aws, w).await.map_err(s),
+            TargetCtx::Azure(t, c) => rondine_azure::provision::metrics(c, t, &m.azure, w).await.map_err(s),
+            TargetCtx::Gcp(t, c) => rondine_gcp::provision::metrics(c, t, &m.gcp, w).await.map_err(s),
+            TargetCtx::Cloudflare(t, c) => rondine_cloudflare::provision::metrics(c, t, &m.cloudflare, w).await.map_err(s),
+        }
+    }
+
     async fn down(&self, m: &Manifests, delete_data: bool, log: &(dyn Fn(String) + Sync)) -> Result<(), String> {
         match self {
             TargetCtx::Aws(t, c) => rondine_aws::provision::down(c, t, &m.aws, delete_data, log).await.map_err(s),
@@ -744,6 +785,11 @@ fn runtime() -> Result<tokio::runtime::Runtime, String> {
     tokio::runtime::Builder::new_multi_thread().enable_all().build().map_err(s)
 }
 
+fn now() -> rondine::Timestamp {
+    let since = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+    rondine::Timestamp::from_millis(since.as_millis() as i64)
+}
+
 fn confirm(question: &str, expected: &str) -> bool {
     print!("{question} ");
     let _ = std::io::stdout().flush();
@@ -783,6 +829,16 @@ fn local_secrets(p: &Project) -> BTreeMap<String, String> {
     std::fs::read_to_string(local_secrets_path(p)).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default()
 }
 
+/// The manifest with the secrets that only the environment's telemetry needs.
+fn with_telemetry(mut manifest: Value, env: &Env<'_>) -> Value {
+    for name in env.json["telemetry"]["secret_headers"].as_object().into_iter().flat_map(|h| h.values()) {
+        if let Some(have) = manifest["secrets"].as_array_mut().filter(|a| !a.iter().any(|s| s["name"] == *name)) {
+            have.push(serde_json::json!({ "name": name }));
+        }
+    }
+    manifest
+}
+
 fn check_secret(declared: &[String], env: &Env<'_>, name: &str) -> Result<(), String> {
     if !declared.iter().any(|d| d == name) {
         return Err(format!("the app does not declare a secret named `{name}`"));
@@ -800,7 +856,7 @@ const NO_COPIES: &str = "Cloudflare can't restore tables into a copy; `rondine r
 pub fn run(p: &Project, cmd: Command, sel: Selection) -> Result<(), String> {
     let d = describe(p)?;
     let env = select(&d, &sel)?;
-    let manifest = &d["manifest"];
+    let manifest = &with_telemetry(d["manifest"].clone(), &env);
     let app = manifest["app"].as_str().unwrap_or_default().to_owned();
     let declared_secrets: Vec<String> =
         manifest["secrets"].as_array().into_iter().flatten().filter_map(|s| s["name"].as_str().map(str::to_owned)).collect();
@@ -853,7 +909,7 @@ pub fn run(p: &Project, cmd: Command, sel: Selection) -> Result<(), String> {
             };
             check_release(&release, &app, &env)?;
             // code and resources always come from the same release
-            let manifests = Manifests::from_json(&release.manifest)?;
+            let manifests = Manifests::from_json(&with_telemetry(release.manifest.clone(), &env))?;
             let built = load_built(&release, &dir, &env)?;
             println!("rondine: release {}", release.id);
             let data = match &cmd {
@@ -967,6 +1023,104 @@ pub fn run(p: &Project, cmd: Command, sel: Selection) -> Result<(), String> {
             }
             Ok(())
         }),
+        Command::Metrics { since } => {
+            let until = now();
+            let w = rondine::metrics::Window { since: until - logs::parse_since(&since)?, until };
+            rt.block_on(async {
+                let manifests = Manifests::from_json(manifest)?;
+                let mut targets = Vec::new();
+                for t in &env.targets {
+                    targets.push(target_ctx(&app, &env, t, None).await?);
+                }
+                let read = targets.iter().map(|t| async {
+                    let q = rondine::log::Query { since: w.since, trace: None };
+                    let lines = async { if t.keeps_logs() { Some(t.logs(&q, until).await) } else { None } };
+                    futures::join!(t.metrics(&manifests, w), lines)
+                });
+                let mut failed = 0;
+                for (t, (cloud, lines)) in targets.iter().zip(futures::future::join_all(read).await) {
+                    println!("{} (last {since}):", t.target());
+                    match cloud {
+                        Ok(m) => metrics::from_cloud(&m).iter().for_each(|l| println!("{}", l.trim_end())),
+                        // one cloud's trouble doesn't hide the others
+                        Err(e) => {
+                            println!("  {e}");
+                            failed += 1;
+                        }
+                    }
+                    println!();
+                    match lines {
+                        Some(Ok(lines)) => {
+                            let rows = metrics::from_logs(&lines);
+                            rows.iter().for_each(|l| println!("{}", l.trim_end()));
+                            if let (true, Some(a), Some(b)) = (lines.len() >= rondine::log::MAX_STORED, lines.first(), lines.last()) {
+                                println!("  only from {} lines, {} to {}; the numbers above are complete", lines.len(), a.time, b.time);
+                            }
+                            if !rows.is_empty() {
+                                println!();
+                            }
+                        }
+                        Some(Err(e)) => println!("  could not read the logs: {e}\n"),
+                        None => {}
+                    }
+                }
+                if failed > 0 {
+                    return Err(format!("cannot read the metrics of {failed} of {} targets", targets.len()));
+                }
+                Ok(())
+            })
+        }
+        Command::Logs(o) => {
+            let level = o.level.as_deref().map(logs::parse_level).transpose()?;
+            let trace = o.trace.as_deref().map(logs::parse_trace).transpose()?;
+            let start = now() - logs::parse_since(&o.since)?;
+            rt.block_on(async {
+                let mut targets = Vec::new();
+                for t in &env.targets {
+                    let t = target_ctx(&app, &env, t, None).await?;
+                    if t.keeps_logs() {
+                        targets.push(t);
+                    } else {
+                        eprintln!("{}: logs are turned off (`.no_logs()`)", t.target());
+                    }
+                }
+                if targets.is_empty() {
+                    return Err("no target of this environment keeps logs".to_owned());
+                }
+                let width = targets.iter().map(|t| t.target().len()).max().unwrap_or(0);
+                let (mut printer, mut since, mut first) = (logs::Printer::default(), start, true);
+                loop {
+                    let (mut lines, mut failed) = (Vec::new(), 0);
+                    let at = now();
+                    for t in &targets {
+                        match t.logs(&rondine::log::Query { since, trace: trace.clone() }, at).await {
+                            Ok(found) => {
+                                if found.len() >= rondine::log::MAX_STORED {
+                                    eprintln!("{}: only {} lines are shown; use a shorter --since or --trace", t.target(), found.len());
+                                }
+                                lines.extend(found.into_iter().map(|l| (t.target().to_owned(), l)));
+                            }
+                            // one cloud's trouble doesn't hide the lines of the others
+                            Err(e) => {
+                                eprintln!("{}: {e}", t.target());
+                                failed += 1;
+                            }
+                        }
+                    }
+                    for line in printer.next(lines, level, width) {
+                        println!("{line}");
+                    }
+                    if failed > 0 && (!o.follow || (first && failed == targets.len())) {
+                        return Err(format!("cannot read the logs of {failed} of {} targets", targets.len()));
+                    }
+                    if !o.follow {
+                        return Ok(());
+                    }
+                    (since, first) = (logs::next_since(start, at), false);
+                    tokio::time::sleep(logs::POLL).await;
+                }
+            })
+        }
         Command::Down { yes, delete_data } => rt.block_on(async {
             let manifests = Manifests::from_json(manifest)?;
             let what = if delete_data {
@@ -1139,7 +1293,7 @@ async fn login(app: &str, env: &Env<'_>, t: &Value) -> Result<(), String> {
     if Provider::of(t)? == Provider::Cloudflare && std::env::var("CLOUDFLARE_API_TOKEN").is_err() {
         return Err(format!(
             "{name}: Cloudflare uses an API token: create one in the Cloudflare dashboard (Workers, D1, R2 and Queues edit \
-             permissions on the target's account) and set CLOUDFLARE_API_TOKEN"
+             permissions on the target's account, and Workers Observability read for `rondine logs`) and set CLOUDFLARE_API_TOKEN"
         ));
     }
     if let Ok(st) = target_ctx(app, env, t, None).await?.status().await {
@@ -1193,6 +1347,14 @@ async fn login(app: &str, env: &Env<'_>, t: &Value) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn telemetry_brings_its_secret() {
+        let json = serde_json::json!({ "telemetry": { "endpoint": "https://x", "secret_headers": { "api-key": "K", "other": "S" } } });
+        let env = Env { name: "prod".to_owned(), production: false, targets: vec![], leader: None, json: &json, local: false };
+        let m = with_telemetry(serde_json::json!({ "secrets": [{ "name": "S" }] }), &env);
+        assert_eq!(m["secrets"], serde_json::json!([{ "name": "S" }, { "name": "K" }]));
+    }
 
     #[test]
     fn aws_sign_in_follows_the_profile() {

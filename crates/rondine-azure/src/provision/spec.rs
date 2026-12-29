@@ -89,6 +89,18 @@ impl ManifestSpec {
     }
 }
 
+/// Where log lines go.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Logs {
+    /// This target's own Application Insights component.
+    #[default]
+    Managed,
+    /// An existing component, by its resource ID. Never changed or deleted.
+    Existing(String),
+    Off,
+}
+
 /// One Azure target in one environment.
 #[derive(Debug, Clone)]
 pub struct TargetSpec {
@@ -121,12 +133,15 @@ pub struct TargetSpec {
     pub lock_data: Option<bool>,
     /// Days of backups to keep: 0 turns them off, `None` leaves them as they are.
     pub backup_days: Option<u32>,
+    /// Days to keep logs; `None` leaves that as it is.
+    pub log_days: Option<u32>,
     /// The web app's static files; uploaded before the app switches to them.
     pub assets: Option<std::sync::Arc<rondine::assets::AssetSet>>,
     /// Only apps that declare a call to this one can reach it.
     pub private: bool,
     /// Private through this Entra ID app registration (a name or a client ID) instead of function keys.
     pub app_registration: Option<String>,
+    pub logs: Logs,
     /// Where called apps run, if not in the environment and target with this one's names.
     pub callees: std::collections::BTreeMap<String, rondine::calls::Callee>,
 }
@@ -239,6 +254,10 @@ impl Names {
     pub fn plan(&self) -> String {
         fit(&format!("{}-plan", self.base), 40)
     }
+    /// The Log Analytics workspace (4-63 characters) and the Application Insights component on it.
+    pub fn logs(&self) -> String {
+        format!("{}-logs", fit(&dns(&self.base), 63 - 5))
+    }
     /// A logical bucket's blob container (logical names fit the 3-63 limit).
     pub fn blob_container(&self, logical: &str) -> String {
         logical.to_owned()
@@ -274,9 +293,11 @@ pub(crate) mod tests {
             data_since: None,
             lock_data: None,
             backup_days: None,
+            log_days: None,
             assets: None,
             private: false,
             app_registration: None,
+            logs: Logs::Managed,
             callees: Default::default(),
         }
     }
@@ -304,6 +325,7 @@ pub(crate) mod tests {
                 assert!(valid_dns(&kv, 3, 24, true) && kv.starts_with(|c: char| c.is_ascii_lowercase()), "{kv}");
                 assert!(valid_dns(&n.function_app(), 2, 60, true), "{}", n.function_app());
                 assert!(n.plan().len() <= 40);
+                assert!(valid_dns(&n.logs(), 4, 63, true), "{}", n.logs());
             }
         }
         let n = Names::new(&target());

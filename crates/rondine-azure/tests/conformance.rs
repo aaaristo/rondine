@@ -357,7 +357,8 @@ async fn patch_details(docs: Arc<dyn DocStore>) {
         condition: Condition::None,
         indexes: vec![],
         expires_at: None,
-    };
+            trace: None,
+        };
     let op = |sk: &str, conditions: Vec<(&str, FieldTest)>, set: Vec<(&str, serde_json::Value)>, add: Vec<(&str, i64)>| PatchOp {
         table: table.into(),
         pk: "pd".into(),
@@ -365,7 +366,8 @@ async fn patch_details(docs: Arc<dyn DocStore>) {
         conditions: conditions.into_iter().map(|(f, test)| FieldCondition { field: f.into(), test }).collect(),
         set: set.into_iter().map(|(k, v)| (k.to_owned(), v)).collect(),
         add: add.into_iter().map(|(k, v)| (k.to_owned(), v)).collect(),
-    };
+            trace: None,
+        };
     let body = json!({"n": null, "f": 1.5, "s": "x", "i": 7, "o": {"a": [1, 2]}, "a/b~c": 1});
     docs.write(put("d", body.clone())).await.unwrap();
     let before = docs.get(table, "pd", "d").await.unwrap().unwrap();

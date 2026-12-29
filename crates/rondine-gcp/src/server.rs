@@ -99,7 +99,9 @@ impl Service {
                 let mut raw = RawRequest::new(parts.method, &uri);
                 raw.headers = parts.headers;
                 raw.body = collected.to_bytes();
-                self.handle(raw).await
+                let res = self.handle(raw).await;
+                // Cloud Run takes the CPU away once the response is complete
+                self.app.flush_with(&self.ctx, res).await
             }
             Err(_) => ApiError::new(StatusCode::PAYLOAD_TOO_LARGE, "request body is larger than the portable 6 MB").into_response(),
         };

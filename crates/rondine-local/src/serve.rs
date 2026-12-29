@@ -13,7 +13,6 @@ use hyper_util::rt::TokioIo;
 use std::collections::HashMap;
 use std::convert::Infallible;
 use std::net::SocketAddr;
-use std::time::Instant;
 use tokio::net::TcpListener;
 
 const BLOB_PREFIX: &str = "/_rondine/blobs/";
@@ -59,7 +58,6 @@ impl LocalRuntime {
     }
 
     async fn handle_hyper(&self, req: hyper::Request<Incoming>) -> hyper::Response<ResBody> {
-        let started = Instant::now();
         let (parts, body) = req.into_parts();
         let uri = parts.uri.path_and_query().map(|p| p.as_str().to_owned()).unwrap_or_else(|| "/".to_owned());
         let res = match Limited::new(body, MAX_BODY_BYTES).collect().await {
@@ -81,8 +79,6 @@ impl LocalRuntime {
             }
             Err(_) => ApiError::new(StatusCode::PAYLOAD_TOO_LARGE, "request body is larger than the portable 6 MB").into_response(),
         };
-        let path = uri.split('?').next().unwrap_or("/");
-        println!("{} {} -> {} ({} ms)", parts.method, path, res.status.as_u16(), started.elapsed().as_millis());
         let mut builder = hyper::Response::builder().status(res.status);
         if let Some(h) = builder.headers_mut() {
             h.extend(res.headers);

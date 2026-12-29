@@ -13,6 +13,10 @@ pub struct Binding {
     pub existing: Value,
 }
 
+fn days(d: std::time::Duration) -> u32 {
+    (d.as_secs() / 86_400) as u32
+}
+
 macro_rules! common_target_methods {
     () => {
         /// Sets up something Rondine doesn't know about, with `preview`, `up` and `down`
@@ -43,6 +47,8 @@ pub mod aws {
         pub bindings: Vec<Binding>,
         /// Secret name → existing Secrets Manager secret (name or ARN).
         pub secret_refs: std::collections::BTreeMap<String, String>,
+        /// Days to keep logs; `None` leaves the cloud as it is.
+        pub log_days: Option<u32>,
         pub extensions: Vec<ExtensionRef>,
     }
 
@@ -58,6 +64,7 @@ pub mod aws {
             vpc: None,
             bindings: Vec::new(),
             secret_refs: Default::default(),
+            log_days: None,
             extensions: Vec::new(),
         }
     }
@@ -110,6 +117,12 @@ pub mod aws {
         /// Uses an existing DynamoDB table for entity `T`.
         pub fn bind_table<T: Entity + Resource>(mut self, t: DynamoTable) -> Self {
             self.bindings.push(Binding { resource: ResourceRef::of::<T>(), existing: json!({ "table": t.0 }) });
+            self
+        }
+        /// How long CloudWatch keeps the app's logs: `.keep_logs(30.days())`. AWS keeps them forever
+        /// otherwise, and offers only some periods, such as 1, 7, 14, 30, 90 or 365 days.
+        pub fn keep_logs(mut self, keep: std::time::Duration) -> Self {
+            self.log_days = Some(days(keep));
             self
         }
         common_target_methods!();
@@ -172,9 +185,24 @@ pub mod azure {
         pub bindings: Vec<Binding>,
         /// The app registration that protects a private app (a name or a client ID); function keys if not set.
         pub app_registration: Option<String>,
+        pub logs: Logs,
+        /// Days to keep logs; `None` leaves the cloud as it is.
+        pub log_days: Option<u32>,
         /// Secret name → existing Key Vault secret (name in the target's vault, or a secret URI).
         pub secret_refs: std::collections::BTreeMap<String, String>,
         pub extensions: Vec<ExtensionRef>,
+    }
+
+    /// Where log lines go.
+    #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+    #[serde(rename_all = "snake_case")]
+    pub enum Logs {
+        /// An Application Insights resource Rondine creates.
+        #[default]
+        Managed,
+        /// An existing Application Insights resource, by its resource ID.
+        Existing(String),
+        Off,
     }
 
     pub fn target(name: &str) -> AzureTarget {
@@ -185,6 +213,8 @@ pub mod azure {
             subscription: None,
             resource_group: None,
             app_registration: None,
+            logs: Logs::Managed,
+            log_days: None,
             network: None,
             identity: None,
             bindings: Vec::new(),
@@ -224,6 +254,25 @@ pub mod azure {
         /// client ID is used as it is, without looking it up.
         pub fn app_registration(mut self, name: &str) -> Self {
             self.app_registration = Some(name.to_owned());
+            self
+        }
+        /// Sends log lines to an existing Application Insights resource instead of one that Rondine
+        /// creates. `resource_id` is its full ID, `/subscriptions/../components/<name>`; it may be in
+        /// another subscription. The app gets the right to write to it, so whoever deploys must be
+        /// allowed to assign roles there.
+        pub fn application_insights(mut self, resource_id: &str) -> Self {
+            self.logs = Logs::Existing(resource_id.trim_end_matches('/').to_owned());
+            self
+        }
+        /// Keeps no logs: no Application Insights, and `rondine logs` has nothing to show.
+        pub fn no_logs(mut self) -> Self {
+            self.logs = Logs::Off;
+            self
+        }
+        /// How long the Application Insights resource that Rondine creates keeps logs, 4 to 730 days:
+        /// `.keep_logs(30.days())`. Azure keeps them for 90 days otherwise; longer costs more.
+        pub fn keep_logs(mut self, keep: std::time::Duration) -> Self {
+            self.log_days = Some(days(keep));
             self
         }
         pub fn network(mut self, n: Network) -> Self {

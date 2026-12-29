@@ -103,6 +103,7 @@ impl DocRow {
             origin: self.origin.clone(),
             updated_at: Timestamp::from_millis(self.updated),
             deleted: self.deleted != 0,
+            trace: None,
         }
     }
     fn live(&self, now: i64) -> bool {
@@ -243,7 +244,7 @@ impl Partition {
         Ok(())
     }
 
-    fn next_meta(&self, now: i64, origin: &str, deleted: bool) -> Result<Meta> {
+    fn next_meta(&self, now: i64, origin: &str, deleted: bool, trace: &Option<String>) -> Result<Meta> {
         let hlc = self.clock()?.tick(Timestamp::from_millis(now));
         self.set_clock(hlc)?;
         let mut r = [0u8; 4];
@@ -254,6 +255,7 @@ impl Partition {
             origin: origin.to_owned(),
             updated_at: Timestamp::from_millis(now),
             deleted,
+            trace: trace.clone(),
         })
     }
 
@@ -339,12 +341,12 @@ impl Partition {
             let condition = if deleting && op.condition == WireCondition::None { WireCondition::Exists } else { op.condition.clone() };
             if !holds(&condition, current.as_ref(), now) {
                 if deleting && op.condition == WireCondition::None {
-                    metas.push(self.next_meta(now, origin, true)?); // nothing to delete
+                    metas.push(self.next_meta(now, origin, true, &op.trace)?); // nothing to delete
                     continue;
                 }
                 return Err(condition_error(&condition, id, &op.sk));
             }
-            let meta = self.next_meta(now, origin, deleting)?;
+            let meta = self.next_meta(now, origin, deleting, &op.trace)?;
             let version = match &op.put {
                 Some(body) => {
                     if !body.is_object() {
@@ -382,7 +384,7 @@ impl Partition {
             )));
         }
         let indexes: Vec<IndexKey> = serde_json::from_str(&row.idx)?;
-        let meta = self.next_meta(now, origin, false)?;
+        let meta = self.next_meta(now, origin, false, &p.trace)?;
         let version = Version { sk: &p.sk, body: Some(&patched), meta: &meta, exp: row.exp, indexes: &indexes };
         self.store(id, feeds, Some(row), version, fx)?;
         Ok(WireDoc { pk: id.pk.clone(), sk: p.sk.clone(), body: Some(patched), meta })

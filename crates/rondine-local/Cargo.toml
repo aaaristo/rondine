@@ -32,3 +32,5 @@ getrandom.workspace = true
 [dev-dependencies]
 rondine-conformance.workspace = true
 tokio = { workspace = true, features = ["io-util", "test-util"] }
+opentelemetry-proto = { version = "0.31", default-features = false, features = ["gen-tonic-messages", "logs", "trace", "metrics"] }
+prost = "0.14"

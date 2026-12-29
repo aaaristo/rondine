@@ -7,6 +7,9 @@ use rondine::schedule::RunPolicy;
 use rondine::ResourceKind;
 use std::collections::HashSet;
 
+/// The periods CloudWatch Logs accepts.
+const AWS_LOG_DAYS: [u32; 22] = [1, 3, 5, 7, 14, 30, 60, 90, 120, 150, 180, 365, 400, 545, 731, 1096, 1827, 2192, 2557, 2922, 3288, 3653];
+
 /// Checks a topology against the app before anything is deployed.
 pub fn check(manifest: &Manifest, envs: &Environments) -> Vec<String> {
     let mut errs = Vec::new();
@@ -127,14 +130,26 @@ pub fn check(manifest: &Manifest, envs: &Environments) -> Vec<String> {
                 errs.push(p(format!("does not set the required variable `{}`", v.name)));
             }
         }
+        let for_telemetry = |s: &str| env.telemetry.as_ref().is_some_and(|t| t.secret_headers.values().any(|x| x == s));
+        if let Some(t) = &env.telemetry {
+            errs.extend(t.problems().into_iter().map(|e| p(format!("sends telemetry, but {e}"))));
+        }
         for s in &env.secrets {
-            if !manifest.secrets.iter().any(|x| x.name == s) {
+            if !manifest.secrets.iter().any(|x| x.name == s) && !for_telemetry(s) {
                 errs.push(p(format!("provides secret `{s}`, which the app does not declare")));
             }
         }
         for s in &manifest.secrets {
             if !env.secrets.contains(s.name) {
                 errs.push(p(format!("does not provide the secret `{}` (add `.secret(\"{}\")`)", s.name, s.name)));
+            }
+        }
+        if let Some(until) = &env.log_payloads_until {
+            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64);
+            match rondine::Timestamp::parse_rfc3339(until) {
+                None => errs.push(p(format!("logs payloads until `{until}`, which is not a time such as `2027-01-05T18:00:00Z`"))),
+                Some(t) if t.as_millis() - now > 7 * 86_400_000 => errs.push(p(format!("logs payloads until {until}; at most 7 days ahead are allowed"))),
+                Some(_) => {}
             }
         }
         if let Some(days) = env.wanted_backup_days().filter(|d| *d > 0) {
@@ -152,7 +167,32 @@ pub fn check(manifest: &Manifest, envs: &Environments) -> Vec<String> {
             }
         }
         for t in &env.targets {
+            let (days, ok, offers) = match t {
+                crate::Target::Aws(a) => (a.log_days, a.log_days.is_none_or(|d| AWS_LOG_DAYS.contains(&d)), format!("{AWS_LOG_DAYS:?} days")),
+                crate::Target::Azure(a) => (a.log_days, a.log_days.is_none_or(|d| (4..=730).contains(&d)), "4 to 730 days".to_owned()),
+                _ => continue,
+            };
+            if let (Some(days), false) = (days, ok) {
+                errs.push(p(format!("keeps logs for {days} days, but target `{}` ({}) offers {offers}", t.name(), t.provider())));
+            }
+        }
+        for t in &env.targets {
             let crate::Target::Azure(a) = t else { continue };
+            if a.log_days.is_some() && a.logs != crate::azure::Logs::Managed {
+                errs.push(p(format!("target `{}`: `keep_logs` only works with the Application Insights resource Rondine creates", a.name)));
+            }
+            if let crate::azure::Logs::Existing(id) = &a.logs {
+                let parts: Vec<String> = id.split('/').map(str::to_lowercase).collect();
+                let shape = matches!(&parts[..], [e, s, _, g, _, p, k, c, _] if [e, s, g, p, k, c] == ["", "subscriptions", "resourcegroups", "providers", "microsoft.insights", "components"]);
+                let plain = |c: char| c.is_alphanumeric() || "-_.()/".contains(c);
+                if !shape || !id.chars().all(plain) || parts[1..].iter().any(String::is_empty) {
+                    errs.push(p(format!(
+                        "target `{}`: `{id}` is not the ID of an Application Insights resource; it looks like \
+                         `/subscriptions/<id>/resourceGroups/<group>/providers/Microsoft.Insights/components/<name>`",
+                        a.name
+                    )));
+                }
+            }
             let Some(name) = &a.app_registration else { continue };
             if !env.private {
                 errs.push(p(format!("target `{}` has an app registration, which only a private app uses (add `.private()`)", a.name)));
@@ -176,7 +216,7 @@ pub fn check(manifest: &Manifest, envs: &Environments) -> Vec<String> {
         }
         for t in &env.targets {
             for name in t.secret_refs().keys() {
-                if !manifest.secrets.iter().any(|x| x.name == name) {
+                if !manifest.secrets.iter().any(|x| x.name == name) && !for_telemetry(name) {
                     errs.push(p(format!("target `{}` references secret `{name}`, which the app does not declare", t.name())));
                 }
             }

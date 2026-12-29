@@ -25,7 +25,10 @@ pub mod http;
 pub mod id;
 pub mod key;
 pub mod limits;
+pub mod log;
+pub mod metrics;
 pub mod names;
+pub mod otel;
 pub mod patch;
 pub mod queue;
 pub mod resource;
@@ -35,6 +38,7 @@ pub mod store;
 pub mod stream;
 pub mod table;
 pub mod time;
+pub mod watch;
 
 pub use app::App;
 pub use blob::{Blob, BlobRange, BlobRef, Bucket, PresignedRequest};
@@ -75,6 +79,7 @@ pub mod prelude {
     pub use crate::schedule::Tick;
     pub use crate::table::{Page, PageParams};
     pub use crate::time::{DurationExt, Timestamp};
+    pub use crate::{debug, error, info, warn};
     pub use crate::{endpoint, endpoints, field, on_change, on_message, schedule, tables};
     pub use futures::{Stream, StreamExt, TryStreamExt};
     pub use serde::{Deserialize, Serialize};

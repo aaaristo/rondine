@@ -3,7 +3,7 @@
 //! state; nothing is stored anywhere else.
 
 use super::backup::{self, Protection};
-use super::restore;
+use super::{logs, restore};
 use super::spec::{ManifestSpec, Names, ScheduleSpec, TargetSpec};
 use super::{bucket_cors, build, ensure_bucket, ensure_bucket_cors, ensure_queue, ensure_table, err, read_bucket_tags, to_aws_cron, wanted_cors, write_bucket_tags, Tags, FUNCTION_TIMEOUT_SECS, QUEUE_VISIBILITY_SECS};
 use crate::attr::gsi_name;
@@ -25,6 +25,8 @@ pub struct Clients {
     pub scheduler: aws_sdk_scheduler::Client,
     pub sts: aws_sdk_sts::Client,
     pub secrets: aws_sdk_secretsmanager::Client,
+    pub logs: aws_sdk_cloudwatchlogs::Client,
+    pub cloudwatch: aws_sdk_cloudwatch::Client,
 }
 
 impl Clients {
@@ -39,6 +41,8 @@ impl Clients {
             scheduler: aws_sdk_scheduler::Client::new(sdk),
             sts: aws_sdk_sts::Client::new(sdk),
             secrets: aws_sdk_secretsmanager::Client::new(sdk),
+            logs: aws_sdk_cloudwatchlogs::Client::new(sdk),
+            cloudwatch: aws_sdk_cloudwatch::Client::new(sdk),
         }
     }
 }
@@ -192,6 +196,14 @@ fn function_env(
             env.insert(v.name.clone(), value.clone());
         }
     }
+    for name in rondine::log::SETTINGS {
+        if let Some(value) = t.vars.get(name) {
+            env.insert(name.to_owned(), value.clone());
+        }
+    }
+    if t.private {
+        env.insert(rondine::calls::PRIVATE_VAR.to_owned(), "1".to_owned());
+    }
     if let Some(v) = rondine::calls::addresses(&m.calls, &t.callees, |app, at| format!("lambda:{}", Names::new(&t.callee(app, at)).function())) {
         env.insert(rondine::calls::CALLS_VAR.to_owned(), v);
     }
@@ -266,7 +278,7 @@ pub async fn secret_set(c: &Clients, t: &TargetSpec, name: &str, value: &str) ->
     Ok(id)
 }
 
-async fn existing_queue_url(c: &Clients, name: &str) -> Result<Option<String>> {
+pub(super) async fn existing_queue_url(c: &Clients, name: &str) -> Result<Option<String>> {
     match c.sqs.get_queue_url().queue_name(name).send().await {
         Ok(o) => Ok(o.queue_url),
         Err(e) if e.as_service_error().is_some_and(|s| s.is_queue_does_not_exist()) => Ok(None),
@@ -635,6 +647,18 @@ pub async fn plan(c: &Clients, t: &TargetSpec, m: &ManifestSpec, artifact_hash: 
             steps.push(step("function", "app", &function, change));
         }
     }
+    if let Some(days) = t.log_days {
+        let group = logs::group(&n);
+        let change = match logs::retention(&c.logs, &group).await? {
+            None => Change::Create,
+            Some(Some(have)) if have == days => Change::Keep,
+            Some(have) => {
+                let have = have.map_or("forever".to_owned(), |d| format!("for {d} days"));
+                Change::Update(format!("keep for {days} days instead of {have}"))
+            }
+        };
+        steps.push(step("logs", "app", &group, change));
+    }
     let url = if func.is_some() { function_url_config(c, &function).await? } else { None };
     let url_change = match &url {
         Some(_) if t.private => Change::Delete,
@@ -979,6 +1003,12 @@ pub async fn apply(c: &Clients, t: &TargetSpec, m: &ManifestSpec, artifact: &Art
     restore::new_streams(c, t, m).await?;
     restore::set_in_use(c, t, log).await?;
 
+    if let Some(days) = t.log_days {
+        if logs::ensure_retention(&c.logs, &logs::group(&n), days).await? {
+            log(format!("logs {}, kept for {days} days", logs::group(&n)));
+        }
+    }
+
     // function
     let function = n.function();
     let env = Environment::builder().set_variables(Some(function_env(t, &n, m, &account, &queue_urls))).build();
@@ -1305,6 +1335,9 @@ pub async fn down(c: &Clients, t: &TargetSpec, m: &ManifestSpec, delete_data: bo
     if !delete_data {
         return Ok(());
     }
+    if logs::delete(c, &logs::group(&n)).await? {
+        log(format!("logs {} (deleted)", logs::group(&n)));
+    }
     // the original tables and every restored copy
     let original = Names::new(&TargetSpec { data: None, ..t.clone() });
     let copies: Vec<(String, bool)> = restore::copy_tables(c, t).await?.into_iter().map(|(_, name, _)| (name, true)).collect();
@@ -1380,6 +1413,7 @@ mod tests {
             data: None,
             lock_data: None,
             backup_days: None,
+            log_days: None,
             assets: None,
             private: false,
             callees: Default::default(),

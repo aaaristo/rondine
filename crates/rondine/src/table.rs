@@ -20,12 +20,14 @@ pub const RESERVED_PREFIX: &str = "_rn";
 
 pub struct Table<T> {
     store: Arc<dyn DocStore>,
+    /// The `traceparent` its writes carry.
+    trace: Option<String>,
     _t: PhantomData<fn() -> T>,
 }
 
 impl<T> Clone for Table<T> {
     fn clone(&self) -> Self {
-        Table { store: self.store.clone(), _t: PhantomData }
+        Table { store: self.store.clone(), trace: self.trace.clone(), _t: PhantomData }
     }
 }
 
@@ -125,7 +127,7 @@ pub(crate) fn decode<T: Entity>(d: StoredDoc) -> Result<Doc<T>> {
     Ok(Doc { value, meta: d.meta })
 }
 
-fn put_op<T: Entity>(value: &T, condition: Condition) -> Result<WriteOp> {
+fn put_op<T: Entity>(value: &T, condition: Condition, trace: &Option<String>) -> Result<WriteOp> {
     let (pk, sk, body, indexes) = encode(value)?;
     Ok(WriteOp {
         table: T::TABLE.to_owned(),
@@ -135,10 +137,11 @@ fn put_op<T: Entity>(value: &T, condition: Condition) -> Result<WriteOp> {
         condition,
         indexes,
         expires_at: value.expires_at(),
+        trace: trace.clone(),
     })
 }
 
-fn delete_op<T: Entity>(key: &Key<T>, condition: Condition) -> WriteOp {
+fn delete_op<T: Entity>(key: &Key<T>, condition: Condition, trace: &Option<String>) -> WriteOp {
     WriteOp {
         table: T::TABLE.to_owned(),
         pk: key.partition_key().to_owned(),
@@ -147,13 +150,14 @@ fn delete_op<T: Entity>(key: &Key<T>, condition: Condition) -> WriteOp {
         condition,
         indexes: Vec::new(),
         expires_at: None,
+        trace: trace.clone(),
     }
 }
 
 impl<T: Entity> Table<T> {
     #[doc(hidden)]
-    pub fn new(store: Arc<dyn DocStore>) -> Self {
-        Table { store, _t: PhantomData }
+    pub fn new(store: Arc<dyn DocStore>, trace: Option<String>) -> Self {
+        Table { store, trace, _t: PhantomData }
     }
 
     pub async fn get(&self, key: &Key<T>) -> Result<Option<Doc<T>>> {
@@ -165,17 +169,17 @@ impl<T: Entity> Table<T> {
 
     /// Creates the document; fails with `Conflict` if it already exists.
     pub async fn insert(&self, value: &T) -> Result<Meta> {
-        self.store.write(put_op(value, Condition::NotExists)?).await
+        self.store.write(put_op(value, Condition::NotExists, &self.trace)?).await
     }
 
     /// Creates or replaces the document.
     pub async fn put(&self, value: &T) -> Result<Meta> {
-        self.store.write(put_op(value, Condition::None)?).await
+        self.store.write(put_op(value, Condition::None, &self.trace)?).await
     }
 
     /// Replaces the document only if it has not changed since it was read.
     pub async fn replace(&self, doc: &Doc<T>) -> Result<Meta> {
-        self.store.write(put_op(&doc.value, Condition::Etag(doc.meta.etag.clone()))?).await
+        self.store.write(put_op(&doc.value, Condition::Etag(doc.meta.etag.clone()), &self.trace)?).await
     }
 
     /// Read-modify-write with optimistic concurrency: reads the document, applies `f`
@@ -196,7 +200,7 @@ impl<T: Entity> Table<T> {
             if value.partition_key() != key.partition_key() || value.sort_key() != key.sort_key() {
                 return Err(Error::invalid(format!("{}: update must not change the key", T::TABLE)));
             }
-            match self.store.write(put_op(&value, Condition::Etag(meta.etag))?).await {
+            match self.store.write(put_op(&value, Condition::Etag(meta.etag), &self.trace)?).await {
                 Ok(meta) => return Ok(Doc { value, meta }),
                 Err(e) if e.kind() == ErrorKind::PreconditionFailed => continue,
                 Err(e) => return Err(e),
@@ -207,7 +211,7 @@ impl<T: Entity> Table<T> {
 
     /// Deletes the document if it exists. Idempotent.
     pub async fn delete(&self, key: &Key<T>) -> Result<()> {
-        self.store.write(delete_op(key, Condition::None)).await.map(|_| ())
+        self.store.write(delete_op(key, Condition::None, &self.trace)).await.map(|_| ())
     }
 
     /// Queries one partition of the table or of a declared index.
@@ -263,6 +267,7 @@ impl<T: Entity> Table<T> {
                 conditions: Vec::new(),
                 set: Vec::new(),
                 add: Vec::new(),
+                trace: self.trace.clone(),
             },
             insert: None,
             error: None,
@@ -272,7 +277,7 @@ impl<T: Entity> Table<T> {
 
     /// Starts an atomic batch of writes within one partition.
     pub fn batch(&self, partition: Partition<T>) -> Batch<T> {
-        Batch { store: self.store.clone(), pk: partition.partition_key().to_owned(), ops: Vec::new(), error: None, _t: PhantomData }
+        Batch { store: self.store.clone(), pk: partition.partition_key().to_owned(), ops: Vec::new(), trace: self.trace.clone(), error: None, _t: PhantomData }
     }
 }
 
@@ -331,7 +336,7 @@ impl<T: Entity> Patch<T> {
         if value.partition_key() != self.op.pk || value.sort_key() != self.op.sk {
             return self.fail(Error::invalid(format!("{}: or_insert value has a different key than the patch", T::TABLE)));
         }
-        match put_op(value, Condition::NotExists) {
+        match put_op(value, Condition::NotExists, &self.op.trace) {
             Ok(op) => {
                 self.insert = Some(op);
                 self
@@ -453,6 +458,7 @@ pub struct Batch<T> {
     store: Arc<dyn DocStore>,
     pk: String,
     ops: Vec<WriteOp>,
+    trace: Option<String>,
     error: Option<Error>,
     _t: PhantomData<fn() -> T>,
 }
@@ -476,19 +482,19 @@ impl<T: Entity> Batch<T> {
         self
     }
     pub fn put(self, value: &T) -> Self {
-        let op = put_op(value, Condition::None);
+        let op = put_op(value, Condition::None, &self.trace);
         self.push(op)
     }
     pub fn insert(self, value: &T) -> Self {
-        let op = put_op(value, Condition::NotExists);
+        let op = put_op(value, Condition::NotExists, &self.trace);
         self.push(op)
     }
     pub fn replace(self, doc: &Doc<T>) -> Self {
-        let op = put_op(&doc.value, Condition::Etag(doc.meta.etag.clone()));
+        let op = put_op(&doc.value, Condition::Etag(doc.meta.etag.clone()), &self.trace);
         self.push(op)
     }
     pub fn delete(self, key: &Key<T>) -> Self {
-        let op = Ok(delete_op(key, Condition::None));
+        let op = Ok(delete_op(key, Condition::None, &self.trace));
         self.push(op)
     }
     pub async fn commit(self) -> Result<Vec<Meta>> {

@@ -67,7 +67,11 @@ pub fn host_json(m: &ManifestSpec) -> Value {
                 "batchSize": 16
             }
         },
-        "logging": { "logLevel": { "default": "Information" } }
+        "logging": {
+            "logLevel": { "default": "Information" },
+            // by default only some of the lines are kept when there are many
+            "applicationInsights": { "samplingSettings": { "isEnabled": false } }
+        }
     })
 }
 
@@ -273,6 +277,7 @@ mod tests {
         let host = host_json(&m);
         assert_eq!(host["extensions"]["queues"]["maxDequeueCount"], 8, "the largest max_attempts");
         assert_eq!(host["extensions"]["queues"]["messageEncoding"], "none");
+        assert_eq!(host["logging"]["applicationInsights"]["samplingSettings"]["isEnabled"], false, "every line is kept");
         assert_eq!(host["customHandler"]["enableForwardingHttpRequest"], true);
         assert_eq!(host["customHandler"]["enableProxyingHttpRequest"], true, "streaming responses");
         let names = |t: &TargetSpec| functions(&m, t).unwrap().into_iter().map(|(n, _)| n).collect::<Vec<_>>();

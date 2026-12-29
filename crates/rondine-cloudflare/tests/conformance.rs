@@ -49,7 +49,33 @@ fn free_port() -> u16 {
     }
 }
 
-fn target() -> TargetSpec {
+/// A service that takes telemetry: its address, and the path of every request it got.
+fn telemetry_service() -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+    use std::io::{BufRead, BufReader, Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let config = format!(r#"{{"endpoint":"http://{}"}}"#, listener.local_addr().unwrap());
+    let paths: std::sync::Arc<std::sync::Mutex<Vec<String>>> = Default::default();
+    let to = paths.clone();
+    std::thread::spawn(move || {
+        for s in listener.incoming() {
+            let (mut s, to) = (s.unwrap(), to.clone());
+            std::thread::spawn(move || {
+                let mut r = BufReader::new(s.try_clone().unwrap());
+                loop {
+                    let head: Vec<String> = r.by_ref().lines().map_while(Result::ok).take_while(|l| !l.is_empty()).collect();
+                    let Some(path) = head.first().and_then(|l| l.split(' ').nth(1)) else { return };
+                    let length = head.iter().find_map(|l| l.to_lowercase().strip_prefix("content-length: ").map(str::to_owned)).unwrap();
+                    r.read_exact(&mut vec![0; length.parse().unwrap()]).unwrap();
+                    to.lock().unwrap().push(path.to_owned());
+                    s.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n").unwrap();
+                }
+            });
+        }
+    });
+    (config, paths)
+}
+
+fn target(telemetry: &str) -> TargetSpec {
     TargetSpec {
         app: "conformance".into(),
         env: "test".into(),
@@ -57,7 +83,7 @@ fn target() -> TargetSpec {
         account: None,
         suffix: None,
         leader: true,
-        vars: Default::default(),
+        vars: [(rondine::otel::OTLP_VAR.to_owned(), telemetry.to_owned())].into(),
         secret_refs: Default::default(),
         allowed_origins: vec![rondine_conformance::ALLOWED_ORIGIN.into()],
         lock_data: None,
@@ -120,7 +146,8 @@ async fn conformance_in_local_workerd() {
     let target_dir = root.join("target/rondine-cloudflare-worker");
     tokio::task::spawn_blocking(move || build::build_worker(&wd, &target_dir, &t)).await.unwrap().expect("build the test Worker");
     let manifest = ManifestSpec::from_manifest(&rondine_conformance::app().manifest()).unwrap();
-    let toml = script::wrangler_toml(&target(), &manifest, "build/index.js", None).unwrap();
+    let (telemetry, exported) = telemetry_service();
+    let toml = script::wrangler_toml(&target(&telemetry), &manifest, "build/index.js", None).unwrap();
     std::fs::write(worker_dir.join("wrangler.toml"), toml).unwrap();
     std::fs::write(
         worker_dir.join(".dev.vars"),
@@ -152,10 +179,10 @@ async fn conformance_in_local_workerd() {
         "only the checks that need a controllable clock, or HTTP from outside (run below), may be skipped"
     );
     let passed: Vec<String> = serde_json::from_value(report["passed"].clone()).unwrap();
-    for check in ["docs_patch", "docs_patch_concurrent", "docs_get_many", "blobs_range", "fetch_outbound", "docs_versions_monotonic"] {
+    for check in ["change_trace", "docs_patch", "docs_patch_concurrent", "docs_get_many", "blobs_range", "fetch_outbound", "docs_versions_monotonic"] {
         assert!(passed.iter().any(|p| p == check), "{check} did not pass inside the Worker");
     }
-    assert_eq!(passed.len(), 20);
+    assert_eq!(passed.len(), 21);
 
     // the app's router answers through the core
     let res = http.get(format!("{base}/nope")).send().await.unwrap();
@@ -181,6 +208,9 @@ async fn conformance_in_local_workerd() {
         }
     };
     rondine_conformance::check_http(send).await.unwrap_or_else(|e| panic!("HTTP checks: {e}"));
+
+    // telemetry leaves the Worker after the answers
+    wait_for("telemetry", Duration::from_secs(10), async || ["/v1/logs", "/v1/traces", "/v1/metrics"].iter().all(|p| exported.lock().unwrap().iter().any(|e| e == p))).await;
 
     // presigned URLs: a header-free GET, a replayable PUT, and tampering is refused
     let p = get_json(&http, &format!("{base}/__test/presign")).await;

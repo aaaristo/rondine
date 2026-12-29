@@ -2,8 +2,8 @@ use crate::project::Project;
 use serde_json::Value;
 use std::process::{Command, Stdio};
 
-/// The newest protocol this CLI speaks; it also understands 1 (before allowed origins and extensions).
-const PROTOCOL: u64 = 2;
+/// The newest protocol this CLI speaks; it also understands older ones.
+const PROTOCOL: u64 = 3;
 
 /// Builds the deploy crate and asks it to describe the app and its environments.
 pub fn describe(p: &Project) -> Result<Value, String> {

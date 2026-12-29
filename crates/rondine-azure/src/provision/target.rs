@@ -7,13 +7,15 @@
 //! Cosmos DB account (serverless, strong consistency, local auth off) with one database and a
 //! container per table plus the lease container, a Key Vault (RBAC) and a Flex Consumption plan
 //! and function app with a system-assigned managed identity. The identity gets data-plane roles
-//! on exactly these resources.
+//! on exactly these resources. Log lines go to an Application Insights component on a Log
+//! Analytics workspace.
 
 use super::access::{self, Access};
 use super::arm::Arm;
+use super::logs;
 use super::restore;
 use super::package::{functions, Artifact, COSMOS_CONNECTION, STORAGE_CONNECTION};
-use super::spec::{hash, ManifestSpec, Names, TargetSpec, DEPLOYMENT_CONTAINER, LEASE_CONTAINER};
+use super::spec::{hash, Logs, ManifestSpec, Names, TargetSpec, DEPLOYMENT_CONTAINER, LEASE_CONTAINER};
 use crate::auth::{Credential, DefaultCredential, ARM_SCOPE};
 use crate::bindings::env_key;
 use crate::keyvault::{secret_url, KeyVault};
@@ -29,7 +31,7 @@ use std::time::Duration;
 
 pub(super) const API_RG: &str = "2021-04-01";
 const API_SUB: &str = "2022-12-01";
-const API_STORAGE: &str = "2023-05-01";
+pub(super) const API_STORAGE: &str = "2023-05-01";
 pub(super) const API_COSMOS: &str = "2024-11-15";
 const API_VAULT: &str = "2023-07-01";
 pub(super) const API_WEB: &str = "2024-04-01";
@@ -42,6 +44,7 @@ pub mod roles {
     pub const STORAGE_QUEUE_DATA_CONTRIBUTOR: &str = "974c5e8b-45b9-4653-ba55-5f855dd0fb88";
     pub const KEY_VAULT_SECRETS_USER: &str = "4633458b-17de-408a-b874-0445c86b69e6";
     pub const KEY_VAULT_SECRETS_OFFICER: &str = "b86a8fe4-44ce-4948-aee5-eccb2c155cd7";
+    pub const MONITORING_METRICS_PUBLISHER: &str = "3913510d-42f4-4e42-8a64-420c390055eb";
     /// Cosmos DB Built-in Data Contributor (a Cosmos DB SQL role, not an Azure RBAC role).
     pub const COSMOS_DATA_CONTRIBUTOR: &str = "00000000-0000-0000-0000-000000000002";
 }
@@ -290,7 +293,7 @@ impl Ids {
     fn resource(&self, kind: &str, name: &str) -> String {
         format!("{}/providers/{kind}/{name}", self.group())
     }
-    fn storage(&self, n: &Names) -> String {
+    pub(super) fn storage(&self, n: &Names) -> String {
         self.resource("Microsoft.Storage/storageAccounts", &n.storage_account())
     }
     pub(super) fn cosmos(&self, n: &Names) -> String {
@@ -299,14 +302,22 @@ impl Ids {
     fn vault(&self, n: &Names) -> String {
         self.resource("Microsoft.KeyVault/vaults", &n.key_vault())
     }
+    pub(super) fn workspace(&self, n: &Names) -> String {
+        self.resource("Microsoft.OperationalInsights/workspaces", &n.logs())
+    }
+    pub(super) fn insights(&self, n: &Names) -> String {
+        self.resource("Microsoft.Insights/components", &n.logs())
+    }
     fn plan(&self, n: &Names) -> String {
         self.resource("Microsoft.Web/serverfarms", &n.plan())
     }
     pub(super) fn site(&self, n: &Names) -> String {
         self.resource("Microsoft.Web/sites", &n.function_app())
     }
-    fn role_definition(&self, role: &str) -> String {
-        format!("/subscriptions/{}/providers/Microsoft.Authorization/roleDefinitions/{role}", self.sub)
+    fn role_definition(&self, scope: &str, role: &str) -> String {
+        // an existing Application Insights component can be in another subscription
+        let sub = scope.split('/').nth(2).unwrap_or(&self.sub);
+        format!("/subscriptions/{sub}/providers/Microsoft.Authorization/roleDefinitions/{role}")
     }
 }
 
@@ -330,8 +341,8 @@ fn secret_ref(t: &TargetSpec, n: &Names, name: &str) -> String {
 
 /// The app settings of the function app: the bindings contract, variables, secret references
 /// and the identity-based connections of the host and the triggers. `access` says how the apps it
-/// calls are called.
-pub fn app_settings(t: &TargetSpec, n: &Names, m: &ManifestSpec, access: &BTreeMap<String, Access>) -> BTreeMap<String, String> {
+/// calls are called, `insights` where log lines go (a connection string).
+pub fn app_settings(t: &TargetSpec, n: &Names, m: &ManifestSpec, access: &BTreeMap<String, Access>, insights: Option<&str>) -> BTreeMap<String, String> {
     let mut s = BTreeMap::new();
     let mut set = |k: &str, v: String| {
         s.insert(k.to_owned(), v);
@@ -359,6 +370,14 @@ pub fn app_settings(t: &TargetSpec, n: &Names, m: &ManifestSpec, access: &BTreeM
             set(&v.name, value.clone());
         }
     }
+    for name in rondine::log::SETTINGS {
+        if let Some(value) = t.vars.get(name) {
+            set(name, value.clone());
+        }
+    }
+    if t.private {
+        set(rondine::calls::PRIVATE_VAR, "1".to_owned());
+    }
     if let Some(v) = rondine::calls::addresses(&m.calls, &t.callees, |app, at| {
         let host = format!("{}.azurewebsites.net", Names::new(&t.callee(app, at)).function_app());
         access.get(app).unwrap_or(&Access::Key).address(app, &host)
@@ -370,6 +389,10 @@ pub fn app_settings(t: &TargetSpec, n: &Names, m: &ManifestSpec, access: &BTreeM
     }
     if !t.allowed_origins.is_empty() {
         set(ALLOWED_ORIGINS_VAR, t.allowed_origins.join(" "));
+    }
+    if let Some(connection) = insights {
+        set("APPLICATIONINSIGHTS_CONNECTION_STRING", connection.to_owned());
+        set("APPLICATIONINSIGHTS_AUTHENTICATION_STRING", "Authorization=AAD".to_owned());
     }
     // identity-based connections (system-assigned identity: the endpoint is enough)
     set("AzureWebJobsStorage__accountName", n.storage_account());
@@ -386,24 +409,26 @@ pub fn assignment_name(scope: &str, role: &str, principal: &str) -> String {
 }
 
 /// The Azure RBAC role assignments of the function app's identity: (scope, role).
-fn function_roles(ids: &Ids, n: &Names) -> Vec<(String, &'static str)> {
-    vec![
+fn function_roles(t: &TargetSpec, ids: &Ids, n: &Names) -> Vec<(String, &'static str)> {
+    let mut all = vec![
         // the host (AzureWebJobsStorage, deployments) and the app's buckets live in this account
         (ids.storage(n), roles::STORAGE_BLOB_DATA_OWNER),
         (ids.storage(n), roles::STORAGE_QUEUE_DATA_CONTRIBUTOR),
         (ids.vault(n), roles::KEY_VAULT_SECRETS_USER),
-    ]
+    ];
+    all.extend(logs::component(t, ids, n).map(|id| (id, roles::MONITORING_METRICS_PUBLISHER)));
+    all
 }
 
-fn role_assignment_body(ids: &Ids, role: &str, principal: &str, kind: &str) -> Value {
-    json!({ "properties": { "roleDefinitionId": ids.role_definition(role), "principalId": principal, "principalType": kind } })
+fn role_assignment_body(ids: &Ids, scope: &str, role: &str, principal: &str, kind: &str) -> Value {
+    json!({ "properties": { "roleDefinitionId": ids.role_definition(scope, role), "principalId": principal, "principalType": kind } })
 }
 
 async fn assign_role(c: &Clients, ids: &Ids, scope: &str, role: &str, principal: &str, kind: &str) -> Result<()> {
     let path = format!("{scope}/providers/Microsoft.Authorization/roleAssignments/{}", assignment_name(scope, role, principal));
     // a new identity takes a moment to replicate to Entra ID
     for attempt in 0..12 {
-        let r = c.arm.put_raw(&path, API_AUTH, &role_assignment_body(ids, role, principal, kind)).await?;
+        let r = c.arm.put_raw(&path, API_AUTH, &role_assignment_body(ids, scope, role, principal, kind)).await?;
         match r.status {
             200 | 201 => return Ok(()),
             409 if r.error_code() == "RoleAssignmentExists" => return Ok(()),
@@ -476,12 +501,20 @@ fn host_owned(name: &str) -> bool {
 /// The Azure services (resource providers) a target uses, with a resource type of each that
 /// every deployed target has. A new subscription has them switched off, and creating a
 /// resource through the REST API does not switch them on.
-const PROVIDERS: [(&str, &str); 4] = [
+const PROVIDERS: [(&str, &str); 6] = [
     ("Microsoft.Storage", "Microsoft.Storage/storageAccounts"),
     ("Microsoft.DocumentDB", "Microsoft.DocumentDB/databaseAccounts"),
     ("Microsoft.KeyVault", "Microsoft.KeyVault/vaults"),
     ("Microsoft.Web", "Microsoft.Web/serverfarms"),
+    ("Microsoft.OperationalInsights", "Microsoft.OperationalInsights/workspaces"),
+    ("Microsoft.Insights", "Microsoft.Insights/components"),
 ];
+
+/// Those of [`PROVIDERS`] that `t` uses.
+fn providers(t: &TargetSpec) -> Vec<(&'static str, &'static str)> {
+    let logs = ["Microsoft.OperationalInsights", "Microsoft.Insights"];
+    PROVIDERS.into_iter().filter(|(p, _)| t.logs == Logs::Managed || !logs.contains(p)).collect()
+}
 
 async fn is_registered(c: &Clients, sub: &str, provider: &str) -> Result<bool> {
     let v = c.arm.get(&format!("/subscriptions/{sub}/providers/{provider}"), API_RG).await?;
@@ -490,9 +523,9 @@ async fn is_registered(c: &Clients, sub: &str, provider: &str) -> Result<bool> {
 
 /// The providers this subscription still has to register. One with a resource in `inventory`
 /// is registered already, so a deployed target costs no extra calls (the answers are large).
-async fn unregistered(c: &Clients, sub: &str, inventory: &[Value]) -> Result<Vec<&'static str>> {
+async fn unregistered(c: &Clients, sub: &str, providers: &[(&'static str, &'static str)], inventory: &[Value]) -> Result<Vec<&'static str>> {
     let in_use = |kind: &str| inventory.iter().any(|r| r["type"].as_str().is_some_and(|k| k.eq_ignore_ascii_case(kind)));
-    let ask = PROVIDERS.iter().filter(|(_, kind)| !in_use(kind)).map(|(provider, _)| async move {
+    let ask = providers.iter().filter(|(_, kind)| !in_use(kind)).map(|(provider, _)| async move {
         Ok::<_, Error>((*provider, is_registered(c, sub, provider).await?))
     });
     Ok(futures::future::try_join_all(ask).await?.into_iter().filter(|(_, ok)| !ok).map(|(p, _)| p).collect())
@@ -534,7 +567,7 @@ pub async fn plan(c: &Clients, t: &TargetSpec, m: &ManifestSpec, artifact_hash: 
         steps.push(step("lock", "data", &ids.rg, change));
     }
     let inventory = if group.is_some() { c.arm.list(&format!("{}/resources", ids.group()), API_RG).await? } else { Vec::new() };
-    for provider in unregistered(c, &account, &inventory).await? {
+    for provider in unregistered(c, &account, &providers(t), &inventory).await? {
         steps.push(step("service", "used by the app", provider, Change::Update("register in this subscription".into())));
     }
     let find = |kind: &str, name: &str| {
@@ -556,7 +589,26 @@ pub async fn plan(c: &Clients, t: &TargetSpec, m: &ManifestSpec, artifact_hash: 
     let have_storage = top("storage account", "Microsoft.Storage/storageAccounts", "blobs and queues", n.storage_account())?;
     let have_cosmos = top("cosmos account", "Microsoft.DocumentDB/databaseAccounts", "documents", n.cosmos_account())?;
     let have_vault = top("key vault", "Microsoft.KeyVault/vaults", "secrets", n.key_vault())?;
+    let mut have_logs = false;
+    if t.logs == Logs::Managed {
+        have_logs = top("log workspace", "Microsoft.OperationalInsights/workspaces", "logs", n.logs())?;
+        top("application insights", "Microsoft.Insights/components", "logs", n.logs())?;
+    }
     let _ = top("plan", "Microsoft.Web/serverfarms", "flex consumption", n.plan())?;
+    if let (Some(days), true) = (t.log_days, have_logs) {
+        if !logs::keeps(c, &ids, &n, days).await? {
+            steps.push(step("logs", "app", &n.logs(), Change::Update(format!("keep for {days} days"))));
+        }
+    }
+
+    if t.logs != Logs::Managed && find("Microsoft.OperationalInsights/workspaces", &n.logs()).is_some() {
+        steps.push(step("log workspace", "no longer used", &n.logs(), Change::Orphan));
+    }
+    let insights = logs::existing_connection(c, t, &ids, &n).await?;
+    if let Logs::Existing(id) = &t.logs {
+        let change = if insights.is_some() { Change::Keep } else { Change::Attention("does not exist, or you may not read it".into()) };
+        steps.push(step("application insights", "existing, for logs", id.rsplit('/').next().unwrap_or(id), change));
+    }
 
     if t.backup_days.is_some_and(|d| d > 0) {
         let account = if have_cosmos { c.arm.get(&ids.cosmos(&n), API_COSMOS).await?.unwrap_or(Value::Null) } else { Value::Null };
@@ -693,10 +745,10 @@ pub async fn plan(c: &Clients, t: &TargetSpec, m: &ManifestSpec, artifact_hash: 
                 .as_object()
                 .map(|m| m.iter().filter_map(|(k, v)| Some((k.clone(), v.as_str()?.to_owned()))).collect())
                 .unwrap_or_default();
-            let want = app_settings(t, &n, m, &how);
+            let want = app_settings(t, &n, m, &how, insights.as_deref());
             let change = if artifact_hash.is_some_and(|h| Some(h) != deployed.as_deref()) {
                 Change::Update("new code".into())
-            } else if want.iter().any(|(k, v)| have.get(k) != Some(v)) || have.keys().any(|k| !want.contains_key(k) && k.starts_with("RONDINE_")) {
+            } else if want.iter().any(|(k, v)| have.get(k) != Some(v)) || have.keys().any(|k| !want.contains_key(k) && (k.starts_with("RONDINE_") || k.starts_with("APPLICATIONINSIGHTS_"))) {
                 Change::Update("configuration".into())
             } else if s["properties"]["state"].as_str().is_some_and(|st| st != "Running") {
                 Change::Update(format!("the app is {}", s["properties"]["state"]))
@@ -707,7 +759,7 @@ pub async fn plan(c: &Clients, t: &TargetSpec, m: &ManifestSpec, artifact_hash: 
 
             let principal = s["identity"]["principalId"].as_str().unwrap_or_default();
             let mut missing = 0;
-            for (scope, role) in function_roles(&ids, &n) {
+            for (scope, role) in function_roles(t, &ids, &n) {
                 let path = format!("{scope}/providers/Microsoft.Authorization/roleAssignments/{}", assignment_name(&scope, role, principal));
                 if c.arm.get(&path, API_AUTH).await?.is_none() {
                     missing += 1;
@@ -983,7 +1035,7 @@ pub async fn data_locked(c: &Clients, t: &TargetSpec, _: &ManifestSpec) -> Resul
     Ok(c.arm.get(&ids.group(), API_RG).await?.is_some_and(|g| is_locked(&g)))
 }
 
-async fn ensure_owned(c: &Clients, t: &TargetSpec, kind: &str, path: &str, api: &str, name: &str) -> Result<Option<Value>> {
+pub(super) async fn ensure_owned(c: &Clients, t: &TargetSpec, kind: &str, path: &str, api: &str, name: &str) -> Result<Option<Value>> {
     let existing = c.arm.get(path, api).await?;
     if let Some(r) = &existing {
         check_owner(kind, name, &tag_map(r), t)?;
@@ -1070,6 +1122,11 @@ pub async fn apply(c: &Clients, t: &TargetSpec, m: &ManifestSpec, artifact: &Art
             Error::invalid(format!("this app calls `{name}`, which is not deployed in env `{}`, target `{}`; deploy it first", at.env, at.target))
         })?);
     }
+    if let Logs::Existing(id) = &t.logs {
+        if logs::existing_connection(c, t, &ids, &n).await?.is_none() {
+            return Err(Error::invalid(format!("there is no Application Insights `{id}`, or you may not read it")));
+        }
+    }
     let registration = match t.app_registration.as_deref().filter(|_| t.private) {
         Some(name) => {
             let r = access::ensure_registration(c, t, &tenant, name).await?;
@@ -1080,7 +1137,7 @@ pub async fn apply(c: &Clients, t: &TargetSpec, m: &ManifestSpec, artifact: &Art
     };
 
     let inventory = c.arm.list(&format!("{}/resources", ids.group()), API_RG).await?;
-    let missing = unregistered(c, &account, &inventory).await?;
+    let missing = unregistered(c, &account, &providers(t), &inventory).await?;
     if !missing.is_empty() {
         log(format!("registering {} (can take a few minutes)", missing.join(", ")));
         register(c, &account, &missing, Duration::from_secs(10)).await?;
@@ -1172,7 +1229,17 @@ pub async fn apply(c: &Clients, t: &TargetSpec, m: &ManifestSpec, artifact: &Art
     }
 
     // compute
-    let settings = app_settings(t, &n, m, &access::access_of(&called));
+    let insights = logs::ensure(c, t, &ids, &n).await?;
+    if let Some(id) = logs::component(t, &ids, &n) {
+        log(format!("application insights {}", id.rsplit('/').next().unwrap_or(&id)));
+    }
+    if let (Logs::Managed, Some(days)) = (&t.logs, t.log_days) {
+        if !logs::keeps(c, &ids, &n, days).await? {
+            logs::keep(c, &ids, &n, days).await?;
+            log(format!("logs, kept for {days} days"));
+        }
+    }
+    let settings = app_settings(t, &n, m, &access::access_of(&called), insights.as_deref());
     ensure_owned(c, t, "plan", &ids.plan(&n), API_WEB, &n.plan()).await?;
     c.arm.put(&ids.plan(&n), API_WEB, &plan_body(t)).await?;
     let site_name = n.function_app();
@@ -1183,7 +1250,7 @@ pub async fn apply(c: &Clients, t: &TargetSpec, m: &ManifestSpec, artifact: &Art
     let principal = site["identity"]["principalId"].as_str().ok_or_else(|| Error::unavailable("the function app has no managed identity"))?.to_owned();
 
     // permissions: data-plane roles on exactly this target's resources
-    for (scope, role) in function_roles(&ids, &n) {
+    for (scope, role) in function_roles(t, &ids, &n) {
         assign_role(c, &ids, &scope, role, &principal, "ServicePrincipal").await?;
     }
     c.arm.put(&cosmos_assignment_path(&ids, &n, &principal, &db), API_COSMOS, &cosmos_assignment_body(&ids, &n, &principal, &db)).await?;
@@ -1252,7 +1319,7 @@ pub async fn status(c: &Clients, t: &TargetSpec) -> Result<Status> {
 }
 
 /// Removes the function app, its plan and its role assignments. The storage account, the
-/// Cosmos DB account and the Key Vault are kept unless `delete_data` is set; then the whole
+/// Cosmos DB account, the Key Vault and the logs are kept unless `delete_data` is set; then the whole
 /// resource group is deleted, but only if everything in it is tagged for this target.
 /// Re-runnable: what is already gone counts as removed.
 pub async fn down(c: &Clients, t: &TargetSpec, m: &ManifestSpec, delete_data: bool, log: &(dyn Fn(String) + Sync)) -> Result<()> {
@@ -1276,7 +1343,7 @@ pub async fn down(c: &Clients, t: &TargetSpec, m: &ManifestSpec, delete_data: bo
         return Ok(());
     }
     let inventory = c.arm.list(&format!("{}/resources", ids.group()), API_RG).await?;
-    for r in &inventory {
+    for r in inventory.iter().filter(|r| !logs::added_by_azure(r)) {
         let name = r["name"].as_str().unwrap_or_default();
         check_owner(r["type"].as_str().unwrap_or("resource"), name, &tag_map(r), t)?;
     }
@@ -1285,6 +1352,7 @@ pub async fn down(c: &Clients, t: &TargetSpec, m: &ManifestSpec, delete_data: bo
             log(format!("app registration {name}"));
         }
     }
+    logs::delete(c, &ids, &n).await?;
     c.arm.delete(&ids.group(), API_RG).await?;
     log(format!("resource group {} (data deleted; the key vault stays soft-deleted for 7 days and is recovered by the next `up`)", ids.rg));
     Ok(())
@@ -1297,7 +1365,7 @@ async fn remove_compute(c: &Clients, t: &TargetSpec, m: &ManifestSpec, account: 
             access::revoke(c, &a, n, site["identity"]["principalId"].as_str()).await?;
         }
         if let Some(principal) = site["identity"]["principalId"].as_str() {
-            for (scope, role) in function_roles(ids, n) {
+            for (scope, role) in function_roles(t, ids, n) {
                 let path = format!("{scope}/providers/Microsoft.Authorization/roleAssignments/{}", assignment_name(&scope, role, principal));
                 c.arm.delete(&path, API_AUTH).await?;
             }
@@ -1462,7 +1530,9 @@ mod tests {
         t.secret_refs.insert("STRIPE_KEY".into(), "https://corp.vault.azure.net/secrets/stripe".into());
         let m = manifest();
         let n = Names::new(&t);
-        let s = app_settings(&t, &n, &m, &BTreeMap::new());
+        assert!(!app_settings(&t, &n, &m, &BTreeMap::new(), None).contains_key("APPLICATIONINSIGHTS_AUTHENTICATION_STRING"));
+        let s = app_settings(&t, &n, &m, &BTreeMap::new(), Some("InstrumentationKey=x"));
+        assert_eq!(s["APPLICATIONINSIGHTS_CONNECTION_STRING"], "InstrumentationKey=x");
         assert_eq!(s["SUPPORT_EMAIL"], "help@acme.com");
         assert_eq!(s["FOOTER"], "thanks");
         assert_eq!(s["RONDINE_SECRET_WEBHOOK_TOKEN"], "WEBHOOK-TOKEN");
@@ -1526,10 +1596,18 @@ mod tests {
         let n = Names::new(&t);
         let ids = Ids::new("sub-1", &n);
         let rg = format!("/subscriptions/sub-1/resourceGroups/{}", n.resource_group());
-        for (scope, _) in function_roles(&ids, &n) {
+        for (scope, _) in function_roles(&t, &ids, &n) {
             assert!(scope.starts_with(&format!("{rg}/providers/")), "{scope} is narrower than the resource group");
         }
-        let roles: Vec<&str> = function_roles(&ids, &n).iter().map(|(_, r)| *r).collect();
+        let mut shared = t.clone();
+        shared.logs = Logs::Existing("/subscriptions/sub-2/resourceGroups/g/providers/Microsoft.Insights/components/x".into());
+        let (scope, role) = function_roles(&shared, &ids, &n).pop().unwrap();
+        assert_eq!((scope.rsplit('/').next(), role), (Some("x"), roles::MONITORING_METRICS_PUBLISHER));
+        assert!(ids.role_definition(&scope, role).starts_with("/subscriptions/sub-2/"));
+        shared.logs = Logs::Off;
+        assert!(!function_roles(&shared, &ids, &n).iter().any(|(_, r)| *r == roles::MONITORING_METRICS_PUBLISHER));
+        assert!(providers(&shared).len() == 4 && providers(&t).len() == 6);
+        let roles: Vec<&str> = function_roles(&t, &ids, &n).iter().map(|(_, r)| *r).collect();
         assert!(roles.contains(&roles::KEY_VAULT_SECRETS_USER) && !roles.contains(&roles::KEY_VAULT_SECRETS_OFFICER), "read-only secrets");
         let cosmos = cosmos_assignment_body(&ids, &n, "p", "orders");
         assert_eq!(cosmos["properties"]["scope"], format!("{}/dbs/orders", ids.cosmos(&n)));
@@ -1537,7 +1615,7 @@ mod tests {
         assert_eq!(a, assignment_name("/X", "r", "p"), "scopes are case-insensitive");
         assert_ne!(a, assignment_name("/x", "r", "q"));
         assert_eq!(a.len(), 36);
-        let body = role_assignment_body(&ids, roles::STORAGE_QUEUE_DATA_CONTRIBUTOR, "p", "ServicePrincipal");
+        let body = role_assignment_body(&ids, &ids.storage(&n), roles::STORAGE_QUEUE_DATA_CONTRIBUTOR, "p", "ServicePrincipal");
         assert_eq!(body["properties"]["roleDefinitionId"], format!("/subscriptions/sub-1/providers/Microsoft.Authorization/roleDefinitions/{}", roles::STORAGE_QUEUE_DATA_CONTRIBUTOR));
     }
 
@@ -1636,14 +1714,14 @@ mod tests {
         let (c, calls) = fake_arm(&["Microsoft.Storage"]).await;
         // a vault exists already, so Key Vault is not even asked about
         let inventory = [json!({ "type": "microsoft.keyvault/vaults", "name": "v" })];
-        let missing = unregistered(&c, "s", &inventory).await.unwrap();
-        assert_eq!(missing, ["Microsoft.DocumentDB", "Microsoft.Web"]);
+        let missing = unregistered(&c, "s", &PROVIDERS, &inventory).await.unwrap();
+        assert_eq!(missing, ["Microsoft.DocumentDB", "Microsoft.Web", "Microsoft.OperationalInsights", "Microsoft.Insights"]);
         assert!(!calls.lock().unwrap().iter().any(|l| l.contains("KeyVault") || l.starts_with("POST")), "asking changes nothing");
 
         register(&c, "s", &missing, Duration::from_millis(1)).await.unwrap();
         let calls = calls.lock().unwrap();
         let posts: BTreeSet<&str> = calls.iter().filter(|l| l.starts_with("POST")).map(String::as_str).collect();
-        assert_eq!(posts.len(), 2, "{posts:?}");
+        assert_eq!(posts.len(), 4, "{posts:?}");
         for p in &missing {
             let get = format!("GET /subscriptions/s/providers/{p}");
             assert_eq!(calls.iter().filter(|l| **l == get).count(), 3, "one check, then waits until registered");
