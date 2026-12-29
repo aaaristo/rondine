@@ -243,6 +243,7 @@ pub struct App {
     calls: Vec<&'static str>,
     assets: crate::assets::Assets,
     sensitive: Vec<&'static str>,
+    pub(crate) operations: Vec<(&'static str, crate::operate::Handler)>,
     otel: Arc<Otel>,
 }
 
@@ -262,6 +263,7 @@ impl App {
             calls: Vec::new(),
             assets: Default::default(),
             sensitive: Vec::new(),
+            operations: Vec::new(),
             otel: Default::default(),
         }
     }
@@ -522,7 +524,7 @@ impl App {
 
     /// The context of one piece of work; it notices what the work does if telemetry or the log level
     /// asks for it.
-    async fn work(&self, ctx: &Ctx, trace: Option<Trace>) -> Ctx {
+    pub(crate) async fn work(&self, ctx: &Ctx, trace: Option<Trace>) -> Ctx {
         let otel = self.otel.config(&**ctx.platform()).map(|_| self.otel.clone());
         let ctx = ctx.for_work(trace, otel);
         let lines = ctx.logs(Level::Debug);

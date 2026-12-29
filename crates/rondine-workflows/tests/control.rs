@@ -389,3 +389,45 @@ async fn events_survive_a_failure_in_order() {
     pass(&rt, 1.hours()).await;
     assert_eq!(c.get("gone").await.unwrap().unwrap().open, ["letter"]);
 }
+
+#[tokio::test]
+async fn the_rondine_command() {
+    use rondine::operate::Operation;
+    use rondine_workflows::{Ask, Details, Summary};
+    let app = || App::new("flows").workflows(workflows![order, talks]);
+    let rt = runtime(app());
+    let ask = |a: Ask| {
+        let (app, ctx) = (app(), rt.ctx().clone());
+        async move { app.handle_operation(&ctx, Operation { name: "workflows".into(), input: serde_json::to_value(a).unwrap() }).await.into_result() }
+    };
+    client(&rt, order).start("cmd", &"same".into()).await.unwrap();
+    client(&rt, order).send("cmd", "note", &"secret note").await.unwrap();
+    client(&rt, talks).start("cmd", &1).await.unwrap();
+    rt.drain().await.unwrap();
+    let (o, t, id) = ("order".to_owned(), "talks".to_owned(), "cmd".to_owned());
+
+    let all = |state| Ask::List { workflow: None, state, limit: 10 };
+    let list: Vec<Summary> = serde_json::from_value(ask(all(None)).await.unwrap()).unwrap();
+    assert_eq!(list.len(), 2);
+    let failed: Vec<Summary> = serde_json::from_value(ask(all(Some(State::Failed))).await.unwrap()).unwrap();
+    assert_eq!((failed.len(), failed[0].workflow.as_str()), (1, "order"));
+
+    let hidden = ask(Ask::Show { workflow: o.clone(), id: id.clone(), contents: false }).await.unwrap();
+    assert!(!hidden.to_string().contains("secret note"), "contents only when asked for: {hidden}");
+    let shown: Details = serde_json::from_value(ask(Ask::Show { workflow: o.clone(), id: id.clone(), contents: true }).await.unwrap()).unwrap();
+    assert_eq!(shown.done.iter().map(|d| d.name.as_str()).collect::<Vec<_>>(), ["charge", "ship", "note", "refund"]);
+    assert_eq!(shown.done[2].result, Some("secret note".into()));
+
+    fix("cmd");
+    ask(Ask::Retry { workflow: o.clone(), id: id.clone(), from: None }).await.unwrap();
+    rt.drain().await.unwrap();
+    assert_eq!(result(&rt, order, "cmd").await.0, State::Completed);
+    ask(Ask::Pause { workflow: t.clone(), id: id.clone(), reason: "why".into() }).await.unwrap();
+    assert_eq!(result(&rt, talks, "cmd").await, (State::Paused, None, "why".into()));
+    ask(Ask::Resume { workflow: t.clone(), id: id.clone() }).await.unwrap();
+    ask(Ask::Cancel { workflow: t, id: id.clone(), reason: "enough".into() }).await.unwrap();
+    rt.drain().await.unwrap();
+    assert_eq!(result(&rt, talks, "cmd").await.0, State::Cancelled);
+    let e = ask(Ask::Retry { workflow: "ordr".into(), id, from: None }).await.unwrap_err();
+    assert!(e.message().contains("it has order, talks"), "{e}");
+}

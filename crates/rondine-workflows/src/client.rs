@@ -123,26 +123,7 @@ impl<W: Workflow> Client<W> {
     /// Up to `limit` runs in `state`: those that are due first, or the latest ones that finished.
     /// The list may be a moment behind.
     pub async fn list(&self, state: State, limit: usize) -> Result<Vec<Info<W::Output>>> {
-        let group = match state {
-            State::Running => "open",
-            State::Paused => "paused",
-            _ => "closed",
-        };
-        let shards = futures::future::try_join_all((0..SHARDS).map(|shard| {
-            let mut q = self.ctx.table::<Row>().query(index_partition(W::NAME, group, shard));
-            if state.is_finished() {
-                q = q.desc();
-            }
-            let found = q.stream().map_ok(Doc::into_inner);
-            async move {
-                let fits = found.try_filter_map(|row| async move { Ok(row.run().filter(|r| r.state == state).cloned()) });
-                futures::StreamExt::take(fits, limit).try_collect::<Vec<Run>>().await
-            }
-        }))
-        .await?;
-        let mut all: Vec<Run> = shards.into_iter().flatten().collect();
-        all.sort_by_key(|r| r.finished.map_or(r.check_at.as_millis(), |t| -t.as_millis()));
-        all.iter().take(limit).map(info::<W>).collect()
+        list(&self.ctx, W::NAME, state, limit).await?.iter().map(info::<W>).collect()
     }
 
     /// Deletes a finished run before its 30 days are over, so its ID can be used again.
@@ -243,6 +224,30 @@ pub(crate) async fn start(ctx: &Ctx, workflow: &str, id: &str, input: Value, par
     wake_at(ctx, &run, now).await
 }
 
+pub(crate) async fn list(ctx: &Ctx, workflow: &str, state: State, limit: usize) -> Result<Vec<Run>> {
+    let group = match state {
+        State::Running => "open",
+        State::Paused => "paused",
+        _ => "closed",
+    };
+    let shards = futures::future::try_join_all((0..SHARDS).map(|shard| {
+        let mut q = ctx.table::<Row>().query(index_partition(workflow, group, shard));
+        if state.is_finished() {
+            q = q.desc();
+        }
+        let found = q.stream().map_ok(Doc::into_inner);
+        async move {
+            let fits = found.try_filter_map(|row| async move { Ok(row.run().filter(|r| r.state == state).cloned()) });
+            futures::StreamExt::take(fits, limit).try_collect::<Vec<Run>>().await
+        }
+    }))
+    .await?;
+    let mut all: Vec<Run> = shards.into_iter().flatten().collect();
+    all.sort_by_key(|r| r.finished.map_or(r.check_at.as_millis(), |t| -t.as_millis()));
+    all.truncate(limit);
+    Ok(all)
+}
+
 async fn change(ctx: &Ctx, workflow: &str, id: &str, mut f: impl FnMut(&mut Run) -> Result<()>) -> Result<Run> {
     let table = ctx.table::<Row>();
     for _ in 0..UPDATE_RETRIES {
@@ -258,7 +263,7 @@ async fn change(ctx: &Ctx, workflow: &str, id: &str, mut f: impl FnMut(&mut Run)
     Err(Error::unavailable(format!("{workflow}/{id}: too many changes at the same time")))
 }
 
-async fn read(ctx: &Ctx, workflow: &str, id: &str) -> Result<(Run, Doc<Row>)> {
+pub(crate) async fn read(ctx: &Ctx, workflow: &str, id: &str) -> Result<(Run, Doc<Row>)> {
     let missing = || Error::not_found(format!("there is no workflow run {workflow}/{id}"));
     let doc = ctx.table::<Row>().get(&header(workflow, id)).await?.ok_or_else(missing)?;
     Ok((doc.run().cloned().ok_or_else(missing)?, doc))
@@ -277,7 +282,7 @@ pub(crate) async fn cancel(ctx: &Ctx, workflow: &str, id: &str, reason: &str) ->
     wake_at(ctx, &run, ctx.now()).await
 }
 
-async fn pause(ctx: &Ctx, workflow: &str, id: &str, reason: &str) -> Result<()> {
+pub(crate) async fn pause(ctx: &Ctx, workflow: &str, id: &str, reason: &str) -> Result<()> {
     let run = change(ctx, workflow, id, |r| {
         match r.state {
             State::Running => {}
@@ -297,7 +302,7 @@ async fn pause(ctx: &Ctx, workflow: &str, id: &str, reason: &str) -> Result<()> 
     if run.pause.is_some() { wake_at(ctx, &run, ctx.now()).await } else { Ok(()) }
 }
 
-async fn resume(ctx: &Ctx, workflow: &str, id: &str) -> Result<()> {
+pub(crate) async fn resume(ctx: &Ctx, workflow: &str, id: &str) -> Result<()> {
     let now = ctx.now();
     let run = change(ctx, workflow, id, |r| {
         // it may not have got to pausing yet
@@ -342,7 +347,7 @@ fn name_of(key: &str) -> &str {
     }
 }
 
-fn retry<'a>(ctx: &'a Ctx, workflow: &'a str, id: &'a str, from: Option<&'a str>) -> BoxFuture<'a, Result<()>> {
+pub(crate) fn retry<'a>(ctx: &'a Ctx, workflow: &'a str, id: &'a str, from: Option<&'a str>) -> BoxFuture<'a, Result<()>> {
     Box::pin(async move {
         let table = ctx.table::<Row>();
         let key = run_key(workflow, id);

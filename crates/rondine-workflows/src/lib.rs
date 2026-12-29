@@ -40,8 +40,11 @@
 mod client;
 mod engine;
 mod model;
+mod operate;
 pub mod testing;
 mod wf;
+
+pub use operate::{Ask, Details, Done, Summary};
 
 pub use client::{Client, History, Info, WorkflowCtx};
 pub use model::{SavedError, State};
@@ -81,6 +84,9 @@ pub(crate) const MAX_WAITING_EVENTS: u32 = 10_000;
 /// The name of the schedule that wakes runs up after long waits. In tests with a manual clock:
 /// `rt.tick(rondine_workflows::SCHEDULE)`.
 pub const SCHEDULE: &str = "workflow-timers";
+
+/// What `rondine workflows` asks for.
+const OPERATION: &str = "workflows";
 
 /// A workflow function. Made by `#[workflow]`.
 pub trait Workflow: Copy + Send + Sync + 'static {
@@ -154,8 +160,9 @@ impl AppWorkflows for App {
             assert!(!workflows[..i].iter().any(|o| o.name == d.name), "two workflows are named `{}`", d.name);
         }
         let defs: Arc<Vec<Def>> = Arc::new(workflows);
-        let sweep = defs.clone();
-        self.table::<Row>()
+        let (sweep, operate) = (defs.clone(), defs.clone());
+        self.on_operation(OPERATION, move |ctx, input| operate::run(operate.clone(), ctx, input))
+            .table::<Row>()
             .on_message(MessageHandlerDef::new::<Wake, _>("workflow-wake", move |ctx, m| {
                 let defs = defs.clone();
                 Box::pin(async move { engine::wake(&defs, &ctx, &m.workflow, &m.id).await })
