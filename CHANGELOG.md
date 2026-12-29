@@ -8,8 +8,20 @@ All notable changes to this project are documented in this file. All crates shar
 
 ### Added
 
-- rondine workflows commands, memory and scaling per target, and longer requests ([#11](https://github.com/aaaristo/rondine/pull/11))
+- `rondine workflows` lists, shows, pauses, resumes, retries and cancels the runs of a deployed app ([#11](https://github.com/aaaristo/rondine/pull/11))
+- *(workflows)* a failed run can go on from the failed step, runs can be paused by hand and report a status, and a step can take 9 minutes ([#11](https://github.com/aaaristo/rondine/pull/11))
+- `memory_mb`, `max_instances`, `requests_per_instance` and `always_on` per target. On AWS, `max_instances` and `always_on` are not tested on a real account yet ([#11](https://github.com/aaaristo/rondine/pull/11))
+- an endpoint can take up to 225 seconds: `#[endpoint(GET "/report", timeout = 120)]` ([#11](https://github.com/aaaristo/rondine/pull/11))
 - *(cloudflare)* rondine login signs in with cf, Cloudflare's new CLI ([#9](https://github.com/aaaristo/rondine/pull/9))
+
+### Security
+
+- *(azure)* only the Functions host can invoke triggers. In earlier versions anyone who knew a trigger's name could send queue messages, table changes and schedule runs to a public app: deploy public Azure apps again with this version ([#11](https://github.com/aaaristo/rondine/pull/11))
+
+### Fixed
+
+- *(workflows)* database reads that fail for a while no longer pause a run ([#11](https://github.com/aaaristo/rondine/pull/11))
+- *(gcp)* `rondine up` says what to do when the name of a deleted tasks queue is still reserved ([#11](https://github.com/aaaristo/rondine/pull/11))
 
 ## [0.0.5](https://github.com/aaaristo/rondine/compare/v0.0.4...v0.0.5) - 2026-12-29
 
