@@ -4,6 +4,12 @@ All notable changes to this project are documented in this file. All crates shar
 
 ## [Unreleased]
 
+## [0.0.8](https://github.com/aaaristo/rondine/compare/v0.0.7...v0.0.8) - 2026-12-29
+
+### Fixed
+
+- *(aws)* writes try again when another transaction holds the item ([#16](https://github.com/aaaristo/rondine/pull/16))
+
 ## [0.0.7](https://github.com/aaaristo/rondine/compare/v0.0.6...v0.0.7) - 2026-12-29
 
 ### Fixed
