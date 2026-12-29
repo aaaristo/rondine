@@ -4,6 +4,29 @@ All notable changes to this project are documented in this file. All crates shar
 
 ## [Unreleased]
 
+## [0.0.5](https://github.com/aaaristo/rondine/compare/v0.0.4...v0.0.5) - 2026-12-29
+
+### Added
+
+- durable workflows, and Cloudflare deployments with a Wrangler login ([#8](https://github.com/aaaristo/rondine/pull/8))
+- rondine logs and metrics, and OpenTelemetry export ([#7](https://github.com/aaaristo/rondine/pull/7))
+- protect production data, CORS, static files, extensions and calls between apps ([#6](https://github.com/aaaristo/rondine/pull/6))
+- *(cli)* build once and deploy saved releases ([#3](https://github.com/aaaristo/rondine/pull/3))
+
+### Fixed
+
+- deploy to real AWS accounts, including with aws login ([#2](https://github.com/aaaristo/rondine/pull/2))
+
+### Other
+
+- add static files and prebuilt downloads to the roadmap
+- Google Cloud works on a real account
+- Azure works on a real account
+- Cloudflare works on a real account
+- explain portable limits with a diagram
+- Install from crates.io; absolute links in the README
+- one Rust backend for AWS, Azure, Google Cloud, Cloudflare and local
+
 ## [0.0.4](https://github.com/aaaristo/rondine/compare/v0.0.3...v0.0.4) - 2026-12-28
 
 ### Added
