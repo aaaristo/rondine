@@ -140,6 +140,12 @@ fn write_err<E: ProvideErrorMetadata + std::fmt::Debug>(e: SdkError<E>, table: &
     sdk_err(e)
 }
 
+/// Another transaction is writing the same item right now: nothing was written, and trying again helps. The
+/// SDK doesn't do that by itself.
+fn in_transaction<E: ProvideErrorMetadata>(e: &SdkError<E>) -> bool {
+    e.as_service_error().is_some_and(|s| s.code() == Some("TransactionConflictException"))
+}
+
 fn condition_error(c: &Condition, op: &WriteOp) -> Error {
     let what = format!("{} {}/{}", op.table, op.pk, op.sk);
     match c {
@@ -293,6 +299,7 @@ impl DynamoDocStore {
                 Err(err) if err.as_service_error().is_some_and(|s| s.is_conditional_check_failed_exception()) => {
                     backoff(attempt).await
                 }
+                Err(err) if in_transaction(&err) => backoff(attempt).await,
                 Err(err) => return Err(update_err(err, &op.table)),
             }
         }
@@ -510,6 +517,7 @@ impl DocStore for DynamoDocStore {
                 .await;
             match res {
                 Ok(out) => return attr::doc_from_item(&out.attributes.unwrap_or_default()),
+                Err(err) if in_transaction(&err) => backoff(attempt).await,
                 Err(err) => {
                     let old = match err.as_service_error() {
                         Some(UpdateItemError::ConditionalCheckFailedException(c)) => c.item().cloned(),
@@ -630,6 +638,10 @@ impl DocStore for DynamoDocStore {
                         None => self.get_item(table, &op.pk, &op.sk).await?,
                     }
                 }
+                Err(e) if in_transaction(&e) => {
+                    backoff(attempt).await;
+                    continue;
+                }
                 Err(e) => return Err(write_err(e, &op.table)),
             };
             if !holds(&effective, old.as_ref(), now) {
@@ -687,8 +699,9 @@ impl DocStore for DynamoDocStore {
                 return Err(write_err(e, &ops[0].table));
             };
             let reasons = tc.cancellation_reasons();
-            if !reasons.iter().any(|r| r.code() == Some("ConditionalCheckFailed")) {
-                return Err(write_err(e, &ops[0].table)); // conflicts with another transaction, throttling, ...
+            // another transaction or write got to one of the items first
+            if !reasons.iter().any(|r| matches!(r.code(), Some("ConditionalCheckFailed" | "TransactionConflict"))) {
+                return Err(write_err(e, &ops[0].table)); // throttling, too large, ...
             }
             for (i, reason) in reasons.iter().enumerate() {
                 if reason.code() != Some("ConditionalCheckFailed") {
@@ -832,21 +845,26 @@ impl DocStore for DynamoDocStore {
             .value(":ms", Av::N(meta.version.millis.to_string()))
             .value(":c", Av::N(meta.version.counter.to_string()))
             .value(":o", Av::S(meta.origin.clone()));
-        let res = self
-            .client
-            .put_item()
-            .table_name(self.bindings.table(&w.table)?)
-            .set_item(Some(item))
-            .condition_expression(e.text)
-            .set_expression_attribute_names(Some(e.names))
-            .set_expression_attribute_values(Some(e.values))
-            .send()
-            .await;
-        match res {
-            Ok(_) => Ok(true),
-            Err(e) if e.as_service_error().is_some_and(|s| s.is_conditional_check_failed_exception()) => Ok(false),
-            Err(e) => Err(sdk_err(e)),
+        let table = self.bindings.table(&w.table)?;
+        for attempt in 0..WRITE_ATTEMPTS {
+            let res = self
+                .client
+                .put_item()
+                .table_name(table)
+                .set_item(Some(item.clone()))
+                .condition_expression(e.text.clone())
+                .set_expression_attribute_names(Some(e.names.clone()))
+                .set_expression_attribute_values(Some(e.values.clone()))
+                .send()
+                .await;
+            match res {
+                Ok(_) => return Ok(true),
+                Err(e) if e.as_service_error().is_some_and(|s| s.is_conditional_check_failed_exception()) => return Ok(false),
+                Err(e) if in_transaction(&e) => backoff(attempt).await,
+                Err(e) => return Err(sdk_err(e)),
+            }
         }
+        Err(Error::unavailable(format!("{} {}/{}: too many concurrent writes", w.table, w.pk, w.sk)))
     }
 }
 
@@ -953,5 +971,137 @@ mod localstack_tests {
         // tombstones are not live
         store.write(WriteOp { kind: WriteKind::Delete, ..put(json!({})) }).await.unwrap();
         assert_eq!(kind(store.patch(op(vec![], vec![], vec![("k", 1)])).await), ErrorKind::NotFound);
+    }
+}
+
+/// Items that are part of somebody else's transaction, against a server that gives DynamoDB's answers:
+/// emulators don't produce them reliably.
+#[cfg(test)]
+mod transaction_tests {
+    use super::*;
+    use rondine::ErrorKind;
+    use serde_json::json;
+    use std::io::{BufRead, BufReader, Read, Write};
+
+    const CONFLICT: &str = r#"{"__type":"com.amazonaws.dynamodb.v20120810#TransactionConflictException","message":"Transaction is ongoing for the item"}"#;
+
+    fn canceled(second: &str) -> String {
+        format!(r#"{{"__type":"com.amazonaws.dynamodb.v20120810#TransactionCanceledException","message":"Transaction cancelled","CancellationReasons":[{{"Code":"None"}},{{"Code":"{second}","Message":"m"}}]}}"#)
+    }
+
+    /// Gives `answers` in order (an error if it holds a `__type`), the last one again and again. Returns the
+    /// store and the operations it was asked for.
+    fn store(answers: Vec<String>) -> (DynamoDocStore, Arc<Mutex<Vec<String>>>) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let seen = asked.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let mut stream = stream.unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let (mut length, mut operation) = (0, String::new());
+                for line in reader.by_ref().lines().map(Result::unwrap).take_while(|l| !l.is_empty()) {
+                    let (name, value) = line.split_once(": ").unwrap_or_default();
+                    match name.to_lowercase().as_str() {
+                        "content-length" => length = value.parse().unwrap(),
+                        "x-amz-target" => operation = value.rsplit('.').next().unwrap().to_owned(),
+                        _ => {}
+                    }
+                }
+                reader.read_exact(&mut vec![0; length]).unwrap();
+                let n = {
+                    let mut seen = seen.lock().unwrap();
+                    seen.push(operation);
+                    seen.len() - 1
+                };
+                let body = &answers[n.min(answers.len() - 1)];
+                let status = if body.contains("__type") { "400 Bad Request" } else { "200 OK" };
+                let head = format!("HTTP/1.1 {status}\r\ncontent-type: application/x-amz-json-1.0\r\ncontent-length: {}\r\nconnection: close\r\n\r\n", body.len());
+                stream.write_all((head + body).as_bytes()).unwrap();
+            }
+        });
+        let config = aws_sdk_dynamodb::Config::builder()
+            .behavior_version(aws_sdk_dynamodb::config::BehaviorVersion::latest())
+            .region(aws_sdk_dynamodb::config::Region::new("us-east-1"))
+            .credentials_provider(aws_sdk_dynamodb::config::Credentials::new("test", "test", None, None, "test"))
+            .endpoint_url(url)
+            .build();
+        (DynamoDocStore::new(Client::from_conf(config), Arc::new(Bindings::prefixed("test", "x-", &["t"], &[], &[]))), asked)
+    }
+
+    fn put(sk: &str) -> WriteOp {
+        WriteOp {
+            table: "t".into(),
+            pk: "p".into(),
+            sk: sk.into(),
+            kind: WriteKind::Put(json!({"n": 1})),
+            condition: Condition::NotExists,
+            indexes: vec![],
+            expires_at: None,
+            trace: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_batch_tries_again() {
+        let (store, asked) = store(vec![canceled("TransactionConflict"), canceled("TransactionConflict"), "{}".into()]);
+        assert_eq!(store.batch(vec![put("a"), put("b")]).await.unwrap().len(), 2);
+        assert_eq!(*asked.lock().unwrap(), ["TransactWriteItems"; 3]);
+    }
+
+    #[tokio::test]
+    async fn a_batch_gives_up_at_some_point() {
+        let (store, asked) = store(vec![canceled("TransactionConflict")]);
+        assert_eq!(store.batch(vec![put("a"), put("b")]).await.unwrap_err().kind(), ErrorKind::Unavailable);
+        assert_eq!(asked.lock().unwrap().len(), WRITE_ATTEMPTS as usize);
+    }
+
+    #[tokio::test]
+    async fn other_reasons_are_errors_at_once() {
+        let (store, asked) = store(vec![canceled("ItemCollectionSizeLimitExceeded")]);
+        store.batch(vec![put("a"), put("b")]).await.unwrap_err();
+        assert_eq!(asked.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn single_writes_try_again() {
+        let (s, asked) = store(vec![CONFLICT.into(), "{}".into()]);
+        s.write(put("a")).await.unwrap();
+        assert_eq!(*asked.lock().unwrap(), ["PutItem"; 2]);
+
+        let (s, asked) = store(vec![CONFLICT.into(), "{}".into()]);
+        let meta = s.next_meta(now(), false, &None);
+        let write = ReplicatedWrite { table: "t".into(), pk: "p".into(), sk: "a".into(), body: Some(json!({})), meta, indexes: vec![], expires_at: None };
+        assert!(s.apply_replicated(write).await.unwrap());
+        assert_eq!(*asked.lock().unwrap(), ["PutItem"; 2]);
+    }
+
+    #[tokio::test]
+    async fn patches_try_again() {
+        let op = PatchOp { table: "t".into(), pk: "p".into(), sk: "a".into(), conditions: vec![], set: vec![], add: vec![("n".into(), 1)], trace: None };
+        let (s, asked) = store(vec![CONFLICT.into()]);
+        assert_eq!(s.patch(op.clone()).await.unwrap_err().kind(), ErrorKind::Unavailable);
+        assert_eq!(asked.lock().unwrap().len(), PATCH_ATTEMPTS as usize);
+
+        // the way over the etag reads first
+        let meta = s.next_meta(now(), false, &None);
+        let item = attr::build_item("p", "a", Some(&json!({"n": 1})), &meta, &[], None).unwrap();
+        let json: serde_json::Map<String, Value> = item
+            .iter()
+            .map(|(k, v)| {
+                let v = match v {
+                    Av::S(s) => json!({ "S": s }),
+                    Av::N(n) => json!({ "N": n }),
+                    Av::Bool(b) => json!({ "BOOL": b }),
+                    _ => json!({ "NULL": true }),
+                };
+                (k.clone(), v)
+            })
+            .collect();
+        let found = json!({ "Item": json }).to_string();
+        let (s, asked) = store(vec![found.clone(), CONFLICT.into(), found, json!({ "Attributes": json }).to_string()]);
+        s.patch_by_etag(&op, "x-t").await.unwrap();
+        assert_eq!(*asked.lock().unwrap(), ["GetItem", "UpdateItem", "GetItem", "UpdateItem"]);
     }
 }
