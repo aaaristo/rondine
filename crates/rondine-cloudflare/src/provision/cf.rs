@@ -83,7 +83,7 @@ fn create(tools: &Tools, account: &str) -> Result<Created> {
     let groups = cf_json(tools.users_cf(account).args(["accounts", "tokens", "permission-groups", "list"]))?;
     let policies = policies(account, &groups)?;
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
-    let expires = Timestamp::from_millis((now + LIFETIME).as_secs() as i64 * 1000).to_string();
+    let expires = expiry((now + LIFETIME).as_secs());
     let made = cf_json(tools.users_cf(account).args([
         "accounts", "tokens", "create", "--name", "rondine (temporary)", "--expires-on", &expires, "--policies", &policies.to_string(),
     ]))?;
@@ -92,6 +92,11 @@ fn create(tools: &Tools, account: &str) -> Result<Created> {
         // never print the answer: it may hold the token
         _ => Err(Error::unavailable("cf created an API token, but did not return it")),
     }
+}
+
+/// Seconds since 1970 as Cloudflare wants them: it refuses a time with milliseconds.
+fn expiry(secs: u64) -> String {
+    Timestamp::from_millis(secs as i64 * 1000).to_string().replace(".000Z", "Z")
 }
 
 /// Best effort: the token expires by itself.
@@ -134,7 +139,10 @@ fn failure(stderr: &str) -> String {
         v["error"]["message"].as_str().map(str::to_owned)
     });
     let text = message.unwrap_or_else(|| stderr.trim().to_owned());
-    text.lines().next().unwrap_or("failed").chars().take(300).collect()
+    // a refused request is repeated on the first line, and the reasons follow as a list
+    let reasons: Vec<&str> = text.lines().filter_map(|l| l.strip_prefix("  - ")).collect();
+    let short = if reasons.is_empty() { text.lines().next().unwrap_or("failed").to_owned() } else { reasons.join("; ") };
+    short.chars().take(300).collect()
 }
 
 /// Whether the user is signed in to `cf`.
@@ -165,9 +173,15 @@ mod tests {
     }
 
     #[test]
+    fn expiry_has_no_milliseconds() {
+        assert_eq!(expiry(1_136_073_600), "2006-01-01T00:00:00Z");
+    }
+
+    #[test]
     fn failures() {
         assert_eq!(failure("\n{\"error\":{\"kind\":\"command\",\"message\":\"No token.\\n\\nPlease\"}}\n"), "No token.");
         assert_eq!(failure("boom\nmore"), "boom");
+        assert_eq!(failure(r#"{"error":{"message":"- These rules must pass for `{ .. }`\n  - expires_on must be a valid date/time"}}"#), "expires_on must be a valid date/time");
         assert_eq!(failure(""), "failed");
     }
 
