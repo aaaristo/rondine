@@ -332,6 +332,15 @@ fn models_of_a_cloud_only_work_there() {
     assert!(wrong.contains("target `local` has no `bedrock`: it is part of AWS"), "{wrong}");
     assert_eq!(errs(Env::new().targets(targets![&aws, &gcp])).iter().filter(|e| e.contains("target `gcp-eu` has no `bedrock`")).count(), 1);
 
+    // every target can have its own
+    let own = Env::new().targets(targets![&aws, &gcp.clone().var("MODEL_ASSISTANT", "anthropic:claude-opus-5-6")]);
+    let missing = errs(own.clone()).join("\n");
+    assert!(missing.contains("does not provide the secret `KEY`") && !missing.contains("has no `bedrock`"), "{missing}");
+    assert!(!errs(own.clone().secret("KEY")).join("\n").contains("MODEL_ASSISTANT"));
+    let vars = &rondine_deploy::describe(&app, &Environments::new().env("test", own.var("MODEL_ASSISTANT", "bedrock:b"))).environments[0].extension_vars;
+    assert_eq!((vars["aws-eu"].len(), vars["gcp-eu"]["MODEL_ASSISTANT"].as_str()), (0, "anthropic:claude-opus-5-6"));
+    assert!(errs(Env::new().target(aws.clone().var("NOPE", "x"))).join("\n").contains("sets variable `NOPE` on target `aws-eu`"));
+
     let other = || Env::new().target(local::target()).var("MODEL_ASSISTANT", "anthropic:claude-opus-5-6");
     assert!(errs(other()).join("\n").contains("does not provide the secret `KEY`"));
     assert_eq!(errs(other().secret("KEY")), Vec::<String>::new());

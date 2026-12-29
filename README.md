@@ -563,7 +563,8 @@ computer.
 
 On AWS, `bedrock:<model>` is a model on Amazon Bedrock. It needs no key: `rondine up` allows the app's role to use
 the model that the environment chose, and no other. If AWS asks you to accept a model's terms, do that first. A
-`bedrock:` model only works on AWS targets, so give your local environment another one.
+`bedrock:` model only works on AWS targets, so give your local environment another one. In an environment with
+several clouds, a target can have its own: `aws::target("aws-eu").var("MODEL_ASSISTANT", "bedrock:<model>")`.
 
 - `.stream()` gives the answer while the model writes it; `examples/chat` sends it on to the browser. When the
   reader goes away, the request to the model ends too.

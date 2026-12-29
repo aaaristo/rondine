@@ -79,6 +79,18 @@ impl Target {
         }
     }
 
+    /// Variables with another value than the environment's.
+    pub fn vars(&self) -> &std::collections::BTreeMap<String, String> {
+        static EMPTY: std::collections::BTreeMap<String, String> = std::collections::BTreeMap::new();
+        match self {
+            Target::Aws(t) => &t.vars,
+            Target::Azure(t) => &t.vars,
+            Target::Gcp(t) => &t.vars,
+            Target::Cloudflare(t) => &t.vars,
+            Target::Local(_) => &EMPTY,
+        }
+    }
+
     /// Secrets this target takes from existing secrets in its store, by name.
     pub fn secret_refs(&self) -> &std::collections::BTreeMap<String, String> {
         static EMPTY: std::sync::OnceLock<std::collections::BTreeMap<String, String>> = std::sync::OnceLock::new();
@@ -325,7 +337,8 @@ impl Env {
         self.replication = Some(r);
         self
     }
-    /// Sets a variable the app declares with `.var(..)` or `.var_or(..)`.
+    /// Sets a variable the app declares with `.var(..)` or `.var_or(..)`. A target can have its own value:
+    /// `aws::target(..).var(..)`.
     pub fn var(mut self, name: &str, value: &str) -> Self {
         self.vars.insert(name.to_owned(), value.to_owned());
         self

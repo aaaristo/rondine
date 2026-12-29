@@ -452,7 +452,8 @@ fn load_built(release: &Release, dir: &std::path::Path, env: &Env<'_>) -> Result
     Ok(built)
 }
 
-fn extension_var<'a>(env: &'a Env<'_>, t: &Value, var: &str) -> Option<&'a str> {
+/// What the target has instead of the environment's value.
+fn target_var<'a>(env: &'a Env<'_>, t: &Value, var: &str) -> Option<&'a str> {
     env.json["extension_vars"][t["name"].as_str().unwrap_or_default()][var].as_str()
 }
 
@@ -466,9 +467,9 @@ fn check_release(release: &Release, app: &str, env: &Env<'_>) -> Result<(), Stri
     let list = |k: &str| release.manifest[k].as_array().cloned().unwrap_or_default();
     for v in list("vars") {
         let name = v["name"].as_str().unwrap_or_default();
-        let from_extensions =
-            !env.targets.is_empty() && env.targets.iter().all(|t| extension_var(env, t, name).is_some());
-        if v["default"].is_null() && env.json["vars"][name].is_null() && !from_extensions {
+        let from_targets =
+            !env.targets.is_empty() && env.targets.iter().all(|t| target_var(env, t, name).is_some());
+        if v["default"].is_null() && env.json["vars"][name].is_null() && !from_targets {
             return Err(format!("release {id} needs the variable `{name}`, which environment `{}` does not set", env.name));
         }
     }
@@ -862,7 +863,7 @@ fn without_unneeded_keys(mut manifest: Value, env: &Env<'_>) -> Value {
         let var = m["var"].as_str().unwrap_or_default();
         let default = vars.iter().find(|v| v["name"] == var).and_then(|v| v["default"].as_str()).unwrap_or_default();
         for t in &env.targets {
-            let setting = env.json["vars"][var].as_str().or_else(|| extension_var(env, t, var)).unwrap_or(default);
+            let setting = target_var(env, t, var).or(env.json["vars"][var].as_str()).unwrap_or(default);
             chosen.push((setting.to_owned(), m["key"].as_str().map(str::to_owned)));
         }
     }
@@ -1527,5 +1528,8 @@ mod tests {
         assert_eq!(secrets(serde_json::json!({ "vars": {}, "secrets": ["KEY", "S"] })), ["KEY", "S"]);
         assert_eq!(secrets(serde_json::json!({ "vars": { "MODEL_A": "bedrock:y" }, "secrets": ["S"] })), ["S"]);
         assert_eq!(secrets(serde_json::json!({ "vars": { "MODEL_A": "bedrock:y" }, "secrets": ["KEY", "S"] })), ["KEY", "S"]);
+        // the target's own value wins
+        let own = |model: &str| serde_json::json!({ "vars": { "MODEL_A": "openai:z" }, "extension_vars": { "aws": { "MODEL_A": model } }, "secrets": ["S"] });
+        assert_eq!((secrets(own("bedrock:y")), secrets(own("openai:y"))), (vec!["S".to_owned()], vec!["KEY".to_owned(), "S".to_owned()]));
     }
 }
