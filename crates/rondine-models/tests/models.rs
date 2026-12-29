@@ -244,6 +244,32 @@ async fn errors_of_the_provider() {
 }
 
 #[tokio::test]
+async fn repeating_a_request_is_logged() {
+    let (lines, n) = (Arc::new(Mutex::new(Vec::new())), Arc::new(Mutex::new(0)));
+    let (seen, fake) = (lines.clone(), answers([Say::text("hi")]));
+    let rt = LocalRuntime::builder(app())
+        .secret("ANTHROPIC_API_KEY", "x")
+        .secret("OPENAI_API_KEY", "x")
+        .on_log(move |l| seen.lock().unwrap().push(l.json()))
+        .fetch_handler(move |r| {
+            *n.lock().unwrap() += 1;
+            let busy = *n.lock().unwrap() == 1;
+            let answer = (!busy).then(|| fake(r));
+            async move {
+                match answer {
+                    Some(a) => a.await,
+                    None => Err(Error::unavailable("connection reset")),
+                }
+            }
+        })
+        .build()
+        .unwrap();
+    assert_eq!(rt.ctx().model(CLAUDE).user("?").await.unwrap().text().unwrap(), "hi");
+    let lines = lines.lock().unwrap();
+    assert!(lines.iter().any(|l| l.contains("asking the model again") && l.contains("connection reset")), "{lines:?}");
+}
+
+#[tokio::test]
 async fn embeddings() {
     let answer = json!({"data": [{"index": 1, "embedding": [0.0, 1.0]}, {"index": 0, "embedding": [1.0, 0.0]}]}).to_string();
     let (rt, seen) = with(vec![(200, answer.clone()), (200, answer)]);
