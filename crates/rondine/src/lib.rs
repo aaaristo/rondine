@@ -28,6 +28,7 @@ pub mod limits;
 pub mod log;
 pub mod metrics;
 pub mod names;
+pub mod otel;
 pub mod patch;
 pub mod queue;
 pub mod resource;

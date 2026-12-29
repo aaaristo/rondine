@@ -11,6 +11,7 @@ use crate::error::{Error, Result};
 use crate::time::Timestamp;
 use crate::http::{ApiError, Body, IntoResponse, Method, RawRequest, RawResponse, StatusCode};
 use crate::limits::MAX_BODY_BYTES;
+use crate::otel::{Otel, Work};
 use crate::names::{validate_config_name, validate_resource_name};
 use crate::queue::{Message, QueueDescriptor, RawMessage};
 use crate::schedule::{Cron, RunPolicy, Tick};
@@ -242,6 +243,7 @@ pub struct App {
     calls: Vec<&'static str>,
     assets: crate::assets::Assets,
     sensitive: Vec<&'static str>,
+    otel: Arc<Otel>,
 }
 
 impl App {
@@ -260,6 +262,7 @@ impl App {
             calls: Vec::new(),
             assets: Default::default(),
             sensitive: Vec::new(),
+            otel: Default::default(),
         }
     }
 
@@ -517,22 +520,50 @@ impl App {
 
     // ------------------------------------------------------------ dispatch
 
-    /// The context of one piece of work; it logs what the work does if the level asks for it.
+    /// The context of one piece of work; it notices what the work does if telemetry or the log level
+    /// asks for it.
     async fn work(&self, ctx: &Ctx, trace: Option<Trace>) -> Ctx {
-        let ctx = ctx.for_work(trace);
-        if !ctx.logs(Level::Debug) {
+        let otel = self.otel.config(&**ctx.platform()).map(|_| self.otel.clone());
+        let ctx = ctx.for_work(trace, otel);
+        let lines = ctx.logs(Level::Debug);
+        if !lines && ctx.otel.is_none() {
             return ctx;
         }
         if !crate::watch::payloads(&**ctx.platform()) {
-            return ctx.watched(None);
+            return ctx.watched(lines, None);
         }
         match crate::watch::secrets(&**ctx.platform(), self.secrets.iter().map(|s| s.name)).await {
-            Ok(secrets) => ctx.watched(Some(crate::watch::Hide::new(&self.sensitive, secrets))),
+            Ok(secrets) => ctx.watched(true, Some(crate::watch::Hide::new(&self.sensitive, secrets))),
             Err(e) => {
                 crate::warn!(ctx, "contents are not logged: a secret could not be read, so it could not be hidden", error = e.message());
-                ctx.watched(None)
+                ctx.watched(true, None)
             }
         }
+    }
+
+    /// Sends the telemetry that waits, if the environment has any (see [`crate::otel`]). Adapters call it
+    /// when a piece of work is done. Never fails, and takes a few seconds at most.
+    pub fn flush(&self, ctx: &Ctx) -> BoxFuture<'static, ()> {
+        crate::otel::flush(self.otel.clone(), self.name.clone(), ctx.platform().clone())
+    }
+
+    /// Lets a streaming response send the telemetry with its end.
+    pub fn flush_after_stream(&self, ctx: &Ctx, mut res: RawResponse) -> RawResponse {
+        if self.otel.config(&**ctx.platform()).is_some() {
+            res.body = match res.body {
+                Body::Stream(s) => Body::Stream(s.then(self.flush(ctx))),
+                full => full,
+            };
+        }
+        res
+    }
+
+    /// Sends the telemetry before the response is complete: for targets that stop the process then.
+    pub async fn flush_with(&self, ctx: &Ctx, res: RawResponse) -> RawResponse {
+        if matches!(res.body, Body::Full(_)) {
+            self.flush(ctx).await;
+        }
+        self.flush_after_stream(ctx, res)
     }
 
     /// Routes and runs an HTTP request. Also answers browsers' preflight requests and adds the
@@ -557,6 +588,13 @@ impl App {
             (_, Some(_)) => Level::Info,
             _ => Level::Debug,
         };
+        if let Some(o) = ctx.otel.as_ref().filter(|_| level != Level::Debug) {
+            let mut about = vec![("http.request.method", method.to_string()), ("http.response.status_code", status.to_string())];
+            about.extend(route.map(|r| ("http.route", r.to_owned())));
+            let error = (status >= 500).then(|| (status.to_string(), res.cause.clone().unwrap_or_else(|| format!("HTTP {status}"))));
+            let name = route.map_or_else(|| method.to_string(), |r| format!("{method} {r}"));
+            o.work(ctx, Work { name, kind: "http", started, about, error });
+        }
         if ctx.logs(level) {
             let mut line = Line::new(ctx, level, format!("{method} {}", route.unwrap_or("(no route)")))
                 .field("kind", "http")
@@ -628,15 +666,18 @@ impl App {
     /// Delivers a change to the matching change handlers. Writes made in other regions
     /// only reach handlers registered with `origin = any`.
     pub async fn handle_change(&self, ctx: &Ctx, change: RawChange) -> Result<()> {
-        let ctx = &self.work(ctx, change.doc.meta.trace.as_deref().and_then(Trace::parse)).await;
-        if let Some(w) = &ctx.watch {
-            w.delivered("change", &change.table, || change.doc.body.clone().unwrap_or_default());
-        }
+        let trace = change.doc.meta.trace.as_deref().and_then(Trace::parse);
+        let mut delivered = false;
         let local = change.doc.meta.origin == ctx.region();
         let mut first_err = None;
         for h in self.change_handlers.iter().filter(|h| h.table == change.table) {
             if h.origin == ChangeOrigin::Local && !local {
                 continue;
+            }
+            // each handler is a piece of work of its own
+            let ctx = &self.work(ctx, trace).await;
+            if let Some(w) = ctx.watch.as_ref().filter(|_| !std::mem::replace(&mut delivered, true)) {
+                w.delivered("change", &change.table, || change.doc.body.clone().unwrap_or_default());
             }
             let started = ctx.now();
             let done = (h.handler)(ctx.clone(), change.clone()).await;
@@ -759,6 +800,15 @@ fn elapsed(ctx: &Ctx, since: Timestamp) -> i64 {
 
 /// The line about a piece of work that isn't a request.
 fn finished(ctx: &Ctx, kind: &str, name: &str, started: Timestamp, done: &Result<()>, about: &[(&str, serde_json::Value)]) {
+    if let Some(o) = &ctx.otel {
+        let about = match kind {
+            "message" => vec![("messaging.destination.name", name.to_owned()), ("messaging.operation.name", "process".to_owned())],
+            "change" => vec![("rondine.handler", name.to_owned())],
+            _ => vec![("rondine.schedule", name.to_owned())],
+        };
+        let error = done.as_ref().err().map(|e| (format!("{:?}", e.kind()), e.message().to_owned()));
+        o.work(ctx, Work { name: format!("{kind} {name}"), kind, started, about, error });
+    }
     let level = if done.is_ok() { Level::Info } else { Level::Error };
     if !ctx.logs(level) {
         return;

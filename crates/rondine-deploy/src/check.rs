@@ -130,8 +130,12 @@ pub fn check(manifest: &Manifest, envs: &Environments) -> Vec<String> {
                 errs.push(p(format!("does not set the required variable `{}`", v.name)));
             }
         }
+        let for_telemetry = |s: &str| env.telemetry.as_ref().is_some_and(|t| t.secret_headers.values().any(|x| x == s));
+        if let Some(t) = &env.telemetry {
+            errs.extend(t.problems().into_iter().map(|e| p(format!("sends telemetry, but {e}"))));
+        }
         for s in &env.secrets {
-            if !manifest.secrets.iter().any(|x| x.name == s) {
+            if !manifest.secrets.iter().any(|x| x.name == s) && !for_telemetry(s) {
                 errs.push(p(format!("provides secret `{s}`, which the app does not declare")));
             }
         }
@@ -212,7 +216,7 @@ pub fn check(manifest: &Manifest, envs: &Environments) -> Vec<String> {
         }
         for t in &env.targets {
             for name in t.secret_refs().keys() {
-                if !manifest.secrets.iter().any(|x| x.name == name) {
+                if !manifest.secrets.iter().any(|x| x.name == name) && !for_telemetry(name) {
                     errs.push(p(format!("target `{}` references secret `{name}`, which the app does not declare", t.name())));
                 }
             }

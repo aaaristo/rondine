@@ -571,8 +571,14 @@ impl LocalRuntime {
                     eprintln!("rondine-local: replication: {e}");
                 }
             }
+            tokio::spawn(self.inner.app.flush(&self.inner.ctx));
             tokio::time::sleep(Duration::from_millis(200)).await;
         }
+    }
+
+    /// Sends the telemetry that waits (see [`rondine::otel`]); [`LocalRuntime::serve`] does it by itself.
+    pub async fn flush_telemetry(&self) {
+        self.inner.app.flush(&self.inner.ctx).await
     }
 
     pub(crate) fn platform(&self) -> &Arc<LocalPlatform> {

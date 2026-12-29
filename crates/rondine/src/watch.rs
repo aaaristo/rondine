@@ -18,6 +18,7 @@ use crate::error::{Error, Result};
 use crate::fetch::{FetchRequest, FetchResponse};
 use crate::http::{Body, HeaderMap, RawRequest, RawResponse};
 use crate::log::{Level, Line, Trace, LEVEL_VAR};
+use crate::otel::Otel;
 use crate::patch::PatchOp;
 use crate::queue::QueueStore;
 use crate::store::{DocStore, QueryPage, QueryRequest, ReplicatedWrite, StoredDoc, WriteKind, WriteOp};
@@ -245,13 +246,16 @@ fn fit(v: Value) -> Value {
 pub(crate) struct Watch {
     platform: Arc<dyn Platform>,
     trace: Trace,
+    otel: Option<Arc<Otel>>,
+    /// Whether to write lines.
+    lines: bool,
     /// `None`: no contents.
     hide: Option<Arc<Hide>>,
 }
 
 impl Watch {
-    pub(crate) fn new(platform: Arc<dyn Platform>, trace: Trace, hide: Option<Arc<Hide>>) -> Self {
-        Watch { platform, trace, hide }
+    pub(crate) fn new(platform: Arc<dyn Platform>, trace: Trace, otel: Option<Arc<Otel>>, lines: bool, hide: Option<Arc<Hide>>) -> Self {
+        Watch { platform, trace, otel, lines, hide }
     }
 
     /// The platform, with a line for everything done with it.
@@ -275,6 +279,12 @@ impl Watch {
 
     /// Without contents only the kind of error: messages may repeat a URL or an answer.
     fn end<T>(&self, line: Line, done: &Result<T>) {
+        if let Some(o) = &self.otel {
+            o.operation(self.trace, self.platform.random_u128(), &line, done.as_ref().err());
+        }
+        if !self.lines {
+            return;
+        }
         let line = match (done, self.hide.as_deref()) {
             (Ok(_), _) => line,
             (Err(e), Some(h)) => line.field("error", &fit(h.text(&e.to_string()).into())),

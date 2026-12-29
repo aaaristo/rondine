@@ -286,6 +286,9 @@ one trace; it is read-only. `keep_logs(30.days())` on an AWS or Azure target set
 `rondine start --payloads` locally. In the cloud, `.log_payloads_until("<UTC time>")` puts personal data in the
 logs, so never add it unless the user asked; name confidential fields with `App::sensitive([..])`.
 On an Azure target you can also use `.application_insights("<resource ID>")` or `.no_logs()`.
+`rondine metrics <env>` shows runs, failures, durations and queues as the cloud measures them; it is read-only.
+`Env::telemetry(otlp("https://..").header_secret("api-key", "NAME"))` also sends logs, traces and metrics to an
+OpenTelemetry service. The secret belongs to the environment, so don't declare it in the app.
 
 **Backups and restore:** `.production()` turns on 7 days of backups; `.backups(30.days())` changes it.
 `rondine restore <env> --to "<UTC time>"` makes a copy of the tables and changes nothing else;

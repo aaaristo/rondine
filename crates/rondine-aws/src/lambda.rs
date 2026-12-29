@@ -27,12 +27,16 @@ pub async fn invoke(app: &App, ctx: &Ctx, bindings: &Bindings, sqs: Option<&aws_
         let deadline = rondine::limits::RESPONSE_DEADLINE + std::time::Duration::from_secs(5);
         let late = json!({ "statusCode": 504, "headers": {}, "body": "the request took longer than the portable 25 s" });
         let res = tokio::time::timeout(deadline, http(app, ctx, &event)).await.unwrap_or(late);
+        app.flush(ctx).await;
         return Ok(lambda_runtime::FunctionResponse::BufferedResponse(res));
     }
     if event["requestContext"]["http"]["method"].is_string() {
         return Ok(http_streaming(app, ctx, &event).await);
     }
-    route(app, ctx, bindings, sqs, event).await.map(lambda_runtime::FunctionResponse::BufferedResponse)
+    let done = route(app, ctx, bindings, sqs, event).await;
+    // the function is frozen once it has answered
+    app.flush(ctx).await;
+    done.map(lambda_runtime::FunctionResponse::BufferedResponse)
 }
 
 /// How soon a failed queue message is attempted again.
@@ -141,6 +145,7 @@ async fn http_streaming(app: &App, ctx: &Ctx, event: &Value) -> Response {
             "the request took longer than the portable 25 s",
         ))),
     };
+    let res = app.flush_with(ctx, res).await;
     let mut headers = res.headers;
     let cookies = headers
         .get_all(rondine::http::header::SET_COOKIE)
@@ -309,6 +314,50 @@ mod tests {
             assert_eq!((res.status.as_u16(), res.header_str("x-kind"), &res.body[..]), (201, Some("text/x"), body));
         }
         assert!(call_response(&json!({ "ok": true })).is_err());
+    }
+
+    /// A service that takes telemetry: its address, and the path of every request it got.
+    fn telemetry_service() -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+        use std::io::{BufRead, BufReader, Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let config = format!(r#"{{"endpoint":"http://{}"}}"#, listener.local_addr().unwrap());
+        let paths: std::sync::Arc<std::sync::Mutex<Vec<String>>> = Default::default();
+        let to = paths.clone();
+        std::thread::spawn(move || {
+            for s in listener.incoming() {
+                let (mut s, to) = (s.unwrap(), to.clone());
+                std::thread::spawn(move || {
+                    let mut r = BufReader::new(s.try_clone().unwrap());
+                    loop {
+                        let head: Vec<String> = r.by_ref().lines().map_while(Result::ok).take_while(|l| !l.is_empty()).collect();
+                        let Some(path) = head.first().and_then(|l| l.split(' ').nth(1)) else { return };
+                        let length = head.iter().find_map(|l| l.to_lowercase().strip_prefix("content-length: ").map(str::to_owned)).unwrap();
+                        r.read_exact(&mut vec![0; length.parse().unwrap()]).unwrap();
+                        to.lock().unwrap().push(path.to_owned());
+                        s.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n").unwrap();
+                    }
+                });
+            }
+        });
+        (config, paths)
+    }
+
+    #[tokio::test]
+    async fn telemetry_is_sent_before_the_answer() {
+        let (config, paths) = telemetry_service();
+        let hello = rondine::app::EndpointDef::new(Method::GET, "/hello", "hello", |_, _| Box::pin(async { rondine::http::RawResponse::new(rondine::http::StatusCode::OK) }));
+        let app = App::new("hello").endpoints(vec![hello]).var_or(rondine::otel::OTLP_VAR, config.leak());
+        let sdk = aws_config::SdkConfig::builder().behavior_version(aws_config::BehaviorVersion::latest()).region(aws_config::Region::new("eu-west-1")).build();
+        let ctx = Ctx::new(std::sync::Arc::new(crate::platform::AwsPlatform::new(&sdk, Bindings::default()).with_var_defaults(&app)));
+        let request = json!({ "requestContext": { "http": { "method": "GET" } }, "rawPath": "/hello" });
+        let mut call = request.clone();
+        call["rondine"] = "call".into();
+        for event in [request, call] {
+            assert!(invoke(&app, &ctx, &Bindings::default(), None, event).await.is_ok());
+            let mut got = std::mem::take(&mut *paths.lock().unwrap());
+            got.sort();
+            assert_eq!(got, ["/v1/logs", "/v1/metrics", "/v1/traces"]);
+        }
     }
 
     #[test]

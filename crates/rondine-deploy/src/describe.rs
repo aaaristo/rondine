@@ -6,8 +6,8 @@ use std::collections::BTreeMap;
 
 /// Version of the CLI ⇄ deploy binary protocol. 2 added allowed origins, extensions, static files, private apps and
 /// calls between apps, which an
-/// older CLI would silently leave out.
-pub const PROTOCOL_VERSION: u32 = 2;
+/// older CLI would silently leave out. 3 added the log settings and telemetry.
+pub const PROTOCOL_VERSION: u32 = 3;
 
 /// What `<deploy binary> __rondine describe` prints.
 #[derive(Debug, Serialize)]
@@ -38,6 +38,7 @@ pub struct EnvDescribe {
     pub backup_days: Option<u32>,
     pub log_level: Option<rondine::log::Level>,
     pub log_payloads_until: Option<String>,
+    pub telemetry: Option<rondine::otel::Config>,
     pub private: bool,
     pub callees: BTreeMap<String, rondine::calls::Callee>,
     /// Target → variables its extensions provide.
@@ -51,7 +52,7 @@ impl EnvDescribe {
             .iter()
             .map(|t| (t.name().to_owned(), vars_of(app, name, e, t).into_iter().map(|(_, k, v)| (k, v)).collect()))
             .collect();
-        EnvDescribe { name: name.to_owned(), production: e.production, targets: e.targets.clone(), leader: e.leader.clone(), replication: e.replication.clone(), vars: e.vars.clone(), secrets: e.secrets.clone(), allowed_origins: e.allowed_origins.clone(), allow_data_deletion: e.allow_data_deletion, backup_days: e.wanted_backup_days(), log_level: e.log_level, log_payloads_until: e.log_payloads_until.clone(), private: e.private, callees: e.callees.clone(), extension_vars }
+        EnvDescribe { name: name.to_owned(), production: e.production, targets: e.targets.clone(), leader: e.leader.clone(), replication: e.replication.clone(), vars: e.vars.clone(), secrets: e.wanted_secrets(), allowed_origins: e.allowed_origins.clone(), allow_data_deletion: e.allow_data_deletion, backup_days: e.wanted_backup_days(), log_level: e.log_level, log_payloads_until: e.log_payloads_until.clone(), telemetry: e.telemetry.clone().map(|t| rondine::otel::Config { environment: name.to_owned(), ..t }), private: e.private, callees: e.callees.clone(), extension_vars }
     }
 }
 

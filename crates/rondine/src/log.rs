@@ -19,8 +19,8 @@ use std::fmt;
 
 /// Environment variable with the lowest level to write: `debug`, `info`, `warn` or `error`.
 pub const LEVEL_VAR: &str = "RONDINE_LOG";
-/// The variables that decide what is logged; provisioners pass them on.
-pub const SETTINGS: [&str; 2] = [LEVEL_VAR, crate::watch::PAYLOADS_VAR];
+/// The variables that decide what is logged and where it goes; provisioners pass them on.
+pub const SETTINGS: [&str; 3] = [LEVEL_VAR, crate::watch::PAYLOADS_VAR, crate::otel::OTLP_VAR];
 /// The response header with the trace ID.
 pub const TRACE_HEADER: &str = "rondine-trace-id";
 /// The W3C header that carries a trace from app to app.
@@ -77,6 +77,10 @@ impl Trace {
         }
         let t = Trace { id: u128::from_str_radix(id, 16).ok()?, span: u64::from_str_radix(span, 16).ok()? };
         (t.id != 0 && t.span != 0).then_some(t)
+    }
+    /// The IDs of the trace and of this piece of work, as OpenTelemetry sends them.
+    pub(crate) fn bytes(self) -> ([u8; 16], [u8; 8]) {
+        (self.id.to_be_bytes(), self.span.to_be_bytes())
     }
     /// The trace ID: 32 hexadecimal digits.
     pub fn id(self) -> String {

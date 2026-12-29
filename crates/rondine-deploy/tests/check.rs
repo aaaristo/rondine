@@ -108,7 +108,7 @@ fn a_valid_topology_has_no_problems() {
         .default_env("dev");
     assert_eq!(check(&app().manifest(), &envs), Vec::<String>::new());
     let d = describe(&app(), &envs);
-    assert_eq!(d.protocol, 2);
+    assert_eq!(d.protocol, rondine_deploy::PROTOCOL_VERSION);
     assert_eq!(d.environments.len(), 4);
 }
 
@@ -259,4 +259,30 @@ fn payloads_are_logged_for_a_limited_time() {
 fn the_log_level_is_described() {
     let level = |e: Env| describe(&app(), &Environments::new().env("dev", e)).environments[0].log_level;
     assert_eq!((level(Env::new()), level(Env::new().log_level(Level::Debug))), (None, Some(Level::Debug)));
+}
+
+#[test]
+fn telemetry() {
+    let app = App::new("shop");
+    let with = |t: rondine::otel::Config| Environments::new().env("dev", Env::new().target(local::target()).telemetry(t));
+    let good = with(otlp("https://otlp.eu01.nr-data.net").header_secret("api-key", "NEW_RELIC_KEY"));
+    assert_eq!(check(&app.manifest(), &good), Vec::<String>::new());
+    let d = describe(&app, &good);
+    let e = &d.environments[0];
+    assert!(e.secrets.contains("NEW_RELIC_KEY"), "`rondine secret set` accepts it");
+    assert_eq!(e.telemetry.as_ref().unwrap().environment, "dev");
+    assert_eq!(check(&app.manifest(), &with(otlp("http://localhost:4318").header("x-team", "a"))), Vec::<String>::new());
+    for (bad, why) in [
+        (otlp("http://otlp.example.com"), "https://"),
+        (otlp("https://"), "https://"),
+        (otlp("https://otlp.example.com/v1/logs/"), "leave `/v1/...` out"),
+        (otlp("https://user:pw@otlp.example.com"), "no credentials"),
+        (otlp("https://otlp.example.com").header("a b", "1"), "not a valid header"),
+        (otlp("https://otlp.example.com").header("Content-Type", "x"), "can't be changed"),
+        (otlp("https://otlp.example.com").header("Api-Key", "x").header_secret("api-key", "K"), "set twice"),
+        (otlp("https://otlp.example.com").header_secret("api-key", "new relic"), "secret"),
+    ] {
+        let errs = check(&app.manifest(), &with(bad)).join("\n");
+        assert!(errs.contains(why), "{why}: {errs}");
+    }
 }

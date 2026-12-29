@@ -271,6 +271,9 @@ async fn target_ctx(app: &str, env: &Env<'_>, t: &Value, assets: Option<Arc<Asse
     if let Some(until) = env.json["log_payloads_until"].as_str() {
         vars.insert(rondine::watch::PAYLOADS_VAR.to_owned(), until.to_owned());
     }
+    if env.json["telemetry"].is_object() {
+        vars.insert(rondine::otel::OTLP_VAR.to_owned(), env.json["telemetry"].to_string());
+    }
     let secret_refs = strings(&t["secret_refs"]);
     let allowed_origins: Vec<String> = string_list(&env.json["allowed_origins"]);
     let suffix = t["suffix"].as_str().map(str::to_owned);
@@ -826,6 +829,16 @@ fn local_secrets(p: &Project) -> BTreeMap<String, String> {
     std::fs::read_to_string(local_secrets_path(p)).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default()
 }
 
+/// The manifest with the secrets that only the environment's telemetry needs.
+fn with_telemetry(mut manifest: Value, env: &Env<'_>) -> Value {
+    for name in env.json["telemetry"]["secret_headers"].as_object().into_iter().flat_map(|h| h.values()) {
+        if let Some(have) = manifest["secrets"].as_array_mut().filter(|a| !a.iter().any(|s| s["name"] == *name)) {
+            have.push(serde_json::json!({ "name": name }));
+        }
+    }
+    manifest
+}
+
 fn check_secret(declared: &[String], env: &Env<'_>, name: &str) -> Result<(), String> {
     if !declared.iter().any(|d| d == name) {
         return Err(format!("the app does not declare a secret named `{name}`"));
@@ -843,7 +856,7 @@ const NO_COPIES: &str = "Cloudflare can't restore tables into a copy; `rondine r
 pub fn run(p: &Project, cmd: Command, sel: Selection) -> Result<(), String> {
     let d = describe(p)?;
     let env = select(&d, &sel)?;
-    let manifest = &d["manifest"];
+    let manifest = &with_telemetry(d["manifest"].clone(), &env);
     let app = manifest["app"].as_str().unwrap_or_default().to_owned();
     let declared_secrets: Vec<String> =
         manifest["secrets"].as_array().into_iter().flatten().filter_map(|s| s["name"].as_str().map(str::to_owned)).collect();
@@ -896,7 +909,7 @@ pub fn run(p: &Project, cmd: Command, sel: Selection) -> Result<(), String> {
             };
             check_release(&release, &app, &env)?;
             // code and resources always come from the same release
-            let manifests = Manifests::from_json(&release.manifest)?;
+            let manifests = Manifests::from_json(&with_telemetry(release.manifest.clone(), &env))?;
             let built = load_built(&release, &dir, &env)?;
             println!("rondine: release {}", release.id);
             let data = match &cmd {
@@ -1334,6 +1347,14 @@ async fn login(app: &str, env: &Env<'_>, t: &Value) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn telemetry_brings_its_secret() {
+        let json = serde_json::json!({ "telemetry": { "endpoint": "https://x", "secret_headers": { "api-key": "K", "other": "S" } } });
+        let env = Env { name: "prod".to_owned(), production: false, targets: vec![], leader: None, json: &json, local: false };
+        let m = with_telemetry(serde_json::json!({ "secrets": [{ "name": "S" }] }), &env);
+        assert_eq!(m["secrets"], serde_json::json!([{ "name": "S" }, { "name": "K" }]));
+    }
 
     #[test]
     fn aws_sign_in_follows_the_profile() {

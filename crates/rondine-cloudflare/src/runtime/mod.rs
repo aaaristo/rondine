@@ -78,6 +78,13 @@ impl Runtime {
         CloudflarePlatform::from_env(env, self.app.var_descriptors())
     }
 
+    /// Sends telemetry after the answer, with `wait_until`.
+    pub async fn flush(self: Rc<Self>, env: Env) {
+        if let Ok(p) = self.platform(env) {
+            self.app.flush(&Ctx::new(Arc::new(p))).await;
+        }
+    }
+
     /// The `fetch` event: presigned blob requests, then the app's endpoints (25 s deadline).
     pub async fn fetch(&self, mut req: Request, env: Env) -> worker::Result<Response> {
         let url = req.url()?;
@@ -130,6 +137,7 @@ impl Runtime {
                 return with_cors(&cors, res);
             }
         };
+        let res = self.app.flush_after_stream(&ctx, res);
         let headers = worker::Headers::new();
         for (k, v) in res.headers.iter() {
             if let Ok(v) = v.to_str() {

@@ -379,6 +379,20 @@ sends them to one you already have, and `.no_logs()` keeps none.
 often the app ran, failures, durations, and what waits in the queues or was given up. Clouds only see the
 app as a whole, so the numbers per endpoint and handler below come from the log lines.
 
+To use New Relic, Grafana, Datadog or your own collector, send logs, traces and metrics there too, with
+OpenTelemetry's protocol:
+
+```rust
+Env::new().telemetry(otlp("https://otlp.eu01.nr-data.net").header_secret("api-key", "NEW_RELIC_KEY"))
+```
+
+Store the key with `rondine secret set prod NEW_RELIC_KEY`. Traces show each request with the table, bucket
+and queue operations, messages and changes it caused; metrics are durations per endpoint, queue, handler and
+schedule. Contents logged with `log_payloads_until` are never sent, but the fields you log are. The cloud's own
+logs stay as they are. On AWS and Google Cloud the data is sent before the answer is complete, because the app
+is stopped after it, so every request waits for it: normally some milliseconds, and up to 3 seconds if the
+service doesn't answer. After a failure Rondine leaves the service alone for a minute; what can't be sent is lost.
+
 ## Extensions
 
 When an app needs something Rondine doesn't set up, add it yourself in the deploy crate. An

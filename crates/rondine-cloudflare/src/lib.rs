@@ -94,27 +94,35 @@ macro_rules! entry {
             use ::worker::wasm_bindgen;
 
             #[::worker::event(fetch)]
-            async fn fetch(req: ::worker::Request, env: ::worker::Env, _ctx: ::worker::Context) -> ::worker::Result<::worker::Response> {
+            async fn fetch(req: ::worker::Request, env: ::worker::Env, ctx: ::worker::Context) -> ::worker::Result<::worker::Response> {
                 let rt = $crate::Runtime::get($app)?;
-                match $hook(&rt, req, env.clone()).await? {
+                let done = match $hook(&rt, req, env.clone()).await? {
                     $crate::Hooked::Response(res) => Ok(res),
-                    $crate::Hooked::Pass(req) => rt.fetch(req, env).await,
-                }
+                    $crate::Hooked::Pass(req) => rt.clone().fetch(req, env.clone()).await,
+                };
+                ctx.wait_until(rt.flush(env));
+                done
             }
 
             #[::worker::event(queue)]
             async fn queue(
                 batch: ::worker::MessageBatch<::worker::wasm_bindgen::JsValue>,
                 env: ::worker::Env,
-                _ctx: ::worker::Context,
+                ctx: ::worker::Context,
             ) -> ::worker::Result<()> {
-                $crate::Runtime::get($app)?.queue(batch, env).await
+                let rt = $crate::Runtime::get($app)?;
+                let done = rt.queue(batch, env.clone()).await;
+                ctx.wait_until(rt.flush(env));
+                done
             }
 
             #[::worker::event(scheduled)]
-            async fn scheduled(event: ::worker::ScheduledEvent, env: ::worker::Env, _ctx: ::worker::ScheduleContext) {
+            async fn scheduled(event: ::worker::ScheduledEvent, env: ::worker::Env, ctx: ::worker::ScheduleContext) {
                 match $crate::Runtime::get($app) {
-                    Ok(rt) => rt.scheduled(event, env).await,
+                    Ok(rt) => {
+                        rt.scheduled(event, env.clone()).await;
+                        ctx.wait_until(rt.flush(env));
+                    }
                     Err(e) => ::worker::console_error!("rondine: {e}"),
                 }
             }

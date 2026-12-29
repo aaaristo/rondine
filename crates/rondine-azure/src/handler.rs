@@ -26,6 +26,7 @@ use http_body_util::{BodyExt, Full, Limited};
 use serde_json::{json, Value};
 use std::convert::Infallible;
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -116,12 +117,28 @@ pub struct Handler {
     pub app: Arc<App>,
     pub ctx: Ctx,
     pub platform: Arc<AzurePlatform>,
+    /// Whether telemetry is about to be sent.
+    sending: Arc<AtomicBool>,
 }
 
 impl Handler {
     pub fn new(app: App, platform: Arc<AzurePlatform>) -> Self {
         let ctx = Ctx::new(platform.clone());
-        Handler { app: Arc::new(app), ctx, platform }
+        Handler { app: Arc::new(app), ctx, platform, sending: Default::default() }
+    }
+
+    /// Sends telemetry shortly after the answer, for all requests of that time together. The process
+    /// keeps running between requests.
+    fn flush_soon(&self) {
+        if self.sending.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let (sending, flush) = (self.sending.clone(), self.app.flush(&self.ctx));
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            sending.store(false, Ordering::SeqCst);
+            flush.await;
+        });
     }
 
     /// Runs one trigger invocation.
@@ -236,7 +253,9 @@ impl Handler {
                 let mut raw = RawRequest::new(parts.method, &uri);
                 raw.headers = parts.headers;
                 raw.body = collected.to_bytes();
-                self.route(raw).await
+                let res = self.route(raw).await;
+                self.flush_soon();
+                self.app.flush_after_stream(&self.ctx, res)
             }
             Err(_) => ApiError::new(StatusCode::PAYLOAD_TOO_LARGE, "request body is larger than the portable 6 MB").into_response(),
         };
