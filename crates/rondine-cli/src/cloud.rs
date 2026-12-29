@@ -1125,7 +1125,7 @@ pub fn run(p: &Project, cmd: Command, sel: Selection) -> Result<(), String> {
         Command::Down { yes, delete_data } => rt.block_on(async {
             let manifests = Manifests::from_json(manifest)?;
             let what = if delete_data {
-                "the app, its triggers, its extensions AND ALL DATA (tables, buckets, queues)"
+                "the app, its triggers, its extensions AND ALL DATA (tables, buckets, queues, secrets)"
             } else {
                 "the app, its triggers and its extensions (data is kept)"
             };
