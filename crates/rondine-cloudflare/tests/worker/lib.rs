@@ -117,6 +117,9 @@ impl Platform for TestPlatform {
     fn fetch(&self, req: rondine::fetch::FetchRequest) -> BoxFuture<'static, Result<rondine::fetch::FetchResponse>> {
         self.inner.fetch(req)
     }
+    fn fetch_stream(&self, req: rondine::fetch::FetchRequest) -> BoxFuture<'static, Result<rondine::fetch::FetchStream>> {
+        self.inner.fetch_stream(req)
+    }
     fn blobs(&self) -> Arc<dyn BlobStore> {
         self.inner.blobs()
     }
