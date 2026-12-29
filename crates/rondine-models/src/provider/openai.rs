@@ -1,0 +1,157 @@
+//! OpenAI's Chat Completions, which many other services and local servers offer as well.
+
+use super::{Assemble, Progress, Setting};
+use crate::ask::{Ask, Stop};
+use crate::turn::{Part, Role, ToolCall};
+use rondine::{Error, Result};
+use serde_json::{json, Value};
+
+pub(super) fn request(ask: &Ask, setting: &Setting) -> Value {
+    let mut messages: Vec<Value> = ask.system.iter().map(|s| json!({ "role": "system", "content": s })).collect();
+    for turn in &ask.turns {
+        let mut calls = Vec::new();
+        for part in &turn.parts {
+            match part {
+                Part::ToolResult { id, content, .. } => messages.push(json!({ "role": "tool", "tool_call_id": id, "content": content })),
+                Part::ToolCall(c) => {
+                    calls.push(json!({ "id": c.id, "type": "function", "function": { "name": c.name, "arguments": c.input.to_string() } }));
+                }
+                Part::Text { .. } | Part::Opaque { .. } => {}
+            }
+        }
+        let text = turn.text();
+        if text.is_empty() && calls.is_empty() {
+            continue;
+        }
+        let mut m = json!({ "role": if turn.role == Role::User { "user" } else { "assistant" }, "content": if text.is_empty() { Value::Null } else { text.into() } });
+        if !calls.is_empty() {
+            m["tool_calls"] = calls.into();
+        }
+        messages.push(m);
+    }
+    let mut body = json!({ "model": setting.model, "messages": messages, "stream": true, "stream_options": { "include_usage": true } });
+    if let Some(n) = ask.max_tokens {
+        // OpenAI replaced the old name, which most others still use
+        body[if setting.elsewhere { "max_tokens" } else { "max_completion_tokens" }] = n.into();
+    }
+    if let Some(e) = ask.effort {
+        body["reasoning_effort"] = e.name().into();
+    }
+    if !ask.tools.is_empty() {
+        let tool = |t: &crate::Tool| {
+            let mut f = json!({ "name": t.name, "description": t.description, "parameters": t.input });
+            if t.strict {
+                f["strict"] = true.into();
+            }
+            json!({ "type": "function", "function": f })
+        };
+        body["tools"] = ask.tools.iter().map(tool).collect();
+    }
+    if let Some(s) = &ask.schema {
+        body["response_format"] = json!({ "type": "json_schema", "json_schema": { "name": "answer", "schema": s, "strict": true } });
+    }
+    body
+}
+
+#[derive(Default)]
+struct Call {
+    id: String,
+    name: String,
+    input: String,
+}
+
+#[derive(Default)]
+pub(super) struct Reply {
+    text: String,
+    calls: Vec<Call>,
+    refused: bool,
+    tools: bool,
+}
+
+impl Assemble for Reply {
+    fn event(&mut self, data: Value, out: &mut Progress) -> Result<()> {
+        if let Some(read) = data["usage"]["prompt_tokens"].as_u64() {
+            out.usage.input = read;
+            out.usage.cached = data["usage"]["prompt_tokens_details"]["cached_tokens"].as_u64().unwrap_or(0);
+            out.usage.output = data["usage"]["completion_tokens"].as_u64().unwrap_or(0);
+        }
+        let choice = &data["choices"][0];
+        let delta = &choice["delta"];
+        if let Some(t) = delta["content"].as_str() {
+            self.text.push_str(t);
+            out.text.push(t.to_owned());
+        }
+        self.refused |= delta["refusal"].as_str().is_some_and(|r| !r.is_empty());
+        for (position, c) in delta["tool_calls"].as_array().into_iter().flatten().enumerate() {
+            let i = c["index"].as_u64().map_or(position, |i| i as usize);
+            if i > self.calls.len() {
+                return Err(Error::unavailable("the model's answer skips a tool call"));
+            }
+            if i == self.calls.len() {
+                self.calls.push(Call::default());
+            }
+            let call = &mut self.calls[i];
+            for (field, more) in [(&mut call.id, &c["id"]), (&mut call.name, &c["function"]["name"])] {
+                if let Some(v) = more.as_str().filter(|_| field.is_empty()) {
+                    *field = v.to_owned();
+                }
+            }
+            call.input.push_str(c["function"]["arguments"].as_str().unwrap_or_default());
+        }
+        if let Some(why) = choice["finish_reason"].as_str() {
+            out.stop = Some(match why {
+                _ if self.refused => Stop::Refused,
+                // some servers say `stop` although they want tools
+                "stop" | "tool_calls" if !self.calls.is_empty() => Stop::Tools,
+                "stop" | "tool_calls" => Stop::End,
+                "length" => Stop::Length,
+                "content_filter" => Stop::Refused,
+                other => Stop::Other(other.to_owned()),
+            });
+            self.tools = out.stop == Some(Stop::Tools);
+        }
+        Ok(())
+    }
+
+    fn parts(&mut self) -> Result<Vec<Part>> {
+        let mut parts = Vec::new();
+        if !self.text.is_empty() {
+            parts.push(Part::Text { text: std::mem::take(&mut self.text) });
+        }
+        if self.tools {
+            for c in self.calls.drain(..) {
+                parts.push(Part::ToolCall(ToolCall { input: input(&c.input)?, id: c.id, name: c.name }));
+            }
+        }
+        Ok(parts)
+    }
+}
+
+/// What the model wrote as the input of a tool; nothing for a tool without fields.
+pub(super) fn input(text: &str) -> Result<Value> {
+    if text.trim().is_empty() {
+        return Ok(json!({}));
+    }
+    serde_json::from_str(text).map_err(|e| Error::unavailable(format!("the model wrote a tool call that is not JSON: {e}")))
+}
+
+pub(super) fn vectors(body: &[u8], count: usize) -> std::result::Result<Vec<Vec<f32>>, String> {
+    #[derive(serde::Deserialize)]
+    struct Entry {
+        index: Option<usize>,
+        embedding: Vec<f32>,
+    }
+    #[derive(serde::Deserialize)]
+    struct List {
+        data: Vec<Entry>,
+    }
+    let list: List = serde_json::from_slice(body).map_err(|e| format!("not a list of vectors: {e}"))?;
+    let mut out = vec![Vec::new(); count];
+    for (position, e) in list.data.into_iter().enumerate() {
+        *out.get_mut(e.index.unwrap_or(position)).ok_or("more vectors than texts")? = e.embedding;
+    }
+    if out.iter().any(Vec::is_empty) {
+        return Err("fewer vectors than texts".into());
+    }
+    Ok(out)
+}

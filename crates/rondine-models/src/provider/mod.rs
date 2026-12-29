@@ -1,0 +1,270 @@
+//! One question, sent in the way its provider expects.
+
+mod anthropic;
+mod openai;
+
+use crate::ask::{setting, Answer, Answers, Ask, Piece, Stop, Usage};
+use crate::sse::Reader;
+use crate::turn::{Part, Role, Turn};
+use crate::Model;
+use futures::StreamExt;
+use rondine::fetch::FetchStream;
+use rondine::http::{Method, StatusCode};
+use rondine::limits::MAX_FETCH_TIMEOUT;
+use rondine::{Ctx, Error, ErrorKind, Result};
+use serde_json::Value;
+use std::collections::VecDeque;
+use std::time::Duration;
+
+/// Requests that fail before their answer starts are sent this often.
+const ATTEMPTS: u32 = 3;
+/// A provider that wants a longer pause gets no second request.
+const MAX_WAIT: Duration = Duration::from_secs(20);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Anthropic,
+    OpenAi,
+}
+
+/// `provider:model@address`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Setting {
+    kind: Kind,
+    model: String,
+    base: String,
+    /// Somebody else's server with the same protocol.
+    elsewhere: bool,
+}
+
+impl Setting {
+    pub fn parse(text: &str) -> Result<Self> {
+        let wrong = |why: String| Error::invalid(format!("`{text}` is not `provider:model` or `provider:model@https://address`: {why}"));
+        let (provider, rest) = text.split_once(':').ok_or_else(|| wrong("there is no provider".into()))?;
+        let (kind, own) = match provider {
+            "anthropic" => (Kind::Anthropic, "https://api.anthropic.com/v1"),
+            "openai" => (Kind::OpenAi, "https://api.openai.com/v1"),
+            _ => return Err(wrong(format!("the provider `{provider}` is not `anthropic` or `openai`"))),
+        };
+        // some model names contain `@`, for example for a date
+        let at = rest.find("@https://").or_else(|| rest.find("@http://"));
+        let (model, base) = at.map_or((rest, own), |i| (&rest[..i], rest[i + 1..].trim_end_matches('/')));
+        if model.is_empty() || model.contains(char::is_whitespace) {
+            return Err(wrong("there is no model".into()));
+        }
+        Ok(Setting { kind, model: model.to_owned(), base: base.to_owned(), elsewhere: at.is_some() })
+    }
+
+    /// Whose blocks these are, and what [`Ask::option`] calls it.
+    fn provider(&self) -> &'static str {
+        match self.kind {
+            Kind::Anthropic => "anthropic",
+            Kind::OpenAi => "openai",
+        }
+    }
+
+    fn name(&self) -> String {
+        format!("{}:{}", self.provider(), self.model)
+    }
+}
+
+/// Puts an answer together from the provider's events.
+trait Assemble: Send {
+    fn event(&mut self, data: Value, out: &mut Progress) -> Result<()>;
+    /// The parts of the answer, once `out.stop` is known.
+    fn parts(&mut self) -> Result<Vec<Part>>;
+}
+
+#[derive(Default)]
+struct Progress {
+    text: Vec<String>,
+    stop: Option<Stop>,
+    usage: Usage,
+    /// Nothing follows.
+    complete: bool,
+}
+
+pub(crate) async fn stream(ask: Ask) -> Result<Answers> {
+    let setting = setting(&ask.ctx, ask.model)?;
+    if !ask.turns.last().is_some_and(|t| t.role == Role::User) {
+        return Err(Error::invalid("a question to a model has to end with something the user says"));
+    }
+    let (path, mut body, assemble): (_, _, Box<dyn Assemble>) = match setting.kind {
+        Kind::Anthropic => ("/messages", anthropic::request(&ask, &setting), Box::<anthropic::Reply>::default()),
+        Kind::OpenAi => ("/chat/completions", openai::request(&ask, &setting), Box::<openai::Reply>::default()),
+    };
+    for (_, name, value) in ask.options.iter().filter(|(p, ..)| p == setting.provider()) {
+        body[name] = value.clone();
+    }
+    let started = ask.ctx.now();
+    let res = send(&ask.ctx, ask.model, &setting, path, &body, ask.pause).await?;
+    let state = State { ctx: ask.ctx, model: setting.name(), res, reader: Reader::default(), assemble, progress: Progress::default(), ready: VecDeque::new(), over: false, started };
+    Ok(futures::stream::unfold(state, |mut s| async move { s.next().await.map(|p| (p, s)) }).boxed())
+}
+
+struct State {
+    ctx: Ctx,
+    model: String,
+    res: FetchStream,
+    reader: Reader,
+    assemble: Box<dyn Assemble>,
+    progress: Progress,
+    ready: VecDeque<Piece>,
+    over: bool,
+    started: rondine::Timestamp,
+}
+
+impl State {
+    async fn next(&mut self) -> Option<Result<Piece>> {
+        loop {
+            if let Some(p) = self.ready.pop_front() {
+                return Some(Ok(p));
+            }
+            if self.over {
+                return None;
+            }
+            let events = match self.res.body.next().await {
+                Some(Ok(chunk)) => self.reader.push(&chunk),
+                Some(Err(e)) => return self.fail(e),
+                None => {
+                    self.over = true;
+                    self.reader.end()
+                }
+            };
+            for event in events {
+                if let Err(e) = self.event(&event) {
+                    return self.fail(e);
+                }
+            }
+            if self.progress.complete || self.over {
+                self.over = true;
+                match self.done() {
+                    Ok(answer) => self.ready.push_back(Piece::Done(answer)),
+                    Err(e) => return self.fail(e),
+                }
+            }
+        }
+    }
+
+    fn fail(&mut self, e: Error) -> Option<Result<Piece>> {
+        self.over = true;
+        self.ready.clear();
+        Some(Err(e))
+    }
+
+    fn event(&mut self, data: &str) -> Result<()> {
+        if self.progress.complete {
+            return Ok(());
+        }
+        if data == "[DONE]" {
+            self.progress.complete = true;
+            return Ok(());
+        }
+        let data: Value = serde_json::from_str(data).map_err(|e| Error::unavailable(format!("{}: an event is not JSON: {e}", self.model)))?;
+        if let Some(e) = data.get("error").filter(|e| !e.is_null()) {
+            return Err(Error::unavailable(format!("{}: {}", self.model, reason(e))));
+        }
+        self.assemble.event(data, &mut self.progress)?;
+        self.ready.extend(self.progress.text.drain(..).filter(|t| !t.is_empty()).map(Piece::Text));
+        Ok(())
+    }
+
+    fn done(&mut self) -> Result<Answer> {
+        let stop = self.progress.stop.clone().ok_or_else(|| Error::unavailable(format!("{}: the answer ended early", self.model)))?;
+        let mut parts = self.assemble.parts()?;
+        if stop != Stop::Tools {
+            // possibly cut off in the middle, and it would need a result
+            parts.retain(|p| !matches!(p, Part::ToolCall(_)));
+        }
+        let usage = self.progress.usage;
+        let ms = self.ctx.now().as_millis() - self.started.as_millis();
+        rondine::debug!(self.ctx, "model answered", model = self.model, ms = ms, input_tokens = usage.input, cached_tokens = usage.cached, output_tokens = usage.output);
+        Ok(Answer { turn: Turn { role: Role::Assistant, parts }, stop, usage, model: self.model.clone() })
+    }
+}
+
+fn reason(e: &Value) -> String {
+    let field = |n: &str| e.get(n).and_then(Value::as_str);
+    match (field("type"), field("message")) {
+        (Some(t), Some(m)) => format!("{t}: {m}"),
+        (None, Some(m)) => m.to_owned(),
+        _ => e.to_string(),
+    }
+}
+
+/// Sends the request until its answer starts, and turns an error status into an error.
+async fn send(ctx: &Ctx, model: Model, setting: &Setting, path: &str, body: &Value, pause: Duration) -> Result<FetchStream> {
+    let key = match model.key {
+        Some(name) => Some(ctx.secret(name).await?),
+        None => None,
+    };
+    let mut attempt = 1;
+    loop {
+        let mut req = ctx.fetch(Method::POST, format!("{}{path}", setting.base)).json(body).timeout(pause.min(MAX_FETCH_TIMEOUT));
+        if setting.kind == Kind::Anthropic {
+            req = req.header("anthropic-version", anthropic::VERSION);
+        }
+        if let Some(key) = &key {
+            req = if setting.kind == Kind::Anthropic { req.header("x-api-key", key.trim()) } else { req.bearer(key.trim()) };
+        }
+        let sent = ctx.now();
+        let (e, wait) = match req.stream().await {
+            Ok(res) if res.status.is_success() => return Ok(res),
+            Ok(res) => {
+                let (status, wait) = (res.status, res.header_str("retry-after").and_then(|v| v.parse().ok()).map(Duration::from_secs));
+                let text = res.collect().await.map(|r| r.text()).unwrap_or_default();
+                (refused(&setting.name(), status, &text), wait)
+            }
+            // a whole pause is long enough, and the provider may be working on it
+            Err(e) if ctx.now().as_millis() - sent.as_millis() >= pause.as_millis() as i64 => return Err(e),
+            Err(e) => (e, None),
+        };
+        let wait = wait.unwrap_or(Duration::from_millis(500 * (1 << attempt) + (ctx.platform().random_u128() % 500) as u64));
+        if e.kind() != ErrorKind::Unavailable || attempt == ATTEMPTS || wait > MAX_WAIT {
+            return Err(e);
+        }
+        attempt += 1;
+        ctx.platform().sleep(wait).await;
+    }
+}
+
+/// `Unavailable` is worth another try. The rest is a mistake in the app or its settings, so what the provider
+/// says goes to the log and not to the app's users.
+fn refused(model: &str, status: StatusCode, body: &str) -> Error {
+    let why = serde_json::from_str::<Value>(body).ok().and_then(|v| v.get("error").map(reason)).unwrap_or_else(|| body.chars().take(300).collect());
+    let text = format!("{model} answered {}: {why}", status.as_u16());
+    match status.as_u16() {
+        408 | 409 | 429 | 500.. => Error::unavailable(text),
+        413 => Error::limit_exceeded(text),
+        _ => Error::internal(text),
+    }
+}
+
+pub(crate) async fn embed(ctx: &Ctx, model: Model, texts: Vec<String>) -> Result<Vec<Vec<f32>>> {
+    let setting = setting(ctx, model)?;
+    if texts.is_empty() {
+        return Ok(Vec::new());
+    }
+    if setting.kind == Kind::Anthropic {
+        return Err(Error::internal(format!("{}: Anthropic has no embedding models", model.var())));
+    }
+    let body = serde_json::json!({ "model": setting.model, "input": texts, "encoding_format": "float" });
+    let res = send(ctx, model, &setting, "/embeddings", &body, Duration::from_secs(60)).await?.collect().await?;
+    openai::vectors(&res.body, texts.len()).map_err(|why| Error::unavailable(format!("{}: {why}", setting.name())))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn settings() {
+        let s = |t: &str| Setting::parse(t).map(|s| (s.name(), s.base, s.elsewhere));
+        assert_eq!(s("anthropic:claude-opus-5-6").unwrap(), ("anthropic:claude-opus-5-6".into(), "https://api.anthropic.com/v1".into(), false));
+        assert_eq!(s("openai:llama3.3:70b@http://localhost:11434/v1/").unwrap(), ("openai:llama3.3:70b".into(), "http://localhost:11434/v1".into(), true));
+        assert_eq!(s("openai:a@20260101").unwrap().0, "openai:a@20260101");
+        for wrong in ["claude-opus-5-6", "mistral:x", "anthropic:", "openai:@https://example.com", "openai:a b"] {
+            assert_eq!(s(wrong).unwrap_err().kind(), ErrorKind::Invalid, "{wrong}");
+        }
+    }
+}

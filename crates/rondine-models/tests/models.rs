@@ -1,0 +1,301 @@
+//! What is sent to each provider and what is made of its answer, against recorded formats.
+
+use rondine::fetch::{FetchRequest, FetchResponse};
+use rondine::prelude::*;
+use rondine::ErrorKind;
+use rondine_local::LocalRuntime;
+use rondine_models::prelude::*;
+use rondine_models::testing::{answers, Say};
+use rondine_models::{Part, Usage};
+use serde_json::{json, Value};
+use std::sync::{Arc, Mutex};
+
+const CLAUDE: Model = Model::new("assistant", "anthropic:claude-opus-5-6").key("ANTHROPIC_API_KEY");
+const GPT: Model = Model::new("other", "openai:gpt").key("OPENAI_API_KEY");
+const VECTORS: Model = Model::new("to-vectors", "openai:small").key("OPENAI_API_KEY");
+
+type Seen = Arc<Mutex<Vec<FetchRequest>>>;
+
+fn app() -> App {
+    App::new("models").models([CLAUDE, GPT, VECTORS])
+}
+
+/// Gives these answers in turn and remembers the requests.
+fn with(replies: Vec<(u16, String)>) -> (LocalRuntime, Seen) {
+    let seen = Seen::default();
+    let (requests, replies) = (seen.clone(), Arc::new(Mutex::new(replies.into_iter())));
+    let rt = LocalRuntime::builder(app())
+        .secret("ANTHROPIC_API_KEY", "a-key\n")
+        .secret("OPENAI_API_KEY", "o-key")
+        .fetch_handler(move |req| {
+            requests.lock().unwrap().push(req);
+            let (status, body) = replies.lock().unwrap().next().expect("one more answer");
+            async move { Ok(FetchResponse { status: StatusCode::from_u16(status).unwrap(), headers: HeaderMap::new(), body: body.into() }) }
+        })
+        .build()
+        .unwrap();
+    (rt, seen)
+}
+
+fn events(events: &[Value]) -> (u16, String) {
+    (200, events.iter().map(|e| format!("event: x\ndata: {e}\n\n")).collect())
+}
+
+fn body(seen: &Seen, i: usize) -> Value {
+    serde_json::from_slice(&seen.lock().unwrap()[i].body).unwrap()
+}
+
+fn claude_wants_weather(stop: &str) -> (u16, String) {
+    events(&[
+        json!({"type": "message_start", "message": {"id": "m", "usage": {"input_tokens": 10, "cache_read_input_tokens": 90, "cache_creation_input_tokens": 5, "output_tokens": 1}}}),
+        json!({"type": "content_block_start", "index": 0, "content_block": {"type": "thinking", "thinking": "", "signature": ""}}),
+        json!({"type": "content_block_delta", "index": 0, "delta": {"type": "signature_delta", "signature": "sig"}}),
+        json!({"type": "content_block_stop", "index": 0}),
+        json!({"type": "ping"}),
+        json!({"type": "content_block_start", "index": 1, "content_block": {"type": "text", "text": ""}}),
+        json!({"type": "content_block_delta", "index": 1, "delta": {"type": "text_delta", "text": "Let me "}}),
+        json!({"type": "content_block_delta", "index": 1, "delta": {"type": "text_delta", "text": "look."}}),
+        json!({"type": "content_block_stop", "index": 1}),
+        json!({"type": "content_block_start", "index": 2, "content_block": {"type": "tool_use", "id": "t1", "name": "weather", "input": {}}}),
+        json!({"type": "content_block_delta", "index": 2, "delta": {"type": "input_json_delta", "partial_json": "{\"city\": \"Ro"}}),
+        json!({"type": "content_block_delta", "index": 2, "delta": {"type": "input_json_delta", "partial_json": "ma\"}"}}),
+        json!({"type": "content_block_stop", "index": 2}),
+        json!({"type": "message_delta", "delta": {"stop_reason": stop}, "usage": {"output_tokens": 42}}),
+        json!({"type": "message_stop"}),
+    ])
+}
+
+fn claude_says(text: &str) -> (u16, String) {
+    events(&[
+        json!({"type": "message_start", "message": {"usage": {"input_tokens": 1, "output_tokens": 1}}}),
+        json!({"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}}),
+        json!({"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": text}}),
+        json!({"type": "message_delta", "delta": {"stop_reason": "end_turn"}, "usage": {"output_tokens": 3}}),
+        json!({"type": "message_stop"}),
+    ])
+}
+
+fn weather() -> Tool {
+    Tool::new("weather", "The weather in a city", json!({"type": "object", "properties": {"city": {"type": "string"}}, "required": ["city"], "additionalProperties": false})).strict()
+}
+
+#[tokio::test]
+async fn anthropic_with_tools() {
+    let (rt, seen) = with(vec![claude_wants_weather("tool_use"), claude_says("Sunny.")]);
+    let ask = rt.ctx().model(CLAUDE).system("Be brief.").user("Weather in Rome?").tool(weather()).effort(Effort::Low);
+    let ask = ask.option("anthropic", "cache_control", json!({"type": "ephemeral"})).option("openai", "seed", json!(1));
+    let (answer, turns) = ask
+        .run(3, |call| async move {
+            assert_eq!((call.name.as_str(), &call.input), ("weather", &json!({"city": "Roma"})));
+            Ok("28 degrees".to_owned())
+        })
+        .await
+        .unwrap();
+    assert_eq!(answer.text().unwrap(), "Sunny.");
+    assert_eq!(turns.len(), 3, "the call, its result, the answer");
+
+    let req = seen.lock().unwrap()[0].clone();
+    assert_eq!(req.url, "https://api.anthropic.com/v1/messages");
+    assert_eq!((&req.headers["x-api-key"], &req.headers["anthropic-version"]), (&"a-key".parse().unwrap(), &"2026-10-21".parse().unwrap()));
+    let first = body(&seen, 0);
+    assert_eq!(
+        first,
+        json!({
+            "model": "claude-opus-5-6", "max_tokens": 64000, "stream": true, "system": "Be brief.",
+            "messages": [{"role": "user", "content": [{"type": "text", "text": "Weather in Rome?"}]}],
+            "tools": [{"name": "weather", "description": "The weather in a city", "strict": true, "input_schema": weather_schema()}],
+            "output_config": {"effort": "low"}, "cache_control": {"type": "ephemeral"},
+        })
+    );
+    // the model's reasoning goes back exactly as it came, and in the same place
+    assert_eq!(
+        body(&seen, 1)["messages"].as_array().unwrap()[1..],
+        [
+            json!({"role": "assistant", "content": [
+                {"type": "thinking", "thinking": "", "signature": "sig"},
+                {"type": "text", "text": "Let me look."},
+                {"type": "tool_use", "id": "t1", "name": "weather", "input": {"city": "Roma"}},
+            ]}),
+            json!({"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t1", "content": "28 degrees", "is_error": false}]}),
+        ]
+    );
+}
+
+fn weather_schema() -> Value {
+    json!({"type": "object", "properties": {"city": {"type": "string"}}, "required": ["city"], "additionalProperties": false})
+}
+
+#[tokio::test]
+async fn a_stream_has_the_text_and_then_the_answer() {
+    let (rt, _) = with(vec![claude_wants_weather("tool_use")]);
+    let pieces: Vec<Piece> = rt.ctx().model(CLAUDE).user("?").stream().await.unwrap().map(|p| p.unwrap()).collect().await;
+    let [Piece::Text(a), Piece::Text(b), Piece::Done(answer)] = &pieces[..] else { panic!("{pieces:?}") };
+    assert_eq!((a.as_str(), b.as_str()), ("Let me ", "look."));
+    assert_eq!(answer.usage, Usage { input: 105, cached: 90, output: 42 });
+    assert_eq!((answer.stop.clone(), answer.model.as_str()), (Stop::Tools, "anthropic:claude-opus-5-6"));
+}
+
+#[tokio::test]
+async fn a_cut_off_answer_runs_no_tools() {
+    for (why, stop, kind) in [("max_tokens", Stop::Length, ErrorKind::LimitExceeded), ("refusal", Stop::Refused, ErrorKind::Invalid), ("new_reason", Stop::Other("new_reason".into()), ErrorKind::Unavailable)] {
+        let (rt, _) = with(vec![claude_wants_weather(why)]);
+        let answer = rt.ctx().model(CLAUDE).user("?").tool(weather()).await.unwrap();
+        assert_eq!(answer.stop, stop);
+        assert!(answer.tool_calls().is_empty() && !answer.turn.parts.iter().any(|p| matches!(p, Part::ToolCall(_))));
+        assert_eq!(answer.text().unwrap_err().kind(), kind);
+        assert_eq!(answer.turn.text(), "Let me look.");
+    }
+}
+
+#[tokio::test]
+async fn openai_with_tools() {
+    let call = |i: u8, v: Value| {
+        let mut v = v;
+        v["index"] = i.into();
+        json!({"choices": [{"index": 0, "delta": {"tool_calls": [v]}, "finish_reason": null}]})
+    };
+    let (status, mut first) = events(&[
+        json!({"choices": [{"index": 0, "delta": {"role": "assistant", "content": null}, "finish_reason": null}]}),
+        call(0, json!({"id": "c1", "type": "function", "function": {"name": "weather", "arguments": ""}})),
+        call(0, json!({"function": {"arguments": "{\"city\":"}})),
+        call(0, json!({"function": {"arguments": "\"Roma\"}"}})),
+        call(1, json!({"id": "c2", "type": "function", "function": {"name": "weather", "arguments": "{\"city\":\"Bari\"}"}})),
+        json!({"choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}]}),
+        json!({"choices": [], "usage": {"prompt_tokens": 20, "completion_tokens": 7, "prompt_tokens_details": {"cached_tokens": 5}}}),
+    ]);
+    first += "data: [DONE]\n\n";
+    let second = events(&[json!({"choices": [{"index": 0, "delta": {"content": "Warm."}, "finish_reason": "stop"}]})]);
+    let (rt, seen) = with(vec![(status, first), second]);
+    let (answer, turns) = rt
+        .ctx()
+        .model(GPT)
+        .system("Be brief.")
+        .user("Weather?")
+        .tool(weather())
+        .max_tokens(500)
+        .run(2, |c| async move { if c.input["city"] == "Bari" { Err(Error::not_found("no such city")) } else { Ok("28".into()) } })
+        .await
+        .unwrap();
+    // a server that doesn't send `[DONE]` or the usage is fine
+    assert_eq!((answer.text().unwrap().as_str(), answer.usage), ("Warm.", Usage::default()));
+    assert_eq!(turns[0].parts.len(), 2);
+
+    let req = seen.lock().unwrap()[0].clone();
+    assert_eq!((req.url.as_str(), &req.headers["authorization"]), ("https://api.openai.com/v1/chat/completions", &"Bearer o-key".parse().unwrap()));
+    assert_eq!(body(&seen, 0)["max_completion_tokens"], 500);
+    let c = |id: &str, args: &str| json!({"id": id, "type": "function", "function": {"name": "weather", "arguments": args}});
+    assert_eq!(
+        body(&seen, 1)["messages"],
+        json!([
+            {"role": "system", "content": "Be brief."},
+            {"role": "user", "content": "Weather?"},
+            {"role": "assistant", "content": null, "tool_calls": [c("c1", r#"{"city":"Roma"}"#), c("c2", r#"{"city":"Bari"}"#)]},
+            {"role": "tool", "tool_call_id": "c1", "content": "28"},
+            {"role": "tool", "tool_call_id": "c2", "content": "NotFound: no such city"},
+        ])
+    );
+}
+
+#[derive(Debug, PartialEq, Deserialize)]
+struct City {
+    name: String,
+}
+
+#[tokio::test]
+async fn json_answers() {
+    let schema = json!({"type": "object", "properties": {"name": {"type": "string"}}, "required": ["name"], "additionalProperties": false});
+    let (rt, seen) = with(vec![claude_says(r#"{"name": "Roma"}"#), claude_says("Roma")]);
+    let ask = || rt.ctx().model(CLAUDE).user("Capital of Italy?").schema(schema.clone());
+    assert_eq!(ask().await.unwrap().json::<City>().unwrap(), City { name: "Roma".into() });
+    assert_eq!(body(&seen, 0)["output_config"], json!({"format": {"type": "json_schema", "schema": schema}}));
+    assert_eq!(ask().await.unwrap().json::<City>().unwrap_err().kind(), ErrorKind::Unavailable);
+}
+
+#[tokio::test]
+async fn a_conversation_can_be_saved_and_go_on_with_another_model() {
+    let (rt, seen) = with(vec![claude_wants_weather("tool_use"), events(&[json!({"choices": [{"delta": {"content": "ok"}, "finish_reason": "stop"}]})])]);
+    let answer = rt.ctx().model(CLAUDE).user("?").await.unwrap();
+    let saved = serde_json::to_string(&[Turn::user("?"), answer.turn.clone(), Turn::results([answer.tool_calls()[0].result("28")])]).unwrap();
+    let turns: Vec<Turn> = serde_json::from_str(&saved).unwrap();
+    assert_eq!(turns[1], answer.turn);
+    rt.ctx().model(GPT).turns(turns).await.unwrap();
+    assert!(!body(&seen, 1).to_string().contains("sig"), "another provider doesn't get the reasoning");
+}
+
+#[tokio::test]
+async fn errors_of_the_provider() {
+    let error = |status, kind: &str| (status, json!({"type": "error", "error": {"type": kind, "message": "because"}}).to_string());
+    // worth another try
+    let (rt, seen) = with(vec![error(529, "overloaded_error"), claude_says("hi")]);
+    assert_eq!(rt.ctx().model(CLAUDE).user("?").await.unwrap().text().unwrap(), "hi");
+    assert_eq!(seen.lock().unwrap().len(), 2);
+    // a wrong key is not, and users of the app don't get to see it
+    let (rt, seen) = with(vec![error(401, "authentication_error")]);
+    let e = rt.ctx().model(CLAUDE).user("?").await.unwrap_err();
+    assert_eq!((e.kind(), e.message()), (ErrorKind::Internal, "anthropic:claude-opus-5-6 answered 401: authentication_error: because"));
+    assert_eq!(seen.lock().unwrap().len(), 1);
+    // after the answer has started
+    let (rt, seen) = with(vec![events(&[json!({"type": "message_start", "message": {}}), json!({"type": "error", "error": {"type": "overloaded_error", "message": "x"}})])]);
+    assert_eq!(rt.ctx().model(CLAUDE).user("?").await.unwrap_err().kind(), ErrorKind::Unavailable);
+    assert_eq!(seen.lock().unwrap().len(), 1);
+    // it just ends
+    let (rt, _) = with(vec![events(&[json!({"type": "message_start", "message": {}})])]);
+    assert!(rt.ctx().model(CLAUDE).user("?").await.unwrap_err().message().contains("ended early"));
+}
+
+#[tokio::test]
+async fn embeddings() {
+    let answer = json!({"data": [{"index": 1, "embedding": [0.0, 1.0]}, {"index": 0, "embedding": [1.0, 0.0]}]}).to_string();
+    let (rt, seen) = with(vec![(200, answer.clone()), (200, answer)]);
+    assert_eq!(rt.ctx().embed(VECTORS, &["a", "b"]).await.unwrap(), [[1.0, 0.0], [0.0, 1.0]]);
+    assert_eq!(body(&seen, 0), json!({"model": "small", "input": ["a", "b"], "encoding_format": "float"}));
+    assert_eq!(rt.ctx().embed(VECTORS, &["a", "b", "c"]).await.unwrap_err().kind(), ErrorKind::Unavailable, "one is missing");
+    assert_eq!(rt.ctx().embed(CLAUDE, &["a"]).await.unwrap_err().kind(), ErrorKind::Internal);
+    assert!(rt.ctx().embed::<&str>(VECTORS, &[]).await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn an_environment_chooses_the_model() {
+    for (setting, max) in [("openai:llama@http://localhost:11434/v1", "max_tokens"), ("openai:gpt-next", "max_completion_tokens")] {
+        let urls = Seen::default();
+        let (seen, fake) = (urls.clone(), answers([Say::text("ciao")]));
+        let rt = LocalRuntime::builder(app())
+            .secret("ANTHROPIC_API_KEY", "x")
+            .secret("OPENAI_API_KEY", "x")
+            .var("MODEL_ASSISTANT", setting)
+            .fetch_handler(move |r| {
+                seen.lock().unwrap().push(r.clone());
+                fake(r)
+            })
+            .build()
+            .unwrap();
+        assert_eq!(rt.ctx().model(CLAUDE).user("?").max_tokens(9).await.unwrap().text().unwrap(), "ciao");
+        assert_eq!(body(&urls, 0)[max], 9);
+    }
+}
+
+#[tokio::test]
+async fn test_answers_work_for_both_providers() {
+    for model in [CLAUDE, GPT] {
+        let fake = answers([Say::tool("weather", json!({"city": "Roma"})).and_tool("weather", json!({"city": "Bari"})), Say::text("Warm.")]);
+        let rt = LocalRuntime::builder(app()).secret("ANTHROPIC_API_KEY", "x").secret("OPENAI_API_KEY", "x").fetch_handler(fake).build().unwrap();
+        let cities = Mutex::new(Vec::new());
+        let done = rt.ctx().model(model).user("?").tool(weather()).run(2, |c| {
+            cities.lock().unwrap().push(c.input["city"].clone());
+            async { Ok("28".into()) }
+        });
+        assert_eq!(done.await.unwrap().0.text().unwrap(), "Warm.");
+        assert_eq!(*cities.lock().unwrap(), ["Roma", "Bari"]);
+        assert_eq!(rt.ctx().model(model).user("?").await.unwrap_err().kind(), ErrorKind::Internal, "no more answers");
+    }
+}
+
+#[tokio::test]
+async fn mistakes_in_the_app() {
+    let (rt, _) = with(vec![]);
+    assert_eq!(rt.ctx().model(CLAUDE).await.unwrap_err().kind(), ErrorKind::Invalid, "no question");
+    let other = Model::new("unknown", "openai:x");
+    assert!(rt.ctx().model(other).user("?").await.unwrap_err().message().contains("not registered"));
+    assert!(std::panic::catch_unwind(|| App::new("x").models([Model::new("a", "gpt")])).is_err());
+    assert!(std::panic::catch_unwind(|| App::new("x").models([CLAUDE, CLAUDE])).is_err());
+}

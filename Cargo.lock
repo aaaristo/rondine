@@ -2995,6 +2995,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "rondine-models"
+version = "0.0.8"
+dependencies = [
+ "futures",
+ "rondine",
+ "rondine-local",
+ "serde",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
 name = "rondine-workflows"
 version = "0.0.8"
 dependencies = [

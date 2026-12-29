@@ -14,6 +14,7 @@ members = [
     "crates/rondine-gcp",
     "crates/rondine-cloudflare",
     "crates/rondine-workflows",
+    "crates/rondine-models",
     "examples/orders",
     "examples/orders-deploy",
 ]
