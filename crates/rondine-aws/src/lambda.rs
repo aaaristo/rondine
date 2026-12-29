@@ -256,35 +256,74 @@ async fn stream(app: &App, ctx: &Ctx, bindings: &Bindings, records: &[Value]) ->
     json!({ "batchItemFailures": [] })
 }
 
+/// Handles up to 10 messages at the same time, as the other clouds do: a slow one must not hold up the
+/// others, or together they take longer than the function may run.
 async fn sqs_batch(app: &App, ctx: &Ctx, bindings: &Bindings, sqs: Option<&aws_sdk_sqs::Client>, records: &[Value]) -> Value {
-    let mut failures = Vec::new();
-    for r in records {
-        let id = r["messageId"].as_str().unwrap_or_default().to_owned();
-        let physical = r["eventSourceARN"].as_str().and_then(|a| a.rsplit(':').next()).unwrap_or_default();
-        let Some(queue) = bindings.logical_queue(physical) else {
-            eprintln!("rondine-aws: message from an unbound queue `{physical}`");
-            failures.push(json!({ "itemIdentifier": id }));
-            continue;
-        };
-        let attempt = r["attributes"]["ApproximateReceiveCount"].as_str().and_then(|n| n.parse().ok()).unwrap_or(1);
-        let body = r["body"].as_str().unwrap_or_default().as_bytes().to_vec().into();
-        if app.handle_message(ctx, RawMessage { queue: queue.clone(), id: id.clone(), body, attempt }).await.is_err() {
-            failures.push(json!({ "itemIdentifier": id }));
-            // the queue's visibility timeout is as long as the function timeout; retry sooner
-            if let (Some(sqs), Ok(url), Some(receipt)) = (sqs, bindings.queue_url(&queue), r["receiptHandle"].as_str()) {
-                let res = sqs.change_message_visibility().queue_url(url).receipt_handle(receipt).visibility_timeout(RETRY_DELAY_SECS).send().await;
-                if let Err(e) = res {
-                    eprintln!("rondine-aws: cannot shorten the retry delay of message {id}: {e}");
-                }
-            }
+    let failed = futures::future::join_all(records.iter().map(|r| sqs_message(app, ctx, bindings, sqs, r))).await;
+    json!({ "batchItemFailures": failed.into_iter().flatten().map(|id| json!({ "itemIdentifier": id })).collect::<Vec<_>>() })
+}
+
+/// The ID of the message if it failed.
+async fn sqs_message(app: &App, ctx: &Ctx, bindings: &Bindings, sqs: Option<&aws_sdk_sqs::Client>, r: &Value) -> Option<String> {
+    let id = r["messageId"].as_str().unwrap_or_default().to_owned();
+    let physical = r["eventSourceARN"].as_str().and_then(|a| a.rsplit(':').next()).unwrap_or_default();
+    let Some(queue) = bindings.logical_queue(physical) else {
+        eprintln!("rondine-aws: message from an unbound queue `{physical}`");
+        return Some(id);
+    };
+    let attempt = r["attributes"]["ApproximateReceiveCount"].as_str().and_then(|n| n.parse().ok()).unwrap_or(1);
+    let body = r["body"].as_str().unwrap_or_default().as_bytes().to_vec().into();
+    if app.handle_message(ctx, RawMessage { queue: queue.clone(), id: id.clone(), body, attempt }).await.is_ok() {
+        return None;
+    }
+    // the queue's visibility timeout is as long as the function timeout; retry sooner
+    if let (Some(sqs), Ok(url), Some(receipt)) = (sqs, bindings.queue_url(&queue), r["receiptHandle"].as_str()) {
+        let res = sqs.change_message_visibility().queue_url(url).receipt_handle(receipt).visibility_timeout(RETRY_DELAY_SECS).send().await;
+        if let Err(e) = res {
+            eprintln!("rondine-aws: cannot shorten the retry delay of message {id}: {e}");
         }
     }
-    json!({ "batchItemFailures": failures })
+    Some(id)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct Meet(u8);
+    impl serde::Serialize for Meet {
+        fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+            s.serialize_u8(self.0)
+        }
+    }
+    impl<'de> serde::Deserialize<'de> for Meet {
+        fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+            u8::deserialize(d).map(Meet)
+        }
+    }
+    impl rondine::Message for Meet {
+        const QUEUE: &'static str = "meet";
+        const MAX_ATTEMPTS: u32 = 3;
+    }
+
+    #[tokio::test]
+    async fn messages_of_a_batch_do_not_wait_for_each_other() {
+        // goes on when all three are there
+        let barrier = std::sync::Arc::new(tokio::sync::Barrier::new(3));
+        let app = App::new("meet").on_message(rondine::app::MessageHandlerDef::new::<Meet, _>("meet", move |_, m| {
+            let barrier = barrier.clone();
+            Box::pin(async move {
+                barrier.wait().await;
+                if m.0 == 1 { Err(rondine::Error::unavailable("planned")) } else { Ok(()) }
+            })
+        }));
+        let sdk = aws_config::SdkConfig::builder().behavior_version(aws_config::BehaviorVersion::latest()).region(aws_config::Region::new("eu-west-1")).build();
+        let bindings = Bindings { queues: [("meet".to_owned(), "https://sqs/1/meet-prod".to_owned())].into(), ..Default::default() };
+        let ctx = Ctx::new(std::sync::Arc::new(crate::platform::AwsPlatform::new(&sdk, bindings.clone())));
+        let records: Vec<Value> = (0..3).map(|n| json!({ "messageId": format!("m{n}"), "eventSourceARN": "arn:aws:sqs:eu-west-1:1:meet-prod", "body": n.to_string() })).collect();
+        let done = tokio::time::timeout(std::time::Duration::from_secs(5), sqs_batch(&app, &ctx, &bindings, None, &records)).await;
+        assert_eq!(done.expect("they wait for each other"), json!({ "batchItemFailures": [{ "itemIdentifier": "m1" }] }));
+    }
 
     #[tokio::test]
     async fn a_call_from_another_app_reaches_the_endpoint() {

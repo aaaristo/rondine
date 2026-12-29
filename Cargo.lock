@@ -2840,6 +2840,7 @@ dependencies = [
  "base64 0.22.1",
  "bytes",
  "crc32fast",
+ "flate2",
  "futures",
  "getrandom 0.2.17",
  "hmac 0.12.1",
@@ -2863,6 +2864,7 @@ version = "0.0.8"
 dependencies = [
  "aws-config",
  "clap",
+ "flate2",
  "futures",
  "getrandom 0.2.17",
  "rondine",

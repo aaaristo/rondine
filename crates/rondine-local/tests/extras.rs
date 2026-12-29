@@ -101,3 +101,31 @@ async fn an_endpoint_can_take_longer() {
     assert_eq!(get("/report").await.status.as_u16(), 204);
     assert_eq!(get("/slow").await.status.as_u16(), 504);
 }
+
+/// Goes on when all three are being handled.
+static ALL_HERE: std::sync::LazyLock<tokio::sync::Barrier> = std::sync::LazyLock::new(|| tokio::sync::Barrier::new(4));
+
+#[derive(serde::Serialize, serde::Deserialize, Message)]
+#[message(queue = "meet", max_attempts = 3)]
+struct Meet;
+
+#[on_message]
+async fn meet(_: Ctx, _: Meet) -> Result<()> {
+    ALL_HERE.wait().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_slow_message_does_not_hold_up_the_others() {
+    let rt = LocalRuntime::builder(App::new("meet").on_message(meet)).in_memory().build().unwrap();
+    for _ in 0..3 {
+        rt.ctx().send(Meet).await.unwrap();
+    }
+    let background = rt.clone();
+    let task = tokio::spawn(async move { background.run_background().await });
+    tokio::time::timeout(Duration::from_secs(10), ALL_HERE.wait()).await.expect("they wait for each other");
+    // handled once, and gone
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    task.abort();
+    assert_eq!(rt.drain().await.unwrap().messages, 0);
+}

@@ -17,6 +17,7 @@ use rondine::http::Method;
 use rondine::blob::BlobStore;
 use rondine::entity::IndexKey;
 use rondine::{App, Ctx, Error, Result, Timestamp};
+use futures::stream::{FuturesUnordered, StreamExt};
 use rusqlite::{params, OptionalExtension};
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -26,6 +27,10 @@ use bytes::Bytes;
 
 /// Change deliveries attempted before a change is set aside in `failed_changes`.
 const MAX_CHANGE_ATTEMPTS: u32 = 5;
+/// Messages the background loop handles at the same time.
+const MESSAGES_AT_ONCE: usize = 16;
+/// ID, queue, body and earlier attempts.
+type Ready = (String, String, Vec<u8>, u32);
 
 /// Another local region to replicate with.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -432,64 +437,99 @@ impl LocalRuntime {
         Ok(())
     }
 
+    /// One after the other, so tests always see the same order.
     async fn process_messages(&self) -> Result<usize> {
-        let now = self.now();
-        let rows: Vec<(String, String, Vec<u8>, u32)> = {
-            let conn = lock(&self.inner.db);
-            let mut stmt = conn
-                .prepare("SELECT id, queue, body, attempts FROM messages WHERE visible_at <= ?1 ORDER BY visible_at, id LIMIT 50")
-                .map_err(sql)?;
-            let rows = stmt
-                .query_map(params![now.as_millis()], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
-                .map_err(sql)?
-                .collect::<rusqlite::Result<Vec<_>>>()
-                .map_err(sql)?;
-            rows
-        };
-        let mut processed = 0;
-        for (id, queue, body, attempts) in rows {
-            processed += 1;
-            let attempt = attempts + 1;
-            if !self.inner.app.has_consumer(&queue) {
-                self.dead_letter(&id, &queue, &body, attempt, &format!("no consumer for queue `{queue}`"))?;
-                continue;
+        let ready = self.ready_messages()?;
+        let processed = ready.len();
+        for m in ready {
+            self.deliver(m).await?;
+        }
+        Ok(processed)
+    }
+
+    /// Several at the same time, as in the cloud, so a slow handler doesn't hold up the others.
+    async fn deliver_messages(&self) {
+        let mut under_way = FuturesUnordered::new();
+        let mut ids = std::collections::HashSet::new();
+        loop {
+            match self.ready_messages() {
+                Ok(ready) => {
+                    for m in ready {
+                        if ids.len() < MESSAGES_AT_ONCE && ids.insert(m.0.clone()) {
+                            under_way.push(async move { (m.0.clone(), self.deliver(m).await) });
+                        }
+                    }
+                }
+                Err(e) => eprintln!("rondine-local: background delivery: {e}"),
             }
-            if self.inner.chaos && chance(0.1) {
-                // chaos: delay this delivery
-                let later = now + Duration::from_millis(100 + random_ms(2000));
+            let pause = tokio::time::sleep(Duration::from_millis(200));
+            tokio::select! {
+                Some((id, done)) = under_way.next() => {
+                    ids.remove(&id);
+                    if let Err(e) = done {
+                        eprintln!("rondine-local: background delivery: {e}");
+                        tokio::time::sleep(Duration::from_millis(200)).await;
+                    }
+                }
+                _ = pause => {}
+            }
+        }
+    }
+
+    fn ready_messages(&self) -> Result<Vec<Ready>> {
+        let conn = lock(&self.inner.db);
+        let mut stmt = conn
+            .prepare("SELECT id, queue, body, attempts FROM messages WHERE visible_at <= ?1 ORDER BY visible_at, id LIMIT 50")
+            .map_err(sql)?;
+        let rows = stmt
+            .query_map(params![self.now().as_millis()], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+            .map_err(sql)?
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(sql)?;
+        Ok(rows)
+    }
+
+    async fn deliver(&self, (id, queue, body, attempts): Ready) -> Result<()> {
+        let attempt = attempts + 1;
+        if !self.inner.app.has_consumer(&queue) {
+            self.dead_letter(&id, &queue, &body, attempt, &format!("no consumer for queue `{queue}`"))?;
+            return Ok(());
+        }
+        if self.inner.chaos && chance(0.1) {
+            // chaos: delay this delivery
+            let later = self.now() + Duration::from_millis(100 + random_ms(2000));
+            lock(&self.inner.db)
+                .execute("UPDATE messages SET visible_at = ?1 WHERE id = ?2", params![later.as_millis(), id])
+                .map_err(sql)?;
+            return Ok(());
+        }
+        let msg = RawMessage { queue: queue.clone(), id: id.clone(), body: body.clone().into(), attempt };
+        match self.inner.app.handle_message(&self.inner.ctx, msg).await {
+            Ok(()) if self.inner.chaos && chance(0.1) => {
+                // chaos: deliver the same message again shortly
+                let later = self.now() + Duration::from_millis(500);
                 lock(&self.inner.db)
                     .execute("UPDATE messages SET visible_at = ?1 WHERE id = ?2", params![later.as_millis(), id])
                     .map_err(sql)?;
-                continue;
             }
-            let msg = RawMessage { queue: queue.clone(), id: id.clone(), body: body.clone().into(), attempt };
-            match self.inner.app.handle_message(&self.inner.ctx, msg).await {
-                Ok(()) if self.inner.chaos && chance(0.1) => {
-                    // chaos: deliver the same message again shortly
-                    let later = self.now() + Duration::from_millis(500);
-                    lock(&self.inner.db)
-                        .execute("UPDATE messages SET visible_at = ?1 WHERE id = ?2", params![later.as_millis(), id])
-                        .map_err(sql)?;
-                }
-                Ok(()) => {
-                    lock(&self.inner.db).execute("DELETE FROM messages WHERE id = ?1", params![id]).map_err(sql)?;
-                }
-                Err(e) if attempt >= self.inner.app.max_attempts(&queue) => {
-                    self.dead_letter(&id, &queue, &body, attempt, &e.to_string())?;
-                }
-                Err(_) => {
-                    // exponential backoff: 1 s, 2 s, 4 s ... capped at 60 s
-                    let backoff = Duration::from_secs((1u64 << (attempt - 1).min(6)).min(60));
-                    lock(&self.inner.db)
-                        .execute(
-                            "UPDATE messages SET attempts = ?1, visible_at = ?2 WHERE id = ?3",
-                            params![attempt, (self.now() + backoff).as_millis(), id],
-                        )
-                        .map_err(sql)?;
-                }
+            Ok(()) => {
+                lock(&self.inner.db).execute("DELETE FROM messages WHERE id = ?1", params![id]).map_err(sql)?;
+            }
+            Err(e) if attempt >= self.inner.app.max_attempts(&queue) => {
+                self.dead_letter(&id, &queue, &body, attempt, &e.to_string())?;
+            }
+            Err(_) => {
+                // exponential backoff: 1 s, 2 s, 4 s ... capped at 60 s
+                let backoff = Duration::from_secs((1u64 << (attempt - 1).min(6)).min(60));
+                lock(&self.inner.db)
+                    .execute(
+                        "UPDATE messages SET attempts = ?1, visible_at = ?2 WHERE id = ?3",
+                        params![attempt, (self.now() + backoff).as_millis(), id],
+                    )
+                    .map_err(sql)?;
             }
         }
-        Ok(processed)
+        Ok(())
     }
 
     fn dead_letter(&self, id: &str, queue: &str, body: &[u8], attempts: u32, error: &str) -> Result<()> {
@@ -557,11 +597,19 @@ impl LocalRuntime {
 
     /// Background loop used by [`LocalRuntime::serve`]: schedules, change feed and queues.
     pub async fn run_background(&self) {
+        futures::join!(self.deliver_messages(), self.run_the_rest());
+    }
+
+    async fn run_the_rest(&self) {
         loop {
             if let Err(e) = self.process_schedules().await {
                 eprintln!("rondine-local: schedules: {e}");
             }
-            if let Err(e) = self.drain().await {
+            let changes = async {
+                while self.process_changes().await? > 0 {}
+                self.inner.platform.docs.purge_expired()
+            };
+            if let Err(e) = changes.await {
                 eprintln!("rondine-local: background delivery: {e}");
             }
             // chaos: replication lag (skip half of the rounds)

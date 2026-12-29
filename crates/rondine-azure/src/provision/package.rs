@@ -22,6 +22,7 @@ use crate::util::sha256_hex;
 use rondine::{Error, Result};
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
+use std::io::Write;
 
 /// The executable's file name in the package.
 pub const HANDLER_EXECUTABLE: &str = "handler";
@@ -135,7 +136,10 @@ pub fn functions(m: &ManifestSpec, t: &TargetSpec) -> Result<Vec<(String, Value)
     Ok(out)
 }
 
-/// A minimal ZIP writer (stored entries, fixed timestamps so the same input gives the same bytes).
+/// The zip method number.
+const DEFLATE: u16 = 8;
+
+/// A minimal ZIP writer (compressed entries, fixed timestamps so the same input gives the same bytes).
 struct Zip {
     out: Vec<u8>,
     central: Vec<u8>,
@@ -150,6 +154,9 @@ impl Zip {
     fn add(&mut self, name: &str, data: &[u8], mode: u32) -> Result<()> {
         let size = u32::try_from(data.len()).map_err(|_| Error::invalid(format!("{name} is larger than 4 GB")))?;
         let crc = crc32fast::hash(data);
+        let mut packed = flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::default());
+        let packed = packed.write_all(data).and_then(|()| packed.finish()).map_err(|e| Error::internal(format!("compressing {name}: {e}")))?;
+        let packed_size = u32::try_from(packed.len()).map_err(|_| Error::invalid(format!("{name} is larger than 4 GB")))?;
         let offset = u32::try_from(self.out.len()).map_err(|_| Error::invalid("package is larger than 4 GB"))?;
         let (time, date) = (0u16, (1 << 5) | 1u16); // 1980-01-01 00:00
         let name_len = name.len() as u16;
@@ -157,28 +164,28 @@ impl Zip {
         local.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
         local.extend_from_slice(&20u16.to_le_bytes()); // version needed
         local.extend_from_slice(&0u16.to_le_bytes()); // flags
-        local.extend_from_slice(&0u16.to_le_bytes()); // stored
+        local.extend_from_slice(&DEFLATE.to_le_bytes());
         local.extend_from_slice(&time.to_le_bytes());
         local.extend_from_slice(&date.to_le_bytes());
         local.extend_from_slice(&crc.to_le_bytes());
-        local.extend_from_slice(&size.to_le_bytes());
+        local.extend_from_slice(&packed_size.to_le_bytes());
         local.extend_from_slice(&size.to_le_bytes());
         local.extend_from_slice(&name_len.to_le_bytes());
         local.extend_from_slice(&0u16.to_le_bytes());
         local.extend_from_slice(name.as_bytes());
         self.out.extend_from_slice(&local);
-        self.out.extend_from_slice(data);
+        self.out.extend_from_slice(&packed);
 
         let c = &mut self.central;
         c.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
         c.extend_from_slice(&((3u16 << 8) | 20).to_le_bytes()); // made by: Unix
         c.extend_from_slice(&20u16.to_le_bytes());
         c.extend_from_slice(&0u16.to_le_bytes());
-        c.extend_from_slice(&0u16.to_le_bytes());
+        c.extend_from_slice(&DEFLATE.to_le_bytes());
         c.extend_from_slice(&time.to_le_bytes());
         c.extend_from_slice(&date.to_le_bytes());
         c.extend_from_slice(&crc.to_le_bytes());
-        c.extend_from_slice(&size.to_le_bytes());
+        c.extend_from_slice(&packed_size.to_le_bytes());
         c.extend_from_slice(&size.to_le_bytes());
         c.extend_from_slice(&name_len.to_le_bytes());
         c.extend_from_slice(&0u16.to_le_bytes()); // extra
@@ -310,5 +317,14 @@ mod tests {
         let attrs = u32::from_le_bytes(a.zip[central + 38..central + 42].try_into().unwrap());
         assert_eq!(&a.zip[central + 46..central + 46 + needle.len()], needle);
         assert_eq!((attrs >> 16) & 0o777, 0o755);
+        // unpacks to the same program, and is smaller
+        let mut big = fake_elf();
+        big.resize(100_000, 7);
+        let zip = package(&m, &t, &big).unwrap().zip;
+        assert!(zip.len() < 20_000, "{} bytes", zip.len());
+        let entry = zip.windows(needle.len()).position(|w| w == needle).unwrap() + needle.len();
+        let mut back = Vec::new();
+        std::io::Read::read_to_end(&mut flate2::read::DeflateDecoder::new(&zip[entry..]), &mut back).unwrap();
+        assert!(back == big);
     }
 }
