@@ -165,12 +165,13 @@ pub struct Fetch {
     platform: Arc<dyn Platform>,
     req: FetchRequest,
     error: Option<Error>,
+    service: Option<&'static str>,
 }
 
 impl Fetch {
     pub(crate) fn new(platform: Arc<dyn Platform>, method: Method, url: impl Into<String>) -> Self {
         let req = FetchRequest { method, url: url.into(), headers: HeaderMap::new(), body: Bytes::new(), timeout: DEFAULT_FETCH_TIMEOUT, follow_redirects: true };
-        Fetch { platform, req, error: None }
+        Fetch { platform, req, error: None, service: None }
     }
 
     fn fail(mut self, e: Error) -> Self {
@@ -191,6 +192,14 @@ impl Fetch {
     /// `authorization: Bearer <token>`.
     pub fn bearer(self, token: &str) -> Self {
         self.header("authorization", &format!("Bearer {token}"))
+    }
+
+    /// Sends it to a service of the target's own cloud, with the app's identity: the URL is only the path.
+    /// See [`crate::hosted`].
+    #[doc(hidden)]
+    pub fn service(mut self, name: &'static str) -> Self {
+        self.service = Some(name);
+        self
     }
 
     /// A JSON body with `content-type: application/json`.
@@ -242,15 +251,19 @@ impl Fetch {
     /// until the answer starts, and for each pause in it.
     pub async fn stream(self) -> Result<FetchStream> {
         let platform = self.platform.clone();
-        let req = self.checked_url()?;
+        let req = self.ready().await?;
         let (pause, url) = (req.timeout, req.url.clone());
         let res = within(&*platform, pause, platform.fetch_stream(req)).await;
         let res = res.unwrap_or_else(|| Err(Error::unavailable(format!("request to {url} timed out"))))?;
         Ok(FetchStream { status: res.status, headers: res.headers, body: limited(platform, res.body, pause) })
     }
 
-    fn checked_url(self) -> Result<FetchRequest> {
-        let req = self.checked()?;
+    async fn ready(self) -> Result<FetchRequest> {
+        let (platform, service) = (self.platform.clone(), self.service);
+        let mut req = self.checked()?;
+        if let Some(service) = service {
+            req = platform.authorize(service, req).await?;
+        }
         if !(req.url.starts_with("https://") || req.url.starts_with("http://")) {
             return Err(Error::invalid(format!("fetch needs an absolute http(s) URL, got `{}`", req.url)));
         }
@@ -270,7 +283,7 @@ impl IntoFuture for Fetch {
     fn into_future(self) -> Self::IntoFuture {
         Box::pin(async move {
             let platform = self.platform.clone();
-            let res = platform.fetch(self.checked_url()?).await?;
+            let res = platform.fetch(self.ready().await?).await?;
             if res.body.len() > MAX_FETCH_RESPONSE_BYTES {
                 return Err(Error::limit_exceeded("fetch response is larger than the portable 20 MB"));
             }

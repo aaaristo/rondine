@@ -54,6 +54,12 @@ pub struct SecretSpec {
     pub name: String,
 }
 
+#[derive(Debug, Clone, Deserialize)]
+pub struct ModelSpec {
+    /// The variable with its setting.
+    pub var: String,
+}
+
 /// The app's logical resources, deserialized from the manifest JSON.
 #[derive(Debug, Clone, Deserialize)]
 pub struct ManifestSpec {
@@ -71,6 +77,8 @@ pub struct ManifestSpec {
     /// Other apps this one calls.
     #[serde(default)]
     pub calls: Vec<String>,
+    #[serde(default)]
+    pub models: Vec<ModelSpec>,
 }
 
 impl ManifestSpec {

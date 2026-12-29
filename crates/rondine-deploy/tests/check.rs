@@ -317,3 +317,22 @@ fn memory_and_scaling() {
     assert!(errors(both())[0].contains("Cloudflare always has 128 MB"));
     assert_eq!(errors(both().memory_may_differ()), none);
 }
+
+#[test]
+fn models_of_a_cloud_only_work_there() {
+    use rondine::hosted::ModelInfo;
+    let app = App::new("shop").var_or("MODEL_ASSISTANT", "bedrock:some.model").secret("KEY").model_info(ModelInfo { var: "MODEL_ASSISTANT", key: Some("KEY") });
+    let aws = aws::target("aws-eu").account("1").region("eu-west-1");
+    let gcp = gcp::target("gcp-eu").project("acme").region("europe-west1");
+    let errs = |env: Env| check(&app.manifest(), &Environments::new().env("test", env));
+
+    // no key needed
+    assert_eq!(errs(Env::new().target(&aws)), Vec::<String>::new());
+    let wrong = errs(Env::new().target(local::target())).join("\n");
+    assert!(wrong.contains("target `local` has no `bedrock`: it is part of AWS"), "{wrong}");
+    assert_eq!(errs(Env::new().targets(targets![&aws, &gcp])).iter().filter(|e| e.contains("target `gcp-eu` has no `bedrock`")).count(), 1);
+
+    let other = || Env::new().target(local::target()).var("MODEL_ASSISTANT", "anthropic:claude-opus-5-6");
+    assert!(errs(other()).join("\n").contains("does not provide the secret `KEY`"));
+    assert_eq!(errs(other().secret("KEY")), Vec::<String>::new());
+}

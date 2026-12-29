@@ -27,7 +27,7 @@ enum Kind {
     OpenAi,
 }
 
-/// `provider:model@address`.
+/// `provider:model@address`, or `service:model` for a model of the target's own cloud.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Setting {
     kind: Kind,
@@ -35,16 +35,25 @@ pub(crate) struct Setting {
     base: String,
     /// Somebody else's server with the same protocol.
     elsewhere: bool,
+    /// The cloud's service, reached with the app's identity. `base` is only a path then.
+    service: Option<&'static str>,
 }
 
 impl Setting {
     pub fn parse(text: &str) -> Result<Self> {
         let wrong = |why: String| Error::invalid(format!("`{text}` is not `provider:model` or `provider:model@https://address`: {why}"));
+        if let Some(h) = rondine::hosted::parse(text) {
+            if h.model.is_empty() || h.model.contains(char::is_whitespace) || h.model.contains("@http") {
+                return Err(wrong(format!("after `{}:` there has to be a model, without an address", h.service)));
+            }
+            let (kind, base) = if h.model.contains("anthropic.") { (Kind::Anthropic, "/anthropic/v1") } else { (Kind::OpenAi, "/openai/v1") };
+            return Ok(Setting { kind, model: h.model.to_owned(), base: base.to_owned(), elsewhere: false, service: Some(h.service) });
+        }
         let (provider, rest) = text.split_once(':').ok_or_else(|| wrong("there is no provider".into()))?;
         let (kind, own) = match provider {
             "anthropic" => (Kind::Anthropic, "https://api.anthropic.com/v1"),
             "openai" => (Kind::OpenAi, "https://api.openai.com/v1"),
-            _ => return Err(wrong(format!("the provider `{provider}` is not `anthropic` or `openai`"))),
+            _ => return Err(wrong(format!("the provider `{provider}` is not `anthropic`, `openai` or `bedrock`"))),
         };
         // some model names contain `@`, for example for a date
         let at = rest.find("@https://").or_else(|| rest.find("@http://"));
@@ -52,7 +61,7 @@ impl Setting {
         if model.is_empty() || model.contains(char::is_whitespace) {
             return Err(wrong("there is no model".into()));
         }
-        Ok(Setting { kind, model: model.to_owned(), base: base.to_owned(), elsewhere: at.is_some() })
+        Ok(Setting { kind, model: model.to_owned(), base: base.to_owned(), elsewhere: at.is_some(), service: None })
     }
 
     /// Whose blocks these are, and what [`Ask::option`] calls it.
@@ -69,7 +78,7 @@ impl Setting {
     }
 
     fn name(&self) -> String {
-        format!("{}:{}", self.provider(), self.model)
+        format!("{}:{}", self.service.unwrap_or(self.provider()), self.model)
     }
 }
 
@@ -96,7 +105,7 @@ pub(crate) async fn stream(ask: Ask) -> Result<Answers> {
     }
     let (path, mut body, assemble): (_, _, Box<dyn Assemble>) = match setting.kind {
         Kind::Anthropic => ("/messages", anthropic::request(&ask, &setting), Box::<anthropic::Reply>::default()),
-        Kind::OpenAi => ("/chat/completions", openai::request(&ask, &setting), Box::<openai::Reply>::default()),
+        Kind::OpenAi => ("/chat/completions", openai::request(&ask, &setting), Box::new(openai::Reply::new(&setting))),
     };
     for (_, name, value) in ask.options.iter().filter(|(p, ..)| p == setting.provider()) {
         body[name] = value.clone();
@@ -199,7 +208,7 @@ fn reason(e: &Value) -> String {
 
 /// Sends the request until its answer starts, and turns an error status into an error.
 async fn send(ctx: &Ctx, model: Model, setting: &Setting, path: &str, body: &Value, pause: Duration) -> Result<FetchStream> {
-    let key = match model.key {
+    let key = match model.key.filter(|_| setting.service.is_none()) {
         Some(name) => Some(ctx.secret(name).await?),
         None => None,
     };
@@ -208,6 +217,9 @@ async fn send(ctx: &Ctx, model: Model, setting: &Setting, path: &str, body: &Val
         let mut req = ctx.fetch(Method::POST, format!("{}{path}", setting.base)).json(body).timeout(pause.min(MAX_FETCH_TIMEOUT));
         if setting.kind == Kind::Anthropic {
             req = req.header("anthropic-version", anthropic::VERSION);
+        }
+        if let Some(service) = setting.service {
+            req = req.service(service);
         }
         if let Some(key) = &key {
             req = if setting.kind == Kind::Anthropic { req.header("x-api-key", key.trim()) } else { req.bearer(key.trim()) };
@@ -251,6 +263,9 @@ pub(crate) async fn embed(ctx: &Ctx, model: Model, texts: Vec<String>) -> Result
     let setting = setting(ctx, model)?;
     if texts.is_empty() {
         return Ok(Vec::new());
+    }
+    if setting.service.is_some() {
+        return Err(Error::internal(format!("{}: Rondine can't use embedding models of `{}` yet", model.var(), setting.name())));
     }
     if setting.kind == Kind::Anthropic {
         return Err(Error::internal(format!("{}: Anthropic has no embedding models", model.var())));

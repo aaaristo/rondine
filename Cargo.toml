@@ -70,6 +70,8 @@ getrandom = "0.2"
 
 # AWS adapter only
 aws-config = { version = "1", features = ["behavior-version-latest"] }
+aws-credential-types = "1"
+aws-sigv4 = "1"
 aws-sdk-cloudwatch = "1"
 aws-sdk-cloudwatchlogs = "1"
 aws-sdk-dynamodb = "1"

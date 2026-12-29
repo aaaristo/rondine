@@ -98,6 +98,15 @@ impl Platform for LocalPlatform {
             Err(Error::internal(format!("secret `{name}` is not set; run `rondine secret set <env> {name}`")))
         })
     }
+    fn authorize(&self, service: &str, mut req: FetchRequest) -> BoxFuture<'static, Result<FetchRequest>> {
+        let done = if self.fetch_handler.is_some() {
+            req.url = format!("https://{service}.test{}", req.url);
+            Ok(req)
+        } else {
+            Err(Error::internal(format!("`{service}` only works in its own cloud; choose another model for the local environment")))
+        };
+        Box::pin(async move { done })
+    }
     fn fetch(&self, req: FetchRequest) -> BoxFuture<'static, Result<FetchResponse>> {
         match &self.fetch_handler {
             Some(h) => h(req),

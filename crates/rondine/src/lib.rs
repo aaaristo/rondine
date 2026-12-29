@@ -22,6 +22,7 @@ pub mod ctx;
 pub mod entity;
 pub mod error;
 pub mod fetch;
+pub mod hosted;
 pub mod http;
 pub mod id;
 pub mod key;

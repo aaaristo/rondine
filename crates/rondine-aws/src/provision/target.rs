@@ -858,7 +858,31 @@ fn function_policy(t: &TargetSpec, n: &Names, m: &ManifestSpec, account: &str) -
     );
     let callees = t.deployed_callees(&m.calls);
     add(&["lambda:InvokeFunction"], callees.iter().map(|(_, c)| format!("arn:aws:lambda:{r}:{account}:function:{}", Names::new(c).function())).collect());
+    add(&["bedrock:InvokeModel", "bedrock:InvokeModelWithResponseStream"], model_arns(t, m, account));
     json!({ "Version": "2012-10-17", "Statement": statements }).to_string()
+}
+
+/// The Bedrock models this environment chose.
+fn model_arns(t: &TargetSpec, m: &ManifestSpec, account: &str) -> Vec<String> {
+    let r = &t.region;
+    let mut arns: Vec<String> = Vec::new();
+    for model in &m.models {
+        let default = m.vars.iter().find(|v| v.name == model.var).and_then(|v| v.default.as_ref());
+        let Some(id) = t.vars.get(&model.var).or(default).and_then(|s| rondine::hosted::parse(s)).filter(|h| h.service == "bedrock").map(|h| h.model) else {
+            continue;
+        };
+        match id.split_once('.') {
+            // a profile sends requests to the model in one of its Regions; `global` ones also need it without a Region
+            Some((area, model)) if ["eu", "us", "us-gov", "apac", "jp", "au", "ca", "global"].contains(&area) => {
+                arns.push(format!("arn:aws:bedrock:{r}:{account}:inference-profile/{id}"));
+                arns.push(format!("arn:aws:bedrock:*::foundation-model/{model}"));
+            }
+            _ => arns.push(format!("arn:aws:bedrock:{r}::foundation-model/{id}")),
+        }
+    }
+    arns.sort();
+    arns.dedup();
+    arns
 }
 
 async fn wait_function(c: &Clients, name: &str) -> Result<()> {
@@ -1689,6 +1713,7 @@ mod tests {
             vars: vec![],
             secrets: vec![],
             calls: vec![],
+            models: vec![],
         };
         let mut t = spec("prod");
         assert_eq!(desired_schedules(&m, &t).len(), 2);
@@ -1718,6 +1743,24 @@ mod tests {
     }
 
     #[test]
+    fn only_the_chosen_models_are_allowed() {
+        let mut t = spec("prod");
+        let m = ManifestSpec::from_json(&json!({
+            "app": "orders", "tables": [], "buckets": [], "queues": [], "change_handlers": [], "message_handlers": [], "schedules": [],
+            "vars": [{ "name": "MODEL_A", "default": "bedrock:openai.gpt-oss-20b-1:0" }, { "name": "MODEL_B", "default": "anthropic:claude-opus-5-6" }],
+            "models": [{ "var": "MODEL_A", "key": null }, { "var": "MODEL_B", "key": "K" }],
+        }))
+        .unwrap();
+        let r = t.region.clone();
+        assert_eq!(model_arns(&t, &m, "111"), [format!("arn:aws:bedrock:{r}::foundation-model/openai.gpt-oss-20b-1:0")]);
+        t.vars.insert("MODEL_A".into(), "openai:other".into());
+        assert!(!function_policy(&t, &Names::new(&t), &m, "111").contains("bedrock"));
+        t.vars.insert("MODEL_B".into(), "bedrock:eu.anthropic.claude-opus-5-5".into());
+        let profile = ["arn:aws:bedrock:*::foundation-model/anthropic.claude-opus-5-5".to_owned(), format!("arn:aws:bedrock:{r}:111:inference-profile/eu.anthropic.claude-opus-5-5")];
+        assert_eq!(model_arns(&t, &m, "111"), profile);
+    }
+
+    #[test]
     fn vars_and_secret_references_reach_the_function() {
         use super::super::spec::{SecretSpec, VarSpec};
         let mut t = spec("prod");
@@ -1737,6 +1780,7 @@ mod tests {
             ],
             secrets: vec![SecretSpec { name: "WEBHOOK_TOKEN".into() }, SecretSpec { name: "STRIPE_KEY".into() }],
             calls: vec![],
+            models: vec![],
         };
         let n = Names::new(&t);
         let env = function_env(&t, &n, &m, "111", &BTreeMap::new());

@@ -163,7 +163,28 @@ pub fn check(manifest: &Manifest, envs: &Environments) -> Vec<String> {
                 errs.push(p(format!("provides secret `{s}`, which the app does not declare")));
             }
         }
-        for s in &manifest.secrets {
+        // each model's setting on each target
+        let mut chosen = Vec::new();
+        for m in &manifest.models {
+            let default = manifest.vars.iter().find(|v| v.name == m.var).and_then(|v| v.default).unwrap_or_default();
+            for t in &env.targets {
+                let from_extension = vars_of(&manifest.app, name, env, t).into_iter().find(|(_, var, _)| var == m.var).map(|(_, _, v)| v);
+                let setting = env.vars.get(m.var).cloned().or(from_extension).unwrap_or_else(|| default.to_owned());
+                if let Some(h) = rondine::hosted::parse(&setting).filter(|h| h.provider != t.provider()) {
+                    errs.push(p(format!(
+                        "`{}` is `{setting}`, but target `{}` has no `{}`: it is part of {}. Choose another model with `.var(\"{}\", ..)`",
+                        m.var,
+                        t.name(),
+                        h.service,
+                        h.provider.to_uppercase(),
+                        m.var
+                    )));
+                }
+                chosen.push((setting, m.key));
+            }
+        }
+        let unneeded = rondine::hosted::unneeded_keys(chosen.iter().map(|(s, k)| (s.as_str(), *k)));
+        for s in manifest.secrets.iter().filter(|s| !unneeded.contains(&s.name)) {
             if !env.secrets.contains(s.name) {
                 errs.push(p(format!("does not provide the secret `{}` (add `.secret(\"{}\")`)", s.name, s.name)));
             }

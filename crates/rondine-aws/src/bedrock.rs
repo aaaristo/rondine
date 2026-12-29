@@ -1,0 +1,79 @@
+//! Requests to Amazon Bedrock, signed with the function's own role.
+
+use aws_credential_types::provider::{ProvideCredentials, SharedCredentialsProvider};
+use aws_sigv4::http_request::{sign, SignableBody, SignableRequest, SigningSettings};
+use aws_sigv4::sign::v4::SigningParams;
+use rondine::fetch::FetchRequest;
+use rondine::http::HeaderValue;
+use rondine::{Error, Result};
+use std::time::SystemTime;
+
+pub(crate) struct Signer {
+    region: Option<String>,
+    credentials: Option<SharedCredentialsProvider>,
+}
+
+fn internal(what: &str, e: impl std::fmt::Display) -> Error {
+    Error::internal(format!("{what}: {e}"))
+}
+
+impl Signer {
+    pub fn new(sdk: &aws_config::SdkConfig) -> Self {
+        Signer { region: sdk.region().map(|r| r.to_string()), credentials: sdk.credentials_provider() }
+    }
+
+    /// `req.url` is the path. The signature is valid for five minutes, so every attempt needs a new one.
+    pub async fn sign(&self, req: FetchRequest) -> Result<FetchRequest> {
+        let (Some(region), Some(credentials)) = (&self.region, &self.credentials) else {
+            return Err(Error::internal("Bedrock needs a Region and credentials"));
+        };
+        let credentials = credentials.provide_credentials().await.map_err(|e| Error::unavailable(format!("AWS credentials: {e}")))?;
+        signed(req, region, credentials, SystemTime::now())
+    }
+}
+
+fn signed(mut req: FetchRequest, region: &str, credentials: aws_credential_types::Credentials, now: SystemTime) -> Result<FetchRequest> {
+    req.url = format!("https://bedrock-runtime.{region}.amazonaws.com{}", req.url);
+    // a signature is only good for this address
+    req.follow_redirects = false;
+    let identity = credentials.into();
+    let params = SigningParams::builder()
+        .identity(&identity)
+        .region(region)
+        .name("bedrock")
+        .time(now)
+        .settings(SigningSettings::default())
+        .build()
+        .map_err(|e| internal("signing", e))?
+        .into();
+    let headers = req.headers.iter().filter_map(|(k, v)| Some((k.as_str(), v.to_str().ok()?)));
+    let request = SignableRequest::new(req.method.as_str(), &req.url, headers, SignableBody::Bytes(&req.body)).map_err(|e| internal("signing", e))?;
+    let (instructions, _) = sign(request, &params).map_err(|e| internal("signing", e))?.into_parts();
+    let added: Vec<(String, String)> = instructions.headers().map(|(k, v)| (k.to_owned(), v.to_owned())).collect();
+    for (name, value) in added {
+        let name = rondine::http::HeaderName::from_bytes(name.as_bytes()).map_err(|e| internal("signing", e))?;
+        req.headers.insert(name, HeaderValue::from_str(&value).map_err(|e| internal("signing", e))?);
+    }
+    Ok(req)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rondine::http::{HeaderMap, Method};
+    use std::time::Duration;
+
+    #[test]
+    fn requests_are_signed() {
+        let headers = HeaderMap::from_iter([(rondine::http::header::CONTENT_TYPE, HeaderValue::from_static("application/json"))]);
+        let req = FetchRequest { method: Method::POST, url: "/openai/v1/chat/completions".into(), headers, body: "{}".into(), timeout: Duration::from_secs(1), follow_redirects: true };
+        let credentials = aws_credential_types::Credentials::new("AKID", "secret", Some("session".into()), None, "test");
+        let at = |s| signed(req.clone(), "eu-north-1", credentials.clone(), SystemTime::UNIX_EPOCH + Duration::from_secs(s)).unwrap();
+        let first = at(1_800_000_000);
+        assert_eq!(first.url, "https://bedrock-runtime.eu-north-1.amazonaws.com/openai/v1/chat/completions");
+        let auth = first.headers["authorization"].to_str().unwrap();
+        assert!(auth.contains("/eu-north-1/bedrock/aws4_request") && auth.contains("content-type;host;x-amz-date;x-amz-security-token"), "{auth}");
+        assert_eq!((&first.headers["x-amz-security-token"], first.follow_redirects), (&HeaderValue::from_static("session"), false));
+        assert_ne!(first.headers["authorization"], at(1_800_000_600).headers["authorization"]);
+    }
+}

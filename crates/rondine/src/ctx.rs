@@ -47,6 +47,12 @@ pub trait Platform: Send + Sync + 'static {
         let sent = self.fetch(req);
         Box::pin(async move { Ok(sent.await?.into()) })
     }
+    /// Completes a request to a service of the target's own cloud (see [`crate::hosted`]): `req.url` is only
+    /// the path; the adapter adds the address and what proves the app's identity.
+    fn authorize(&self, service: &str, _req: FetchRequest) -> BoxFuture<'static, Result<FetchRequest>> {
+        let e = Error::internal(format!("this target has no `{service}`"));
+        Box::pin(async move { Err(e) })
+    }
     /// Calls another app with the cloud's own identity (see [`crate::calls`]). `address` is what this
     /// adapter's provisioner wrote; `req.url` is only the path and query. Must not repeat the
     /// request by itself. Failing to reach the app is `Unavailable`.

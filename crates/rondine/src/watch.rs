@@ -435,6 +435,9 @@ impl Platform for Watch {
             Ok(FetchStream { status: res.status, headers: res.headers, body: Box::pin(body) })
         })
     }
+    fn authorize(&self, service: &str, req: FetchRequest) -> BoxFuture<'static, Result<FetchRequest>> {
+        self.platform.authorize(service, req)
+    }
     fn call(&self, address: &str, req: FetchRequest) -> BoxFuture<'static, Result<FetchResponse>> {
         let (w, started, copy, to) = (self.clone(), self.platform.now(), req.clone(), address.to_owned());
         let sent = self.platform.call(address, req);

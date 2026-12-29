@@ -270,6 +270,58 @@ async fn repeating_a_request_is_logged() {
 }
 
 #[tokio::test]
+async fn bedrock() {
+    const HOSTED: Model = Model::new("hosted", "bedrock:openai.gpt-oss-20b-1:0").key("UNUSED_KEY");
+    let text = |t: &str| json!({ "choices": [{ "index": 0, "delta": { "content": t } }] });
+    let end = json!({ "choices": [{ "index": 0, "delta": {}, "finish_reason": "stop" }] });
+    // the first texts of an answer → what the app sees
+    let cases: [(&[&str], &str); 5] = [
+        (&["", "<reasoning>Need: Rome.</reasoning>", "Rome", "."], "Rome."),
+        (&["<reas", "oning>a < b</reas", "oning><reasoning>more</reasoning>Ro", "me"], "Rome"),
+        (&["<b>", "Rome"], "<b>Rome"),
+        (&["<rea"], "<rea"),
+        (&["<reasoning>and nothing else"], ""),
+    ];
+    let seen = Seen::default();
+    for (pieces, shown) in cases {
+        let (requests, all) = (seen.clone(), pieces.iter().map(|t| text(t)).chain([end.clone()]).collect::<Vec<_>>());
+        let rt = LocalRuntime::builder(App::new("hosted").models([HOSTED]))
+            .fetch_handler(move |req| {
+                requests.lock().unwrap().push(req);
+                let body = events(&all).1;
+                async move { Ok(FetchResponse { status: StatusCode::OK, headers: HeaderMap::new(), body: body.into() }) }
+            })
+            .build()
+            .unwrap();
+        let mut answer = rt.ctx().model(HOSTED).user("?").max_tokens(50).stream().await.unwrap();
+        let mut streamed = String::new();
+        while let Some(piece) = answer.next().await {
+            match piece.unwrap() {
+                Piece::Text(t) => streamed += &t,
+                Piece::Done(a) => assert_eq!((a.text().unwrap().as_str(), a.model.as_str()), (shown, HOSTED_NAME)),
+                _ => {}
+            }
+        }
+        assert_eq!(streamed, shown);
+    }
+    let first = seen.lock().unwrap()[0].clone();
+    assert_eq!(first.url, "https://bedrock.test/openai/v1/chat/completions");
+    assert!(first.headers.get("authorization").is_none(), "signing is the adapter's part");
+    assert_eq!((&body(&seen, 0)["model"], &body(&seen, 0)["max_completion_tokens"]), (&json!("openai.gpt-oss-20b-1:0"), &json!(50)));
+
+    // Claude has its own format there as well, and without a handler there is no Bedrock on this computer
+    let rt = LocalRuntime::builder(App::new("hosted").models([HOSTED]))
+        .var("MODEL_HOSTED", "bedrock:eu.anthropic.claude-opus-5-5")
+        .fetch_handler(answers([Say::text("hi")]))
+        .build()
+        .unwrap();
+    assert_eq!(rt.ctx().model(HOSTED).user("?").await.unwrap().text().unwrap(), "hi");
+    let rt = LocalRuntime::builder(App::new("hosted").models([HOSTED])).build().unwrap();
+    assert!(rt.ctx().model(HOSTED).user("?").await.unwrap_err().to_string().contains("only works in its own cloud"));
+}
+const HOSTED_NAME: &str = "bedrock:openai.gpt-oss-20b-1:0";
+
+#[tokio::test]
 async fn embeddings() {
     let answer = json!({"data": [{"index": 1, "embedding": [0.0, 1.0]}, {"index": 0, "embedding": [1.0, 0.0]}]}).to_string();
     let (rt, seen) = with(vec![(200, answer.clone()), (200, answer)]);

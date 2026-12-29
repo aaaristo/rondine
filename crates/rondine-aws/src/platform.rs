@@ -22,6 +22,7 @@ pub struct AwsPlatform {
     secrets: aws_sdk_secretsmanager::Client,
     /// Calls to other apps; never repeats a request by itself.
     lambda: aws_sdk_lambda::Client,
+    bedrock: Arc<crate::bedrock::Signer>,
     secret_cache: Mutex<HashMap<String, (String, Instant)>>,
     var_defaults: HashMap<String, String>,
 }
@@ -45,6 +46,7 @@ impl AwsPlatform {
             lambda: aws_sdk_lambda::Client::from_conf(
                 aws_sdk_lambda::config::Builder::from(sdk).retry_config(aws_sdk_lambda::config::retry::RetryConfig::disabled()).build(),
             ),
+            bedrock: Arc::new(crate::bedrock::Signer::new(sdk)),
             secret_cache: Mutex::new(HashMap::new()),
             var_defaults: HashMap::new(),
             bindings,
@@ -72,6 +74,15 @@ impl Platform for AwsPlatform {
     }
     fn fetch_stream(&self, req: rondine::fetch::FetchRequest) -> rondine::BoxFuture<'static, rondine::Result<rondine::fetch::FetchStream>> {
         rondine_fetch::fetch_stream(req)
+    }
+    fn authorize(&self, service: &str, req: rondine::fetch::FetchRequest) -> rondine::BoxFuture<'static, rondine::Result<rondine::fetch::FetchRequest>> {
+        let (signer, service) = (self.bedrock.clone(), service.to_owned());
+        Box::pin(async move {
+            match service.as_str() {
+                "bedrock" => signer.sign(req).await,
+                _ => Err(Error::internal(format!("AWS has no `{service}`"))),
+            }
+        })
     }
     fn call(&self, address: &str, req: rondine::fetch::FetchRequest) -> rondine::BoxFuture<'static, rondine::Result<rondine::fetch::FetchResponse>> {
         Box::pin(crate::lambda::call(self.lambda.clone(), address.to_owned(), req))

@@ -67,6 +67,37 @@ pub(super) struct Reply {
     calls: Vec<Call>,
     refused: bool,
     tools: bool,
+    /// Text that may be the model's reasoning: see [`Reply::shown`].
+    held: Option<String>,
+}
+
+const OPEN: &str = "<reasoning>";
+const CLOSE: &str = "</reasoning>";
+
+impl Reply {
+    pub fn new(setting: &Setting) -> Self {
+        Reply { held: setting.service.map(|_| String::new()), ..Default::default() }
+    }
+
+    /// Bedrock puts the reasoning of some models at the start of their text, as `<reasoning>..</reasoning>`.
+    /// This returns what belongs to the answer.
+    fn shown(&mut self, text: &str) -> String {
+        let Some(held) = &mut self.held else { return text.to_owned() };
+        held.push_str(text);
+        while held.starts_with(OPEN) {
+            let Some(end) = held.find(CLOSE) else { return String::new() };
+            *held = held[end + CLOSE.len()..].to_owned();
+        }
+        if OPEN.starts_with(held.as_str()) {
+            return String::new();
+        }
+        self.held.take().unwrap_or_default()
+    }
+
+    /// What was held back at the end of the answer and isn't reasoning after all.
+    fn rest(&mut self) -> String {
+        self.held.take().filter(|h| !h.starts_with(OPEN)).unwrap_or_default()
+    }
 }
 
 impl Assemble for Reply {
@@ -79,8 +110,9 @@ impl Assemble for Reply {
         let choice = &data["choices"][0];
         let delta = &choice["delta"];
         if let Some(t) = delta["content"].as_str() {
-            self.text.push_str(t);
-            out.text.push(t.to_owned());
+            let t = self.shown(t);
+            self.text.push_str(&t);
+            out.text.push(t);
         }
         self.refused |= delta["refusal"].as_str().is_some_and(|r| !r.is_empty());
         for (position, c) in delta["tool_calls"].as_array().into_iter().flatten().enumerate() {
@@ -100,6 +132,9 @@ impl Assemble for Reply {
             call.input.push_str(c["function"]["arguments"].as_str().unwrap_or_default());
         }
         if let Some(why) = choice["finish_reason"].as_str() {
+            let t = self.rest();
+            self.text.push_str(&t);
+            out.text.push(t);
             out.stop = Some(match why {
                 _ if self.refused => Stop::Refused,
                 // some servers say `stop` although they want tools

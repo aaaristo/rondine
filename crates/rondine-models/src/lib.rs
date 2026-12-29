@@ -25,6 +25,13 @@
 //! | `anthropic:claude-opus-5-6` | Anthropic's Messages API |
 //! | `openai:<model>` | OpenAI's Chat Completions and embeddings |
 //! | `openai:<model>@https://example.com/v1` | any service with the same API, such as a model on your own computer |
+//! | `bedrock:<model>` | a model on Amazon Bedrock, on AWS targets; needs no key |
+//!
+//! **Models of the cloud itself** need no key: `rondine up` allows the app to use the ones its environment
+//! chose. They only work on that cloud, so other environments, such as the local one, choose another model.
+//! On Bedrock the model is its ID or the ID of an inference profile, `eu.anthropic.claude-opus-5-5`; a
+//! profile may send requests to other Regions. Set [`Ask::max_tokens`] there: without it, every request
+//! counts with the model's maximum against your quota.
 //!
 //! [`Model::new`] has the default. An environment replaces it with the variable `MODEL_<NAME>`, here
 //! `.var("MODEL_ASSISTANT", "openai:..")`, and has its own value of the secret.
@@ -48,6 +55,7 @@ mod turn;
 pub use ask::{Answer, Answers, Ask, Effort, Piece, Stop, Tool, Usage};
 pub use turn::{Part, Role, ToolCall, Turn};
 
+use rondine::hosted::ModelInfo;
 use rondine::{App, Ctx, Result};
 
 pub mod prelude {
@@ -92,6 +100,7 @@ pub trait AppModels {
 
 impl AppModels for App {
     fn models(mut self, models: impl IntoIterator<Item = Model>) -> Self {
+        let mut keys = Vec::new();
         for m in models {
             if let Err(e) = provider::Setting::parse(m.default) {
                 panic!("model `{}`: {}", m.name, e.message());
@@ -99,10 +108,15 @@ impl AppModels for App {
             let var = m.var();
             assert!(!self.var_descriptors().iter().any(|v| v.name == var), "two models are named `{}`", m.name);
             // an app is built once per process
-            self = self.var_or(Box::leak(var.into_boxed_str()), m.default);
+            let var: &'static str = Box::leak(var.into_boxed_str());
+            self = self.var_or(var, m.default);
             if let Some(key) = m.key.filter(|k| !self.secret_descriptors().iter().any(|s| s.name == *k)) {
                 self = self.secret(key);
+                keys.push(key);
             }
+            // a secret that the app uses for something else, too, is always needed
+            let info = ModelInfo { var, key: m.key.filter(|k| keys.contains(k)) };
+            self = self.model_info(info);
         }
         self
     }

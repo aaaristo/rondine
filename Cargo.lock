@@ -2823,6 +2823,7 @@ version = "0.0.8"
 dependencies = [
  "async-trait",
  "aws-config",
+ "aws-credential-types",
  "aws-sdk-cloudwatch",
  "aws-sdk-cloudwatchlogs",
  "aws-sdk-dynamodb",
@@ -2834,6 +2835,7 @@ dependencies = [
  "aws-sdk-secretsmanager",
  "aws-sdk-sqs",
  "aws-sdk-sts",
+ "aws-sigv4",
  "base64 0.22.1",
  "bytes",
  "futures",
@@ -3020,6 +3022,7 @@ version = "0.0.8"
 dependencies = [
  "futures",
  "rondine",
+ "rondine-aws",
  "rondine-local",
  "serde",
  "serde_json",

@@ -201,6 +201,7 @@ pub struct Manifest {
     pub secrets: Vec<SecretDescriptor>,
     /// Other apps this one calls.
     pub calls: Vec<&'static str>,
+    pub models: Vec<crate::hosted::ModelInfo>,
 }
 
 /// A configuration variable the app reads with `ctx.var(..)`.
@@ -256,6 +257,7 @@ pub struct App {
     vars: Vec<VarDescriptor>,
     secrets: Vec<SecretDescriptor>,
     calls: Vec<&'static str>,
+    models: Vec<crate::hosted::ModelInfo>,
     assets: crate::assets::Assets,
     sensitive: Vec<&'static str>,
     pub(crate) operations: Vec<(&'static str, crate::operate::Handler)>,
@@ -276,6 +278,7 @@ impl App {
             vars: Vec::new(),
             secrets: Vec::new(),
             calls: Vec::new(),
+            models: Vec::new(),
             assets: Default::default(),
             sensitive: Vec::new(),
             operations: Vec::new(),
@@ -394,6 +397,13 @@ impl App {
 
     pub fn bucket_descriptors(&self) -> &[BucketDescriptor] {
         &self.buckets
+    }
+
+    /// Notes that a declared variable chooses a model. `rondine-models` does this for apps.
+    #[doc(hidden)]
+    pub fn model_info(mut self, model: crate::hosted::ModelInfo) -> Self {
+        self.models.push(model);
+        self
     }
 
     /// Declares that this app calls another Rondine app, by that app's name; the code then uses
@@ -535,6 +545,7 @@ impl App {
             vars: self.vars.clone(),
             secrets: self.secrets.clone(),
             calls: self.calls.clone(),
+            models: self.models.clone(),
         }
     }
 
