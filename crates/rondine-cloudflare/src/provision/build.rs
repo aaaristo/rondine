@@ -24,6 +24,9 @@ use std::process::Command;
 
 pub const WORKER_BUILD_VERSION: &str = "0.10.0";
 pub const WRANGLER_VERSION: &str = "4.170.0";
+pub const CF_VERSION: &str = "1.4.0";
+/// The oldest Node.js that runs `cf`.
+const CF_NODE: (u32, u32) = (22, 19);
 /// The `worker` crate version wrappers depend on (must match this crate's).
 pub const WORKER_CRATE_VERSION: &str = "0.10.0";
 
@@ -92,10 +95,42 @@ impl Tools {
         Ok(bin)
     }
 
+    pub fn cf(&self) -> PathBuf {
+        self.root.join(format!("cf-{CF_VERSION}")).join("node_modules").join(".bin").join("cf")
+    }
+
+    /// Installs `cf`, Cloudflare's CLI, if Node.js is recent enough for it.
+    pub fn ensure_cf(&self) -> Result<PathBuf> {
+        let out = Command::new("node").arg("--version").output().map_err(|e| Error::unavailable(format!("cf needs Node.js: {e}")))?;
+        let version = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+        if node_version(&version).is_none_or(|v| v < CF_NODE) {
+            return Err(Error::invalid(format!("cf needs Node.js {}.{} or later, this is {version}", CF_NODE.0, CF_NODE.1)));
+        }
+        self.npm_install("cf", CF_VERSION, self.cf())
+    }
+
+    /// `cf <args>` as the user, with the login they made with `cf auth login`.
+    pub fn users_cf(&self, account: &str) -> Command {
+        let mut cmd = Command::new(self.cf());
+        cmd.env("CF_SEND_TELEMETRY", "false").env("CLOUDFLARE_ACCOUNT_ID", account);
+        for name in ["CLOUDFLARE_API_TOKEN", "CLOUDFLARE_API_KEY", "CLOUDFLARE_EMAIL"] {
+            cmd.env_remove(name);
+        }
+        cmd
+    }
+
+    /// Whether `cf` is installed here and the user is signed in to it.
+    pub fn cf_signed_in(&self, account: &str) -> bool {
+        self.cf().exists() && super::cf::signed_in(self.users_cf(account))
+    }
+
     pub fn ensure_wrangler(&self) -> Result<PathBuf> {
-        let bin = self.wrangler();
+        self.npm_install("wrangler", WRANGLER_VERSION, self.wrangler())
+    }
+
+    fn npm_install(&self, package: &str, version: &str, bin: PathBuf) -> Result<PathBuf> {
         if !bin.exists() {
-            let prefix = self.root.join(format!("wrangler-{WRANGLER_VERSION}"));
+            let prefix = self.root.join(format!("{package}-{version}"));
             std::fs::create_dir_all(&prefix).map_err(|e| Error::internal(format!("{}: {e}", prefix.display())))?;
             run(
                 Command::new("npm")
@@ -103,8 +138,8 @@ impl Tools {
                     .arg(&prefix)
                     .arg("--cache")
                     .arg(self.root.join("npm-cache"))
-                    .arg(format!("wrangler@{WRANGLER_VERSION}")),
-                &format!("npm install wrangler@{WRANGLER_VERSION}"),
+                    .arg(format!("{package}@{version}")),
+                &format!("npm install {package}@{version}"),
             )?;
         }
         Ok(bin)
@@ -132,7 +167,7 @@ impl Tools {
             .output()
             .map_err(|e| Error::unavailable(format!("cannot run wrangler: {e}")))?;
         parse_wrangler_token(&out.stdout)
-            .ok_or_else(|| Error::invalid("not signed in to Cloudflare: run `rondine login <env>` or `wrangler login`, or set CLOUDFLARE_API_TOKEN"))
+            .ok_or_else(|| Error::invalid("not signed in to Cloudflare: run `rondine login <env>`, or set CLOUDFLARE_API_TOKEN"))
     }
 
     /// `wrangler <args>` with an isolated home, no telemetry and no update checks.
@@ -150,6 +185,12 @@ impl Tools {
             .env_remove("CLOUDFLARE_ACCOUNT_ID");
         Ok(cmd)
     }
+}
+
+/// Major and minor of `v22.19.0`.
+fn node_version(s: &str) -> Option<(u32, u32)> {
+    let mut parts = s.strip_prefix('v')?.split('.');
+    Some((parts.next()?.parse().ok()?, parts.next()?.parse().ok()?))
 }
 
 /// The token in the answer of `wrangler auth token --json`. An API key with an email address isn't one.
@@ -283,6 +324,14 @@ mod tests {
         assert_eq!(parse_wrangler_token(br#"{"type":"oauth","token":"abc"}"#).as_deref(), Some("abc"));
         assert_eq!(parse_wrangler_token(br#"{"type":"api_key","key":"k","email":"e"}"#), None);
         assert_eq!(parse_wrangler_token(b"Not logged in"), None);
+    }
+
+    #[test]
+    fn node_versions() {
+        assert!(node_version("v22.14.0").unwrap() < CF_NODE);
+        assert!(node_version("v22.19.0").unwrap() >= CF_NODE);
+        assert!(node_version("v26.1.0").unwrap() >= CF_NODE);
+        assert_eq!(node_version(""), None);
     }
 
     #[test]

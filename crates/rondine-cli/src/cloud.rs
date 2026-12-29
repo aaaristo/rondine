@@ -375,7 +375,7 @@ async fn target_ctx(app: &str, env: &Env<'_>, t: &Value, assets: Option<Arc<Asse
                 callees,
                 public_url: None,
             };
-            let clients = rondine_cloudflare::provision::Clients::developer(&rondine_cloudflare::provision::Tools::for_project(&env.root)).map_err(s)?;
+            let clients = rondine_cloudflare::provision::Clients::developer(&rondine_cloudflare::provision::Tools::for_project(&env.root), &spec).map_err(s)?;
             TargetCtx::Cloudflare(spec, clients)
         }
     })
@@ -1287,11 +1287,35 @@ fn ask_aws_sign_in(target: &str, profile: &str) -> Result<AwsSignIn, String> {
     parse_aws_sign_in(&line).ok_or_else(|| "cancelled".to_owned())
 }
 
+/// Signs in with `cf`, Cloudflare's CLI, unless that was done before. Where it can't run, [`login`] uses Wrangler.
+fn cloudflare_login(name: &str, env: &Env<'_>, t: &Value) -> Result<(), String> {
+    let account = t["account"].as_str().ok_or_else(|| format!("{name}: declare the Cloudflare account id with `.account(..)`"))?;
+    let tools = rondine_cloudflare::provision::Tools::for_project(&env.root);
+    if !tools.cf().exists() {
+        println!("{name}: installing cf, Cloudflare's CLI, in .rondine/tools…");
+    }
+    if let Err(e) = tools.ensure_cf() {
+        println!("{name}: cannot use cf, so trying Wrangler instead: {}", e.message());
+        return Ok(());
+    }
+    if tools.cf_signed_in(account) {
+        return Ok(());
+    }
+    println!("{name}: signing in with cf…");
+    match tools.users_cf(account).args(["auth", "login"]).status().map_err(s)?.success() {
+        true => Ok(()),
+        false => Err(format!("{name}: `cf auth login` failed")),
+    }
+}
+
 /// Checks that the signed-in identity reaches the declared account (each provisioner's status
 /// performs that identity check), signing in with the provider's own tool when it does not.
 async fn login(app: &str, env: &Env<'_>, t: &Value) -> Result<(), String> {
     let name = t["name"].as_str().unwrap_or("?").to_owned();
     let provider = Provider::of(t)?;
+    if provider == Provider::Cloudflare && std::env::var("CLOUDFLARE_API_TOKEN").map_or(true, |t| t.is_empty()) {
+        cloudflare_login(&name, env, t)?;
+    }
     let refused = match target_ctx(app, env, t, None).await {
         Ok(ctx) => match ctx.status().await {
             Ok(st) => {
@@ -1300,7 +1324,7 @@ async fn login(app: &str, env: &Env<'_>, t: &Value) -> Result<(), String> {
             }
             Err(e) => e,
         },
-        // no Wrangler login yet
+        // no login that works yet
         Err(e) if provider == Provider::Cloudflare => e,
         Err(e) => return Err(e),
     };
