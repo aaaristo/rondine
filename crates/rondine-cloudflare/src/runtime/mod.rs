@@ -145,6 +145,8 @@ impl Runtime {
             }
         }
         let response = match res.body {
+            // Cloudflare logs a warning when a 204 has a body, even one without content
+            rondine::http::Body::Full(b) if b.is_empty() => Response::empty()?,
             rondine::http::Body::Full(b) => Response::from_bytes(b.to_vec())?,
             // the Workers runtime keeps pulling the stream after this handler returns
             rondine::http::Body::Stream(s) => {

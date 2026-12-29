@@ -1,7 +1,9 @@
-//! A thin client for the Cloudflare REST API (v4), authenticated with an API token or a Wrangler login.
+//! A thin client for the Cloudflare REST API (v4), authenticated with an API token, or a login to `cf` or Wrangler.
 
 use rondine::blob::{Blob, BlobInfo, BlobList, BlobRange, BlobStore, ByteRange, PresignMethod, PresignedRequest};
 use super::build::Tools;
+use super::cf::Temporary;
+use super::spec::TargetSpec;
 use rondine::{Error, Result};
 use serde_json::Value;
 use std::sync::{Arc, Mutex};
@@ -15,8 +17,10 @@ pub struct Api {
     http: reqwest::Client,
     base: String,
     token: Arc<Mutex<String>>,
-    /// For a Wrangler login, which lasts an hour: gets a new token.
+    /// For a login, whose tokens last an hour: gets a fresh one.
     renew: Option<Renew>,
+    /// The temporary token of a `cf` login; deleted with the last clone of this client.
+    temporary: Option<Arc<Temporary>>,
 }
 
 type Renew = Arc<dyn Fn() -> Result<String> + Send + Sync>;
@@ -39,15 +43,26 @@ pub struct Part {
 /// no token permission fixes it.
 const R2_NOT_ENABLED: u64 = 10042;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SignIn {
+    Token,
+    Cf,
+    Wrangler,
+}
+
 /// What to do about a 401 or 403.
-fn refusal_hint(body: &Value, wrangler: bool) -> &'static str {
+fn refusal_hint(body: &Value, signed_in: SignIn) -> &'static str {
     let r2_off = body["errors"].as_array().is_some_and(|a| a.iter().any(|e| e["code"].as_u64() == Some(R2_NOT_ENABLED)));
     if r2_off {
         "the app declares a bucket, so turn on R2 for this account: https://dash.cloudflare.com/?to=/:account/r2"
-    } else if wrangler {
-        "the Wrangler login may lack this permission; create an API token that has it and set CLOUDFLARE_API_TOKEN"
     } else {
-        "check the API token's permissions"
+        match signed_in {
+            SignIn::Token => "check the API token's permissions",
+            SignIn::Cf => "your Cloudflare role may lack this permission",
+            SignIn::Wrangler => {
+                "the Wrangler login may lack this permission; sign in with `rondine login <env>`, which uses cf, or create an API token that has it and set CLOUDFLARE_API_TOKEN"
+            }
+        }
     }
 }
 
@@ -58,7 +73,7 @@ impl Api {
 
     /// For a proxy or a test server.
     pub fn with_base(token: impl Into<String>, base: &str) -> Self {
-        Api { http: reqwest::Client::new(), base: base.trim_end_matches('/').to_owned(), token: Arc::new(Mutex::new(token.into())), renew: None }
+        Api { http: reqwest::Client::new(), base: base.trim_end_matches('/').to_owned(), token: Arc::new(Mutex::new(token.into())), renew: None, temporary: None }
     }
 
     /// The token from `CLOUDFLARE_API_TOKEN`.
@@ -70,12 +85,40 @@ impl Api {
         Ok(Self::new(token))
     }
 
-    /// The token from `CLOUDFLARE_API_TOKEN`, or else the user's Wrangler login.
-    pub fn developer(tools: &Tools) -> Result<Self> {
+    /// The token from `CLOUDFLARE_API_TOKEN`, or else the user's login to `cf`, or else to Wrangler.
+    pub fn developer(tools: &Tools, target: &TargetSpec) -> Result<Self> {
         if std::env::var("CLOUDFLARE_API_TOKEN").is_ok_and(|t| !t.is_empty()) {
             return Self::from_env();
         }
-        let token = tools.wrangler_token()?;
+        let account = target.account()?;
+        let mut refused = None;
+        if tools.cf().exists() {
+            match Temporary::shared(tools, account) {
+                Ok(t) => {
+                    let mut api = Self::new(t.token()?);
+                    let source = t.clone();
+                    api = api.renewed_by(move || source.token());
+                    api.temporary = Some(t);
+                    return Ok(api);
+                }
+                Err(e) if tools.cf_signed_in(account) => refused = Some(e),
+                Err(_) => {} // not signed in
+            }
+        }
+        let token = match (tools.wrangler_token(), refused) {
+            (Ok(token), None) => token,
+            (Ok(token), Some(e)) => {
+                eprintln!("note: using the Wrangler login, because cf could not create a temporary API token ({})", e.message());
+                token
+            }
+            (Err(_), Some(e)) => {
+                return Err(Error::invalid(format!(
+                    "cf could not create a temporary API token ({}); run `wrangler login` or set CLOUDFLARE_API_TOKEN",
+                    e.message()
+                )))
+            }
+            (Err(e), None) => return Err(e),
+        };
         let tools = tools.clone();
         Ok(Self::new(token).renewed_by(move || tools.wrangler_token()))
     }
@@ -85,12 +128,33 @@ impl Api {
         self
     }
 
+    fn signed_in(&self) -> SignIn {
+        match (&self.temporary, &self.renew) {
+            (Some(_), _) => SignIn::Cf,
+            (None, Some(_)) => SignIn::Wrangler,
+            (None, None) => SignIn::Token,
+        }
+    }
+
     fn token(&self) -> String {
         self.token.lock().unwrap_or_else(|p| p.into_inner()).clone()
     }
 
-    /// Sends with the token. If a Wrangler login has expired meanwhile, renews it and sends once more.
+    /// Sends with the token. Waits a little if it is too new, and renews it once if it has expired.
     async fn authorized(&self, req: reqwest::RequestBuilder) -> std::result::Result<reqwest::Response, reqwest::Error> {
+        if let Some(t) = &self.temporary {
+            for wait in [1, 2, 4] {
+                let Some(first) = req.try_clone() else { break };
+                if !t.settling() {
+                    break;
+                }
+                let res = first.bearer_auth(self.token()).send().await?;
+                if !matches!(res.status().as_u16(), 401 | 403) {
+                    return Ok(res);
+                }
+                tokio::time::sleep(std::time::Duration::from_secs(wait)).await;
+            }
+        }
         let again = req.try_clone();
         let res = req.bearer_auth(self.token()).send().await?;
         let (Some(renew), Some(again)) = (&self.renew, again) else { return Ok(res) };
@@ -123,7 +187,7 @@ impl Api {
             let msg = format!("Cloudflare API {what}: {status}: {detail}");
             return Err(match status.as_u16() {
                 400 | 422 => Error::invalid(msg),
-                401 | 403 => Error::invalid(format!("{msg} ({})", refusal_hint(&body, self.renew.is_some()))),
+                401 | 403 => Error::invalid(format!("{msg} ({})", refusal_hint(&body, self.signed_in()))),
                 409 => Error::conflict(msg),
                 _ => Error::unavailable(msg),
             });
@@ -319,11 +383,11 @@ mod tests {
     #[test]
     fn a_403_because_r2_is_off_does_not_blame_the_token() {
         let off = json!({ "success": false, "errors": [{ "code": 10042, "message": "Please enable R2 through the Cloudflare Dashboard." }] });
-        assert!(refusal_hint(&off, true).contains("turn on R2"));
+        assert!(refusal_hint(&off, SignIn::Wrangler).contains("turn on R2"));
         let denied = json!({ "success": false, "errors": [{ "code": 10000, "message": "Authentication error" }] });
-        assert!(refusal_hint(&denied, false).contains("token's permissions"));
-        assert!(refusal_hint(&denied, true).contains("CLOUDFLARE_API_TOKEN"));
-        assert!(refusal_hint(&Value::Null, false).contains("token's permissions"));
+        assert!(refusal_hint(&denied, SignIn::Token).contains("token's permissions"));
+        assert!(refusal_hint(&denied, SignIn::Wrangler).contains("CLOUDFLARE_API_TOKEN"));
+        assert!(refusal_hint(&Value::Null, SignIn::Token).contains("token's permissions"));
     }
 
     /// Answers 401 unless the token is `new`; counts the requests.

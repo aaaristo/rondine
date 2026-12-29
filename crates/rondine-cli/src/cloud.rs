@@ -375,7 +375,7 @@ async fn target_ctx(app: &str, env: &Env<'_>, t: &Value, assets: Option<Arc<Asse
                 callees,
                 public_url: None,
             };
-            let clients = rondine_cloudflare::provision::Clients::developer(&rondine_cloudflare::provision::Tools::for_project(&env.root)).map_err(s)?;
+            let clients = rondine_cloudflare::provision::Clients::developer(&rondine_cloudflare::provision::Tools::for_project(&env.root), &spec).map_err(s)?;
             TargetCtx::Cloudflare(spec, clients)
         }
     })
@@ -1090,35 +1090,42 @@ pub fn run(p: &Project, cmd: Command, sel: Selection) -> Result<(), String> {
                 }
                 let width = targets.iter().map(|t| t.target().len()).max().unwrap_or(0);
                 let (mut printer, mut since, mut first) = (logs::Printer::default(), start, true);
-                loop {
-                    let (mut lines, mut failed) = (Vec::new(), 0);
-                    let at = now();
-                    for t in &targets {
-                        match t.logs(&rondine::log::Query { since, trace: trace.clone() }, at).await {
-                            Ok(found) => {
-                                if found.len() >= rondine::log::MAX_STORED {
-                                    eprintln!("{}: only {} lines are shown; use a shorter --since or --trace", t.target(), found.len());
+                let look = async {
+                    loop {
+                        let (mut lines, mut failed) = (Vec::new(), 0);
+                        let at = now();
+                        for t in &targets {
+                            match t.logs(&rondine::log::Query { since, trace: trace.clone() }, at).await {
+                                Ok(found) => {
+                                    if found.len() >= rondine::log::MAX_STORED {
+                                        eprintln!("{}: only {} lines are shown; use a shorter --since or --trace", t.target(), found.len());
+                                    }
+                                    lines.extend(found.into_iter().map(|l| (t.target().to_owned(), l)));
                                 }
-                                lines.extend(found.into_iter().map(|l| (t.target().to_owned(), l)));
-                            }
-                            // one cloud's trouble doesn't hide the lines of the others
-                            Err(e) => {
-                                eprintln!("{}: {e}", t.target());
-                                failed += 1;
+                                // one cloud's trouble doesn't hide the lines of the others
+                                Err(e) => {
+                                    eprintln!("{}: {e}", t.target());
+                                    failed += 1;
+                                }
                             }
                         }
+                        for line in printer.next(lines, level, width) {
+                            println!("{line}");
+                        }
+                        if failed > 0 && (!o.follow || (first && failed == targets.len())) {
+                            return Err(format!("cannot read the logs of {failed} of {} targets", targets.len()));
+                        }
+                        if !o.follow {
+                            return Ok(());
+                        }
+                        (since, first) = (logs::next_since(start, at), false);
+                        tokio::time::sleep(logs::POLL).await;
                     }
-                    for line in printer.next(lines, level, width) {
-                        println!("{line}");
-                    }
-                    if failed > 0 && (!o.follow || (first && failed == targets.len())) {
-                        return Err(format!("cannot read the logs of {failed} of {} targets", targets.len()));
-                    }
-                    if !o.follow {
-                        return Ok(());
-                    }
-                    (since, first) = (logs::next_since(start, at), false);
-                    tokio::time::sleep(logs::POLL).await;
+                };
+                tokio::select! {
+                    done = look => done,
+                    // the usual end of --follow: return, so that a temporary Cloudflare token is deleted
+                    _ = tokio::signal::ctrl_c(), if o.follow => Ok(()),
                 }
             })
         }
@@ -1287,11 +1294,37 @@ fn ask_aws_sign_in(target: &str, profile: &str) -> Result<AwsSignIn, String> {
     parse_aws_sign_in(&line).ok_or_else(|| "cancelled".to_owned())
 }
 
+/// Signs in with `cf`, Cloudflare's CLI, unless that was done before. Where it can't run, [`login`] uses Wrangler.
+fn cloudflare_login(name: &str, env: &Env<'_>, t: &Value) -> Result<(), String> {
+    let account = t["account"].as_str().ok_or_else(|| format!("{name}: declare the Cloudflare account id with `.account(..)`"))?;
+    let tools = rondine_cloudflare::provision::Tools::for_project(&env.root);
+    if let Err(e) = tools.ensure_cf(|| println!("{name}: installing cf, Cloudflare's CLI, in .rondine/tools…")) {
+        println!("{name}: cannot use cf, so trying Wrangler instead: {}", e.message());
+        return Ok(());
+    }
+    if !tools.cf_signed_in(account) {
+        println!("{name}: signing in with cf. In the browser, also turn on the permission to create account API tokens…");
+        if !tools.users_cf(account).args(["auth", "login"]).status().map_err(s)?.success() {
+            return Err(format!("{name}: `cf auth login` failed"));
+        }
+    }
+    if !tools.cf_creates_tokens(account) {
+        println!(
+            "{name}: the cf login may not create account API tokens, which Rondine needs. To change that, run `{} auth login --force` and turn that permission on in the browser",
+            tools.cf().display()
+        );
+    }
+    Ok(())
+}
+
 /// Checks that the signed-in identity reaches the declared account (each provisioner's status
 /// performs that identity check), signing in with the provider's own tool when it does not.
 async fn login(app: &str, env: &Env<'_>, t: &Value) -> Result<(), String> {
     let name = t["name"].as_str().unwrap_or("?").to_owned();
     let provider = Provider::of(t)?;
+    if provider == Provider::Cloudflare && std::env::var("CLOUDFLARE_API_TOKEN").map_or(true, |t| t.is_empty()) {
+        cloudflare_login(&name, env, t)?;
+    }
     let refused = match target_ctx(app, env, t, None).await {
         Ok(ctx) => match ctx.status().await {
             Ok(st) => {
@@ -1300,7 +1333,7 @@ async fn login(app: &str, env: &Env<'_>, t: &Value) -> Result<(), String> {
             }
             Err(e) => e,
         },
-        // no Wrangler login yet
+        // no login that works yet
         Err(e) if provider == Provider::Cloudflare => e,
         Err(e) => return Err(e),
     };

@@ -27,9 +27,9 @@ impl Clients {
         Clients { api }
     }
 
-    /// With the token from `CLOUDFLARE_API_TOKEN`, or else the user's Wrangler login.
-    pub fn developer(tools: &super::build::Tools) -> Result<Self> {
-        Ok(Clients { api: Api::developer(tools)? })
+    /// With the token from `CLOUDFLARE_API_TOKEN`, or else the user's login to `cf` or Wrangler.
+    pub fn developer(tools: &super::build::Tools, target: &TargetSpec) -> Result<Self> {
+        Ok(Clients { api: Api::developer(tools, target)? })
     }
 
     /// With the token from `CLOUDFLARE_API_TOKEN`.
@@ -136,7 +136,7 @@ fn step(kind: &'static str, logical: &str, physical: &str, change: Change) -> St
 
 // ------------------------------------------------------------------ reading
 
-/// Checks that the token, or the Wrangler login, reaches the target's declared account. There is no other
+/// Checks that the token, or the login, reaches the target's declared account. There is no other
 /// check that works for both: Cloudflare's `tokens/verify` only knows API tokens.
 pub(super) async fn identity(c: &Clients, t: &TargetSpec) -> Result<String> {
     let account = t.account()?.to_owned();

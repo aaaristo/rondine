@@ -12,7 +12,7 @@
 //! for (path, contents) in build::wrapper_crate("orders", &app_dir, "{ path = \"...\" }") { /* write */ }
 //! let artifact = build::build(&wrapper_dir, &target_dir, &tools)?;          // sync; spawns processes
 //!
-//! let clients = Clients::developer(&tools)?;                                // CLOUDFLARE_API_TOKEN or `wrangler login`
+//! let clients = Clients::developer(&tools, &target)?;                       // CLOUDFLARE_API_TOKEN, `cf` or Wrangler
 //! let manifest = ManifestSpec::from_manifest(&app.manifest())?;
 //! let plan = provision::plan(&clients, &target, &manifest, Some(&artifact.hash)).await?; // read-only
 //! let out = provision::apply(&clients, &target, &manifest, &artifact, &|line| eprintln!("{line}")).await?;
@@ -27,7 +27,8 @@
 //!
 //! ## Identity
 //!
-//! The token comes from `CLOUDFLARE_API_TOKEN`, or else from the user's `wrangler login`. Every
+//! The token comes from `CLOUDFLARE_API_TOKEN`, or else from the user's login to
+//! `cf` or Wrangler. Every
 //! call first checks that it can read the target's declared account
 //! (`TargetSpec.account`, required); otherwise nothing is read or changed.
 //!
@@ -54,6 +55,7 @@
 
 pub mod api;
 pub mod build;
+mod cf;
 mod logs;
 mod metrics;
 mod rollback;
