@@ -10,12 +10,12 @@ use serde_json::{json, Value};
 
 const API_METRICS: &str = "2023-10-01";
 
-/// The Functions host writes one request for every run of a function.
+/// The Functions host writes one request for every run of a function. To it, a 5xx answer is a success.
 fn query(w: Window, only: Option<&str>) -> String {
     let app = only.map(|a| format!(" | where AppRoleName =~ {}", json!(a))).unwrap_or_default();
     format!(
         "AppRequests | where TimeGenerated between (datetime({}) .. datetime({})){app} | summarize Runs=sum(ItemCount), \
-         Failed=sumif(ItemCount, Success == false), Median=percentile(DurationMs, 50), P95=percentile(DurationMs, 95), Max=max(DurationMs)",
+         Failed=sumif(ItemCount, Success == false or toint(ResultCode) >= 500), Median=percentile(DurationMs, 50), P95=percentile(DurationMs, 95), Max=max(DurationMs)",
         w.since, w.until
     )
 }

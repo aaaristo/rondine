@@ -12,7 +12,8 @@ use std::time::Duration;
 const API_WORKSPACE: &str = "2025-07-01";
 const API_INSIGHTS: &str = "2020-02-02";
 const QUERY_ENDPOINT: &str = "https://api.loganalytics.azure.com";
-const QUERY_SCOPE: &str = "https://api.loganalytics.azure.com/.default";
+// the older name: `az login` gets no token for the endpoint's own one
+const QUERY_SCOPE: &str = "https://api.loganalytics.io/.default";
 
 fn workspace_body(t: &TargetSpec) -> Value {
     json!({
