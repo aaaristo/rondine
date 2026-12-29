@@ -431,7 +431,13 @@ same on every target and in tests, where you control the clock.
   `.backoff(first, longest)`, `.timeout(d)`. `wf.all(steps)` runs several at the same time.
 - `wf.sleep(name, 30.days())`, `wf.event::<T>(name)`, and `wf.child(other_workflow, id, &input)`.
 - `return wf.restart(&state)` starts again with an empty history, for workflows that run for years.
-- `ctx.workflow(w)` also has `get`, `list`, `cancel`, `resume`, `remove` and `history`.
+- `wf.status(&"3 of 8 shipped")?` says how far it is.
+- `ctx.workflow(w)` also has `get`, `list`, `cancel`, `pause`, `resume`, `retry`, `remove` and `history`.
+
+`retry(id)` lets a failed run go on from the step that failed, together with a child that failed. What was
+done before that step is kept; what was done after it, such as cleaning up, is done again if the code gets
+there. If it isn't clear which step was the reason, it says so, and `retry_from(id, "ship")` names it.
+`pause(id, reason)` lets the steps under way finish and starts no new ones until `resume(id)`.
 
 **Outside of steps the code must always decide the same,** because it runs again: use `wf.now()` and
 `wf.ulid()`, and read or change anything else in a step. If the process stops in the middle of a step,

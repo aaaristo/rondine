@@ -317,6 +317,8 @@ crate `rondine-workflows` (`use rondine_workflows::prelude::*;`) instead of stat
   `ctx.sleep` or by polling;
 - don't rename, remove or reorder operations of a workflow that is deployed: put changes behind
   `if wf.since("what-changed") { new } else { old }`;
+- `wf.status(&value)?` reports progress; a failed run goes on from its failed step with
+  `ctx.workflow(checkout).retry(id)`, so return the error of a step as it is (`?`), not a new one;
 - a loop without end finishes each round with `return wf.restart(&state)`.
 In tests: `rt.advance(d)`, `rt.tick(rondine_workflows::SCHEDULE).await?`, `rt.drain().await?`.
 

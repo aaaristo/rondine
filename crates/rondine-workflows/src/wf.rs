@@ -196,6 +196,18 @@ impl Wf {
         new
     }
 
+    /// Says how far the workflow is, for [`Client::get`](crate::Client::get) and `rondine workflows`:
+    /// `wf.status(&format!("{done} of {all} shipped"))?`. Replaces what it said before, and stays when the
+    /// workflow has ended. Anything that is JSON, up to 16 KB.
+    pub fn status<T: Serialize + ?Sized>(&self, status: &T) -> Result<()> {
+        let value = serde_json::to_value(status)?;
+        if value.to_string().len() > crate::MAX_STATUS {
+            return Err(Error::limit_exceeded("the status of a workflow is larger than 16 KB"));
+        }
+        self.shared.core().status = Some(value);
+        Ok(())
+    }
+
     // ------------------------------------------------------------------ inside
 
     /// The saved result, in its turn: results return in the order in which they were saved, so code that
@@ -293,7 +305,8 @@ impl Wf {
             }
             c.saves.retain(|(r, _)| r.key != key);
             if let Some((out, event)) = offer(&c, now) {
-                c.saves.push_back((Record { key: key.to_owned(), kind, at: now, out }, event));
+                let row = event.clone().filter(|_| kind == Kind::Event);
+                c.saves.push_back((Record { key: key.to_owned(), kind, at: now, out, event: row }, event));
             }
             c.wait(key, cx);
             Poll::Pending
@@ -393,6 +406,10 @@ impl<T: Serialize + DeserializeOwned + Send + 'static> Step<T> {
         wf.open(&key, Open::new(Kind::Step, None));
         loop {
             wf.until_due(&key).await;
+            if s.core().run.pause.is_some() {
+                // the run is paused once everything else is done
+                return forever().await;
+            }
             if s.ctx.now().millis_since(s.started) > SLICE.as_millis() as i64 {
                 // the rest in a new invocation, so every step has the same time
                 s.core().yielding = true;

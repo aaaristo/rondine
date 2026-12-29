@@ -75,6 +75,7 @@ pub(crate) const GRACE: Duration = Duration::from_secs(5 * 60);
 pub(crate) const MAX_CRASHES: u32 = 5;
 pub(crate) const MAX_RESULT: usize = 350 * 1024;
 pub(crate) const MAX_INPUT: usize = 128 * 1024;
+pub(crate) const MAX_STATUS: usize = 16 * 1024;
 pub(crate) const MAX_WAITING_EVENTS: u32 = 10_000;
 
 /// The name of the schedule that wakes runs up after long waits. In tests with a manual clock:
