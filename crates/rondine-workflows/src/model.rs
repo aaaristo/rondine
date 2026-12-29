@@ -55,6 +55,19 @@ impl State {
     }
 }
 
+/// The kind of [`SavedError`] of a step that runs at most once and was interrupted.
+const INTERRUPTED: &str = "Interrupted";
+
+impl SavedError {
+    pub(crate) fn interrupted(key: &str, why: &str) -> Self {
+        let message = format!("step `{key}` {why}, and it isn't known whether it was done; it runs at most once, so it was not repeated");
+        SavedError { kind: INTERRUPTED.into(), message }
+    }
+    pub(crate) fn is_interrupted(&self) -> bool {
+        self.kind == INTERRUPTED
+    }
+}
+
 /// An error as it is saved.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SavedError {
@@ -106,6 +119,9 @@ pub(crate) struct Record {
     /// The row of the event, to put it back there when the run is retried from before it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub event: Option<String>,
+    /// A step that must not run again unless someone names it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub once: bool,
 }
 
 /// Something that isn't done yet.
@@ -123,11 +139,17 @@ pub(crate) struct Open {
     /// The run a child has.
     #[serde(default)]
     pub child: Option<(String, String)>,
+    /// A step that runs at most once.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub once: bool,
+    /// Saved before such a step starts: whoever finds it can't know whether the step was done.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub begun: bool,
 }
 
 impl Open {
     pub fn new(kind: Kind, due: Option<Timestamp>) -> Self {
-        Open { kind, failed: 0, due, error: None, child: None }
+        Open { kind, failed: 0, due, error: None, child: None, once: false, begun: false }
     }
 }
 
@@ -195,6 +217,9 @@ pub(crate) struct Run {
     pub marks: BTreeMap<String, bool>,
     #[serde(default)]
     pub parent: Option<Parent>,
+    /// Results of steps that run at most once, from before the run was retried.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub kept: BTreeMap<String, Outcome>,
     /// What the code says about its progress.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub status: Option<Value>,

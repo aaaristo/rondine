@@ -204,6 +204,7 @@ pub(crate) async fn start(ctx: &Ctx, workflow: &str, id: &str, input: Value, par
         next_event: 0,
         cancel: None,
         pause: None,
+        kept: Default::default(),
     };
     let table = ctx.table::<Row>();
     match table.insert(&run.row()).await {
@@ -327,7 +328,7 @@ fn retry_at(run: &Run, records: &[Record], from: Option<&str>) -> Result<usize> 
     }
     let failed: Vec<usize> = (0..records.len()).filter(|i| matches!(records[*i].out, Outcome::Err(_))).collect();
     let Some(last) = failed.last() else { return Ok(records.len()) };
-    let reason = failed.iter().rev().find(|i| matches!((&records[**i].out, &run.error), (Outcome::Err(e), Some(why)) if e == why));
+    let reason = failed.iter().rev().find(|i| matches!((&records[**i].out, &run.error), (Outcome::Err(e), Some(why)) if SavedError::from(&Error::from(e)) == *why));
     match reason {
         Some(i) => Ok(*i),
         // the code may have changed the error
@@ -360,7 +361,20 @@ pub(crate) fn retry<'a>(ctx: &'a Ctx, workflow: &'a str, id: &'a str, from: Opti
                 return Err(Error::unavailable(format!("{key} is still finishing; try again in a moment")));
             }
             let records = history(ctx, &run).await?;
-            let at = retry_at(&run, &records, from)?;
+            // it may have been given up while it ran, and then it isn't in the history
+            let given_up = from.filter(|f| run.kept.contains_key(*f) && !records.iter().any(|r| r.key == *f));
+            let at = retry_at(&run, &records, if given_up.is_some() { None } else { from })?;
+            if let Some(r) = records.get(at).filter(|r| r.once && from.is_none_or(|f| f != r.key)) {
+                let k = &r.key;
+                return Err(Error::conflict(format!("{key} would repeat `{k}`, which runs at most once and may have been done; check that first, and to do it again, retry from `{k}`")));
+            }
+            // what must not be repeated by the way keeps its result
+            run.kept.retain(|k, _| from != Some(k.as_str()));
+            run.kept.extend(records[at..].iter().filter(|r| r.once && from != Some(r.key.as_str())).map(|r| (r.key.clone(), r.out.clone())));
+            if serde_json::to_vec(&run.kept)?.len() > crate::engine::MAX_TAIL {
+                let names: Vec<&String> = run.kept.keys().collect();
+                return Err(Error::limit_exceeded(format!("{key} can't be tried again from there: the results of {names:?}, which run at most once, are too large to keep")));
+            }
 
             // the child first: if it is done before this run goes on, this run asks for its result
             if let Some(r) = records.get(at).filter(|r| r.kind == Kind::Child && matches!(r.out, Outcome::Err(_))) {

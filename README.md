@@ -455,6 +455,7 @@ same on every target and in tests, where you control the clock.
 
 - `wf.step(name, ..)` tries again after temporary errors: 8 times by default, or `.attempts(3)`,
   `.backoff(first, longest)`, `.timeout(d)`. `wf.all(steps)` runs several at the same time.
+- `wf.step(name, ..).at_most_once()` is for what must never be repeated silently: see below.
 - `wf.sleep(name, 30.days())`, `wf.event::<T>(name)`, and `wf.child(other_workflow, id, &input)`.
 - `return wf.restart(&state)` starts again with an empty history, for workflows that run for years.
 - `wf.status(&"3 of 8 shipped")?` says how far it is.
@@ -479,6 +480,20 @@ other clouds it stores a key in the app's own database or key vault that is vali
 **Outside of steps the code must always decide the same,** because it runs again: use `wf.now()` and
 `wf.ulid()`, and read or change anything else in a step. If the process stops in the middle of a step,
 that step runs again; give `s.key()` to services that can recognise repeats.
+
+**Some things must never be repeated silently,** such as an email, a comment, or a payment to a service that
+doesn't recognise repeats:
+
+```rust
+wf.step("email", move |s| send_email(s, to.clone())).at_most_once().await?;
+```
+
+The run saves that the step is about to start, and never starts it a second time by itself. If the process
+stops in the middle, or the step takes too long, nobody can know whether the email was sent: the step ends
+with an error that says so. With `?` the run fails and a person can check. To decide in the code instead,
+`.at_most_once().if_known().await?` returns `None` in that case. An error the step returns isn't tried again
+either. `retry` refuses to repeat such a step, and keeps its result when it tries something before it again;
+only naming the step, `retry_from(id, "email")`, runs it again.
 
 **Changing a workflow while runs are under way:** if new code doesn't fit what a run has saved, the run is
 paused with the reason, and `resume` continues it once that is fixed. `wf.since("new-check")` is `false` for

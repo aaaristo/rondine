@@ -15,7 +15,7 @@ use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 
 /// Records are moved out of the state into a page above this size.
-const MAX_TAIL: usize = 32 * 1024;
+pub(crate) const MAX_TAIL: usize = 32 * 1024;
 
 /// Why a worker stops although the workflow isn't finished.
 #[derive(Debug, Clone)]
@@ -58,6 +58,8 @@ pub(crate) struct Core {
     pub running: HashSet<String>,
     pub progress: bool,
     pub yielding: bool,
+    /// Steps that run at most once and are about to: saved as begun, or being saved, but not started.
+    pub starting: HashSet<String>,
     /// The function is about to be dropped; what is open stays open.
     pub frozen: bool,
     /// The operations that were polled since everything was last woken up. A future that the code keeps
@@ -88,6 +90,7 @@ impl Core {
             running: HashSet::new(),
             progress: false,
             yielding: false,
+            starting: HashSet::new(),
             frozen: false,
             wakers: HashMap::new(),
             restart: None,
@@ -96,6 +99,27 @@ impl Core {
     }
     pub fn wake_all(&mut self) {
         self.wakers.drain().for_each(|(_, w)| w.wake());
+    }
+    /// The code has dropped this operation. A step that runs at most once and has started must not start again
+    /// when the run is retried.
+    pub fn forget(&mut self, key: &str) {
+        let starting = self.starting.remove(key);
+        if self.open.remove(key).is_some_and(|o| o.begun && !starting) {
+            let e = SavedError::interrupted(key, "was given up while it ran");
+            self.run.kept.insert(key.to_owned(), Outcome::Err(e));
+        }
+    }
+    /// This worker stops in good order, so it can say which steps certainly didn't start.
+    fn take_back_starts(&mut self) {
+        // a result that couldn't be saved: the step did start
+        for (key, o) in self.run.open.iter().filter(|(_, o)| o.begun) {
+            self.open.entry(key.clone()).or_insert_with(|| o.clone());
+        }
+        for key in self.starting.drain() {
+            if let Some(o) = self.open.get_mut(&key) {
+                o.begun = false;
+            }
+        }
     }
     pub fn wait(&mut self, key: &str, cx: &Context<'_>) {
         self.wakers.insert(key.to_owned(), cx.waker().clone());
@@ -323,7 +347,8 @@ impl Shared {
                     return Poll::Ready(Turn::Stopped(Fatal::Pause(why)));
                 }
                 (Poll::Pending, None) if !c.live => {
-                    if let Some(k) = c.run.open.iter().find(|(k, _)| !c.requested.contains(*k)).map(|(k, _)| k) {
+                    // what the code has dropped is not in `c.open` any more
+                    if let Some(k) = c.open.keys().find(|k| !c.requested.contains(*k)) {
                         let why = format!("the run was waiting for `{k}`, which the code doesn't ask for any more");
                         return Poll::Ready(Turn::Stopped(Fatal::Pause(why)));
                     }
@@ -499,6 +524,7 @@ async fn work(def: &Def, ctx: &Ctx, started: Timestamp, mut run: Run, mut etag: 
                         r.tail.clear();
                         r.open.clear();
                         r.marks.clear();
+                        r.kept.clear();
                     })
                     .await;
                 match written {
@@ -545,6 +571,7 @@ async fn work(def: &Def, ctx: &Ctx, started: Timestamp, mut run: Run, mut etag: 
         return match fatal {
             Fatal::Lost => Ok(()),
             Fatal::Engine(e) => {
+                s.core().take_back_starts();
                 // let the next delivery start at once
                 let _ = s.write(None, false, |r| (r.lease, r.ready) = (None, true)).await;
                 Err(e)
@@ -594,6 +621,7 @@ async fn work(def: &Def, ctx: &Ctx, started: Timestamp, mut run: Run, mut etag: 
                 {
                     let mut c = s.core();
                     c.open = c.run.open.clone();
+                    c.take_back_starts();
                     c.marks = c.run.marks.clone();
                     c.status = c.run.status.clone();
                 }

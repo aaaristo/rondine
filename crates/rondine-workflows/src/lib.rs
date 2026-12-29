@@ -30,7 +30,8 @@
 //! returns the saved result. So the code outside of steps must always decide the same: see [`Wf`].
 //!
 //! **Guarantees.** A saved step never runs again. A step whose result wasn't saved, because the process
-//! stopped, does; [`StepCtx::key`] lets other services recognise that. Only one worker can save progress of
+//! stopped, does; [`StepCtx::key`] lets other services recognise that. For what must not be repeated, use
+//! [`Step::at_most_once`]. Only one worker can save progress of
 //! a run, even if two run by mistake.
 //!
 //! **Changing code.** Runs that are under way go on with the new code. If it doesn't fit what they have
@@ -49,7 +50,7 @@ pub use operate::{Ask, Details, Done, Summary};
 pub use client::{Client, History, Info, WorkflowCtx};
 pub use model::{SavedError, State};
 pub use rondine_macros::workflow;
-pub use wf::{EventWait, Step, StepCtx, Wf};
+pub use wf::{EventWait, OnceStep, Step, StepCtx, Wf};
 
 use model::Row;
 use rondine::app::{MessageHandlerDef, ScheduleDef};

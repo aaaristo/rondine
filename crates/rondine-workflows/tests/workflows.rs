@@ -667,3 +667,25 @@ fn handles_are_send() {
     send::<rondine_workflows::Step<String>>();
     send::<Client<chain>>();
 }
+
+#[workflow]
+async fn first_of_two(wf: Wf, _: ()) -> Result<()> {
+    select(wf.sleep("short", 1.hours()), wf.sleep("long", 2.hours())).await;
+    wf.event::<()>("go").await
+}
+
+/// The worker stops right after the first one was saved: when it runs again, the second one is dropped without
+/// having been polled.
+#[tokio::test]
+async fn the_loser_of_a_select_does_not_pause_a_run_after_a_crash() {
+    let rt = runtime(App::new("flows").workflows(workflows![first_of_two]));
+    let c = client(&rt, first_of_two);
+    c.start("crash", &()).await.unwrap();
+    pass(&rt, 30.minutes()).await;
+    let waiting = serde_json::to_value(c.history("crash").await.unwrap().unwrap()).unwrap();
+    pass(&rt, 1.hours()).await;
+    let mut crashed = serde_json::to_value(c.history("crash").await.unwrap().unwrap()).unwrap();
+    crashed["run"]["open"] = serde_json::json!({ "long": waiting["run"]["open"]["long"] });
+    assert!(waiting["run"]["open"]["long"].is_object(), "{waiting}");
+    testing::replay(rt.ctx(), first_of_two, &serde_json::from_value(crashed).unwrap()).await.unwrap();
+}

@@ -431,3 +431,106 @@ async fn the_rondine_command() {
     let e = ask(Ask::Retry { workflow: "ordr".into(), id, from: None }).await.unwrap_err();
     assert!(e.message().contains("it has order, talks"), "{e}");
 }
+
+// ------------------------------------------------------------------ at most once
+
+#[workflow]
+async fn invoice(wf: Wf, mode: String) -> Result<String> {
+    let id = wf.id();
+    let ok = fixed(&id);
+    wf.step("prepare", move |s| async move { did(&s, "prepare"); Ok(()) }).await?;
+    let m = mode.clone();
+    let email = wf
+        .step("email", move |s| {
+            let m = m.clone();
+            async move {
+                did(&s, "email");
+                match m.as_str() {
+                    _ if ok => {}
+                    "refused" => return Err(Error::unavailable("no answer")),
+                    "slow" | "sibling" => std::future::pending().await,
+                    _ => {}
+                }
+                Ok("sent".to_owned())
+            }
+        })
+        .at_most_once()
+        .timeout(5.seconds());
+    let book = |m: String| wf.step("book", move |s| {
+        let bad = !ok && m != "refused" && m != "slow";
+        async move { did(&s, "book"); if bad { Err(Error::invalid("closed")) } else { Ok("booked".to_owned()) } }
+    });
+    if mode == "sibling" {
+        let (a, b) = futures::try_join!(email.into_future(), book(mode).into_future())?;
+        return Ok(format!("{a} {b}"));
+    }
+    let a = email.await?;
+    Ok(format!("{a} {}", book(mode).await?))
+}
+
+fn count(run: &str, what: &str) -> usize {
+    done(run).iter().filter(|d| *d == what).count()
+}
+
+#[tokio::test]
+async fn only_naming_it_repeats_a_step_that_runs_at_most_once() {
+    let rt = runtime(App::new("flows").workflows(workflows![invoice]));
+    let c = client(&rt, invoice);
+    for (mode, why) in [("refused", "no answer"), ("slow", "it isn't known whether it was done")] {
+        c.start(mode, &mode.into()).await.unwrap();
+        pass(&rt, 1.hours()).await;
+        let (state, _, error) = result(&rt, invoice, mode).await;
+        assert!(state == State::Failed && error.contains(why), "{mode}: {error}");
+        assert_eq!(count(mode, "email"), 1, "not tried again");
+
+        fix(mode);
+        let e = c.retry(mode).await.unwrap_err();
+        assert!(e.kind() == ErrorKind::Conflict && e.message().contains("`email`"), "{e}");
+        // starting before it keeps what is known about it
+        c.retry_from(mode, "prepare").await.unwrap();
+        pass(&rt, 1.hours()).await;
+        let (state, _, error) = result(&rt, invoice, mode).await;
+        assert!(state == State::Failed && error.contains(why), "{mode}: {error}");
+        assert_eq!((count(mode, "prepare"), count(mode, "email")), (2, 1));
+
+        c.retry_from(mode, "email").await.unwrap();
+        pass(&rt, 1.hours()).await;
+        assert_eq!(result(&rt, invoice, mode).await.1.unwrap(), "sent booked");
+        assert_eq!(count(mode, "email"), 2);
+        testing::replay(rt.ctx(), invoice, &c.history(mode).await.unwrap().unwrap()).await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn trying_something_else_again_keeps_the_result() {
+    let rt = runtime(App::new("flows").workflows(workflows![invoice]));
+    let c = client(&rt, invoice);
+    c.start("later", &"later".into()).await.unwrap();
+    rt.drain().await.unwrap();
+    assert_eq!(result(&rt, invoice, "later").await.2, "closed");
+    fix("later");
+    c.retry_from("later", "prepare").await.unwrap();
+    rt.drain().await.unwrap();
+    assert_eq!(result(&rt, invoice, "later").await.1.unwrap(), "sent booked");
+    assert_eq!((count("later", "prepare"), count("later", "email"), count("later", "book")), (2, 1, 2));
+}
+
+#[tokio::test]
+async fn a_step_given_up_while_it_ran_is_not_repeated_either() {
+    let rt = runtime(App::new("flows").workflows(workflows![invoice]));
+    let c = client(&rt, invoice);
+    c.start("sibling", &"sibling".into()).await.unwrap();
+    rt.drain().await.unwrap();
+    assert_eq!(result(&rt, invoice, "sibling").await.2, "closed");
+    assert_eq!(count("sibling", "email"), 1);
+    fix("sibling");
+    c.retry("sibling").await.unwrap();
+    rt.drain().await.unwrap();
+    let error = result(&rt, invoice, "sibling").await.2;
+    assert!(error.contains("given up while it ran"), "{error}");
+    assert_eq!(count("sibling", "email"), 1);
+    c.retry_from("sibling", "email").await.unwrap();
+    rt.drain().await.unwrap();
+    assert_eq!(result(&rt, invoice, "sibling").await.1.unwrap(), "sent booked");
+    assert_eq!(count("sibling", "email"), 2);
+}
