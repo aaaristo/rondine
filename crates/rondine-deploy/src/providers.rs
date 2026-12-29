@@ -3,6 +3,7 @@
 
 use crate::extension::ExtensionRef;
 use crate::topology::ResourceRef;
+use rondine::compute::Compute;
 use serde::Serialize;
 use serde_json::{json, Value};
 
@@ -23,6 +24,52 @@ macro_rules! common_target_methods {
         /// (see [`crate::extension`]). Extensions are applied in the order they are added.
         pub fn extension(mut self, e: impl crate::Extension + 'static) -> Self {
             self.extensions.push(ExtensionRef::new(e));
+            self
+        }
+    };
+}
+
+macro_rules! timeout_method {
+    ($most:literal) => {
+        /// How long a request may take until its response starts: `.timeout(60.seconds())`. It is 25 seconds
+        /// otherwise, which every cloud allows; at most
+        #[doc = $most]
+        /// here. An outbound request may wait as long. Schedules, queue messages and streams have
+        /// their own limits.
+        pub fn timeout(mut self, d: std::time::Duration) -> Self {
+            self.compute.timeout_secs = Some(d.as_secs().min(u32::MAX as u64) as u32);
+            self
+        }
+    };
+}
+
+macro_rules! scale_methods {
+    ($memory:literal, $max:literal, $on:literal) => {
+        #[doc = $memory]
+        pub fn memory_mb(mut self, mb: u32) -> Self {
+            self.compute.memory_mb = Some(mb);
+            self
+        }
+        #[doc = $max]
+        pub fn max_instances(mut self, n: u32) -> Self {
+            self.compute.max_instances = Some(n);
+            self
+        }
+        /// Keeps this many instances ready, so requests don't wait for one to start. They cost money
+        /// also while nobody uses the app. None otherwise.
+        #[doc = $on]
+        pub fn always_on(mut self, n: u32) -> Self {
+            self.compute.always_on = (n > 0).then_some(n);
+            self
+        }
+    };
+}
+
+macro_rules! concurrency_method {
+    ($doc:literal) => {
+        #[doc = $doc]
+        pub fn requests_per_instance(mut self, n: u32) -> Self {
+            self.compute.requests_per_instance = Some(n);
             self
         }
     };
@@ -49,6 +96,8 @@ pub mod aws {
         pub secret_refs: std::collections::BTreeMap<String, String>,
         /// Days to keep logs; `None` leaves the cloud as it is.
         pub log_days: Option<u32>,
+        /// Memory, scaling and timeout of the function.
+        pub compute: Compute,
         pub extensions: Vec<ExtensionRef>,
     }
 
@@ -65,6 +114,7 @@ pub mod aws {
             bindings: Vec::new(),
             secret_refs: Default::default(),
             log_days: None,
+            compute: Compute::default(),
             extensions: Vec::new(),
         }
     }
@@ -125,6 +175,12 @@ pub mod aws {
             self.log_days = Some(days(keep));
             self
         }
+        scale_methods!(
+            "The memory of each instance, 128 to 10240 MB; more memory also means more CPU. 512 otherwise.",
+            "At most this many instances, each with one request at a time. AWS reserves them for this app, taking them from what the project's other functions can use.",
+            "On AWS the app then has a second address, which `up` prints, and only requests to that one use them."
+        );
+        timeout_method!("14 minutes");
         common_target_methods!();
     }
 
@@ -190,6 +246,8 @@ pub mod azure {
         pub log_days: Option<u32>,
         /// Secret name → existing Key Vault secret (name in the target's vault, or a secret URI).
         pub secret_refs: std::collections::BTreeMap<String, String>,
+        /// Memory, scaling and timeout of the function.
+        pub compute: Compute,
         pub extensions: Vec<ExtensionRef>,
     }
 
@@ -219,6 +277,7 @@ pub mod azure {
             identity: None,
             bindings: Vec::new(),
             secret_refs: Default::default(),
+            compute: Compute::default(),
             extensions: Vec::new(),
         }
     }
@@ -299,6 +358,13 @@ pub mod azure {
             });
             self
         }
+        scale_methods!(
+            "The memory of each instance: 512, 2048 or 4096 MB; more memory also means more CPU. 2048 otherwise.",
+            "At most this many instances, 1 to 1000. 100 otherwise.",
+            "On Azure they only serve requests, not queues or schedules."
+        );
+        concurrency_method!("How many requests an instance works on at once, 1 to 1000. Azure decides otherwise, by the memory.");
+        timeout_method!("225 seconds");
         common_target_methods!();
     }
 
@@ -361,6 +427,8 @@ pub mod gcp {
         pub bindings: Vec<Binding>,
         /// Secret name → existing Secret Manager secret (`name`, `projects/p/secrets/s[/versions/v]`).
         pub secret_refs: std::collections::BTreeMap<String, String>,
+        /// Memory, scaling and timeout of the function.
+        pub compute: Compute,
         pub extensions: Vec<ExtensionRef>,
     }
 
@@ -372,6 +440,7 @@ pub mod gcp {
             service_account: None,
             bindings: Vec::new(),
             secret_refs: Default::default(),
+            compute: Compute::default(),
             extensions: Vec::new(),
         }
     }
@@ -400,6 +469,13 @@ pub mod gcp {
             self.bindings.push(Binding { resource: ResourceRef::of::<B>(), existing: json!({ "bucket": b.0 }) });
             self
         }
+        scale_methods!(
+            "The memory of each instance, 512 to 32768 MB; above 4096 MB it also gets more CPUs. 512 otherwise.",
+            "At most this many instances. Google Cloud's own limit applies otherwise, usually 100.",
+            "On Google Cloud they serve everything the app does."
+        );
+        concurrency_method!("How many requests an instance works on at once, 1 to 1000. 80 otherwise.");
+        timeout_method!("14 minutes");
         common_target_methods!();
     }
 
@@ -420,11 +496,13 @@ pub mod cloudflare {
         pub name: String,
         pub account: Option<String>,
         pub bindings: Vec<Binding>,
+        /// Memory, scaling and timeout of the function.
+        pub compute: Compute,
         pub extensions: Vec<ExtensionRef>,
     }
 
     pub fn target(name: &str) -> CloudflareTarget {
-        CloudflareTarget { name: name.to_owned(), account: None, bindings: Vec::new(), extensions: Vec::new() }
+        CloudflareTarget { name: name.to_owned(), account: None, bindings: Vec::new(), compute: Compute::default(), extensions: Vec::new() }
     }
 
     impl CloudflareTarget {
@@ -437,6 +515,7 @@ pub mod cloudflare {
             self.bindings.push(Binding { resource: ResourceRef::of::<B>(), existing: json!({ "bucket": b.0 }) });
             self
         }
+        timeout_method!("14 minutes");
         common_target_methods!();
     }
 
@@ -459,13 +538,16 @@ pub mod local {
         pub regions: u32,
         /// Port of the first region; the others use the next ports.
         pub port: u16,
+        /// Only the timeout matters here.
+        pub compute: Compute,
     }
 
     pub fn target() -> LocalTarget {
-        LocalTarget { name: "local".to_owned(), regions: 1, port: 8700 }
+        LocalTarget { name: "local".to_owned(), regions: 1, port: 8700, compute: Compute::default() }
     }
 
     impl LocalTarget {
+        timeout_method!("14 minutes");
         pub fn regions(mut self, n: u32) -> Self {
             self.regions = n.max(1);
             self

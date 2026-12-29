@@ -186,6 +186,9 @@ pub fn config_bindings(t: &TargetSpec, m: &ManifestSpec, index_db: Option<&str>,
             out.push(ScriptBinding::PlainText { name: name.into(), text: value.clone() });
         }
     }
+    if let Some(secs) = t.compute.timeout_secs {
+        out.push(ScriptBinding::PlainText { name: rondine::compute::TIMEOUT_VAR.into(), text: secs.to_string() });
+    }
     if t.private {
         out.push(ScriptBinding::PlainText { name: rondine::calls::PRIVATE_VAR.into(), text: "1".into() });
     }

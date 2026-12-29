@@ -10,6 +10,32 @@ use std::collections::HashSet;
 /// The periods CloudWatch Logs accepts.
 const AWS_LOG_DAYS: [u32; 22] = [1, 3, 5, 7, 14, 30, 60, 90, 120, 150, 180, 365, 400, 545, 731, 1096, 1827, 2192, 2557, 2922, 3288, 3653];
 
+/// What a cloud doesn't offer.
+fn compute_problems(provider: &str, c: &rondine::compute::Compute) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut within = |what: &str, v: Option<u32>, min: u32, max: u32, unit: &str| {
+        if let Some(v) = v.filter(|v| !(min..=max).contains(v)) {
+            out.push(format!("{what} is {v}{unit}, but {min} to {max}{unit} are possible"));
+        }
+    };
+    let timeout = if provider == "azure" { 225 } else { 840 };
+    within("the timeout", c.timeout_secs, 1, timeout, " seconds");
+    within("`max_instances`", c.max_instances, 1, 1000, "");
+    within("`requests_per_instance`", c.requests_per_instance, 1, 1000, "");
+    within("`always_on`", c.always_on, 1, c.max_instances.unwrap_or(1000), "");
+    match provider {
+        "aws" => within("the memory", c.memory_mb, 128, 10_240, " MB"),
+        "gcp" => within("the memory", c.memory_mb, 512, 32_768, " MB"),
+        "azure" => {
+            if let Some(m) = c.memory_mb.filter(|m| ![512, 2048, 4096].contains(m)) {
+                out.push(format!("the memory is {m} MB, but only 512, 2048 or 4096 MB are possible"));
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
 /// Checks a topology against the app before anything is deployed.
 pub fn check(manifest: &Manifest, envs: &Environments) -> Vec<String> {
     let mut errs = Vec::new();
@@ -164,6 +190,22 @@ pub fn check(manifest: &Manifest, envs: &Environments) -> Vec<String> {
                 if !ok {
                     errs.push(p(format!("asks for {days} days of backups, but target `{}` ({}) offers {offers}", t.name(), t.provider())));
                 }
+            }
+        }
+        for t in &env.targets {
+            for e in compute_problems(t.provider(), t.compute()) {
+                errs.push(p(format!("target `{}` ({}): {e}", t.name(), t.provider())));
+            }
+            if t.provider() == "aws" && env.private && t.compute().always_on.is_some() {
+                errs.push(p(format!("target `{}`: `always_on` has no use here, because on AWS it only serves requests from the internet and the app is private", t.name())));
+            }
+            let too_big = t.compute().memory_mb.filter(|m| *m > rondine::compute::WORKER_MEMORY_MB);
+            if let (Some(m), false, true) = (too_big, env.memory_may_differ, env.targets.iter().any(|t| t.provider() == "cloudflare")) {
+                errs.push(p(format!(
+                    "target `{}` has {m} MB of memory, but Cloudflare always has {} MB; if the app fits there too, add `.memory_may_differ()`",
+                    t.name(),
+                    rondine::compute::WORKER_MEMORY_MB
+                )));
             }
         }
         for t in &env.targets {

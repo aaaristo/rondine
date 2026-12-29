@@ -48,6 +48,17 @@ impl Target {
         }
     }
 
+    /// Memory, scaling and timeout of the function.
+    pub fn compute(&self) -> &rondine::compute::Compute {
+        match self {
+            Target::Aws(t) => &t.compute,
+            Target::Azure(t) => &t.compute,
+            Target::Gcp(t) => &t.compute,
+            Target::Cloudflare(t) => &t.compute,
+            Target::Local(t) => &t.compute,
+        }
+    }
+
     /// The AWS account, Azure subscription, GCP project or Cloudflare account it deploys into.
     pub fn account(&self) -> Option<&str> {
         match self {
@@ -234,6 +245,8 @@ pub struct Env {
     pub telemetry: Option<rondine::otel::Config>,
     /// Only apps that declare a call to this one can reach it (see [`Env::private`]).
     pub private: bool,
+    /// See [`Env::memory_may_differ`].
+    pub memory_may_differ: bool,
     /// Where the apps this one calls run.
     pub callees: std::collections::BTreeMap<String, Callee>,
 }
@@ -272,6 +285,12 @@ impl Env {
     /// The days of backups to set up; `None` leaves the cloud as it is.
     pub fn wanted_backup_days(&self) -> Option<u32> {
         self.backup_days.or(self.production.then_some(DEFAULT_BACKUP_DAYS))
+    }
+    /// Allows a target with `.memory_mb(..)` above 128 next to a Cloudflare target, which always has
+    /// 128 MB. Say so only if the app is known to fit there too.
+    pub fn memory_may_differ(mut self) -> Self {
+        self.memory_may_differ = true;
+        self
     }
     /// Takes the app off the internet: only apps that declare a call to it, in the same account,
     /// reach its endpoints. Queues, schedules, change handlers and presigned URLs keep working.

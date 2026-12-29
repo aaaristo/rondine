@@ -32,6 +32,18 @@ pub fn gcloud_token() -> Arc<dyn TokenSource> {
     }))
 }
 
+/// Who is signed in to gcloud, for services that only accept some callers.
+pub(super) async fn gcloud_identity_token() -> Result<String> {
+    let out = tokio::task::spawn_blocking(|| std::process::Command::new("gcloud").args(["auth", "print-identity-token"]).output())
+        .await
+        .map_err(|e| Error::internal(e.to_string()))?
+        .map_err(|e| Error::unavailable(format!("cannot run gcloud (is the Google Cloud CLI installed?): {e}")))?;
+    if !out.status.success() {
+        return Err(Error::unavailable(format!("gcloud auth print-identity-token failed: {}", String::from_utf8_lossy(&out.stderr).trim())));
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned())
+}
+
 fn form(pairs: &[(&str, &str)]) -> String {
     pairs.iter().map(|(k, v)| format!("{}={}", enc(k), enc(v))).collect::<Vec<_>>().join("&")
 }

@@ -244,13 +244,23 @@ impl Handler {
         if req.body.len() > MAX_BODY_BYTES {
             return ApiError::new(StatusCode::PAYLOAD_TOO_LARGE, "request body is larger than the portable 6 MB").into_response();
         }
-        // the function timeout is long enough for streams, so the portable deadline (until the
+        if let Some(key) = rondine::operate::key(&req) {
+            return match self.platform.may_operate(key, self.ctx.now()).await {
+                Ok(true) => self.app.handle_operation_http(&self.ctx, &req).await,
+                Ok(false) => rondine::operate::refused(),
+                Err(e) => {
+                    rondine::warn!(self.ctx, "could not check who sends a `rondine` command", error = e.message());
+                    rondine::operate::refused()
+                }
+            };
+        }
+        // the function timeout is long enough for streams, so the deadline (until the
         // response starts) is enforced here, a little longer than the app's own code should take
-        let deadline = rondine::limits::RESPONSE_DEADLINE + std::time::Duration::from_secs(5);
+        let deadline = rondine::compute::deadline(&**self.ctx.platform());
         let cors = rondine::cors::Cors::new(&self.ctx, &req.headers);
-        match tokio::time::timeout(deadline, self.app.handle_http(&self.ctx, req)).await {
+        match tokio::time::timeout(deadline + std::time::Duration::from_secs(5), self.app.handle_http(&self.ctx, req)).await {
             Ok(res) => res,
-            Err(_) => cors.apply(ApiError::new(StatusCode::GATEWAY_TIMEOUT, "the request took longer than the portable 25 s").into_response()),
+            Err(_) => cors.apply(ApiError::new(StatusCode::GATEWAY_TIMEOUT, rondine::compute::too_late(deadline)).into_response()),
         }
     }
 

@@ -18,6 +18,9 @@ use std::time::{Duration, Instant};
 /// How long a secret value is reused before it is fetched again.
 const SECRET_TTL: Duration = Duration::from_secs(300);
 
+/// The Key Vault secret with the ticket of [`rondine::operate`]. Declared secrets have no such names.
+pub(crate) const OPERATE_SECRET: &str = "rondine-operate-ticket";
+
 /// Where secret values come from.
 pub enum SecretSource {
     /// Key Vault (deployed apps).
@@ -123,6 +126,13 @@ impl AzurePlatform {
     pub fn with_vars(mut self, vars: HashMap<String, String>) -> Self {
         self.vars = Some(vars);
         self
+    }
+
+    /// Whether the key of a request for [`rondine::operate`] is one the `rondine` command stored just now.
+    pub(crate) async fn may_operate(&self, key: &str, now: rondine::Timestamp) -> Result<bool> {
+        let stored = self.secrets.read(&self.bindings.vault_uri, OPERATE_SECRET).await?;
+        let ticket = stored.and_then(|t| serde_json::from_str::<rondine::operate::Ticket>(&t).ok());
+        Ok(ticket.is_some_and(|t| t.allows(&crate::util::sha256_hex(key.as_bytes()), now)))
     }
 
     pub fn bindings(&self) -> &Arc<Bindings> {
@@ -233,6 +243,22 @@ impl Platform for AzurePlatform {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn only_a_fresh_ticket_operates_the_app() {
+        let now = rondine::Timestamp::from_millis(1_800_000_000_000);
+        let key = "ab".repeat(32);
+        let ticket = rondine::operate::Ticket::new(crate::util::sha256_hex(key.as_bytes()), now);
+        let platform = |stored: Option<String>| {
+            let secrets = SecretSource::Fixed(stored.map(|s| (OPERATE_SECRET.to_owned(), s)).into_iter().collect());
+            AzurePlatform::with_parts(http_client(), Bindings::default(), Arc::new(crate::auth::StaticToken("tok".into())), secrets).unwrap()
+        };
+        let p = platform(Some(serde_json::to_string(&ticket).unwrap()));
+        assert!(p.may_operate(&key, now).await.unwrap());
+        assert!(!p.may_operate(&"cd".repeat(32), now).await.unwrap());
+        assert!(!p.may_operate(&key, now + Duration::from_secs(121)).await.unwrap());
+        assert!(!platform(None).may_operate(&key, now).await.unwrap());
+    }
 
     /// Answers 200 if the request has `want` in it, else 401; returns its address.
     async fn called_app(want: &'static str) -> String {

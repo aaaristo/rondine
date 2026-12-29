@@ -21,6 +21,7 @@ use crate::bindings::env_key;
 use crate::keyvault::{secret_url, KeyVault};
 use crate::util::transport;
 use base64::Engine;
+use rondine::compute::Compute;
 use rondine::cors::{ALLOWED_ORIGINS_VAR, PREFLIGHT_MAX_AGE_SECS};
 use rondine::{Error, Result};
 use serde_json::{json, Map, Value};
@@ -374,6 +375,9 @@ pub fn app_settings(t: &TargetSpec, n: &Names, m: &ManifestSpec, access: &BTreeM
         if let Some(value) = t.vars.get(name) {
             set(name, value.clone());
         }
+    }
+    if let Some(secs) = t.compute.timeout_secs {
+        set(rondine::compute::TIMEOUT_VAR, secs.to_string());
     }
     if t.private {
         set(rondine::calls::PRIVATE_VAR, "1".to_owned());
@@ -746,8 +750,11 @@ pub async fn plan(c: &Clients, t: &TargetSpec, m: &ManifestSpec, artifact_hash: 
                 .map(|m| m.iter().filter_map(|(k, v)| Some((k.clone(), v.as_str()?.to_owned()))).collect())
                 .unwrap_or_default();
             let want = app_settings(t, &n, m, &how, insights.as_deref());
+            let had = Compute::from_label(site_tags.get(COMPUTE_TAG).map(String::as_str));
             let change = if artifact_hash.is_some_and(|h| Some(h) != deployed.as_deref()) {
-                Change::Update("new code".into())
+                Change::Update(t.compute.new_code(&had))
+            } else if let Some(changes) = t.compute.changes_from(&had) {
+                Change::Update(changes)
             } else if want.iter().any(|(k, v)| have.get(k) != Some(v)) || have.keys().any(|k| !want.contains_key(k) && (k.starts_with("RONDINE_") || k.starts_with("APPLICATIONINSIGHTS_"))) {
                 Change::Update("configuration".into())
             } else if s["properties"]["state"].as_str().is_some_and(|st| st != "Running") {
@@ -960,6 +967,22 @@ fn plan_body(t: &TargetSpec) -> Value {
     })
 }
 
+/// The settings the function app was deployed with.
+const COMPUTE_TAG: &str = "rondine:compute";
+
+fn scale(c: &Compute) -> Value {
+    let ready: Vec<Value> = c.always_on.iter().map(|n| json!({ "name": "http", "instanceCount": n })).collect();
+    let mut out = json!({
+        "maximumInstanceCount": c.max_instances.unwrap_or(100),
+        "instanceMemoryMB": c.memory_mb.unwrap_or(2048),
+        "alwaysReady": ready
+    });
+    if let Some(n) = c.requests_per_instance {
+        out["triggers"] = json!({ "http": { "perInstanceConcurrency": n } });
+    }
+    out
+}
+
 fn site_tags(t: &TargetSpec, code: Option<&str>, registration: Option<&str>) -> Value {
     let mut all = tags(t, "function");
     if let Some(h) = code {
@@ -968,6 +991,7 @@ fn site_tags(t: &TargetSpec, code: Option<&str>, registration: Option<&str>) -> 
     if let Some(id) = registration {
         all[access::REGISTRATION_TAG] = json!(id);
     }
+    all[COMPUTE_TAG] = json!(t.compute.label());
     all
 }
 
@@ -993,7 +1017,7 @@ fn site_body(t: &TargetSpec, n: &Names, ids: &Ids, settings: &BTreeMap<String, S
                     "value": format!("{}/{DEPLOYMENT_CONTAINER}", blob_endpoint(n)),
                     "authentication": { "type": "SystemAssignedIdentity" }
                 }},
-                "scaleAndConcurrency": { "maximumInstanceCount": 100, "instanceMemoryMB": 2048 },
+                "scaleAndConcurrency": scale(&t.compute),
                 "runtime": { "name": "custom", "version": "1.0" }
             }
         }
@@ -1421,6 +1445,29 @@ pub async fn secret_set(c: &Clients, t: &TargetSpec, name: &str, value: &str) ->
     store_secret(c, t, name, &url, value, false).await
 }
 
+/// Asks the deployed app to do something (see [`rondine::operate`]); the ticket is in the Key Vault.
+pub async fn operate(c: &Clients, t: &TargetSpec, op: &rondine::operate::Operation) -> Result<Value> {
+    let st = status(c, t).await?;
+    let url = st.url.filter(|_| st.deployed).ok_or_else(|| Error::invalid("nothing is deployed here; run `rondine up` first"))?;
+    let n = Names::new(t);
+    let ids = Ids::new(&st.account, &n);
+    let key = crate::util::hex(&crate::util::random_bytes::<32>());
+    let (oid, kind) = deployer(c).await?;
+    assign_role(c, &ids, &ids.vault(&n), roles::KEY_VAULT_SECRETS_OFFICER, &oid, kind).await?;
+    let now = rondine::Timestamp::from_millis(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis() as i64);
+    let ticket = serde_json::to_string(&rondine::operate::Ticket::new(crate::util::sha256_hex(key.as_bytes()), now))?;
+    let secret = crate::platform::OPERATE_SECRET;
+    store_secret(c, t, secret, &secret_url(&vault_uri(&n), secret), &ticket, false).await?;
+    let mut req = c.http.post(format!("{}{}", url.trim_end_matches('/'), rondine::operate::ROUTE)).header(rondine::operate::KEY_HEADER, &key).header("content-type", "application/json").body(serde_json::to_vec(op)?);
+    if t.private && t.app_registration.is_none() {
+        req = req.header("x-functions-key", access::default_key(c, &ids.site(&n)).await?);
+    }
+    let failed = |e: reqwest::Error| Error::unavailable(format!("the app: {}", e.without_url()));
+    let res = req.timeout(Duration::from_secs(120)).send().await.map_err(failed)?;
+    let status = res.status().as_u16();
+    rondine::operate::Answer::from_http(status, &res.bytes().await.map_err(failed)?)
+}
+
 /// Writes a secret of this target. `only_if_new`: not if it already has this value.
 async fn store_secret(c: &Clients, t: &TargetSpec, name: &str, url: &str, value: &str, only_if_new: bool) -> Result<String> {
     let kv = vault_client(c);
@@ -1457,6 +1504,14 @@ async fn store_secret(c: &Clients, t: &TargetSpec, name: &str, url: &str, value:
 mod tests {
     use super::super::spec::{BucketSpec, QueueSpec, SecretSpec, TableSpec, VarSpec};
     use super::*;
+
+    #[test]
+    fn sizes() {
+        assert_eq!(scale(&Compute::default()), json!({ "maximumInstanceCount": 100, "instanceMemoryMB": 2048, "alwaysReady": [] }));
+        let c = Compute { memory_mb: Some(4096), max_instances: Some(5), requests_per_instance: Some(8), always_on: Some(2), timeout_secs: None };
+        assert_eq!(scale(&c)["alwaysReady"], json!([{ "name": "http", "instanceCount": 2 }]));
+        assert_eq!(scale(&c)["triggers"]["http"]["perInstanceConcurrency"], 8);
+    }
 
     #[test]
     fn the_data_lock_stays_until_it_is_taken_off() {

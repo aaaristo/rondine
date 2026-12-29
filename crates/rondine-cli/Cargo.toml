@@ -17,6 +17,7 @@ path = "src/main.rs"
 [dependencies]
 futures.workspace = true
 rondine.workspace = true
+rondine-workflows.workspace = true
 rondine-aws = { workspace = true, features = ["provision"] }
 rondine-azure = { workspace = true, features = ["provision"] }
 rondine-gcp = { workspace = true, features = ["provision"] }

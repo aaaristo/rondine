@@ -24,6 +24,7 @@ pub enum Command {
     Status,
     Logs(logs::Options),
     Metrics { since: String },
+    Workflows(crate::workflows::Asked),
     Down { yes: bool, delete_data: bool },
     Login,
     SecretSet { name: String },
@@ -205,6 +206,11 @@ views!(azure_view, rondine_azure);
 views!(gcp_view, rondine_gcp);
 views!(cf_view, rondine_cloudflare);
 
+/// A deploy crate built with an older version doesn't say.
+pub fn compute_of(t: &Value) -> rondine::compute::Compute {
+    serde_json::from_value(t["compute"].clone()).unwrap_or_default()
+}
+
 fn print_plan(target: &str, plan: &PlanView) {
     println!("\n{target} (account {}):", plan.account);
     for s in &plan.steps {
@@ -283,6 +289,7 @@ async fn target_ctx(app: &str, env: &Env<'_>, t: &Value, assets: Option<Arc<Asse
     let backup_days = env.json["backup_days"].as_u64().map(|d| d as u32);
     let log_days = t["log_days"].as_u64().map(|d| d as u32);
     let private = env.json["private"] == true;
+    let compute = compute_of(t);
     let callees: BTreeMap<String, rondine::calls::Callee> = serde_json::from_value(env.json["callees"].clone()).unwrap_or_default();
     Ok(match Provider::of(t)? {
         Provider::Aws => {
@@ -303,6 +310,7 @@ async fn target_ctx(app: &str, env: &Env<'_>, t: &Value, assets: Option<Arc<Asse
                 backup_days,
                 assets,
                 private,
+                compute: compute.clone(),
                 callees,
             };
             let sdk = aws_sdk(app, t).await;
@@ -329,6 +337,7 @@ async fn target_ctx(app: &str, env: &Env<'_>, t: &Value, assets: Option<Arc<Asse
                 backup_days,
                 assets,
                 private,
+                compute: compute.clone(),
                 app_registration: t["app_registration"].as_str().map(str::to_owned),
                 // a deploy crate built with an older version doesn't say
                 logs: serde_json::from_value(t["logs"].clone()).unwrap_or_default(),
@@ -353,6 +362,7 @@ async fn target_ctx(app: &str, env: &Env<'_>, t: &Value, assets: Option<Arc<Asse
                 backup_days,
                 assets,
                 private,
+                compute: compute.clone(),
                 callees,
             };
             TargetCtx::Gcp(spec, rondine_gcp::provision::Clients::new(gcp_token()))
@@ -372,6 +382,7 @@ async fn target_ctx(app: &str, env: &Env<'_>, t: &Value, assets: Option<Arc<Asse
                 backup_days,
                 assets,
                 private,
+                compute: compute.clone(),
                 callees,
                 public_url: None,
             };
@@ -644,6 +655,17 @@ impl TargetCtx {
             TargetCtx::Gcp(t, c) => rondine_gcp::provision::metrics(c, t, &m.gcp, w).await.map_err(s),
             TargetCtx::Cloudflare(t, c) => rondine_cloudflare::provision::metrics(c, t, &m.cloudflare, w).await.map_err(s),
         }
+    }
+
+    /// Asks the deployed app itself (see [`rondine::operate`]).
+    async fn operate(&self, op: &rondine::operate::Operation) -> Result<Value, String> {
+        match self {
+            TargetCtx::Aws(t, c) => rondine_aws::provision::operate(c, t, op).await,
+            TargetCtx::Azure(t, c) => rondine_azure::provision::operate(c, t, op).await,
+            TargetCtx::Gcp(t, c) => rondine_gcp::provision::operate(c, t, op).await,
+            TargetCtx::Cloudflare(t, c) => rondine_cloudflare::provision::operate(c, t, op).await,
+        }
+        .map_err(|e| e.message().to_owned())
     }
 
     async fn down(&self, m: &Manifests, delete_data: bool, log: &(dyn Fn(String) + Sync)) -> Result<(), String> {
@@ -926,6 +948,9 @@ pub fn run(p: &Project, cmd: Command, sel: Selection) -> Result<(), String> {
                     let steps = ctx.extensions(p, &app, &env, t, &manifests, Phase::Plan).await?;
                     let extend = add_extension_steps(&mut plan, &steps);
                     print_plan(ctx.target(), &plan);
+                    for n in compute_of(t).notes(t["provider"].as_str().unwrap_or_default()) {
+                        println!("  note: {n}");
+                    }
                     plans.push((ctx, plan, *t, extend));
                 }
                 let Command::Up { yes, .. } = cmd else {
@@ -1023,6 +1048,39 @@ pub fn run(p: &Project, cmd: Command, sel: Selection) -> Result<(), String> {
                 }
             }
             Ok(())
+        }),
+        Command::Workflows(asked) => rt.block_on(async {
+            use crate::workflows;
+            if !asked.is_list() && env.targets.len() > 1 {
+                return Err(format!("`{}` has {} targets, and a run belongs to one of them; choose it with `--target`", env.name, env.targets.len()));
+            }
+            if let Some(question) = asked.question() {
+                if !confirm(&question, "y") {
+                    return Err("cancelled".to_owned());
+                }
+            }
+            let op = asked.operation()?;
+            let mut targets = Vec::new();
+            for t in &env.targets {
+                targets.push(target_ctx(&app, &env, t, None).await?);
+            }
+            let answers = futures::future::join_all(targets.iter().map(|t| t.operate(&op))).await;
+            let mut failed = Vec::new();
+            for (t, answer) in targets.iter().zip(answers) {
+                if targets.len() > 1 {
+                    println!("{}:", t.target());
+                }
+                match answer {
+                    Ok(v) => workflows::print(&asked, v, now())?.iter().for_each(|l| println!("{l}")),
+                    // one cloud's trouble doesn't hide the others
+                    Err(e) if targets.len() > 1 => {
+                        println!("  {e}");
+                        failed.push(t.target().to_owned());
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+            if failed.is_empty() { Ok(()) } else { Err(format!("cannot read the runs of {}", failed.join(", "))) }
         }),
         Command::Metrics { since } => {
             let until = now();

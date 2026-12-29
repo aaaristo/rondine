@@ -16,6 +16,7 @@ pub mod assets;
 pub mod blob;
 pub mod calls;
 pub mod change;
+pub mod compute;
 pub mod cors;
 pub mod ctx;
 pub mod entity;

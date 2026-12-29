@@ -137,6 +137,8 @@ pub struct TargetSpec {
     pub log_days: Option<u32>,
     /// The web app's static files; uploaded before the app switches to them.
     pub assets: Option<std::sync::Arc<rondine::assets::AssetSet>>,
+    /// Memory, scaling and timeout of the function.
+    pub compute: rondine::compute::Compute,
     /// Only apps that declare a call to this one can reach it.
     pub private: bool,
     /// Private through this Entra ID app registration (a name or a client ID) instead of function keys.
@@ -299,6 +301,7 @@ pub(crate) mod tests {
             app_registration: None,
             logs: Logs::Managed,
             callees: Default::default(),
+            compute: Default::default(),
         }
     }
 

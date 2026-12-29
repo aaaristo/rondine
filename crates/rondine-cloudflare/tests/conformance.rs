@@ -91,6 +91,7 @@ fn target(telemetry: &str) -> TargetSpec {
         assets: None,
         private: false,
         callees: Default::default(),
+        compute: Default::default(),
         public_url: None,
     }
 }

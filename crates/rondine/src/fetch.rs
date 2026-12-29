@@ -149,8 +149,9 @@ impl Fetch {
             return Err(e);
         }
         let req = self.req;
-        if req.timeout.is_zero() || req.timeout > MAX_FETCH_TIMEOUT {
-            return Err(Error::invalid(format!("fetch timeout must be between 1 ms and {} s", MAX_FETCH_TIMEOUT.as_secs())));
+        let longest = crate::compute::deadline(&*self.platform).max(MAX_FETCH_TIMEOUT);
+        if req.timeout.is_zero() || req.timeout > longest {
+            return Err(Error::invalid(format!("fetch timeout must be between 1 ms and {} s", longest.as_secs())));
         }
         if req.body.len() > MAX_BODY_BYTES {
             return Err(Error::limit_exceeded("fetch request body is larger than the portable 6 MB"));
@@ -158,7 +159,7 @@ impl Fetch {
         Ok(req)
     }
 
-    /// At most [`MAX_FETCH_TIMEOUT`].
+    /// At most [`MAX_FETCH_TIMEOUT`], or the timeout of the target if that is longer.
     pub fn timeout(mut self, d: Duration) -> Self {
         self.req.timeout = d;
         self

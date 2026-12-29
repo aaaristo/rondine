@@ -15,10 +15,11 @@ use crate::events::{CHANGE_PATH, QUEUE_PATH, TICK_PATH};
 use crate::outbox::{lease_collection, COMMIT_TS, EXPIRES, SEQ, TABLE};
 use crate::rest::{enc, ApiError, Rest, TokenSource};
 use base64::Engine;
+use rondine::compute::Compute;
 use rondine::cors::{ALLOWED_ORIGINS_VAR, PREFLIGHT_MAX_AGE_SECS};
 use rondine::{Error, Result};
 use reqwest::Method;
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
 use std::sync::Arc;
@@ -355,6 +356,7 @@ pub(crate) fn service_env(x: &Target<'_>, m: &ManifestSpec) -> BTreeMap<String, 
         set("RONDINE_OUTBOX".into(), x.n.outbox());
         set("RONDINE_CHANGE_TABLES".into(), changes.join(","));
     }
+    set("RONDINE_OPERATE".into(), x.n.operate());
     for s in &m.secrets {
         set(format!("RONDINE_SECRET_{}", s.name), x.secret(&s.name).1);
     }
@@ -371,6 +373,9 @@ pub(crate) fn service_env(x: &Target<'_>, m: &ManifestSpec) -> BTreeMap<String, 
         if let Some(value) = t.vars.get(name) {
             set(name.into(), value.clone());
         }
+    }
+    if let Some(secs) = t.compute.timeout_secs {
+        set(rondine::compute::TIMEOUT_VAR.into(), secs.to_string());
     }
     if t.private {
         set(rondine::calls::PRIVATE_VAR.into(), "1".into());
@@ -517,24 +522,49 @@ pub(crate) fn desired_grants(c: &Clients, x: &Target<'_>, m: &ManifestSpec) -> V
     g
 }
 
+/// The settings the service was deployed with.
+const COMPUTE_LABEL: &str = "rondine-compute";
+
+/// CPUs and memory: Cloud Run wants more CPUs with more memory.
+fn size(memory_mb: u32) -> (&'static str, String) {
+    let cpu = match memory_mb {
+        0..=4096 => "1",
+        4097..=8192 => "2",
+        8193..=16_384 => "4",
+        16_385..=24_576 => "6",
+        _ => "8",
+    };
+    (cpu, format!("{memory_mb}Mi"))
+}
+
 fn service_body(x: &Target<'_>, m: &ManifestSpec, image: &str, code: &str) -> Value {
     let env: Vec<Value> = service_env(x, m).into_iter().map(|(k, v)| json!({ "name": k, "value": v })).collect();
     let mut labels = Labels::of(x.t).pairs("service");
     labels.push(("rondine-code".into(), code_label(code)));
+    labels.push((COMPUTE_LABEL.into(), x.t.compute.label()));
+    let (cpu, memory) = size(x.t.compute.memory_mb.unwrap_or(512));
+    let mut scaling = Map::new();
+    if let Some(n) = x.t.compute.max_instances {
+        scaling.insert("maxInstanceCount".into(), json!(n));
+    }
+    if let Some(n) = x.t.compute.always_on {
+        scaling.insert("minInstanceCount".into(), json!(n));
+    }
     json!({
         "labels": object(labels),
         "ingress": "INGRESS_TRAFFIC_ALL",
         "template": {
             "serviceAccount": x.runtime_email(),
             // streaming responses last up to the portable 14 minutes; buffered requests are
-            // cut at the portable deadline by the service itself
+            // cut at their own deadline by the service itself
             "timeout": "900s",
-            "maxInstanceRequestConcurrency": 80,
+            "maxInstanceRequestConcurrency": x.t.compute.requests_per_instance.unwrap_or(80),
+            "scaling": scaling,
             "containers": [{
                 "image": image,
                 "env": env,
                 "ports": [{ "containerPort": 8080 }],
-                "resources": { "limits": { "cpu": "1", "memory": "512Mi" } },
+                "resources": { "limits": { "cpu": cpu, "memory": memory } },
             }],
         },
     })
@@ -854,10 +884,13 @@ pub async fn plan(c: &Clients, t: &TargetSpec, m: &ManifestSpec, artifact_hash: 
             check_owner("Cloud Run service", &x.service_name(), &labels_of(s), t)?;
             let deployed = labels_of(s).get("rondine-code").cloned();
             let failed = s["terminalCondition"]["state"] == "CONDITION_FAILED";
+            let had = Compute::from_label(labels_of(s).get(COMPUTE_LABEL).map(String::as_str));
             let change = if failed {
                 Change::Update("the last revision failed; it will be redeployed".into())
             } else if artifact_hash.is_some_and(|h| Some(code_label(h)) != deployed) {
-                Change::Update("new code".into())
+                Change::Update(t.compute.new_code(&had))
+            } else if let Some(changes) = t.compute.changes_from(&had) {
+                Change::Update(changes)
             } else if env_of(s) != service_env(&x, m) {
                 Change::Update("configuration".into())
             } else {
@@ -1439,6 +1472,44 @@ pub async fn status(c: &Clients, t: &TargetSpec) -> Result<Status> {
     })
 }
 
+/// Asks the deployed app to do something (see [`rondine::operate`]); the ticket is in the app's Firestore database.
+pub async fn operate(c: &Clients, t: &TargetSpec, op: &rondine::operate::Operation) -> Result<Value> {
+    let x = identity(c, t).await?;
+    let service = run_service(c, &x).await?.ok_or_else(|| Error::invalid("nothing is deployed here; run `rondine up` first"))?;
+    check_owner("Cloud Run service", &x.n.service(), &labels_of(&service), t)?;
+    let env = env_of(&service);
+    let (Some(db), Some(collection)) = (env.get("RONDINE_FIRESTORE_DATABASE"), env.get("RONDINE_OPERATE")) else {
+        return Err(Error::unavailable("the app does not accept this command; deploy it with this version of Rondine first"));
+    };
+    let key = crate::rest::random_hex(32);
+    let now = rondine::Timestamp::from_millis(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis() as i64);
+    let ticket = rondine::operate::Ticket::new(crate::rest::sha256_hex(key.as_bytes()), now);
+    let root = format!("projects/{}/databases/{db}/documents", x.project);
+    let commit = format!("{}/v1/{root}:commit", c.apis.firestore);
+    let doc = format!("{root}/{collection}/{}", ticket.hash);
+    let fields = json!({ "until": { "integerValue": ticket.until.to_string() } });
+    c.rest.post(&commit, &json!({ "writes": [{ "update": { "name": doc, "fields": fields } }] })).await.map_err(api_err("store ticket"))?;
+
+    let ask = async {
+        let url = format!("{}{}", x.service_url(), rondine::operate::ROUTE);
+        let mut req = crate::rest::http_client().post(url).header(rondine::operate::KEY_HEADER, &key).header("content-type", "application/json").body(serde_json::to_vec(op)?);
+        if t.private {
+            req = req.bearer_auth(super::token::gcloud_identity_token().await?);
+        }
+        let failed = |e: reqwest::Error| Error::unavailable(format!("the app: {}", e.without_url()));
+        let res = req.timeout(Duration::from_secs(120)).send().await.map_err(failed)?;
+        let status = res.status().as_u16();
+        if t.private && matches!(status, 401 | 403) {
+            return Err(Error::unavailable("Cloud Run refused the request: this app is private, so you need the role `roles/run.invoker` on it"));
+        }
+        rondine::operate::Answer::from_http(status, &res.bytes().await.map_err(failed)?)
+    };
+    let answer = ask.await;
+    // it expires anyway
+    let _ = c.rest.post(&commit, &json!({ "writes": [{ "delete": doc }] })).await;
+    answer
+}
+
 async fn delete_labeled(c: &Clients, t: &TargetSpec, url: &str, kind: &str, physical: &str, log: &(dyn Fn(String) + Sync)) -> Result<bool> {
     let Some(v) = get_opt(c, url, kind).await? else { return Ok(false) };
     check_owner(kind, physical, &labels_of(&v), t)?;
@@ -1544,6 +1615,7 @@ pub async fn down(c: &Clients, t: &TargetSpec, m: &ManifestSpec, delete_data: bo
     let original = TargetSpec { data: None, ..t.clone() };
     let x = x.beside(&original);
     let mut collections: Vec<String> = m.tables.iter().map(|tb| x.n.collection(&tb.name)).collect();
+    collections.push(x.n.operate());
     collections.push(x.n.outbox());
     collections.push(lease_collection(&x.n.outbox()));
     if database(c, &x).await?.is_some() {
@@ -1885,6 +1957,16 @@ mod tests {
         assert_eq!(body["template"]["serviceAccount"], env["RONDINE_SERVICE_ACCOUNT"]);
         assert!(!body.to_string().contains("help@acme.co") || env_of(&body)["SUPPORT_EMAIL"] == "help@acme.com");
         assert_eq!(env_of(&body), env);
+        assert_eq!(body["template"]["containers"][0]["resources"]["limits"], json!({ "cpu": "1", "memory": "512Mi" }));
+
+        t.compute = Compute { memory_mb: Some(8192), max_instances: Some(5), requests_per_instance: Some(10), always_on: Some(1), timeout_secs: Some(60) };
+        let x = target(&t);
+        let body = service_body(&x, &manifest(), "img@sha256:abc", "f");
+        assert_eq!(body["labels"][COMPUTE_LABEL], "m8192-i5-r10-a1-t60");
+        assert_eq!(body["template"]["scaling"], json!({ "minInstanceCount": 1, "maxInstanceCount": 5 }));
+        assert_eq!(body["template"]["maxInstanceRequestConcurrency"], 10);
+        assert_eq!(body["template"]["containers"][0]["resources"]["limits"], json!({ "cpu": "2", "memory": "8192Mi" }));
+        assert_eq!(env_of(&body)[rondine::compute::TIMEOUT_VAR], "60");
     }
 
     #[test]

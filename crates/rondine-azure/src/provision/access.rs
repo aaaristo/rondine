@@ -86,6 +86,12 @@ pub(super) fn access_of<'a>(apps: impl IntoIterator<Item = &'a CalledApp>) -> BT
     apps.into_iter().map(|a| (a.name.clone(), a.access.clone())).collect()
 }
 
+/// The key everyone with access to the function app can read.
+pub(super) async fn default_key(c: &Clients, site: &str) -> Result<String> {
+    let keys = c.arm.post(&format!("{site}/host/default/listKeys"), API_WEB, None).await?;
+    keys["functionKeys"]["default"].as_str().map(str::to_owned).ok_or_else(|| Error::unavailable("the function app has no default key"))
+}
+
 /// The caller's key on the called app, if it has one.
 pub(super) async fn find_key(c: &Clients, app: &CalledApp, caller: &Names) -> Result<Option<String>> {
     let keys = c.arm.post(&format!("{}/host/default/listKeys", app.site), API_WEB, None).await?;
@@ -133,7 +139,9 @@ fn auth_body(tenant: &str, client_id: &str, uri: Option<&str>, identities: &[Str
     audiences.extend(uri.map(str::to_owned));
     Ok(json!({ "properties": {
         "platform": { "enabled": true },
-        "globalValidation": { "requireAuthentication": true, "unauthenticatedClientAction": "Return401" },
+        "globalValidation": { "requireAuthentication": true, "unauthenticatedClientAction": "Return401",
+            // the app itself checks these requests
+            "excludedPaths": [rondine::operate::ROUTE] },
         "httpSettings": { "requireHttps": true },
         "login": { "tokenStore": { "enabled": false } },
         "identityProviders": { "azureActiveDirectory": {

@@ -291,6 +291,11 @@ On an Azure target you can also use `.application_insights("<resource ID>")` or 
 `Env::telemetry(otlp("https://..").header_secret("api-key", "NAME"))` also sends logs, traces and metrics to an
 OpenTelemetry service. The secret belongs to the environment, so don't declare it in the app.
 
+**Memory, scaling and timeouts:** on a target in the deploy crate: `.memory_mb(1024)`, `.max_instances(20)`,
+`.requests_per_instance(10)` (Azure and Google Cloud), `.always_on(1)` and `.timeout(60.seconds())`; Cloudflare
+only has `timeout`. `always_on` costs money all the time, so only add it if the user asked. Prefer the defaults:
+more than 128 MB of memory means the app may not fit on Cloudflare.
+
 **Backups and restore:** `.production()` turns on 7 days of backups; `.backups(30.days())` changes it.
 `rondine restore <env> --to "<UTC time>"` makes a copy of the tables and changes nothing else;
 `rondine repoint <env> --data <copy>` makes the app use it. Never run either for production unless the
@@ -319,6 +324,8 @@ crate `rondine-workflows` (`use rondine_workflows::prelude::*;`) instead of stat
   `if wf.since("what-changed") { new } else { old }`;
 - `wf.status(&value)?` reports progress; a failed run goes on from its failed step with
   `ctx.workflow(checkout).retry(id)`, so return the error of a step as it is (`?`), not a new one;
+- `rondine workflows list <env>` and `show <env> <workflow> <id>` are read-only; `--contents` can show personal
+  data. `pause`, `resume`, `retry` and `cancel` change a live run: only do it if the user asked;
 - a loop without end finishes each round with `return wf.restart(&state)`.
 In tests: `rt.advance(d)`, `rt.tick(rondine_workflows::SCHEDULE).await?`, `rt.drain().await?`.
 
@@ -351,7 +358,7 @@ other. Kinds: `NotFound`, `Conflict`, `PreconditionFailed`, `Invalid`, `LimitExc
 
 ## Limits, enforced locally too
 
-6 MB bodies, 25 s to start a response, 400 KB documents, 1023-byte keys, 64 KB messages, 15 minutes
+6 MB bodies, 25 s to start a response (`.timeout(60.seconds())` on a target changes it), 400 KB documents, 1023-byte keys, 64 KB messages, 15 minutes
 of message delay, 14 minutes for a schedule or stream. All of them:
 [`limits.rs`](https://github.com/aaaristo/rondine/blob/main/crates/rondine/src/limits.rs).
 

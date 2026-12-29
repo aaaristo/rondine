@@ -14,13 +14,13 @@ pub const SSE_KEEP_ALIVE: Duration = Duration::from_secs(15);
 pub const MAX_TICK_DURATION: Duration = Duration::from_secs(14 * 60);
 /// Outbound request timeout when none is given.
 pub const DEFAULT_FETCH_TIMEOUT: Duration = Duration::from_secs(10);
-/// Longest outbound request timeout (the response deadline).
+/// Longest outbound request timeout (the response deadline), unless the target allows longer requests.
 pub const MAX_FETCH_TIMEOUT: Duration = RESPONSE_DEADLINE;
 /// Largest outbound response body.
 pub const MAX_FETCH_RESPONSE_BYTES: usize = 20 * 1024 * 1024;
 /// Request and buffered response bodies (AWS Lambda synchronous payload limit).
 pub const MAX_BODY_BYTES: usize = 6 * 1024 * 1024;
-/// How long a request may take (API Gateway / Workers CPU budget, with margin).
+/// How long a request may take, unless the target sets another timeout (API Gateway / Workers CPU budget, with margin).
 pub const RESPONSE_DEADLINE: Duration = Duration::from_secs(25);
 /// Serialized document including its keys (DynamoDB item limit).
 pub const MAX_DOC_BYTES: usize = 400 * 1024;

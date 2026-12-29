@@ -530,6 +530,35 @@ pub async fn status(c: &Clients, t: &TargetSpec) -> Result<Status> {
     Ok(Status { account, deployed: d.code != "parked", code: Some(d.code), last_modified: s.modified_on, url })
 }
 
+/// Asks the deployed app to do something (see [`rondine::operate`]); the ticket is in the app's D1 database.
+pub async fn operate(c: &Clients, t: &TargetSpec, op: &rondine::operate::Operation) -> Result<Value> {
+    use sha2::Digest;
+    let st = status(c, t).await?;
+    if !st.deployed {
+        return Err(Error::invalid("nothing is deployed here; run `rondine up` first"));
+    }
+    let url = st.url.ok_or_else(|| Error::invalid("the Worker has no address; turn on workers.dev for the account"))?;
+    let db = find_d1(c, &st.account, &Names::new(t).index_db()).await?.ok_or_else(|| Error::invalid("the app has no database with indexes"))?;
+    let key = random_hex(32);
+    let hash: String = sha2::Sha256::digest(key.as_bytes()).iter().map(|b| format!("{b:02x}")).collect();
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis() as i64;
+    let ticket = rondine::operate::Ticket::new(hash, rondine::Timestamp::from_millis(now));
+    let path = format!("/accounts/{}/d1/database/{db}/query", st.account);
+    let query = |sql: &str, params: Value| {
+        let body = json!({ "sql": sql, "params": params });
+        let path = &path;
+        async move { c.api.post(path, &body).await }
+    };
+    query(crate::wire::OPERATE_SCHEMA, json!([])).await?;
+    query("INSERT INTO rn_operate (hash, until) VALUES (?1, ?2)", json!([ticket.hash, ticket.until])).await?;
+    let url = format!("{}{}", url.trim_end_matches('/'), rondine::operate::ROUTE);
+    let asked = c.api.ask_worker(&url, (rondine::operate::KEY_HEADER, &key), op).await;
+    // it expires anyway
+    let _ = query("DELETE FROM rn_operate WHERE hash = ?1 OR until < ?2", json!([ticket.hash, now])).await;
+    let (status, text) = asked?;
+    rondine::operate::Answer::from_http(status, text.as_bytes())
+}
+
 // ----------------------------------------------------------------- secrets
 
 pub async fn secret_status(c: &Clients, t: &TargetSpec, name: &str) -> Result<SecretStatus> {

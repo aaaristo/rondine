@@ -8,6 +8,7 @@ use super::spec::{ManifestSpec, Names, ScheduleSpec, TargetSpec};
 use super::{bucket_cors, build, ensure_bucket, ensure_bucket_cors, ensure_queue, ensure_table, err, read_bucket_tags, to_aws_cron, wanted_cors, write_bucket_tags, Tags, FUNCTION_TIMEOUT_SECS, QUEUE_VISIBILITY_SECS};
 use crate::attr::gsi_name;
 use crate::bindings::env_key;
+use rondine::compute::Compute;
 use rondine::cors::ALLOWED_ORIGINS_VAR;
 use rondine::{Error, Result};
 use serde_json::json;
@@ -200,6 +201,9 @@ fn function_env(
         if let Some(value) = t.vars.get(name) {
             env.insert(name.to_owned(), value.clone());
         }
+    }
+    if let Some(secs) = t.compute.timeout_secs {
+        env.insert(rondine::compute::TIMEOUT_VAR.to_owned(), secs.to_string());
     }
     if t.private {
         env.insert(rondine::calls::PRIVATE_VAR.to_owned(), "1".to_owned());
@@ -440,14 +444,18 @@ async fn function_info(c: &Clients, name: &str) -> Result<Option<aws_sdk_lambda:
 }
 
 async fn function_url(c: &Clients, name: &str) -> Result<Option<String>> {
-    Ok(function_url_config(c, name).await?.map(|(url, _)| url))
+    // where always-on instances answer, if there are any
+    if let Some((url, _)) = function_url_config(c, name, Some(ALIAS)).await? {
+        return Ok(Some(url));
+    }
+    Ok(function_url_config(c, name, None).await?.map(|(url, _)| url))
 }
 
 /// The function URL and whether it streams responses (`RESPONSE_STREAM`), which every
 /// rondine function URL must, so SSE and streamed bodies reach the client as they are written.
-async fn function_url_config(c: &Clients, name: &str) -> Result<Option<(String, bool)>> {
+async fn function_url_config(c: &Clients, name: &str, alias: Option<&str>) -> Result<Option<(String, bool)>> {
     use aws_sdk_lambda::types::InvokeMode;
-    match c.lambda.get_function_url_config().function_name(name).send().await {
+    match c.lambda.get_function_url_config().function_name(name).set_qualifier(alias.map(str::to_owned)).send().await {
         Ok(o) => Ok(Some((o.function_url().to_owned(), o.invoke_mode() == Some(&InvokeMode::ResponseStream)))),
         Err(e) if e.as_service_error().is_some_and(|s| s.is_resource_not_found_exception()) => Ok(None),
         Err(e) => Err(err("GetFunctionUrlConfig")(e)),
@@ -635,7 +643,9 @@ pub async fn plan(c: &Clients, t: &TargetSpec, m: &ManifestSpec, artifact_hash: 
             let change = if failed {
                 Change::Update("the function is in a failed state; it will be redeployed".into())
             } else if artifact_hash.is_some_and(|h| Some(h) != deployed_code.as_deref()) {
-                Change::Update("new code".into())
+                Change::Update(t.compute.new_code(&compute_of(f)))
+            } else if let Some(changes) = t.compute.changes_from(&compute_of(f)) {
+                Change::Update(changes)
             } else if queue_urls.len() != m.queues.len()
                 || env_now != env_want
                 || f.configuration().and_then(|c| c.timeout()) != Some(FUNCTION_TIMEOUT_SECS)
@@ -659,7 +669,7 @@ pub async fn plan(c: &Clients, t: &TargetSpec, m: &ManifestSpec, artifact_hash: 
         };
         steps.push(step("logs", "app", &group, change));
     }
-    let url = if func.is_some() { function_url_config(c, &function).await? } else { None };
+    let url = if func.is_some() { function_url_config(c, &function, None).await? } else { None };
     let url_change = match &url {
         Some(_) if t.private => Change::Delete,
         None if t.private => Change::Keep,
@@ -870,15 +880,133 @@ async fn wait_function(c: &Clients, name: &str) -> Result<()> {
     Err(Error::unavailable(format!("function {name} did not become active")))
 }
 
+/// The settings the function was deployed with.
+const COMPUTE_TAG: &str = "rondine:compute";
+const DEFAULT_MEMORY_MB: u32 = 512;
+/// Always-on instances only exist for a published version, which this alias names.
+const ALIAS: &str = "live";
+
+fn compute_of(f: &aws_sdk_lambda::operation::get_function::GetFunctionOutput) -> Compute {
+    Compute::from_label(f.tags.as_ref().and_then(|t| t.get(COMPUTE_TAG)).map(String::as_str))
+}
+
+async fn has_alias(c: &Clients, function: &str) -> Result<bool> {
+    match c.lambda.get_alias().function_name(function).name(ALIAS).send().await {
+        Ok(_) => Ok(true),
+        Err(e) if e.as_service_error().is_some_and(|s| s.is_resource_not_found_exception()) => Ok(false),
+        Err(e) => Err(err("GetAlias")(e)),
+    }
+}
+
+/// Sets the scaling, after the function has its new code and configuration. Whether requests should go to
+/// the alias. What Rondine never set is left alone.
+async fn ensure_compute(c: &Clients, function: &str, t: &TargetSpec, arn: &str, log: &(dyn Fn(String) + Sync)) -> Result<bool> {
+    let had = function_info(c, function).await?.as_ref().map(compute_of).unwrap_or_default();
+    let want = &t.compute;
+    let alias = has_alias(c, function).await?;
+
+    // always-on instances can't be more than the maximum, not even for a moment
+    let shrinks = want.max_instances.is_some_and(|max| had.always_on.is_some_and(|on| on > max));
+    if alias && had.always_on.is_some() && (want.always_on.is_none() || shrinks) {
+        ignore_missing(
+            c.lambda.delete_provisioned_concurrency_config().function_name(function).qualifier(ALIAS).send().await,
+            |e| e.is_resource_not_found_exception(),
+            "DeleteProvisionedConcurrencyConfig",
+        )?;
+    }
+    if let Some(n) = want.max_instances {
+        c.lambda.put_function_concurrency().function_name(function).reserved_concurrent_executions(n as i32).send().await.map_err(|e| {
+            match e.as_service_error() {
+                Some(s) if s.is_invalid_parameter_value_exception() => Error::invalid(format!(
+                    "AWS does not accept at most {n} instances: it reserves them for this app, and other functions in the Region must keep enough. \
+                     Ask AWS for a higher limit of concurrent executions, or remove `max_instances` ({})",
+                    s.meta().message().unwrap_or_default()
+                )),
+                _ => err("PutFunctionConcurrency")(e),
+            }
+        })?;
+        log(format!("at most {n} instances"));
+    } else if had.max_instances.is_some() {
+        ignore_missing(
+            c.lambda.delete_function_concurrency().function_name(function).send().await,
+            |e| e.is_resource_not_found_exception(),
+            "DeleteFunctionConcurrency",
+        )?;
+        log("no maximum of instances".to_owned());
+    }
+
+    // an alias someone uses must follow the code also when nothing is always on any more
+    let live = alias || want.always_on.is_some();
+    if live {
+        let out = c.lambda.publish_version().function_name(function).send().await.map_err(err("PublishVersion"))?;
+        let version = out.version().ok_or_else(|| Error::internal("PublishVersion returned no version"))?.to_owned();
+        wait_version(c, function, &version).await?;
+        if alias {
+            c.lambda.update_alias().function_name(function).name(ALIAS).function_version(&version).send().await.map_err(err("UpdateAlias"))?;
+        } else {
+            c.lambda.create_alias().function_name(function).name(ALIAS).function_version(&version).send().await.map_err(err("CreateAlias"))?;
+        }
+        if let Some(n) = want.always_on {
+            c.lambda
+                .put_provisioned_concurrency_config()
+                .function_name(function)
+                .qualifier(ALIAS)
+                .provisioned_concurrent_executions(n as i32)
+                .send()
+                .await
+                .map_err(err("PutProvisionedConcurrencyConfig"))?;
+            log(format!("{n} instance(s) always on; AWS takes a few minutes to start them"));
+        }
+        delete_old_versions(c, function, &version).await;
+    }
+    c.lambda.tag_resource().resource(arn).tags(COMPUTE_TAG, want.label()).send().await.map_err(err("TagResource"))?;
+    Ok(live)
+}
+
+async fn wait_version(c: &Clients, function: &str, version: &str) -> Result<()> {
+    use aws_sdk_lambda::types::State;
+    for _ in 0..180 {
+        let cfg = c.lambda.get_function_configuration().function_name(function).qualifier(version).send().await.map_err(err("GetFunctionConfiguration"))?;
+        match cfg.state() {
+            Some(State::Pending) => tokio::time::sleep(Duration::from_secs(1)).await,
+            Some(State::Failed) => return Err(Error::unavailable(format!("version {version} failed: {}", cfg.state_reason().unwrap_or_default()))),
+            _ => return Ok(()),
+        }
+    }
+    Err(Error::unavailable(format!("version {version} did not become active")))
+}
+
+/// Published versions count against the storage for code. AWS may still move instances away from the
+/// previous one, so it stays until the next deployment. Failing to delete one is no reason to stop.
+async fn delete_old_versions(c: &Clients, function: &str, current: &str) {
+    let mut found = Vec::new();
+    let mut marker = None;
+    loop {
+        let Ok(page) = c.lambda.list_versions_by_function().function_name(function).set_marker(marker).send().await else { return };
+        found.extend(page.versions().iter().filter_map(|v| v.version()?.parse::<u64>().ok()));
+        marker = page.next_marker().map(str::to_owned);
+        if marker.is_none() {
+            break;
+        }
+    }
+    found.sort_unstable();
+    found.retain(|v| v.to_string() != current);
+    found.pop();
+    for v in found {
+        let _ = c.lambda.delete_function().function_name(function).qualifier(v.to_string()).send().await;
+    }
+}
+
 /// The public HTTPS endpoint; the app does its own authentication.
-async fn ensure_public_url(c: &Clients, function: &str, log: &(dyn Fn(String) + Sync)) -> Result<String> {
+async fn ensure_public_url(c: &Clients, function: &str, alias: Option<&str>, log: &(dyn Fn(String) + Sync)) -> Result<String> {
     use aws_sdk_lambda::types::{FunctionUrlAuthType, InvokeMode};
-    let url = match function_url_config(c, function).await? {
+    let url = match function_url_config(c, function, alias).await? {
         Some((u, true)) => u,
         Some((u, false)) => {
             c.lambda
                 .update_function_url_config()
                 .function_name(function)
+                .set_qualifier(alias.map(str::to_owned))
                 .invoke_mode(InvokeMode::ResponseStream)
                 .send()
                 .await
@@ -890,6 +1018,7 @@ async fn ensure_public_url(c: &Clients, function: &str, log: &(dyn Fn(String) + 
                 .lambda
                 .create_function_url_config()
                 .function_name(function)
+                .set_qualifier(alias.map(str::to_owned))
                 .auth_type(FunctionUrlAuthType::None)
                 .invoke_mode(InvokeMode::ResponseStream)
                 .send()
@@ -902,6 +1031,7 @@ async fn ensure_public_url(c: &Clients, function: &str, log: &(dyn Fn(String) + 
         .lambda
         .add_permission()
         .function_name(function)
+        .set_qualifier(alias.map(str::to_owned))
         .statement_id("rondine-url")
         .action("lambda:InvokeFunctionUrl")
         .principal("*")
@@ -918,6 +1048,7 @@ async fn ensure_public_url(c: &Clients, function: &str, log: &(dyn Fn(String) + 
         .lambda
         .add_permission()
         .function_name(function)
+        .set_qualifier(alias.map(str::to_owned))
         .statement_id("rondine-url-invoke")
         .action("lambda:InvokeFunction")
         .principal("*")
@@ -934,14 +1065,14 @@ async fn ensure_public_url(c: &Clients, function: &str, log: &(dyn Fn(String) + 
 }
 
 /// Takes the public endpoint away: callers invoke the function itself.
-async fn remove_public_url(c: &Clients, function: &str, log: &(dyn Fn(String) + Sync)) -> Result<()> {
-    if function_url_config(c, function).await?.is_some() {
-        c.lambda.delete_function_url_config().function_name(function).send().await.map_err(err("DeleteFunctionUrlConfig"))?;
+async fn remove_public_url(c: &Clients, function: &str, alias: Option<&str>, log: &(dyn Fn(String) + Sync)) -> Result<()> {
+    if function_url_config(c, function, alias).await?.is_some() {
+        c.lambda.delete_function_url_config().function_name(function).set_qualifier(alias.map(str::to_owned)).send().await.map_err(err("DeleteFunctionUrlConfig"))?;
         log("url removed (private)".to_owned());
     }
     for id in ["rondine-url", "rondine-url-invoke"] {
         ignore_missing(
-            c.lambda.remove_permission().function_name(function).statement_id(id).send().await,
+            c.lambda.remove_permission().function_name(function).set_qualifier(alias.map(str::to_owned)).statement_id(id).send().await,
             |e| e.is_resource_not_found_exception(),
             "RemovePermission",
         )?;
@@ -1035,7 +1166,7 @@ pub async fn apply(c: &Clients, t: &TargetSpec, m: &ManifestSpec, artifact: &Art
                     .role(&role)
                     .code(FunctionCode::builder().zip_file(Blob::new(artifact.zip.clone())).build())
                     .timeout(FUNCTION_TIMEOUT_SECS)
-                    .memory_size(512)
+                    .memory_size(t.compute.memory_mb.unwrap_or(DEFAULT_MEMORY_MB) as i32)
                     .environment(env.clone())
                     .set_tags(Some(fn_tags.clone()))
                     .send()
@@ -1053,6 +1184,7 @@ pub async fn apply(c: &Clients, t: &TargetSpec, m: &ManifestSpec, artifact: &Art
         }
         Some(f) => {
             let deployed = f.tags.as_ref().and_then(|t| t.get("rondine:code")).cloned();
+            let had = compute_of(&f);
             wait_function(c, &function).await?;
             if deployed.as_deref() != Some(artifact.hash.as_str()) {
                 c.lambda
@@ -1072,6 +1204,8 @@ pub async fn apply(c: &Clients, t: &TargetSpec, m: &ManifestSpec, artifact: &Art
                 .role(&role)
                 .environment(env)
                 .timeout(FUNCTION_TIMEOUT_SECS)
+                // left alone if Rondine never set it
+                .set_memory_size(t.compute.memory_mb.or(had.memory_mb.map(|_| DEFAULT_MEMORY_MB)).map(|m| m as i32))
                 .send()
                 .await
                 .map_err(err("UpdateFunctionConfiguration"))?;
@@ -1086,10 +1220,19 @@ pub async fn apply(c: &Clients, t: &TargetSpec, m: &ManifestSpec, artifact: &Art
         .ok_or_else(|| Error::internal("function has no ARN"))?;
 
     let url = if t.private {
-        remove_public_url(c, &function, log).await?;
+        if has_alias(c, &function).await? {
+            remove_public_url(c, &function, Some(ALIAS), log).await?;
+        }
+        remove_public_url(c, &function, None, log).await?;
+        ensure_compute(c, &function, t, &function_arn, log).await?;
         None
     } else {
-        Some(ensure_public_url(c, &function, log).await?)
+        let url = ensure_public_url(c, &function, None, log).await?;
+        match ensure_compute(c, &function, t, &function_arn, log).await? {
+            // the first address keeps working
+            true => Some(ensure_public_url(c, &function, Some(ALIAS), log).await?),
+            false => Some(url),
+        }
     };
 
     // event sources
@@ -1256,6 +1399,26 @@ pub async fn status(c: &Clients, t: &TargetSpec) -> Result<Status> {
         last_modified: f.configuration().and_then(|c| c.last_modified()).map(str::to_owned),
         url: function_url(c, &n.function()).await?,
     })
+}
+
+/// Asks the deployed app to do something, by invoking its function (see [`rondine::operate`]).
+pub async fn operate(c: &Clients, t: &TargetSpec, op: &rondine::operate::Operation) -> Result<serde_json::Value> {
+    identity(c, t).await?;
+    let name = Names::new(t).function();
+    let payload = aws_sdk_lambda::primitives::Blob::new(serde_json::json!({ "rondine": "operate", "operation": op }).to_string());
+    let out = c.lambda.invoke().function_name(&name).payload(payload).send().await.map_err(|e| match e.as_service_error() {
+        Some(s) if s.is_resource_not_found_exception() => Error::invalid("nothing is deployed here; run `rondine up` first"),
+        _ => err("Invoke")(e),
+    })?;
+    let body = out.payload().map(|b| b.as_ref()).unwrap_or_default();
+    if out.function_error().is_some() {
+        let text = String::from_utf8_lossy(body);
+        return Err(Error::unavailable(match text.contains("unrecognized event") {
+            true => "the app does not accept this command; deploy it with this version of Rondine first".to_owned(),
+            false => format!("the function failed: {text}"),
+        }));
+    }
+    rondine::operate::Answer::from_http(200, body)
 }
 
 /// Deleting something that is already gone counts as success: teardown must be re-runnable.
@@ -1434,6 +1597,7 @@ mod tests {
             assets: None,
             private: false,
             callees: Default::default(),
+            compute: Default::default(),
         }
     }
 

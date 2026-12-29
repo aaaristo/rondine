@@ -6,7 +6,7 @@ use crate::oidc::OidcVerifier;
 use crate::platform::GcpPlatform;
 use bytes::Bytes;
 use rondine::http::{ApiError, IntoResponse, RawRequest, RawResponse, StatusCode};
-use rondine::limits::{MAX_BODY_BYTES, RESPONSE_DEADLINE};
+use rondine::limits::MAX_BODY_BYTES;
 use rondine::{App, Ctx, Error, Result};
 use http_body_util::{BodyExt, Full, Limited};
 use hyper::body::Incoming;
@@ -80,14 +80,25 @@ impl Service {
             }
             return self.dispatch_event(&req.path, &req.headers, &req.body).await;
         }
+        if let Some(key) = rondine::operate::key(&req) {
+            return match self.platform.may_operate(key, self.ctx.now()).await {
+                Ok(true) => self.app.handle_operation_http(&self.ctx, &req).await,
+                Ok(false) => rondine::operate::refused(),
+                Err(e) => {
+                    rondine::warn!(self.ctx, "could not check who sends a `rondine` command", error = e.message());
+                    rondine::operate::refused()
+                }
+            };
+        }
         if req.path.starts_with("/_rondine/") {
             return ApiError::not_found(format!("no route for {}", req.path)).into_response();
         }
-        // a little longer than the portable deadline, which the app's own code should meet
+        let deadline = rondine::compute::deadline(&**self.ctx.platform());
+        // a little longer than the deadline, which the app's own code should meet
         let cors = rondine::cors::Cors::new(&self.ctx, &req.headers);
-        match tokio::time::timeout(RESPONSE_DEADLINE + Duration::from_secs(5), self.app.handle_http(&self.ctx, req)).await {
+        match tokio::time::timeout(deadline + Duration::from_secs(5), self.app.handle_http(&self.ctx, req)).await {
             Ok(res) => res,
-            Err(_) => cors.apply(ApiError::new(StatusCode::GATEWAY_TIMEOUT, "the request took longer than the portable 25 s").into_response()),
+            Err(_) => cors.apply(ApiError::new(StatusCode::GATEWAY_TIMEOUT, rondine::compute::too_late(deadline)).into_response()),
         }
     }
 

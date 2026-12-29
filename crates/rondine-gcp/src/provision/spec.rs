@@ -128,6 +128,8 @@ pub struct TargetSpec {
     pub backup_days: Option<u32>,
     /// The web app's static files; uploaded before the app switches to them.
     pub assets: Option<std::sync::Arc<rondine::assets::AssetSet>>,
+    /// Memory, scaling and timeout of the function.
+    pub compute: rondine::compute::Compute,
     /// Only apps that declare a call to this one can reach it.
     pub private: bool,
     /// Where called apps run, if not in the environment and target with this one's names.
@@ -209,6 +211,10 @@ impl Names {
     pub fn outbox(&self) -> String {
         format!("{}--outbox", self.base)
     }
+    /// Tickets that let the `rondine` command operate the app.
+    pub fn operate(&self) -> String {
+        format!("{}--operate", self.base)
+    }
     /// Cloud Storage names are global across all projects, so they carry a hash of project
     /// and region (3–63 characters).
     pub fn bucket(&self, logical: &str, project: &str, region: &str) -> String {
@@ -280,6 +286,7 @@ pub(crate) fn test_target(app: &str, env: &str, name: &str) -> TargetSpec {
         assets: None,
         private: false,
         callees: Default::default(),
+        compute: Default::default(),
     }
 }
 

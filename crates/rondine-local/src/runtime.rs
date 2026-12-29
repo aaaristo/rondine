@@ -9,7 +9,6 @@ use rondine::app::Manifest;
 use rondine::change::RawChange;
 use rondine::entity::Meta;
 use rondine::http::{ApiError, IntoResponse, RawRequest, RawResponse, StatusCode};
-use rondine::limits::RESPONSE_DEADLINE;
 use rondine::queue::RawMessage;
 use rondine::schedule::{RunPolicy, Tick};
 use rondine::entity::Replicate;
@@ -294,13 +293,14 @@ impl LocalRuntime {
         self.inner.platform.blobs.presigner.set_base_url(url);
     }
 
-    /// Handles one HTTP request in-process, with the portable response deadline.
+    /// Handles one HTTP request in-process, with the response deadline.
     pub async fn call(&self, req: RawRequest) -> RawResponse {
         let cors = Cors::new(&self.inner.ctx, &req.headers);
-        match tokio::time::timeout(RESPONSE_DEADLINE, self.inner.app.handle_http(&self.inner.ctx, req)).await {
+        let deadline = rondine::compute::deadline(&**self.inner.ctx.platform());
+        match tokio::time::timeout(deadline, self.inner.app.handle_http(&self.inner.ctx, req)).await {
             Ok(res) => res,
             Err(_) => cors.apply(
-                ApiError::new(StatusCode::GATEWAY_TIMEOUT, "the handler took longer than the portable 25 s").into_response(),
+                ApiError::new(StatusCode::GATEWAY_TIMEOUT, rondine::compute::too_late(deadline)).into_response(),
             ),
         }
     }
