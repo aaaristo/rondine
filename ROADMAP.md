@@ -38,16 +38,12 @@ running. A separate crate on top of Rondine, with the same behavior on every clo
 Call a language or embedding model hosted by the cloud, with the cloud's own identity instead of an
 API key.
 
-## 5. Vector search
-
-Search by meaning on a table, using each cloud's own service and kept up to date by Rondine.
-
-## 6. Custom domains
+## 5. Custom domains
 
 Your own domain and certificate for an app, using what each cloud offers. Cloudflare in front of
 another cloud will be optional.
 
-## 7. Easier to start with
+## 6. Easier to start with
 
 A website with the documentation, and better guidance for coding agents.
 
@@ -56,4 +52,6 @@ A website with the documentation, and better guidance for coding agents.
 - **SQL databases.** Rondine offers only what is serverless on every cloud: nothing to size, and no
   compute cost while idle. No SQL database meets that on all of them today.
 - **A shared memory cache** like Redis, for the same reason.
+- **Search.** That is what [Gheppio](https://github.com/aaaristo/gheppio) is for, a separate app built on
+  Rondine: by words today, and by meaning later.
 - **Registering domains.**
