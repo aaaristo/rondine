@@ -4,6 +4,12 @@ All notable changes to this project are documented in this file. All crates shar
 
 ## [Unreleased]
 
+## [0.0.7](https://github.com/aaaristo/rondine/compare/v0.0.6...v0.0.7) - 2026-12-29
+
+### Fixed
+
+- *(cloudflare)* the first deployment of a small app finds wasm-bindgen ([#13](https://github.com/aaaristo/rondine/pull/13))
+
 ## [0.0.6](https://github.com/aaaristo/rondine/compare/v0.0.5...v0.0.6) - 2026-12-29
 
 ### Added
