@@ -72,7 +72,7 @@ pub struct Model {
 
 impl Model {
     /// `name` is what the app uses it for, such as `assistant`; `default` is the setting (see the
-    /// [crate](crate)) for environments that don't choose another one.
+    /// [crate]) for environments that don't choose another one.
     pub const fn new(name: &'static str, default: &'static str) -> Self {
         Model { name, default, key: None }
     }

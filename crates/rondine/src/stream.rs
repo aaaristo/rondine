@@ -3,11 +3,11 @@
 //! Portable rules, enforced by the core on every target:
 //! - the handler returns the response (status and headers) within
 //!   [`RESPONSE_DEADLINE`](crate::limits::RESPONSE_DEADLINE); the body may keep flowing after that
-//! - a stream ends after [`MAX_STREAM_DURATION`](crate::limits::MAX_STREAM_DURATION), so clients must
+//! - a stream ends after [`MAX_STREAM_DURATION`], so clients must
 //!   reconnect (SSE clients do this on their own and send `Last-Event-ID`, see [`LastEventId`])
-//! - a stream carries at most [`MAX_STREAM_BYTES`](crate::limits::MAX_STREAM_BYTES)
+//! - a stream carries at most [`MAX_STREAM_BYTES`]
 //! - an idle SSE stream gets a keep-alive comment every
-//!   [`SSE_KEEP_ALIVE`](crate::limits::SSE_KEEP_ALIVE), so proxies and load balancers keep it open
+//!   [`SSE_KEEP_ALIVE`], so proxies and load balancers keep it open
 
 /// Stream constructors for building response streams without depending on `futures`:
 /// `rondine::stream::unfold(state, |s| async move { .. })`.

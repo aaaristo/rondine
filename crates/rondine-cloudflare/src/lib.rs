@@ -77,8 +77,8 @@ pub use bindings::Bindings;
 /// depending on `worker` (same version as this crate's).
 ///
 /// `entry!(app, fetch_hook = my_hook)` runs `my_hook(&Rc<Runtime>, Request, Env)` before
-/// the app on every HTTP request; it returns [`Hooked::Response`] to answer itself or
-/// [`Hooked::Pass`] to continue (tests use it to add routes).
+/// the app on every HTTP request; it returns `Hooked::Response` to answer itself or
+/// `Hooked::Pass` to continue (tests use it to add routes).
 #[macro_export]
 macro_rules! entry {
     ($app:path) => {

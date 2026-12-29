@@ -92,7 +92,7 @@ impl Ctx {
         Ctx { platform: watch.clone().platform(), watch: Some(watch), ..self }
     }
 
-    /// The trace this work belongs to; see [`crate::log`].
+    /// The trace this work belongs to; see [`mod@crate::log`].
     pub fn trace(&self) -> Trace {
         self.trace
     }

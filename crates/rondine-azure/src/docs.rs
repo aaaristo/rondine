@@ -451,7 +451,7 @@ impl CosmosDocStore {
 #[async_trait]
 impl DocStore for CosmosDocStore {
     /// A partial document update when the patch can be expressed as one (see
-    /// [`native_patch`]): `set`/`incr` operations on the body plus one `set` of the metadata,
+    /// `native_patch`): `set`/`incr` operations on the body plus one `set` of the metadata,
     /// under a condition that checks liveness, the patch conditions, that added fields hold
     /// integers, the size limit, and that the stored HLC version is older than the new one (so
     /// versions never go backwards when concurrent patches arrive out of order).
