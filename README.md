@@ -137,8 +137,9 @@ file: deterministic names and `rondine:*` tags on every resource are the state. 
 binaries are compiled for Linux in a container (arm64 for Lambda, amd64 for Azure
 Functions and Cloud Run), so Docker is needed for `preview` and `up`; Cloudflare Workers
 are built natively to WASM with tools installed under `.rondine/tools`. Sign-in uses
-each provider's own tool (`aws login` or `aws sso login`, `az login`, `gcloud auth login`); Cloudflare
-uses an API token in `CLOUDFLARE_API_TOKEN`.
+each provider's own tool (`aws login` or `aws sso login`, `az login`, `gcloud auth login`, `wrangler login`). For
+Cloudflare you can also set `CLOUDFLARE_API_TOKEN`, for example in CI, or for permissions that a Wrangler
+login doesn't have, such as `Workers Observability: Read` for `rondine logs`.
 
 ### Build once, deploy the same release everywhere
 

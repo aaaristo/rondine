@@ -1,19 +1,25 @@
-//! A thin client for the Cloudflare REST API (v4), authenticated with an API token.
+//! A thin client for the Cloudflare REST API (v4), authenticated with an API token or a Wrangler login.
 
 use rondine::blob::{Blob, BlobInfo, BlobList, BlobRange, BlobStore, ByteRange, PresignMethod, PresignedRequest};
+use super::build::Tools;
 use rondine::{Error, Result};
 use serde_json::Value;
+use std::sync::{Arc, Mutex};
 
 /// Production API base.
 pub const API_BASE: &str = "https://api.cloudflare.com/client/v4";
 
-/// An API token plus the base URL.
+/// A token plus the base URL.
 #[derive(Clone)]
 pub struct Api {
     http: reqwest::Client,
     base: String,
-    token: String,
+    token: Arc<Mutex<String>>,
+    /// For a Wrangler login, which lasts an hour: gets a new token.
+    renew: Option<Renew>,
 }
+
+type Renew = Arc<dyn Fn() -> Result<String> + Send + Sync>;
 
 impl std::fmt::Debug for Api {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -34,10 +40,12 @@ pub struct Part {
 const R2_NOT_ENABLED: u64 = 10042;
 
 /// What to do about a 401 or 403.
-fn refusal_hint(body: &Value) -> &'static str {
+fn refusal_hint(body: &Value, wrangler: bool) -> &'static str {
     let r2_off = body["errors"].as_array().is_some_and(|a| a.iter().any(|e| e["code"].as_u64() == Some(R2_NOT_ENABLED)));
     if r2_off {
         "the app declares a bucket, so turn on R2 for this account: https://dash.cloudflare.com/?to=/:account/r2"
+    } else if wrangler {
+        "the Wrangler login may lack this permission; create an API token that has it and set CLOUDFLARE_API_TOKEN"
     } else {
         "check the API token's permissions"
     }
@@ -50,7 +58,7 @@ impl Api {
 
     /// For a proxy or a test server.
     pub fn with_base(token: impl Into<String>, base: &str) -> Self {
-        Api { http: reqwest::Client::new(), base: base.trim_end_matches('/').to_owned(), token: token.into() }
+        Api { http: reqwest::Client::new(), base: base.trim_end_matches('/').to_owned(), token: Arc::new(Mutex::new(token.into())), renew: None }
     }
 
     /// The token from `CLOUDFLARE_API_TOKEN`.
@@ -62,12 +70,44 @@ impl Api {
         Ok(Self::new(token))
     }
 
+    /// The token from `CLOUDFLARE_API_TOKEN`, or else the user's Wrangler login.
+    pub fn developer(tools: &Tools) -> Result<Self> {
+        if std::env::var("CLOUDFLARE_API_TOKEN").is_ok_and(|t| !t.is_empty()) {
+            return Self::from_env();
+        }
+        let token = tools.wrangler_token()?;
+        let tools = tools.clone();
+        Ok(Self::new(token).renewed_by(move || tools.wrangler_token()))
+    }
+
+    fn renewed_by(mut self, renew: impl Fn() -> Result<String> + Send + Sync + 'static) -> Self {
+        self.renew = Some(Arc::new(renew));
+        self
+    }
+
+    fn token(&self) -> String {
+        self.token.lock().unwrap_or_else(|p| p.into_inner()).clone()
+    }
+
+    /// Sends with the token. If a Wrangler login has expired meanwhile, renews it and sends once more.
+    async fn authorized(&self, req: reqwest::RequestBuilder) -> std::result::Result<reqwest::Response, reqwest::Error> {
+        let again = req.try_clone();
+        let res = req.bearer_auth(self.token()).send().await?;
+        let (Some(renew), Some(again)) = (&self.renew, again) else { return Ok(res) };
+        if res.status() != reqwest::StatusCode::UNAUTHORIZED {
+            return Ok(res);
+        }
+        let Ok(new) = renew() else { return Ok(res) };
+        *self.token.lock().unwrap_or_else(|p| p.into_inner()) = new.clone();
+        again.bearer_auth(new).send().await
+    }
+
     fn url(&self, path: &str) -> String {
         format!("{}{path}", self.base)
     }
 
     async fn send(&self, what: &str, req: reqwest::RequestBuilder) -> Result<Option<Value>> {
-        let res = req.bearer_auth(&self.token).send().await.map_err(|e| Error::unavailable(format!("Cloudflare API {what}: {e}")))?;
+        let res = self.authorized(req).await.map_err(|e| Error::unavailable(format!("Cloudflare API {what}: {e}")))?;
         let status = res.status();
         if status == reqwest::StatusCode::NOT_FOUND {
             return Ok(None);
@@ -83,7 +123,7 @@ impl Api {
             let msg = format!("Cloudflare API {what}: {status}: {detail}");
             return Err(match status.as_u16() {
                 400 | 422 => Error::invalid(msg),
-                401 | 403 => Error::invalid(format!("{msg} ({})", refusal_hint(&body))),
+                401 | 403 => Error::invalid(format!("{msg} ({})", refusal_hint(&body, self.renew.is_some()))),
                 409 => Error::conflict(msg),
                 _ => Error::unavailable(msg),
             });
@@ -168,7 +208,7 @@ impl Api {
     /// The body of a GET that answers with a file, `None` on 404.
     async fn get_bytes(&self, path: &str) -> Result<Option<bytes::Bytes>> {
         let failed = |e: reqwest::Error| Error::unavailable(format!("Cloudflare API GET {path}: {e}"));
-        let res = self.http.get(self.url(path)).bearer_auth(&self.token).send().await.map_err(failed)?;
+        let res = self.authorized(self.http.get(self.url(path))).await.map_err(failed)?;
         match res.status().as_u16() {
             404 => Ok(None),
             200 => res.bytes().await.map(Some).map_err(failed),
@@ -189,6 +229,10 @@ impl Api {
 
     /// A multipart PUT (Worker script uploads): a `metadata` JSON part plus file parts.
     pub async fn put_multipart(&self, path: &str, metadata: &Value, parts: &[Part]) -> Result<Value> {
+        if let Some(renew) = &self.renew {
+            // this body can't be sent twice, so make sure the token is fresh
+            *self.token.lock().unwrap_or_else(|p| p.into_inner()) = renew()?;
+        }
         let mut form = reqwest::multipart::Form::new().part(
             "metadata",
             reqwest::multipart::Part::text(metadata.to_string())
@@ -275,9 +319,45 @@ mod tests {
     #[test]
     fn a_403_because_r2_is_off_does_not_blame_the_token() {
         let off = json!({ "success": false, "errors": [{ "code": 10042, "message": "Please enable R2 through the Cloudflare Dashboard." }] });
-        assert!(refusal_hint(&off).contains("turn on R2"));
+        assert!(refusal_hint(&off, true).contains("turn on R2"));
         let denied = json!({ "success": false, "errors": [{ "code": 10000, "message": "Authentication error" }] });
-        assert!(refusal_hint(&denied).contains("token's permissions"));
-        assert!(refusal_hint(&Value::Null).contains("token's permissions"));
+        assert!(refusal_hint(&denied, false).contains("token's permissions"));
+        assert!(refusal_hint(&denied, true).contains("CLOUDFLARE_API_TOKEN"));
+        assert!(refusal_hint(&Value::Null, false).contains("token's permissions"));
+    }
+
+    /// Answers 401 unless the token is `new`; counts the requests.
+    fn server() -> (String, Arc<Mutex<Vec<String>>>) {
+        use std::io::{BufRead, BufReader, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let seen: Arc<Mutex<Vec<String>>> = Arc::default();
+        let log = seen.clone();
+        std::thread::spawn(move || {
+            for s in listener.incoming() {
+                let mut s = s.unwrap();
+                let head: Vec<String> = BufReader::new(s.try_clone().unwrap()).lines().map_while(std::result::Result::ok).take_while(|l| !l.is_empty()).collect();
+                let token = head.iter().find_map(|l| l.strip_prefix("authorization: Bearer ")).unwrap_or("none").to_owned();
+                let (status, body) = if token == "new" { ("200 OK", r#"{"success":true,"result":7}"#) } else { ("401 Unauthorized", r#"{"success":false}"#) };
+                log.lock().unwrap().push(token);
+                write!(s, "HTTP/1.1 {status}\r\nconnection: close\r\ncontent-length: {}\r\n\r\n{body}", body.len()).unwrap();
+            }
+        });
+        (base, seen)
+    }
+
+    #[tokio::test]
+    async fn an_expired_wrangler_login_is_renewed_once() {
+        let (base, seen) = server();
+        let api = Api::with_base("old", &base).renewed_by(|| Ok("new".into()));
+        assert_eq!(api.get("/x").await.unwrap(), Some(json!(7)));
+        assert_eq!(api.get("/x").await.unwrap(), Some(json!(7)));
+        assert_eq!(*seen.lock().unwrap(), ["old", "new", "new"]);
+
+        // a login that stays refused is an error, not a loop, and API tokens are never renewed
+        let (base, seen) = server();
+        assert!(Api::with_base("old", &base).renewed_by(|| Ok("bad".into())).get("/x").await.is_err());
+        assert!(Api::with_base("old", &base).get("/x").await.is_err());
+        assert_eq!(*seen.lock().unwrap(), ["old", "bad", "old"]);
     }
 }

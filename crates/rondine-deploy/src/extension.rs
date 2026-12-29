@@ -192,7 +192,7 @@ impl ExtensionCtx {
     /// Runs the provider's command-line tool for this target and returns its JSON output:
     /// `cx.cloud(&["logs", "describe-log-groups"])` runs `aws logs describe-log-groups` with the
     /// target's profile and region, `az` with its subscription, or `gcloud` with its project.
-    /// Cloudflare has no such tool; use an HTTP client and `CLOUDFLARE_API_TOKEN`.
+    /// Cloudflare has no such tool; use an HTTP client with an API token.
     pub fn cloud(&self, args: &[&str]) -> ExtensionResult<Value> {
         self.run_tool(args)?.map_err(Into::into)
     }

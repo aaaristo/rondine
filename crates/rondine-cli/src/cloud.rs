@@ -75,6 +75,8 @@ struct Env<'a> {
     leader: Option<String>,
     json: &'a Value,
     local: bool,
+    /// The project's folder, for the tools in it.
+    root: std::path::PathBuf,
 }
 
 impl Env<'_> {
@@ -98,7 +100,7 @@ fn strings(v: &Value) -> BTreeMap<String, String> {
         .unwrap_or_default()
 }
 
-fn select<'a>(d: &'a Value, sel: &Selection) -> Result<Env<'a>, String> {
+fn select<'a>(root: &std::path::Path, d: &'a Value, sel: &Selection) -> Result<Env<'a>, String> {
     let errors: Vec<&str> = d["errors"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
     if !errors.is_empty() {
         return Err(format!("the topology has problems (see `rondine describe`):\n  - {}", errors.join("\n  - ")));
@@ -135,7 +137,7 @@ fn select<'a>(d: &'a Value, sel: &Selection) -> Result<Env<'a>, String> {
         .and_then(Value::as_str)
         .map(str::to_owned)
         .or_else(|| (all.len() == 1).then(|| all[0]["name"].as_str().unwrap_or_default().to_owned()));
-    Ok(Env { name, production: e["production"] == true, targets, leader, json: e, local })
+    Ok(Env { name, production: e["production"] == true, targets, leader, json: e, local, root: root.to_owned() })
 }
 
 // ------------------------------------------------------------------ plan views
@@ -373,8 +375,7 @@ async fn target_ctx(app: &str, env: &Env<'_>, t: &Value, assets: Option<Arc<Asse
                 callees,
                 public_url: None,
             };
-            let clients = rondine_cloudflare::provision::Clients::from_env()
-                .map_err(|e| format!("{e} (create an API token in the Cloudflare dashboard and set CLOUDFLARE_API_TOKEN)"))?;
+            let clients = rondine_cloudflare::provision::Clients::developer(&rondine_cloudflare::provision::Tools::for_project(&env.root)).map_err(s)?;
             TargetCtx::Cloudflare(spec, clients)
         }
     })
@@ -479,7 +480,7 @@ pub fn build(p: &Project, env: Option<String>) -> Result<(), String> {
     };
     let mut providers = BTreeSet::new();
     for name in names {
-        providers.extend(select(&d, &Selection { env: Some(name), target: None })?.providers());
+        providers.extend(select(&p.root, &d, &Selection { env: Some(name), target: None })?.providers());
     }
     if providers.is_empty() {
         return Err("nothing to build: only local targets".to_owned());
@@ -855,7 +856,7 @@ const NO_COPIES: &str = "Cloudflare can't restore tables into a copy; `rondine r
 
 pub fn run(p: &Project, cmd: Command, sel: Selection) -> Result<(), String> {
     let d = describe(p)?;
-    let env = select(&d, &sel)?;
+    let env = select(&p.root, &d, &sel)?;
     let manifest = &with_telemetry(d["manifest"].clone(), &env);
     let app = manifest["app"].as_str().unwrap_or_default().to_owned();
     let declared_secrets: Vec<String> =
@@ -1290,17 +1291,20 @@ fn ask_aws_sign_in(target: &str, profile: &str) -> Result<AwsSignIn, String> {
 /// performs that identity check), signing in with the provider's own tool when it does not.
 async fn login(app: &str, env: &Env<'_>, t: &Value) -> Result<(), String> {
     let name = t["name"].as_str().unwrap_or("?").to_owned();
-    if Provider::of(t)? == Provider::Cloudflare && std::env::var("CLOUDFLARE_API_TOKEN").is_err() {
-        return Err(format!(
-            "{name}: Cloudflare uses an API token: create one in the Cloudflare dashboard (Workers, D1, R2 and Queues edit \
-             permissions on the target's account, and Workers Observability read for `rondine logs`) and set CLOUDFLARE_API_TOKEN"
-        ));
-    }
-    if let Ok(st) = target_ctx(app, env, t, None).await?.status().await {
-        println!("{name}: ✓ signed in, account {}", st.account);
-        return Ok(());
-    }
-    match Provider::of(t)? {
+    let provider = Provider::of(t)?;
+    let refused = match target_ctx(app, env, t, None).await {
+        Ok(ctx) => match ctx.status().await {
+            Ok(st) => {
+                println!("{name}: ✓ signed in, account {}", st.account);
+                return Ok(());
+            }
+            Err(e) => e,
+        },
+        // no Wrangler login yet
+        Err(e) if provider == Provider::Cloudflare => e,
+        Err(e) => return Err(e),
+    };
+    match provider {
         Provider::Aws => {
             let Some(profile) = aws_profile(app, t) else {
                 return Err(format!(
@@ -1332,7 +1336,14 @@ async fn login(app: &str, env: &Env<'_>, t: &Value) -> Result<(), String> {
             run_tool("gcloud", &["auth", "login"])?;
         }
         Provider::Cloudflare => {
-            return Err(format!("{name}: the token in CLOUDFLARE_API_TOKEN cannot reach the declared account"));
+            if std::env::var("CLOUDFLARE_API_TOKEN").is_ok_and(|t| !t.is_empty()) {
+                return Err(format!("{name}: CLOUDFLARE_API_TOKEN is set, but does not work here: {refused}"));
+            }
+            println!("{name}: signing in with Wrangler…");
+            let status = rondine_cloudflare::provision::Tools::for_project(&env.root).users_wrangler().map_err(s)?.arg("login").status().map_err(s)?;
+            if !status.success() {
+                return Err(format!("{name}: `wrangler login` failed"));
+            }
         }
     }
     let st = target_ctx(app, env, t, None)
@@ -1351,7 +1362,7 @@ mod tests {
     #[test]
     fn telemetry_brings_its_secret() {
         let json = serde_json::json!({ "telemetry": { "endpoint": "https://x", "secret_headers": { "api-key": "K", "other": "S" } } });
-        let env = Env { name: "prod".to_owned(), production: false, targets: vec![], leader: None, json: &json, local: false };
+        let env = Env { name: "prod".to_owned(), production: false, targets: vec![], leader: None, json: &json, local: false, root: Default::default() };
         let m = with_telemetry(serde_json::json!({ "secrets": [{ "name": "S" }] }), &env);
         assert_eq!(m["secrets"], serde_json::json!([{ "name": "S" }, { "name": "K" }]));
     }
@@ -1378,7 +1389,7 @@ mod tests {
             )
         };
         let check = |app: &str, json: Value| {
-            let env = Env { name: "e".into(), production: false, targets: vec![], leader: None, json: &json, local: false };
+            let env = Env { name: "e".into(), production: false, targets: vec![], leader: None, json: &json, local: false, root: Default::default() };
             check_release(&release(app), "x", &env)
         };
         let full = serde_json::json!({ "vars": { "A": "1" }, "secrets": ["S"] });
