@@ -8,24 +8,15 @@ All notable changes to this project are documented in this file. All crates shar
 
 ### Added
 
-- durable workflows, and Cloudflare deployments with a Wrangler login ([#8](https://github.com/aaaristo/rondine/pull/8))
-- rondine logs and metrics, and OpenTelemetry export ([#7](https://github.com/aaaristo/rondine/pull/7))
-- protect production data, CORS, static files, extensions and calls between apps ([#6](https://github.com/aaaristo/rondine/pull/6))
-- *(cli)* build once and deploy saved releases ([#3](https://github.com/aaaristo/rondine/pull/3))
+- durable workflows, in the new crate `rondine-workflows` ([#8](https://github.com/aaaristo/rondine/pull/8))
+- *(cloudflare)* deploy with a Wrangler login when `CLOUDFLARE_API_TOKEN` is not set ([#8](https://github.com/aaaristo/rondine/pull/8))
+- `rondine logs` and `rondine metrics`, structured logs with a trace ID, and OpenTelemetry export ([#7](https://github.com/aaaristo/rondine/pull/7))
 
 ### Fixed
 
-- deploy to real AWS accounts, including with aws login ([#2](https://github.com/aaaristo/rondine/pull/2))
-
-### Other
-
-- add static files and prebuilt downloads to the roadmap
-- Google Cloud works on a real account
-- Azure works on a real account
-- Cloudflare works on a real account
-- explain portable limits with a diagram
-- Install from crates.io; absolute links in the README
-- one Rust backend for AWS, Azure, Google Cloud, Cloudflare and local
+- *(aws)* `rondine down --delete-data` also deletes the app's secrets ([#8](https://github.com/aaaristo/rondine/pull/8))
+- *(azure)* a lost connection no longer ends a deployment or deletion ([#8](https://github.com/aaaristo/rondine/pull/8))
+- *(deploy)* `30.days()` works in deploy crates, as documented ([#8](https://github.com/aaaristo/rondine/pull/8))
 
 ## [0.0.4](https://github.com/aaaristo/rondine/compare/v0.0.3...v0.0.4) - 2026-12-28
 
