@@ -15,6 +15,8 @@ members = [
     "crates/rondine-cloudflare",
     "crates/rondine-workflows",
     "crates/rondine-models",
+    "examples/chat",
+    "examples/chat-deploy",
     "examples/orders",
     "examples/orders-deploy",
 ]
@@ -39,6 +41,7 @@ rondine-azure = { path = "crates/rondine-azure", version = "0.0.8" }
 rondine-gcp = { path = "crates/rondine-gcp", version = "0.0.8" }
 rondine-cloudflare = { path = "crates/rondine-cloudflare", version = "0.0.8" }
 rondine-workflows = { path = "crates/rondine-workflows", version = "0.0.8" }
+rondine-models = { path = "crates/rondine-models", version = "0.0.8" }
 orders = { path = "examples/orders" }
 
 # core (runtime-agnostic, provider-agnostic)

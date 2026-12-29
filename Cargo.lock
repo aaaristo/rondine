@@ -1022,6 +1022,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "chat"
+version = "0.0.8"
+dependencies = [
+ "rondine",
+ "rondine-local",
+ "rondine-models",
+ "serde",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
+name = "chat-deploy"
+version = "0.0.8"
+dependencies = [
+ "chat",
+ "rondine-deploy",
+]
+
+[[package]]
 name = "chrono"
 version = "0.4.46"
 source = "registry+https://github.com/rust-lang/crates.io-index"

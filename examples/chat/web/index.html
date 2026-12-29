@@ -1,0 +1,100 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Chat</title>
+<style>
+  /* the padding keeps the newest line above the form */
+  :root { color-scheme: light dark; font: 16px/1.5 system-ui, sans-serif; scroll-padding-bottom: 6rem; }
+  body { margin: 0 auto; max-width: 42rem; min-height: 100dvh; display: flex; flex-direction: column; }
+  main { flex: 1; padding: 1rem; display: flex; flex-direction: column; gap: .75rem; }
+  p { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; }
+  .question { align-self: end; max-width: 80%; padding: .5rem .9rem; border-radius: 1rem; background: light-dark(#e4ecf7, #24364f); }
+  .failed { color: light-dark(#b00020, #ff8a8a); }
+  form { position: sticky; bottom: 0; display: flex; gap: .5rem; padding: 1rem; background: Canvas; }
+  input { flex: 1; min-width: 0; }
+  input, button { font: inherit; padding: .6rem .9rem; border-radius: .6rem; border: 1px solid GrayText; }
+</style>
+<main id="chat" aria-live="polite"></main>
+<form id="form">
+  <input id="text" aria-label="Your question" placeholder="Ask something" maxlength="2000" autocomplete="off" required autofocus>
+  <button>Send</button>
+  <button type="button" id="new">New chat</button>
+</form>
+<script type="module">
+  const chat = document.getElementById("chat"), form = document.getElementById("form"), text = document.getElementById("text");
+  const button = form.querySelector("button");
+
+  // a ULID: 26 characters of this alphabet, the first of them at most 7
+  const newId = () => "0" + Array.from(crypto.getRandomValues(new Uint8Array(25)), b => "0123456789ABCDEFGHJKMNPQRSTVWXYZ"[b % 32]).join("");
+  const id = localStorage.chat ??= newId();
+
+  function show(kind, content) {
+    const p = document.createElement("p");
+    p.className = kind;
+    p.textContent = content;
+    chat.append(p);
+    p.scrollIntoView({ block: "end" });
+    return p;
+  }
+
+  // EventSource can only GET, so this reads the events of a POST
+  async function* events(response) {
+    const reader = response.body.pipeThrough(new TextDecoderStream()).getReader();
+    let buffer = "";
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (done) return;
+      buffer += value;
+      const complete = buffer.split("\n\n");
+      buffer = complete.pop();
+      for (const event of complete) {
+        const field = name => event.split("\n").find(l => l.startsWith(name + ": "))?.slice(name.length + 2);
+        yield { name: field("event"), data: field("data") };
+      }
+    }
+  }
+
+  form.addEventListener("submit", async e => {
+    e.preventDefault();
+    const question = text.value;
+    text.value = "";
+    button.disabled = true;
+    show("question", question);
+    const answer = show("answer", "…");
+    let content = "", finished = false;
+    try {
+      const response = await fetch(`/api/chats/${id}`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ text: question }),
+      });
+      if (!response.ok) throw new Error(response.status);
+      for await (const { name, data } of events(response)) {
+        if (name === "text") answer.textContent = content += JSON.parse(data);
+        if (name === "done") finished = true;
+        answer.scrollIntoView({ block: "end" });
+      }
+    } catch (error) {
+      console.error(error);
+    }
+    if (!finished) {
+      if (!content) answer.remove();
+      show("failed", "That didn't work. Please ask again.");
+    }
+    button.disabled = false;
+    text.focus();
+  });
+
+  document.getElementById("new").addEventListener("click", () => {
+    delete localStorage.chat;
+    location.reload();
+  });
+
+  const response = await fetch(`/api/chats/${id}`);
+  for (const { question, answer } of response.ok ? await response.json() : []) {
+    show("question", question);
+    show("answer", answer);
+  }
+</script>
+</html>

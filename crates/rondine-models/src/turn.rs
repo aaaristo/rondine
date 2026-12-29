@@ -10,6 +10,10 @@ pub enum Role {
 
 /// What one side said. A conversation is a list of these; it can be saved in a table and continued later,
 /// also with another model.
+///
+/// Send all of its turns, unchanged. Newer Claude models refuse a conversation in which something before their
+/// own reasoning was left out or edited. To shorten one, keep only the text of the answers:
+/// `Turn::assistant(turn.text())`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Turn {
     pub role: Role,
