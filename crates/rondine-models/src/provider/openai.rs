@@ -31,8 +31,9 @@ pub(super) fn request(ask: &Ask, setting: &Setting) -> Value {
     }
     let mut body = json!({ "model": setting.model, "messages": messages, "stream": true, "stream_options": { "include_usage": true } });
     if let Some(n) = ask.max_tokens {
-        // OpenAI replaced the old name, which most others still use
-        body[if setting.elsewhere { "max_tokens" } else { "max_completion_tokens" }] = n.into();
+        // OpenAI's models, on Azure too, replaced the old name, which most others still use
+        let new = !setting.elsewhere || setting.host().ends_with(".azure.com");
+        body[if new { "max_completion_tokens" } else { "max_tokens" }] = n.into();
     }
     if let Some(e) = ask.effort {
         body["reasoning_effort"] = e.name().into();

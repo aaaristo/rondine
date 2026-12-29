@@ -63,6 +63,11 @@ impl Setting {
         }
     }
 
+    fn host(&self) -> &str {
+        let rest = self.base.split_once("://").map_or("", |(_, r)| r);
+        rest.split(['/', ':']).next().unwrap_or_default()
+    }
+
     fn name(&self) -> String {
         format!("{}:{}", self.provider(), self.model)
     }

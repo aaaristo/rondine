@@ -256,7 +256,7 @@ async fn embeddings() {
 
 #[tokio::test]
 async fn an_environment_chooses_the_model() {
-    for (setting, max) in [("openai:llama@http://localhost:11434/v1", "max_tokens"), ("openai:gpt-next", "max_completion_tokens")] {
+    for (setting, max) in [("openai:llama@http://localhost:11434/v1", "max_tokens"), ("openai:gpt-next", "max_completion_tokens"), ("openai:mine@https://x.openai.azure.com/openai/v1", "max_completion_tokens")] {
         let urls = Seen::default();
         let (seen, fake) = (urls.clone(), answers([Say::text("ciao")]));
         let rt = LocalRuntime::builder(app())
