@@ -1,7 +1,7 @@
 //! The transformer (BERT, normalized after each part).
 
 use crate::file::{File, Layer, Linear, Norm};
-use crate::math::{dot, dot_bytes, gelu, softmax, sum};
+use crate::math::{add_scaled, dot, dot_bytes, gelu_all, softmax, sum};
 use crate::{Error, Rows};
 
 const EPS: f32 = 1e-12;
@@ -11,11 +11,11 @@ fn linear(file: &File, l: &Linear, x: &[f32]) -> Vec<f32> {
     let outputs = l.scales.len();
     let weights = &file.data[l.weights.clone()];
     let mut out = Vec::with_capacity(x.len() / l.inputs * outputs);
-    let mut bytes = vec![0i8; l.inputs];
+    let mut bytes = vec![0i16; l.inputs];
     for row in x.chunks_exact(l.inputs) {
         let max = row.iter().fold(0.0f32, |m, v| m.max(v.abs())).max(f32::MIN_POSITIVE);
         let (to, from) = (127.0 / max, max / 127.0);
-        bytes.iter_mut().zip(row).for_each(|(b, v)| *b = (v * to).round_ties_even() as i8);
+        bytes.iter_mut().zip(row).for_each(|(b, v)| *b = (v * to).round_ties_even() as i16);
         for (o, w) in weights.chunks_exact(l.inputs).enumerate() {
             out.push(dot_bytes(&bytes, w) as f32 * (from * l.scales[o]) + l.bias[o]);
         }
@@ -54,7 +54,7 @@ fn attention(file: &File, l: &Layer, x: &[f32]) -> Vec<f32> {
             softmax(&mut weights);
             let out = &mut out[part(t)];
             for (o, w) in weights.iter().enumerate() {
-                out.iter_mut().zip(&v[part(o)]).for_each(|(out, v)| *out += w * v);
+                add_scaled(out, &v[part(o)], *w);
             }
         }
     }
@@ -75,7 +75,7 @@ pub fn encode(file: &File, ids: &[u32], rows: &Rows) -> Result<Vec<f32>, Error> 
         add(&mut y, &x);
         norm(&l.out_norm, &mut y);
         let mut up = linear(file, &l.up, &y);
-        up.iter_mut().for_each(|v| *v = gelu(*v));
+        gelu_all(&mut up);
         x = linear(file, &l.down, &up);
         add(&mut x, &y);
         norm(&l.down_norm, &mut x);
