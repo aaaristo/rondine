@@ -2288,7 +2288,7 @@ dependencies = [
 
 [[package]]
 name = "orders"
-version = "0.0.3"
+version = "0.0.4"
 dependencies = [
  "rondine",
  "rondine-local",
@@ -2299,7 +2299,7 @@ dependencies = [
 
 [[package]]
 name = "orders-deploy"
-version = "0.0.3"
+version = "0.0.4"
 dependencies = [
  "orders",
  "rondine-deploy",
@@ -2785,7 +2785,7 @@ dependencies = [
 
 [[package]]
 name = "rondine"
-version = "0.0.3"
+version = "0.0.4"
 dependencies = [
  "async-trait",
  "bytes",
@@ -2799,7 +2799,7 @@ dependencies = [
 
 [[package]]
 name = "rondine-aws"
-version = "0.0.3"
+version = "0.0.4"
 dependencies = [
  "async-trait",
  "aws-config",
@@ -2834,7 +2834,7 @@ dependencies = [
 
 [[package]]
 name = "rondine-azure"
-version = "0.0.3"
+version = "0.0.4"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -2859,7 +2859,7 @@ dependencies = [
 
 [[package]]
 name = "rondine-cli"
-version = "0.0.3"
+version = "0.0.4"
 dependencies = [
  "aws-config",
  "clap",
@@ -2878,7 +2878,7 @@ dependencies = [
 
 [[package]]
 name = "rondine-cloudflare"
-version = "0.0.3"
+version = "0.0.4"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -2902,7 +2902,7 @@ dependencies = [
 
 [[package]]
 name = "rondine-conformance"
-version = "0.0.3"
+version = "0.0.4"
 dependencies = [
  "async-trait",
  "futures",
@@ -2913,7 +2913,7 @@ dependencies = [
 
 [[package]]
 name = "rondine-deploy"
-version = "0.0.3"
+version = "0.0.4"
 dependencies = [
  "rondine",
  "serde",
@@ -2922,7 +2922,7 @@ dependencies = [
 
 [[package]]
 name = "rondine-fetch"
-version = "0.0.3"
+version = "0.0.4"
 dependencies = [
  "reqwest 0.12.28",
  "rondine",
@@ -2931,7 +2931,7 @@ dependencies = [
 
 [[package]]
 name = "rondine-gcp"
-version = "0.0.3"
+version = "0.0.4"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -2958,7 +2958,7 @@ dependencies = [
 
 [[package]]
 name = "rondine-local"
-version = "0.0.3"
+version = "0.0.4"
 dependencies = [
  "async-trait",
  "bytes",
@@ -2984,7 +2984,7 @@ dependencies = [
 
 [[package]]
 name = "rondine-macros"
-version = "0.0.3"
+version = "0.0.4"
 dependencies = [
  "proc-macro2",
  "quote",
