@@ -79,10 +79,11 @@ fn count(namespace: &str, f: impl FnOnce(&mut DeliveryStats)) {
     STATS.with(|s| f(s.borrow_mut().entry(namespace.to_owned()).or_default()));
 }
 
-/// Delivers a batch of an app queue to its consumer, acknowledging or retrying each message.
+/// Delivers a batch of an app queue to its consumer, acknowledging or retrying each message. All at the
+/// same time, as on the other clouds: a slow one must not hold up the others.
 pub async fn consume(app: &App, platform: &CloudflarePlatform, batch: MessageBatch<wasm_bindgen::JsValue>, logical: &str) -> worker::Result<()> {
     let max_attempts = app.max_attempts(logical);
-    for msg in batch.raw_iter() {
+    let all = batch.raw_iter().map(|msg| async move {
         let attempt = msg.attempts();
         let decoded = msg
             .body()
@@ -95,7 +96,7 @@ pub async fn consume(app: &App, platform: &CloudflarePlatform, batch: MessageBat
                 // not ours and never will be: retrying cannot help, the DLQ keeps it
                 worker::console_error!("rondine: {logical}: dropping to the dead-letter queue: {e}");
                 msg.retry();
-                continue;
+                return;
             }
         };
         let p = platform.with_namespace(&ns);
@@ -117,6 +118,7 @@ pub async fn consume(app: &App, platform: &CloudflarePlatform, batch: MessageBat
                 }
             }
         }
-    }
+    });
+    futures::future::join_all(all).await;
     Ok(())
 }
