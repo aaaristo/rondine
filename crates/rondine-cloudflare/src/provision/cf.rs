@@ -3,7 +3,7 @@
 //! `cf` has no command that prints the token of its login, so Rondine asks it to create an API
 //! token: for one account, with the permissions in [`REQUIRED`] and [`OPTIONAL`], valid for an
 //! hour at most. It is kept in memory, shared by the targets of a command, and deleted when the
-//! last of them is done. After a Ctrl-C it stays until it expires.
+//! last of them is done. After a Ctrl-C it stays until it expires, except in `rondine logs --follow`.
 
 use super::build::Tools;
 use rondine::{Error, Result, Timestamp};

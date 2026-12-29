@@ -1090,35 +1090,42 @@ pub fn run(p: &Project, cmd: Command, sel: Selection) -> Result<(), String> {
                 }
                 let width = targets.iter().map(|t| t.target().len()).max().unwrap_or(0);
                 let (mut printer, mut since, mut first) = (logs::Printer::default(), start, true);
-                loop {
-                    let (mut lines, mut failed) = (Vec::new(), 0);
-                    let at = now();
-                    for t in &targets {
-                        match t.logs(&rondine::log::Query { since, trace: trace.clone() }, at).await {
-                            Ok(found) => {
-                                if found.len() >= rondine::log::MAX_STORED {
-                                    eprintln!("{}: only {} lines are shown; use a shorter --since or --trace", t.target(), found.len());
+                let look = async {
+                    loop {
+                        let (mut lines, mut failed) = (Vec::new(), 0);
+                        let at = now();
+                        for t in &targets {
+                            match t.logs(&rondine::log::Query { since, trace: trace.clone() }, at).await {
+                                Ok(found) => {
+                                    if found.len() >= rondine::log::MAX_STORED {
+                                        eprintln!("{}: only {} lines are shown; use a shorter --since or --trace", t.target(), found.len());
+                                    }
+                                    lines.extend(found.into_iter().map(|l| (t.target().to_owned(), l)));
                                 }
-                                lines.extend(found.into_iter().map(|l| (t.target().to_owned(), l)));
-                            }
-                            // one cloud's trouble doesn't hide the lines of the others
-                            Err(e) => {
-                                eprintln!("{}: {e}", t.target());
-                                failed += 1;
+                                // one cloud's trouble doesn't hide the lines of the others
+                                Err(e) => {
+                                    eprintln!("{}: {e}", t.target());
+                                    failed += 1;
+                                }
                             }
                         }
+                        for line in printer.next(lines, level, width) {
+                            println!("{line}");
+                        }
+                        if failed > 0 && (!o.follow || (first && failed == targets.len())) {
+                            return Err(format!("cannot read the logs of {failed} of {} targets", targets.len()));
+                        }
+                        if !o.follow {
+                            return Ok(());
+                        }
+                        (since, first) = (logs::next_since(start, at), false);
+                        tokio::time::sleep(logs::POLL).await;
                     }
-                    for line in printer.next(lines, level, width) {
-                        println!("{line}");
-                    }
-                    if failed > 0 && (!o.follow || (first && failed == targets.len())) {
-                        return Err(format!("cannot read the logs of {failed} of {} targets", targets.len()));
-                    }
-                    if !o.follow {
-                        return Ok(());
-                    }
-                    (since, first) = (logs::next_since(start, at), false);
-                    tokio::time::sleep(logs::POLL).await;
+                };
+                tokio::select! {
+                    done = look => done,
+                    // the usual end of --follow: return, so that a temporary Cloudflare token is deleted
+                    _ = tokio::signal::ctrl_c(), if o.follow => Ok(()),
                 }
             })
         }
