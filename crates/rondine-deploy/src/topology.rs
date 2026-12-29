@@ -228,6 +228,8 @@ pub struct Env {
     pub backup_days: Option<u32>,
     /// The lowest level of log lines that is written; `None` is `info`.
     pub log_level: Option<rondine::log::Level>,
+    /// Until when contents are logged (see [`Env::log_payloads_until`]).
+    pub log_payloads_until: Option<String>,
     /// Only apps that declare a call to this one can reach it (see [`Env::private`]).
     pub private: bool,
     /// Where the apps this one calls run.
@@ -317,6 +319,14 @@ impl Env {
     /// The lowest level of log lines the app writes: `.log_level(Level::Debug)`. It is `Info` otherwise.
     pub fn log_level(mut self, level: rondine::log::Level) -> Self {
         self.log_level = Some(level);
+        self
+    }
+    /// To find a problem: until this time, at most 7 days ahead, logs everything that goes in and out,
+    /// with its contents: `.log_payloads_until("2027-01-05T18:00:00Z")`. Secrets, credentials and the
+    /// fields named with `App::sensitive` are hidden; other personal data is not, and more logs cost
+    /// more. The app stops by itself at that time.
+    pub fn log_payloads_until(mut self, time: &str) -> Self {
+        self.log_payloads_until = Some(time.to_owned());
         self
     }
     /// Lets these websites call the API from a browser, and use presigned URLs to upload and

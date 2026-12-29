@@ -5,11 +5,12 @@ use crate::http::Method;
 use crate::error::{Error, Result};
 use crate::id::Ulid;
 use crate::limits::{MAX_MESSAGE_BYTES, MAX_MESSAGE_DELAY};
-use crate::log::{Level, Trace, LEVEL_VAR};
+use crate::log::{Level, Trace};
 use crate::queue::{Message, QueueStore};
 use crate::store::DocStore;
 use crate::table::Table;
 use crate::time::Timestamp;
+use crate::watch::{Hide, Watch};
 use crate::BoxFuture;
 use std::sync::Arc;
 use std::time::Duration;
@@ -53,18 +54,25 @@ pub trait Platform: Send + Sync + 'static {
 pub struct Ctx {
     platform: Arc<dyn Platform>,
     trace: Trace,
+    pub(crate) watch: Option<Watch>,
 }
 
 impl Ctx {
     pub fn new(platform: Arc<dyn Platform>) -> Self {
         let trace = Trace::new(platform.random_u128());
-        Ctx { platform, trace }
+        Ctx { platform, trace, watch: None }
     }
 
     /// The same, for one piece of work: in the trace it came with, or in a new one.
     pub(crate) fn for_work(&self, trace: Option<Trace>) -> Self {
         let random = self.platform.random_u128();
-        Ctx { platform: self.platform.clone(), trace: trace.map_or_else(|| Trace::new(random), |t| t.child(random)) }
+        Ctx { platform: self.platform.clone(), trace: trace.map_or_else(|| Trace::new(random), |t| t.child(random)), watch: None }
+    }
+
+    /// With a line for everything this work does; `hide` adds the contents.
+    pub(crate) fn watched(self, hide: Option<Hide>) -> Self {
+        let watch = Watch::new(self.platform, self.trace, hide.map(Arc::new));
+        Ctx { platform: watch.clone().platform(), trace: self.trace, watch: Some(watch) }
     }
 
     /// The trace this work belongs to; see [`crate::log`].
@@ -74,7 +82,7 @@ impl Ctx {
 
     /// Whether lines of this level are written.
     pub fn logs(&self, level: Level) -> bool {
-        level >= self.platform.var(LEVEL_VAR).and_then(|v| Level::parse(&v)).unwrap_or(Level::Info)
+        level >= crate::watch::lowest(&*self.platform)
     }
 
     #[doc(hidden)]

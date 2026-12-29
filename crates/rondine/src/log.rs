@@ -2,7 +2,8 @@
 //!
 //! A line has a level, a message, fields, and the trace ID of the work it belongs to. Rondine adds one
 //! line by itself for every request, message, change and scheduled run, with its result and duration.
-//! Bodies, headers and secrets are never logged by Rondine; be as careful with your own fields.
+//! Bodies, headers and secrets are not in it; be as careful with your own fields. To find a problem,
+//! [`crate::watch`] can log what goes in and out, for a limited time.
 //!
 //! The trace ID follows the work: into queue messages and into calls to other apps. Answers carry it in
 //! the header [`TRACE_HEADER`], so a user can name it in a problem report.
@@ -18,6 +19,8 @@ use std::fmt;
 
 /// Environment variable with the lowest level to write: `debug`, `info`, `warn` or `error`.
 pub const LEVEL_VAR: &str = "RONDINE_LOG";
+/// The variables that decide what is logged; provisioners pass them on.
+pub const SETTINGS: [&str; 2] = [LEVEL_VAR, crate::watch::PAYLOADS_VAR];
 /// The response header with the trace ID.
 pub const TRACE_HEADER: &str = "rondine-trace-id";
 /// The W3C header that carries a trace from app to app.

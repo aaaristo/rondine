@@ -266,6 +266,9 @@ async fn target_ctx(app: &str, env: &Env<'_>, t: &Value, assets: Option<Arc<Asse
     if let Some(level) = env.json["log_level"].as_str() {
         vars.insert(rondine::log::LEVEL_VAR.to_owned(), level.to_owned());
     }
+    if let Some(until) = env.json["log_payloads_until"].as_str() {
+        vars.insert(rondine::watch::PAYLOADS_VAR.to_owned(), until.to_owned());
+    }
     let secret_refs = strings(&t["secret_refs"]);
     let allowed_origins: Vec<String> = string_list(&env.json["allowed_origins"]);
     let suffix = t["suffix"].as_str().map(str::to_owned);

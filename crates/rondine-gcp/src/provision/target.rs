@@ -364,8 +364,10 @@ pub(crate) fn service_env(x: &Target<'_>, m: &ManifestSpec) -> BTreeMap<String, 
             set(v.name.clone(), value.clone());
         }
     }
-    if let Some(level) = t.vars.get(rondine::log::LEVEL_VAR) {
-        set(rondine::log::LEVEL_VAR.into(), level.clone());
+    for name in rondine::log::SETTINGS {
+        if let Some(value) = t.vars.get(name) {
+            set(name.into(), value.clone());
+        }
     }
     if t.private {
         set(rondine::calls::PRIVATE_VAR.into(), "1".into());

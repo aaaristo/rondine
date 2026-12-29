@@ -70,6 +70,9 @@ enum Cmd {
         /// Delete local data before starting.
         #[arg(long)]
         fresh: bool,
+        /// Log everything that goes in and out, with its contents (secrets are hidden).
+        #[arg(long)]
+        payloads: bool,
     },
     /// Run the workspace tests (`cargo test --workspace`).
     Test {
@@ -218,8 +221,8 @@ fn main() -> ExitCode {
     let result = match cli.cmd {
         Cmd::Init { dir, name, rondine_path, rondine_git } => init::init(&dir, name, rondine_path, rondine_git),
         Cmd::Describe { json } => project::discover(cli.deploy.as_deref()).and_then(|p| describe::run(&p, json)),
-        Cmd::Start { env, regions, port, chaos, no_watch, fresh } => project::discover(cli.deploy.as_deref())
-            .and_then(|p| start::run(&p, start::Options { env, regions, port, chaos, watch: !no_watch, fresh })),
+        Cmd::Start { env, regions, port, chaos, no_watch, fresh, payloads } => project::discover(cli.deploy.as_deref())
+            .and_then(|p| start::run(&p, start::Options { env, regions, port, chaos, watch: !no_watch, fresh, payloads })),
         Cmd::Test { args } => project::discover(cli.deploy.as_deref()).and_then(|p| {
             let status = std::process::Command::new("cargo")
                 .arg("test")

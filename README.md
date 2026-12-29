@@ -347,7 +347,19 @@ Every line has a trace ID that stays the same from a request to the messages it 
 the tables it changes and the private apps it calls, so `rondine logs prod --trace <id>` shows the
 whole story. Answers carry it in the `rondine-trace-id` header.
 
-`Env::new().log_level(Level::Debug)` changes the lowest level written; it is `Info` otherwise.
+`Env::new().log_level(Level::Debug)` changes the lowest level written; it is `Info` otherwise. `Debug`
+adds a line for every table, bucket and queue operation and every request sent, without contents.
+
+To find a problem you can also log the contents of everything that goes in and out:
+
+```rust
+Env::new().log_payloads_until("2027-01-05T18:00:00Z") // at most 7 days ahead; stops by itself
+```
+
+Locally that is `rondine start --payloads`. Values of the app's secrets, and headers, fields and URL
+parameters such as `authorization`, `password` or `token`, are hidden. Name your own with
+`App::new("shop").sensitive(["iban", "birth_date"])`: all other personal data ends up in the logs.
+Keys of documents and files are always shown. Each body is cut at 8 KB.
 
 On Azure the lines go to an Application Insights resource that `rondine up` creates; you pay for the
 amount of logs. `azure::target("azure-eu").application_insights("/subscriptions/../components/shared")`

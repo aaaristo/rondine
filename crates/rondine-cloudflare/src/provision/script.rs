@@ -181,8 +181,10 @@ pub fn config_bindings(t: &TargetSpec, m: &ManifestSpec, index_db: Option<&str>,
     if let Some(text) = rondine::calls::addresses(&m.calls, &t.callees, |app, _| format!("service:{}", service_binding(app))) {
         out.push(ScriptBinding::PlainText { name: rondine::calls::CALLS_VAR.into(), text });
     }
-    if let Some(level) = t.vars.get(rondine::log::LEVEL_VAR) {
-        out.push(ScriptBinding::PlainText { name: rondine::log::LEVEL_VAR.into(), text: level.clone() });
+    for name in rondine::log::SETTINGS {
+        if let Some(value) = t.vars.get(name) {
+            out.push(ScriptBinding::PlainText { name: name.into(), text: value.clone() });
+        }
     }
     if t.private {
         out.push(ScriptBinding::PlainText { name: rondine::calls::PRIVATE_VAR.into(), text: "1".into() });

@@ -36,6 +36,7 @@ pub mod store;
 pub mod stream;
 pub mod table;
 pub mod time;
+pub mod watch;
 
 pub use app::App;
 pub use blob::{Blob, BlobRange, BlobRef, Bucket, PresignedRequest};

@@ -140,6 +140,14 @@ pub fn check(manifest: &Manifest, envs: &Environments) -> Vec<String> {
                 errs.push(p(format!("does not provide the secret `{}` (add `.secret(\"{}\")`)", s.name, s.name)));
             }
         }
+        if let Some(until) = &env.log_payloads_until {
+            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64);
+            match rondine::Timestamp::parse_rfc3339(until) {
+                None => errs.push(p(format!("logs payloads until `{until}`, which is not a time such as `2027-01-05T18:00:00Z`"))),
+                Some(t) if t.as_millis() - now > 7 * 86_400_000 => errs.push(p(format!("logs payloads until {until}; at most 7 days ahead are allowed"))),
+                Some(_) => {}
+            }
+        }
         if let Some(days) = env.wanted_backup_days().filter(|d| *d > 0) {
             for t in &env.targets {
                 let (ok, offers) = match t.provider() {

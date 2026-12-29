@@ -194,8 +194,10 @@ fn function_env(
             env.insert(v.name.clone(), value.clone());
         }
     }
-    if let Some(level) = t.vars.get(rondine::log::LEVEL_VAR) {
-        env.insert(rondine::log::LEVEL_VAR.to_owned(), level.clone());
+    for name in rondine::log::SETTINGS {
+        if let Some(value) = t.vars.get(name) {
+            env.insert(name.to_owned(), value.clone());
+        }
     }
     if t.private {
         env.insert(rondine::calls::PRIVATE_VAR.to_owned(), "1".to_owned());

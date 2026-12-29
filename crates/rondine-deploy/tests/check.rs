@@ -244,6 +244,18 @@ fn logs_are_kept_as_long_as_the_cloud_can() {
 }
 
 #[test]
+fn payloads_are_logged_for_a_limited_time() {
+    let app = App::new("shop");
+    let errs = |until: &str| check(&app.manifest(), &Environments::new().env("dev", Env::new().target(local::target()).log_payloads_until(until))).join("\n");
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as i64;
+    let ahead = |days: i64| rondine::Timestamp::from_millis(now + days * 86_400_000).to_string();
+    assert_eq!(errs(&ahead(6)), "");
+    assert_eq!(errs(&ahead(-6)), "", "an old one does nothing");
+    assert!(errs(&ahead(8)).contains("at most 7 days ahead"));
+    assert!(errs("tomorrow").contains("is not a time"));
+}
+
+#[test]
 fn the_log_level_is_described() {
     let level = |e: Env| describe(&app(), &Environments::new().env("dev", e)).environments[0].log_level;
     assert_eq!((level(Env::new()), level(Env::new().log_level(Level::Debug))), (None, Some(Level::Debug)));

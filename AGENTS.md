@@ -282,7 +282,10 @@ anything that serializes. Never log secrets or personal data. Rondine already lo
 message, change and scheduled run with its duration and error, so don't add lines for those. In tests,
 `LocalRuntime::builder(app).on_log(|line| ..)` gets the lines. `rondine logs <env> --trace <id>` follows
 one trace; it is read-only. `keep_logs(30.days())` on an AWS or Azure target sets how long logs are kept;
-an Azure target can also use `.application_insights("<resource ID>")` or `.no_logs()`.
+`.log_level(Level::Debug)` adds a line per table, bucket, queue and outbound operation. To see contents, use
+`rondine start --payloads` locally. In the cloud, `.log_payloads_until("<UTC time>")` puts personal data in the
+logs, so never add it unless the user asked; name confidential fields with `App::sensitive([..])`.
+On an Azure target you can also use `.application_insights("<resource ID>")` or `.no_logs()`.
 
 **Backups and restore:** `.production()` turns on 7 days of backups; `.backups(30.days())` changes it.
 `rondine restore <env> --to "<UTC time>"` makes a copy of the tables and changes nothing else;

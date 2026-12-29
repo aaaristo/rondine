@@ -241,6 +241,7 @@ pub struct App {
     secrets: Vec<SecretDescriptor>,
     calls: Vec<&'static str>,
     assets: crate::assets::Assets,
+    sensitive: Vec<&'static str>,
 }
 
 impl App {
@@ -258,6 +259,7 @@ impl App {
             secrets: Vec::new(),
             calls: Vec::new(),
             assets: Default::default(),
+            sensitive: Vec::new(),
         }
     }
 
@@ -276,6 +278,14 @@ impl App {
     /// Declares a secret; every environment must provide it from its secret store.
     pub fn secret(mut self, name: &'static str) -> Self {
         self.secrets.push(SecretDescriptor { name });
+        self
+    }
+
+    /// Fields that never show up in logged contents, in any body, document or message:
+    /// `.sensitive(["iban", "birth_date"])`. Case, `-` and `_` make no difference. See [`crate::watch`]
+    /// for what is hidden anyway.
+    pub fn sensitive(mut self, fields: impl IntoIterator<Item = &'static str>) -> Self {
+        self.sensitive.extend(fields);
         self
     }
 
@@ -507,17 +517,39 @@ impl App {
 
     // ------------------------------------------------------------ dispatch
 
+    /// The context of one piece of work; it logs what the work does if the level asks for it.
+    async fn work(&self, ctx: &Ctx, trace: Option<Trace>) -> Ctx {
+        let ctx = ctx.for_work(trace);
+        if !ctx.logs(Level::Debug) {
+            return ctx;
+        }
+        if !crate::watch::payloads(&**ctx.platform()) {
+            return ctx.watched(None);
+        }
+        match crate::watch::secrets(&**ctx.platform(), self.secrets.iter().map(|s| s.name)).await {
+            Ok(secrets) => ctx.watched(Some(crate::watch::Hide::new(&self.sensitive, secrets))),
+            Err(e) => {
+                crate::warn!(ctx, "contents are not logged: a secret could not be read, so it could not be hidden", error = e.message());
+                ctx.watched(None)
+            }
+        }
+    }
+
     /// Routes and runs an HTTP request. Also answers browsers' preflight requests and adds the
     /// CORS headers for the websites the environment allows (see [`crate::cors`]).
     pub async fn handle_http(&self, ctx: &Ctx, req: RawRequest) -> RawResponse {
         // only callers the cloud has let in may name the trace; for others it is noted, not used
         let caller = req.header_str(TRACEPARENT).and_then(Trace::parse);
         let trusted = ctx.var(crate::calls::PRIVATE_VAR).is_some_and(|v| v == "1");
-        let ctx = &ctx.for_work(caller.filter(|_| trusted));
+        let ctx = &self.work(ctx, caller.filter(|_| trusted)).await;
+        let copy = ctx.watch.as_ref().map(|w| (w, crate::watch::Request::of(&req)));
         let (method, path, started) = (req.method.clone(), req.path.clone(), ctx.now());
         // the route, not the path: paths have customer numbers and the like in them
         let route = self.endpoints.iter().find(|e| e.method == method && match_route(e.path, &path).is_some()).map(|e| e.path);
         let res = self.answer_http(ctx, req).await.with_header(crate::log::TRACE_HEADER, &ctx.trace().id());
+        if let Some((w, req)) = copy {
+            w.received(&req, &res);
+        }
         let status = res.status.as_u16();
         // files and unknown paths are only noise, unless something broke
         let level = match (status, route) {
@@ -596,7 +628,10 @@ impl App {
     /// Delivers a change to the matching change handlers. Writes made in other regions
     /// only reach handlers registered with `origin = any`.
     pub async fn handle_change(&self, ctx: &Ctx, change: RawChange) -> Result<()> {
-        let ctx = &ctx.for_work(change.doc.meta.trace.as_deref().and_then(Trace::parse));
+        let ctx = &self.work(ctx, change.doc.meta.trace.as_deref().and_then(Trace::parse)).await;
+        if let Some(w) = &ctx.watch {
+            w.delivered("change", &change.table, || change.doc.body.clone().unwrap_or_default());
+        }
         let local = change.doc.meta.origin == ctx.region();
         let mut first_err = None;
         for h in self.change_handlers.iter().filter(|h| h.table == change.table) {
@@ -626,7 +661,10 @@ impl App {
     pub async fn handle_message(&self, ctx: &Ctx, mut message: RawMessage) -> Result<()> {
         let (trace, body) = crate::log::out_of_message(message.body);
         message.body = body;
-        let ctx = &ctx.for_work(trace);
+        let ctx = &self.work(ctx, trace).await;
+        if let Some(w) = &ctx.watch {
+            w.delivered("message", &message.queue, || serde_json::from_slice(&message.body).unwrap_or_else(|_| "(not valid JSON)".into()));
+        }
         let h = self
             .message_handlers
             .iter()
@@ -640,7 +678,7 @@ impl App {
 
     /// Runs a schedule by name.
     pub async fn handle_tick(&self, ctx: &Ctx, mut tick: Tick) -> Result<()> {
-        let ctx = &ctx.for_work(None);
+        let ctx = &self.work(ctx, None).await;
         tick.deadline = Timestamp::from_millis(ctx.now().as_millis() + crate::limits::MAX_TICK_DURATION.as_millis() as i64);
         let s = self
             .schedules
