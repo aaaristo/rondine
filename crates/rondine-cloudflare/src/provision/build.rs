@@ -247,9 +247,9 @@ pub fn wrapper_crate(app_package: &str, app_path: &Path, rondine_cloudflare_depe
 pub fn build_worker(crate_dir: &Path, target_dir: &Path, tools: &Tools) -> Result<PathBuf> {
     let worker_build = tools.ensure_worker_build()?;
     let lock = crate_dir.join("Cargo.lock");
-    if !lock.exists() {
-        run(Command::new("cargo").arg("generate-lockfile").current_dir(crate_dir), "cargo generate-lockfile")?;
-    }
+    // it may be a copy of the app's, which doesn't have what only the Worker needs; this adds what is
+    // missing and keeps the versions of the rest
+    run(Command::new("cargo").args(["metadata", "--format-version", "1", "--quiet"]).current_dir(crate_dir), "cargo metadata")?;
     let lock_text = std::fs::read_to_string(&lock).map_err(|e| Error::internal(format!("{}: {e}", lock.display())))?;
     let version = wasm_bindgen_version(&lock_text).ok_or_else(|| Error::invalid("the Worker crate does not depend on wasm-bindgen"))?;
     let wasm_bindgen = tools.ensure_wasm_bindgen(&version)?;
