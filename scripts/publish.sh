@@ -11,7 +11,7 @@ cd "$(dirname "$0")/.."
 
 CRATES=(
   rondine-macros rondine rondine-fetch rondine-workflows rondine-conformance rondine-deploy rondine-local
-  rondine-aws rondine-azure rondine-gcp rondine-cloudflare rondine-cli
+  rondine-aws rondine-azure rondine-gcp rondine-cloudflare rondine-embed rondine-cli
 )
 
 meta=$(cargo metadata --no-deps --format-version 1 --locked)

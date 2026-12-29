@@ -36,7 +36,7 @@ impl Header {
             return Err(Error::NotAModel("this version of Rondine can't read its format"));
         }
         let h = Header { vocab: n(1), hidden: n(2), layers: n(3), heads: n(4), inner: n(5), positions: n(6), trie: n(7), texts: n(8), pieces: n(9), words_at: n(10) };
-        let sane = h.heads > 0 && h.hidden > 0 && h.hidden % h.heads == 0 && h.positions > 1 && h.hidden <= 4096 && h.inner <= 16384 && h.layers <= 64 && h.trie % 4 == 0;
+        let sane = h.heads > 0 && h.hidden > 0 && h.hidden.is_multiple_of(h.heads) && h.positions > 1 && h.hidden <= 4096 && h.inner <= 16384 && h.layers <= 64 && h.trie.is_multiple_of(4);
         sane.then_some(h).ok_or(Error::NotAModel("its header makes no sense"))
     }
 
@@ -100,7 +100,7 @@ impl Reader<'_> {
     }
     fn u32s(&mut self, n: usize) -> Result<Vec<u32>, Error> {
         let r = self.take(n * 4)?;
-        Ok(self.data[r].chunks_exact(4).map(|b| u32::from_le_bytes(b.try_into().expect("4 bytes"))).collect())
+        Ok(self.data[r].as_chunks::<4>().0.iter().map(|b| u32::from_le_bytes(*b)).collect())
     }
     fn f32s(&mut self, n: usize) -> Result<Vec<f32>, Error> {
         Ok(self.u32s(n)?.into_iter().map(f32::from_bits).collect())
