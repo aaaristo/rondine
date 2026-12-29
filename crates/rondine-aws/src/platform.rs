@@ -70,6 +70,9 @@ impl Platform for AwsPlatform {
     fn fetch(&self, req: rondine::fetch::FetchRequest) -> rondine::BoxFuture<'static, rondine::Result<rondine::fetch::FetchResponse>> {
         rondine_fetch::fetch(req)
     }
+    fn fetch_stream(&self, req: rondine::fetch::FetchRequest) -> rondine::BoxFuture<'static, rondine::Result<rondine::fetch::FetchStream>> {
+        rondine_fetch::fetch_stream(req)
+    }
     fn call(&self, address: &str, req: rondine::fetch::FetchRequest) -> rondine::BoxFuture<'static, rondine::Result<rondine::fetch::FetchResponse>> {
         Box::pin(crate::lambda::call(self.lambda.clone(), address.to_owned(), req))
     }

@@ -19,13 +19,24 @@
 //! [`DEFAULT_FETCH_TIMEOUT`]). Redirects are followed. A response with an error status is still
 //! `Ok`; call [`FetchResponse::error_for_status`] to turn it into an error. Workers allows a
 //! limited number of outbound requests per invocation (50 on the free plan).
+//!
+//! [`Fetch::stream`] gives the response while it arrives, for answers that are long or slow:
+//!
+//! ```ignore
+//! let mut res = ctx.fetch(Method::GET, url).timeout(60.seconds()).stream().await?;
+//! while let Some(chunk) = res.body.next().await {
+//!     let chunk = chunk?;
+//! }
+//! ```
 
 use crate::ctx::Platform;
 use crate::error::{Error, Result};
 use crate::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
-use crate::limits::{DEFAULT_FETCH_TIMEOUT, MAX_BODY_BYTES, MAX_FETCH_RESPONSE_BYTES, MAX_FETCH_TIMEOUT};
+use crate::limits::{DEFAULT_FETCH_TIMEOUT, MAX_BODY_BYTES, MAX_FETCH_RESPONSE_BYTES, MAX_FETCH_TIMEOUT, MAX_STREAM_DURATION};
 use crate::BoxFuture;
 use bytes::Bytes;
+use futures::future::{select, Either};
+use futures::stream::{BoxStream, StreamExt};
 use serde::{de::DeserializeOwned, Serialize};
 use std::future::IntoFuture;
 use std::sync::Arc;
@@ -79,6 +90,74 @@ impl FetchResponse {
             Err(Error::invalid(msg))
         }
     }
+}
+
+/// A response whose body is still arriving. Dropping it ends the request.
+pub struct FetchStream {
+    pub status: StatusCode,
+    pub headers: HeaderMap,
+    pub body: BoxStream<'static, Result<Bytes>>,
+}
+
+impl FetchStream {
+    pub fn header_str(&self, name: &str) -> Option<&str> {
+        self.headers.get(name).and_then(|v| v.to_str().ok())
+    }
+    /// Waits for the rest of the body.
+    pub async fn collect(mut self) -> Result<FetchResponse> {
+        let mut body = Vec::new();
+        while let Some(chunk) = self.body.next().await {
+            body.extend_from_slice(&chunk?);
+        }
+        Ok(FetchResponse { status: self.status, headers: self.headers, body: body.into() })
+    }
+}
+
+impl From<FetchResponse> for FetchStream {
+    fn from(r: FetchResponse) -> Self {
+        FetchStream { status: r.status, headers: r.headers, body: crate::http::Body::Full(r.body).into_stream() }
+    }
+}
+
+impl std::fmt::Debug for FetchStream {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FetchStream").field("status", &self.status).field("headers", &self.headers).finish_non_exhaustive()
+    }
+}
+
+/// `work`, unless it takes longer than `limit`.
+async fn within<T>(platform: &dyn Platform, limit: Duration, work: impl std::future::Future<Output = T> + Unpin) -> Option<T> {
+    match select(work, platform.sleep(limit)).await {
+        Either::Left((done, _)) => Some(done),
+        Either::Right(_) => None,
+    }
+}
+
+/// Ends `body` with an error if it pauses for longer than `pause`, or is larger or slower than the portable limits.
+fn limited(platform: Arc<dyn Platform>, body: BoxStream<'static, Result<Bytes>>, pause: Duration) -> BoxStream<'static, Result<Bytes>> {
+    let ends = platform.now().as_millis() + MAX_STREAM_DURATION.as_millis() as i64;
+    futures::stream::unfold(Some((body, 0)), move |state| {
+        let platform = platform.clone();
+        async move {
+            let (mut body, mut size) = state?;
+            let left = Duration::from_millis((ends - platform.now().as_millis()).max(0) as u64);
+            let failed = match within(&*platform, pause.min(left), body.next()).await {
+                Some(None) => return None,
+                Some(Some(Ok(chunk))) => {
+                    size += chunk.len();
+                    if size <= MAX_FETCH_RESPONSE_BYTES {
+                        return Some((Ok(chunk), Some((body, size))));
+                    }
+                    Error::limit_exceeded("fetch response is larger than the portable 20 MB")
+                }
+                Some(Some(Err(e))) => e,
+                None if left <= pause => Error::unavailable("the response took longer than the portable 14 minutes"),
+                None => Error::unavailable(format!("the response paused for more than {} ms", pause.as_millis())),
+            };
+            Some((Err(failed), None))
+        }
+    })
+    .boxed()
 }
 
 /// A request being built by [`Ctx::fetch`](crate::Ctx::fetch); `.await` it to send.
@@ -158,6 +237,26 @@ impl Fetch {
         Ok(req)
     }
 
+    /// Sends the request and returns as soon as the answer starts. Its body arrives chunk by chunk, up to
+    /// [`MAX_FETCH_RESPONSE_BYTES`] and for up to [`MAX_STREAM_DURATION`]. Here the timeout is for the wait
+    /// until the answer starts, and for each pause in it.
+    pub async fn stream(self) -> Result<FetchStream> {
+        let platform = self.platform.clone();
+        let req = self.checked_url()?;
+        let (pause, url) = (req.timeout, req.url.clone());
+        let res = within(&*platform, pause, platform.fetch_stream(req)).await;
+        let res = res.unwrap_or_else(|| Err(Error::unavailable(format!("request to {url} timed out"))))?;
+        Ok(FetchStream { status: res.status, headers: res.headers, body: limited(platform, res.body, pause) })
+    }
+
+    fn checked_url(self) -> Result<FetchRequest> {
+        let req = self.checked()?;
+        if !(req.url.starts_with("https://") || req.url.starts_with("http://")) {
+            return Err(Error::invalid(format!("fetch needs an absolute http(s) URL, got `{}`", req.url)));
+        }
+        Ok(req)
+    }
+
     /// At most [`MAX_FETCH_TIMEOUT`]. A request to the app still ends with its endpoint's own timeout.
     pub fn timeout(mut self, d: Duration) -> Self {
         self.req.timeout = d;
@@ -171,11 +270,7 @@ impl IntoFuture for Fetch {
     fn into_future(self) -> Self::IntoFuture {
         Box::pin(async move {
             let platform = self.platform.clone();
-            let req = self.checked()?;
-            if !(req.url.starts_with("https://") || req.url.starts_with("http://")) {
-                return Err(Error::invalid(format!("fetch needs an absolute http(s) URL, got `{}`", req.url)));
-            }
-            let res = platform.fetch(req).await?;
+            let res = platform.fetch(self.checked_url()?).await?;
             if res.body.len() > MAX_FETCH_RESPONSE_BYTES {
                 return Err(Error::limit_exceeded("fetch response is larger than the portable 20 MB"));
             }

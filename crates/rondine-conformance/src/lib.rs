@@ -938,6 +938,12 @@ async fn fetch_outbound(h: Arc<dyn Harness>) -> R {
     ensure!(res.status == StatusCode::OK, "fetch answered {}", res.status);
     let body: serde_json::Value = res.json().map_err(e2s)?;
     ensure!(body["greeting"] == "hello", "fetch got {body}");
+    let res = ctx.fetch(Method::GET, &url).stream().await.map_err(e2s)?;
+    ensure!(res.status == StatusCode::OK, "streamed fetch answered {}", res.status);
+    let streamed: serde_json::Value = res.collect().await.map_err(e2s)?.json().map_err(e2s)?;
+    ensure!(streamed["greeting"] == "hello", "streamed fetch got {streamed}");
+    // an app may stop reading at any time
+    drop(ctx.fetch(Method::GET, &url).stream().await.map_err(e2s)?);
     kind(ctx.fetch(Method::GET, "ftp://example.com").await, ErrorKind::Invalid)?;
     kind(ctx.fetch(Method::GET, &url).timeout(rondine::limits::MAX_FETCH_TIMEOUT + Duration::from_secs(1)).await, ErrorKind::Invalid)?;
     Ok(Outcome::Passed)

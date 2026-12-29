@@ -104,6 +104,15 @@ impl Platform for LocalPlatform {
             None => rondine_fetch::fetch(req),
         }
     }
+    fn fetch_stream(&self, req: FetchRequest) -> BoxFuture<'static, Result<rondine::fetch::FetchStream>> {
+        match &self.fetch_handler {
+            Some(h) => {
+                let answer = h(req);
+                Box::pin(async move { Ok(answer.await?.into()) })
+            }
+            None => rondine_fetch::fetch_stream(req),
+        }
+    }
     fn call(&self, address: &str, req: FetchRequest) -> BoxFuture<'static, Result<FetchResponse>> {
         let app = address.strip_prefix("test:").and_then(|name| self.called_apps.get(name)).cloned();
         let address = address.to_owned();

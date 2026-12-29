@@ -1,6 +1,6 @@
 use crate::blob::{BlobStore, Bucket, BucketHandle};
 use crate::entity::Entity;
-use crate::fetch::{Fetch, FetchRequest, FetchResponse};
+use crate::fetch::{Fetch, FetchRequest, FetchResponse, FetchStream};
 use crate::http::Method;
 use crate::error::{Error, Result};
 use crate::id::Ulid;
@@ -41,6 +41,12 @@ pub trait Platform: Send + Sync + 'static {
     /// URL, timeout and body size; adapters apply the timeout and follow redirects. Network
     /// failures and timeouts are `Unavailable`.
     fn fetch(&self, req: FetchRequest) -> BoxFuture<'static, Result<FetchResponse>>;
+    /// The same, but returns when the answer starts. The core applies the timeouts and limits to it;
+    /// `req.timeout` is the longest pause, not the time for all of it. Dropping the body ends the request.
+    fn fetch_stream(&self, req: FetchRequest) -> BoxFuture<'static, Result<FetchStream>> {
+        let sent = self.fetch(req);
+        Box::pin(async move { Ok(sent.await?.into()) })
+    }
     /// Calls another app with the cloud's own identity (see [`crate::calls`]). `address` is what this
     /// adapter's provisioner wrote; `req.url` is only the path and query. Must not repeat the
     /// request by itself. Failing to reach the app is `Unavailable`.

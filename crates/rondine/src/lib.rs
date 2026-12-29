@@ -65,7 +65,7 @@ pub type BoxFuture<'a, T> = futures::future::BoxFuture<'a, T>;
 pub mod prelude {
     pub use crate::app::App;
     pub use crate::blob::{Blob, BlobInfo, BlobRange, BlobRef, PresignedRequest};
-    pub use crate::fetch::FetchResponse;
+    pub use crate::fetch::{FetchResponse, FetchStream};
     pub use crate::change::Change;
     pub use crate::ctx::Ctx;
     pub use crate::entity::{Doc, Meta};

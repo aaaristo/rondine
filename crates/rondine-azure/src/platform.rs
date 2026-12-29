@@ -154,6 +154,9 @@ impl Platform for AzurePlatform {
     fn fetch(&self, req: rondine::fetch::FetchRequest) -> rondine::BoxFuture<'static, rondine::Result<rondine::fetch::FetchResponse>> {
         rondine_fetch::fetch(req)
     }
+    fn fetch_stream(&self, req: rondine::fetch::FetchRequest) -> rondine::BoxFuture<'static, rondine::Result<rondine::fetch::FetchStream>> {
+        rondine_fetch::fetch_stream(req)
+    }
     /// `key:<secret>@<url>`: a request with a function key from the Key Vault.
     /// `entra:<client id>@<url>`: a request with a token of the managed identity for that app
     /// registration.

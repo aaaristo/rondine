@@ -109,6 +109,9 @@ impl Platform for GcpPlatform {
     fn fetch(&self, req: rondine::fetch::FetchRequest) -> rondine::BoxFuture<'static, rondine::Result<rondine::fetch::FetchResponse>> {
         rondine_fetch::fetch(req)
     }
+    fn fetch_stream(&self, req: rondine::fetch::FetchRequest) -> rondine::BoxFuture<'static, rondine::Result<rondine::fetch::FetchStream>> {
+        rondine_fetch::fetch_stream(req)
+    }
     /// `run:<service URL>`: a request with an identity token of this service's account.
     fn call(&self, address: &str, mut req: rondine::fetch::FetchRequest) -> rondine::BoxFuture<'static, rondine::Result<rondine::fetch::FetchResponse>> {
         let (metadata, address) = (self.metadata.clone(), address.to_owned());
