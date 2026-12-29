@@ -112,6 +112,18 @@ fn number(v: &Value) -> Option<u64> {
     v.as_u64().or_else(|| v.as_str().and_then(|s| s.trim_matches('"').parse().ok()))
 }
 
+/// Azure's front end puts these on every request from outside, and a client can't take them away. The
+/// host calls triggers directly, so an invocation has none of them.
+const OUTSIDE: [&str; 7] = ["x-forwarded-for", "x-forwarded-host", "x-forwarded-proto", "x-arr-log-id", "x-arr-ssl", "client-ip", "disguised-host"];
+
+/// The function a request from the host invokes. Requests from outside reach this server with their own
+/// path, so without this check anyone could send queue messages, ticks and changes.
+fn invoked<'a>(method: &rondine::http::Method, path: &'a str, headers: &rondine::http::HeaderMap) -> Option<&'a str> {
+    let function = path.trim_start_matches('/');
+    let ours = method == rondine::http::Method::POST && !OUTSIDE.iter().any(|h| headers.contains_key(*h)) && parse_function(function).is_some();
+    ours.then_some(function)
+}
+
 /// The app plus everything it runs with.
 pub struct Handler {
     pub app: Arc<App>,
@@ -220,8 +232,7 @@ impl Handler {
 
     /// Routes one request from the Functions host: a trigger invocation or a forwarded HTTP request.
     pub async fn route(&self, req: RawRequest) -> RawResponse {
-        let function = req.path.trim_start_matches('/');
-        if req.method == rondine::http::Method::POST && parse_function(function).is_some() {
+        if let Some(function) = invoked(&req.method, &req.path, &req.headers) {
             let payload: Value = match serde_json::from_slice(&req.body) {
                 Ok(v) => v,
                 Err(e) => return ApiError::bad_request(format!("invalid invocation payload: {e}")).into_response(),
@@ -246,7 +257,7 @@ impl Handler {
     async fn handle_hyper(&self, req: hyper::Request<hyper::body::Incoming>) -> hyper::Response<ResBody> {
         let (parts, body) = req.into_parts();
         let uri = parts.uri.path_and_query().map(|p| p.as_str().to_owned()).unwrap_or_else(|| "/".to_owned());
-        let invocation = parts.method == hyper::Method::POST && parse_function(parts.uri.path().trim_start_matches('/')).is_some();
+        let invocation = invoked(&parts.method, parts.uri.path(), &parts.headers).is_some();
         let limit = if invocation { MAX_INVOCATION_BYTES } else { MAX_BODY_BYTES };
         let res = match Limited::new(body, limit).collect().await {
             Ok(collected) => {
@@ -321,6 +332,19 @@ mod tests {
         }
         assert_eq!(parse_function("customers"), None);
         assert_eq!(parse_function(HTTP_FUNCTION), None);
+    }
+
+    #[test]
+    fn requests_from_outside_invoke_nothing() {
+        use rondine::http::{HeaderMap, HeaderValue, Method};
+        let none = HeaderMap::new();
+        assert_eq!(invoked(&Method::POST, "/rondine-tick-expire", &none), Some("rondine-tick-expire"));
+        assert_eq!(invoked(&Method::GET, "/rondine-tick-expire", &none), None);
+        assert_eq!(invoked(&Method::POST, "/customers", &none), None);
+        for h in OUTSIDE {
+            let headers = HeaderMap::from_iter([(h.parse().unwrap(), HeaderValue::from_static(""))]);
+            assert_eq!(invoked(&Method::POST, "/rondine-queue-render-invoice", &headers), None, "{h}");
+        }
     }
 
     #[test]
