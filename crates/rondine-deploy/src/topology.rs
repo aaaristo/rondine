@@ -246,7 +246,7 @@ pub struct Env {
     pub allowed_origins: std::collections::BTreeSet<String>,
     /// Takes the data lock off (see [`Env::allow_data_deletion`]).
     pub allow_data_deletion: bool,
-    /// Days of backups: 0 for none, `None` for the default ([`DEFAULT_BACKUP_DAYS`] in production).
+    /// Days of backups: 0 for none, `None` for the default (`DEFAULT_BACKUP_DAYS` in production).
     pub backup_days: Option<u32>,
     /// The lowest level of log lines that is written; `None` is `info`.
     pub log_level: Option<rondine::log::Level>,
