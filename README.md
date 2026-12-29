@@ -180,6 +180,8 @@ aws::target("aws").memory_mb(1024).max_instances(20).always_on(1)
 - `always_on` instances answer without a start-up delay, and cost money also while nobody uses the app. On AWS
   they get an address of their own, which `rondine up` prints; the first one keeps working without them.
 - On AWS, `max_instances` reserves them for this app, and AWS refuses if too few remain for other functions.
+  New accounts have a limit of 10, which leaves nothing for `max_instances` or `always_on`: ask for more
+  "Concurrent executions" of Lambda in Service Quotas first. `rondine preview` checks it.
 - An app that needs more than 128 MB doesn't fit on Cloudflare. `rondine preview` reminds you, and an
   environment with both has to say `.memory_may_differ()`.
 

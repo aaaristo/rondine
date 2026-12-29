@@ -624,6 +624,7 @@ pub async fn plan(c: &Clients, t: &TargetSpec, m: &ManifestSpec, artifact_hash: 
     // compute
     let function = n.function();
     let func = function_info(c, &function).await?;
+    instances_fit(c, &t.compute, &func.as_ref().map(compute_of).unwrap_or_default()).await?;
     match &func {
         None => steps.push(step("function", "app", &function, Change::Create)),
         Some(f) => {
@@ -897,6 +898,45 @@ async fn has_alias(c: &Clients, function: &str) -> Result<bool> {
 
 /// Sets the scaling, after the function has its new code and configuration. Whether requests should go to
 /// the alias. What Rondine never set is left alone.
+/// The fewest instances AWS keeps for functions without a reservation. It is 100 in accounts with the usual
+/// limit, and 10 in new ones, so below 10 AWS refuses in any case.
+const UNRESERVED_MIN: i64 = 10;
+
+fn too_few_instances(setting: &str, n: u32, why: &str) -> Error {
+    Error::invalid(format!(
+        "AWS does not accept `{setting}({n})`: it takes these instances from the limit all functions in the Region share, and too few would remain. \
+         Ask for a higher \"Concurrent executions\" of Lambda in Service Quotas, or remove `{setting}` ({why})"
+    ))
+}
+
+/// The setting that takes instances from the shared limit. Always-on ones are part of the maximum if there is one.
+fn takes(compute: &Compute) -> Option<(&'static str, u32)> {
+    compute.max_instances.map(|n| ("max_instances", n)).or(compute.always_on.map(|n| ("always_on", n)))
+}
+
+fn check_instances(want: &Compute, had: &Compute, limit: i64, unreserved: i64) -> Result<()> {
+    let Some((setting, n)) = takes(want) else { return Ok(()) };
+    let had = takes(had).map_or(0, |(_, n)| n as i64);
+    if n as i64 > had && unreserved + had - (n as i64) < UNRESERVED_MIN {
+        return Err(too_few_instances(setting, n, &format!("the limit is {limit}, {unreserved} of them are free, and at least {UNRESERVED_MIN} must stay free")));
+    }
+    Ok(())
+}
+
+/// Says before anything changes that AWS will refuse the instances.
+async fn instances_fit(c: &Clients, want: &Compute, had: &Compute) -> Result<()> {
+    if takes(want).is_none() {
+        return Ok(());
+    }
+    // without the permission to look, AWS answers when the setting is made
+    let Ok(out) = c.lambda.get_account_settings().send().await else { return Ok(()) };
+    let Some(l) = out.account_limit() else { return Ok(()) };
+    match l.unreserved_concurrent_executions() {
+        Some(free) => check_instances(want, had, l.concurrent_executions() as i64, free as i64),
+        None => Ok(()),
+    }
+}
+
 async fn ensure_compute(c: &Clients, function: &str, t: &TargetSpec, arn: &str, log: &(dyn Fn(String) + Sync)) -> Result<bool> {
     let had = function_info(c, function).await?.as_ref().map(compute_of).unwrap_or_default();
     let want = &t.compute;
@@ -904,7 +944,8 @@ async fn ensure_compute(c: &Clients, function: &str, t: &TargetSpec, arn: &str, 
 
     // always-on instances can't be more than the maximum, not even for a moment
     let shrinks = want.max_instances.is_some_and(|max| had.always_on.is_some_and(|on| on > max));
-    if alias && had.always_on.is_some() && (want.always_on.is_none() || shrinks) {
+    // asked for whatever the tag says: a deployment that stopped halfway may have left paid instances
+    if alias && (want.always_on.is_none() || shrinks) {
         ignore_missing(
             c.lambda.delete_provisioned_concurrency_config().function_name(function).qualifier(ALIAS).send().await,
             |e| e.is_resource_not_found_exception(),
@@ -914,11 +955,7 @@ async fn ensure_compute(c: &Clients, function: &str, t: &TargetSpec, arn: &str, 
     if let Some(n) = want.max_instances {
         c.lambda.put_function_concurrency().function_name(function).reserved_concurrent_executions(n as i32).send().await.map_err(|e| {
             match e.as_service_error() {
-                Some(s) if s.is_invalid_parameter_value_exception() => Error::invalid(format!(
-                    "AWS does not accept at most {n} instances: it reserves them for this app, and other functions in the Region must keep enough. \
-                     Ask AWS for a higher limit of concurrent executions, or remove `max_instances` ({})",
-                    s.meta().message().unwrap_or_default()
-                )),
+                Some(s) if s.is_invalid_parameter_value_exception() => too_few_instances("max_instances", n, s.meta().message().unwrap_or_default()),
                 _ => err("PutFunctionConcurrency")(e),
             }
         })?;
@@ -951,7 +988,10 @@ async fn ensure_compute(c: &Clients, function: &str, t: &TargetSpec, arn: &str, 
                 .provisioned_concurrent_executions(n as i32)
                 .send()
                 .await
-                .map_err(err("PutProvisionedConcurrencyConfig"))?;
+                .map_err(|e| match e.as_service_error() {
+                    Some(s) if s.is_invalid_parameter_value_exception() => too_few_instances("always_on", n, s.meta().message().unwrap_or_default()),
+                    _ => err("PutProvisionedConcurrencyConfig")(e),
+                })?;
             log(format!("{n} instance(s) always on; AWS takes a few minutes to start them"));
         }
         delete_old_versions(c, function, &version).await;
@@ -1574,6 +1614,22 @@ pub async fn down(c: &Clients, t: &TargetSpec, m: &ManifestSpec, delete_data: bo
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn instances_must_fit_in_the_shared_limit() {
+        let c = |max_instances, always_on| Compute { max_instances, always_on, ..Default::default() };
+        let none = c(None, None);
+        // a new account
+        assert!(check_instances(&c(None, Some(1)), &none, 10, 10).unwrap_err().message().contains("always_on(1)"));
+        assert!(check_instances(&c(Some(5), Some(1)), &none, 10, 10).unwrap_err().message().contains("max_instances(5)"));
+        assert!(check_instances(&none, &none, 10, 10).is_ok());
+        // the usual limit
+        assert!(check_instances(&c(Some(20), Some(1)), &none, 1000, 1000).is_ok());
+        // what the app already has counts, and taking fewer is always fine
+        assert!(check_instances(&c(Some(20), None), &c(Some(15), None), 30, 15).is_ok());
+        assert!(check_instances(&c(Some(21), None), &c(Some(15), None), 30, 15).is_err());
+        assert!(check_instances(&c(Some(10), None), &c(Some(15), None), 20, 5).is_ok());
+    }
 
     fn spec(env: &str) -> TargetSpec {
         TargetSpec {
