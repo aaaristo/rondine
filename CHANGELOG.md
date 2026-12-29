@@ -4,6 +4,20 @@ All notable changes to this project are documented in this file. All crates shar
 
 ## [Unreleased]
 
+## [0.0.5](https://github.com/aaaristo/rondine/compare/v0.0.4...v0.0.5) - 2026-12-29
+
+### Added
+
+- durable workflows, in the new crate `rondine-workflows` ([#8](https://github.com/aaaristo/rondine/pull/8))
+- *(cloudflare)* deploy with a Wrangler login when `CLOUDFLARE_API_TOKEN` is not set ([#8](https://github.com/aaaristo/rondine/pull/8))
+- `rondine logs` and `rondine metrics`, structured logs with a trace ID, and OpenTelemetry export ([#7](https://github.com/aaaristo/rondine/pull/7))
+
+### Fixed
+
+- *(aws)* `rondine down --delete-data` also deletes the app's secrets ([#8](https://github.com/aaaristo/rondine/pull/8))
+- *(azure)* a lost connection no longer ends a deployment or deletion ([#8](https://github.com/aaaristo/rondine/pull/8))
+- *(deploy)* `30.days()` works in deploy crates, as documented ([#8](https://github.com/aaaristo/rondine/pull/8))
+
 ## [0.0.4](https://github.com/aaaristo/rondine/compare/v0.0.3...v0.0.4) - 2026-12-28
 
 ### Added
