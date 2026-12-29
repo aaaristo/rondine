@@ -84,6 +84,8 @@ pub struct WireOp {
     #[serde(default)]
     pub indexes: Vec<IndexKey>,
     pub expires_at: Option<i64>,
+    #[serde(default)]
+    pub trace: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -137,6 +139,8 @@ pub struct WirePatch {
     pub set: Vec<(String, Value)>,
     #[serde(default)]
     pub add: Vec<(String, i64)>,
+    #[serde(default)]
+    pub trace: Option<String>,
 }
 
 impl From<&PatchOp> for WirePatch {
@@ -157,6 +161,7 @@ impl From<&PatchOp> for WirePatch {
             conditions: op.conditions.iter().map(|c| (c.field.clone(), test(&c.test))).collect(),
             set: op.set.clone(),
             add: op.add.clone(),
+            trace: op.trace.clone(),
         }
     }
 }
@@ -182,6 +187,7 @@ impl WirePatch {
             conditions: self.conditions.iter().map(|(f, t)| FieldCondition { field: f.clone(), test: test(t) }).collect(),
             set: self.set.clone(),
             add: self.add.clone(),
+            trace: self.trace.clone(),
         }
     }
 }
@@ -525,7 +531,7 @@ mod tests {
     use rondine::Timestamp;
 
     fn meta(ms: i64, c: u32, origin: &str) -> Meta {
-        Meta { etag: "e".into(), version: Hlc { millis: ms, counter: c }, origin: origin.into(), updated_at: Timestamp::from_millis(ms), deleted: false }
+        Meta { etag: "e".into(), version: Hlc { millis: ms, counter: c }, origin: origin.into(), updated_at: Timestamp::from_millis(ms), deleted: false, trace: None }
     }
 
     #[test]
@@ -606,7 +612,7 @@ mod tests {
         let r = PartitionRequest::Write {
             id: PartitionId::new("", "items", "g"),
             feeds: true,
-            ops: vec![WireOp { sk: "a".into(), put: None, condition: WireCondition::Etag("e".into()), indexes: vec![], expires_at: Some(5) }],
+            ops: vec![WireOp { sk: "a".into(), put: None, condition: WireCondition::Etag("e".into()), indexes: vec![], expires_at: Some(5), trace: Some("t".into()) }],
         };
         let back: PartitionRequest = serde_json::from_str(&serde_json::to_string(&r).unwrap()).unwrap();
         assert_eq!(back, r);
@@ -620,6 +626,7 @@ mod tests {
             ],
             set: vec![("s".into(), serde_json::json!("v"))],
             add: vec![("n".into(), -2)],
+            trace: None,
         };
         let r = PartitionRequest::Patch { id: PartitionId::new("", "items", "g"), feeds: false, patch: WirePatch::from(&op) };
         let back: PartitionRequest = serde_json::from_str(&serde_json::to_string(&r).unwrap()).unwrap();

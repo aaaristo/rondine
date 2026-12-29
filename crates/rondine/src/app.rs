@@ -596,7 +596,7 @@ impl App {
     /// Delivers a change to the matching change handlers. Writes made in other regions
     /// only reach handlers registered with `origin = any`.
     pub async fn handle_change(&self, ctx: &Ctx, change: RawChange) -> Result<()> {
-        let ctx = &ctx.for_work(None);
+        let ctx = &ctx.for_work(change.doc.meta.trace.as_deref().and_then(Trace::parse));
         let local = change.doc.meta.origin == ctx.region();
         let mut first_err = None;
         for h in self.change_handlers.iter().filter(|h| h.table == change.table) {

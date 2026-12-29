@@ -175,6 +175,8 @@ pub struct PatchOp {
     pub conditions: Vec<FieldCondition>,
     pub set: Vec<(String, Value)>,
     pub add: Vec<(String, i64)>,
+    /// Goes into the new version's [`crate::entity::Meta::trace`].
+    pub trace: Option<String>,
 }
 
 impl PatchOp {
@@ -256,6 +258,7 @@ mod tests {
             conditions,
             set: set.into_iter().map(|(k, v)| (k.to_owned(), v)).collect(),
             add: add.into_iter().map(|(k, v)| (k.to_owned(), v)).collect(),
+            trace: None,
         }
     }
     fn c(field: &str, test: FieldTest) -> FieldCondition {

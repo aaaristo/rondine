@@ -25,6 +25,23 @@ fn panic_if_evaluated() -> u32 {
     panic!("a line below the level must not be evaluated")
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, Entity)]
+#[entity(table = "notes", partition_key = id)]
+struct Note {
+    id: String,
+}
+
+#[endpoint(POST "/notes")]
+async fn add_note(ctx: Ctx) -> Result<StatusCode> {
+    ctx.table::<Note>().put(&Note { id: "n".into() }).await?;
+    Ok(StatusCode::CREATED)
+}
+
+#[on_change(Note)]
+async fn note_changed(ctx: Ctx, _: Change<Note>) -> Result<()> {
+    ctx.send(Work { id: 1 }).await
+}
+
 #[endpoint(GET "/broken")]
 async fn broken(_: Ctx) -> Result<StatusCode> {
     Err(Error::internal("the password is hunter2"))
@@ -55,7 +72,7 @@ fn start(private: bool, vars: &[(&str, &str)]) -> (LocalRuntime, Lines) {
     if private {
         billing = billing.var(rondine::calls::PRIVATE_VAR, "1");
     }
-    let app = App::new("orders").endpoints(endpoints![order, broken]).on_message(work).calls("billing");
+    let app = App::new("orders").endpoints(endpoints![order, broken, add_note]).tables(tables![Note]).on_change(note_changed).on_message(work).calls("billing");
     let mut orders = LocalRuntime::builder(app).in_memory().called_app("billing", billing.build().unwrap()).on_log(collect(&lines));
     for (k, v) in vars {
         orders = orders.var(*k, *v);
@@ -82,6 +99,19 @@ async fn one_trace_from_the_request_to_the_other_app() {
     assert_eq!(lines[0].fields["order"], 7);
     assert_eq!((&lines[1].fields["status"], &lines[1].fields["kind"]), (&202.into(), &"http".into()));
     assert_eq!((lines[2].level, &lines[4].fields["attempt"]), (Level::Warn, &1.into()));
+}
+
+#[tokio::test]
+async fn a_change_continues_the_trace_of_its_write() {
+    let (orders, lines) = start(true, &[]);
+    let trace = |res: RawResponse| res.header_str(TRACE_HEADER).unwrap().to_owned();
+    for _ in 0..2 {
+        let id = trace(orders.call(RawRequest::new(Method::POST, "/notes")).await);
+        orders.drain().await.unwrap();
+        let lines = std::mem::take(&mut *lines.lock().unwrap());
+        assert!(lines.iter().any(|l| l.message == "change note_changed") && lines.iter().any(|l| l.message == "message work"));
+        assert!(lines.iter().all(|l| l.trace == id), "each write has its own trace: {lines:#?}");
+    }
 }
 
 #[tokio::test]

@@ -343,9 +343,9 @@ info!(ctx, "order paid", order = id, cents = total);
 every request, message, change and scheduled run, with its result and duration. It never logs bodies,
 headers or secrets. Failed requests answer with a general message; the reason is in the log.
 
-Every line has a trace ID that stays the same from a request to the messages it sends and the private
-apps it calls, so `rondine logs prod --trace <id>` shows the whole story. Answers carry it in the
-`rondine-trace-id` header. Handlers for table changes start a trace of their own.
+Every line has a trace ID that stays the same from a request to the messages it sends, the handlers of
+the tables it changes and the private apps it calls, so `rondine logs prod --trace <id>` shows the whole story. Answers carry it in the
+`rondine-trace-id` header.
 
 `Env::new().log_level(Level::Debug)` changes the lowest level written; it is `Info` otherwise.
 

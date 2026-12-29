@@ -9,7 +9,7 @@
 //! | `pk`, `sk` | partition and sort key as given (`sk` is what queries filter and order on) |
 //! | `body` | the document; absent on tombstones |
 //! | `ix` | `{ "<index>": { "pk", "sk", "o" } }`; `o` = index sort key + `\u{1}` + `pk` + `\u{1}` + `sk`, a unique order |
-//! | `m` | replication metadata `{ "ms", "c", "origin", "upd" }`: HLC millis and counter, origin region, update time (one field, so a partial update refreshes it with one operation) |
+//! | `m` | replication metadata `{ "ms", "c", "origin", "upd", "trace" }`: HLC millis and counter, origin region, update time, trace (one field, so a partial update refreshes it with one operation) |
 //! | `del` | whether this is a tombstone |
 //! | `exp` | expiry in epoch milliseconds (hides the item immediately) |
 //! | `ttl` | seconds until Cosmos deletes the item (container TTL is on, without a default) |
@@ -135,6 +135,7 @@ fn meta_field(meta: &Meta) -> Value {
         "c": meta.version.counter,
         "origin": meta.origin,
         "upd": meta.updated_at.as_millis(),
+        "trace": meta.trace,
     })
 }
 
@@ -150,6 +151,7 @@ pub fn meta_of(item: &Value) -> Result<Meta> {
         origin: string(m, origin)?.to_owned(),
         updated_at: Timestamp::from_millis(int(m, upd)?),
         deleted: item["del"].as_bool().unwrap_or(false),
+        trace: m["trace"].as_str().map(str::to_owned),
     })
 }
 
@@ -374,13 +376,13 @@ impl CosmosDocStore {
         *h = h.observe(v);
     }
 
-    fn next_meta(&self, now: Timestamp, deleted: bool) -> Meta {
+    fn next_meta(&self, now: Timestamp, deleted: bool, trace: &Option<String>) -> Meta {
         let hlc = {
             let mut h = self.hlc.lock().unwrap_or_else(|p| p.into_inner());
             *h = h.tick(now);
             *h
         };
-        Meta { etag: String::new(), version: hlc, origin: self.bindings.region.clone(), updated_at: now, deleted }
+        Meta { etag: String::new(), version: hlc, origin: self.bindings.region.clone(), updated_at: now, deleted, trace: trace.clone() }
     }
 
     fn item_for(&self, op: &WriteOp, meta: &Meta, now: Timestamp) -> Result<Value> {
@@ -477,7 +479,7 @@ impl DocStore for CosmosDocStore {
             let mut tried = None;
             if let Some(plan) = &native {
                 let now = now();
-                let meta = self.next_meta(now, false);
+                let meta = self.next_meta(now, false, &op.trace);
                 let (ms, c) = (meta.version.millis, meta.version.counter);
                 let mut condition = format!(
                     "FROM c WHERE c.del = false AND (NOT IS_DEFINED(c.exp) OR c.exp > {}) AND (NOT IS_DEFINED(c.m) OR c.m.ms < {ms} OR (c.m.ms = {ms} AND c.m.c < {c}))",
@@ -516,7 +518,7 @@ impl DocStore for CosmosDocStore {
             if tried.is_some_and(|v| current.version >= v) && !null_counter {
                 continue; // lost an HLC race (or the document changed): try the partial update again
             }
-            let meta = self.next_meta(now, false);
+            let meta = self.next_meta(now, false, &op.trace);
             let new_item = build_item(&op.pk, &op.sk, Some(&patched), &meta, &index_keys(&item), expires_at(&item), now)?;
             if let Some(etag) = self.put_over(&coll, &op.pk, Some(&item), &new_item).await? {
                 return Ok(StoredDoc { pk: op.pk, sk: op.sk, body: Some(patched), meta: Meta { etag, ..meta } });
@@ -557,12 +559,12 @@ impl DocStore for CosmosDocStore {
             let live = existing.as_ref().filter(|e| is_live(e, now));
             check(&op.condition, live, &op.table, &op.pk, &op.sk)?;
             if deleting && live.is_none() {
-                return Ok(self.next_meta(now, true)); // nothing to delete
+                return Ok(self.next_meta(now, true, &op.trace)); // nothing to delete
             }
             if let Some(e) = &existing {
                 self.observe(meta_of(e)?.version);
             }
-            let mut meta = self.next_meta(now, deleting);
+            let mut meta = self.next_meta(now, deleting, &op.trace);
             let item = self.item_for(&op, &meta, now)?;
             if let Some(etag) = self.put_over(&coll, &op.pk, existing.as_ref(), &item).await? {
                 meta.etag = etag;
@@ -612,7 +614,7 @@ impl DocStore for CosmosDocStore {
                 if let Some(e) = current {
                     self.observe(meta_of(e)?.version); // see `write`
                 }
-                let meta = self.next_meta(now, deleting);
+                let meta = self.next_meta(now, deleting, &op.trace);
                 if deleting && live.is_none() {
                     metas.push(meta); // nothing to delete
                     continue;
@@ -723,6 +725,7 @@ mod tests {
             origin: "azure-eu".into(),
             updated_at: Timestamp::from_millis(10),
             deleted: false,
+            trace: Some("t".into()),
         };
         let ix = vec![IndexKey { index: "by_x".into(), pk: "p".into(), sk: "s".into() }];
         let mut item = build_item("pk1", "", Some(&body), &meta, &ix, Some(Timestamp::from_millis(5_500)), Timestamp::from_millis(1_000)).unwrap();
@@ -758,6 +761,7 @@ mod tests {
             conditions: vec![FieldCondition { field: field.into(), test }],
             set: set.into_iter().map(|(k, v)| (k.to_owned(), v)).collect(),
             add: add.into_iter().map(|(k, v)| (k.to_owned(), v)).collect(),
+            trace: None,
         };
         let plan = native_patch(&op("color", FieldTest::Eq(json!("red")), vec![("note", json!("x"))], vec![("count", 5)])).unwrap();
         assert_eq!(plan.guards[0], r#"(IS_STRING(c.body["color"]) AND c.body["color"] = "red")"#);

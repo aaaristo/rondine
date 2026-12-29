@@ -51,6 +51,7 @@ pub(crate) const HLC_C: &str = "hc";
 pub(crate) const ORIGIN: &str = "o";
 pub(crate) const UPDATED: &str = "u";
 pub(crate) const DELETED: &str = "d";
+pub(crate) const TRACE: &str = "tr";
 /// Timestamp field the Firestore TTL policy deletes on (eventually).
 pub(crate) const EXP: &str = "exp";
 /// Epoch milliseconds, used to hide expired documents immediately.
@@ -139,6 +140,9 @@ pub(crate) fn build_fields(
     f.insert(ORIGIN.into(), string(&meta.origin));
     f.insert(UPDATED.into(), int(meta.updated_at.as_millis()));
     f.insert(DELETED.into(), boolean(meta.deleted));
+    if let Some(t) = &meta.trace {
+        f.insert(TRACE.into(), string(t));
+    }
     if let Some(exp) = expires_at {
         f.insert(EXP.into(), timestamp(exp));
         f.insert(EXP_MS.into(), int(exp.as_millis()));
@@ -160,6 +164,7 @@ pub(crate) fn meta_of(f: &Fields) -> Result<Meta> {
         origin: get_str(f, ORIGIN).ok_or_else(|| missing(ORIGIN))?.to_owned(),
         updated_at: Timestamp::from_millis(get_int(f, UPDATED).ok_or_else(|| missing(UPDATED))?),
         deleted: get_bool(f, DELETED).unwrap_or(false),
+        trace: get_str(f, TRACE).map(str::to_owned),
     })
 }
 
@@ -270,7 +275,7 @@ impl FirestoreDocs {
         *h = h.observe(v);
     }
 
-    fn next_meta(&self, now: Timestamp, deleted: bool) -> Meta {
+    fn next_meta(&self, now: Timestamp, deleted: bool, trace: &Option<String>) -> Meta {
         let hlc = {
             let mut h = self.hlc.lock().unwrap_or_else(|p| p.into_inner());
             *h = h.tick(now);
@@ -284,6 +289,7 @@ impl FirestoreDocs {
             origin: self.bindings.region.clone(),
             updated_at: now,
             deleted,
+            trace: trace.clone(),
         }
     }
 
@@ -323,7 +329,7 @@ impl FirestoreDocs {
             }
             return Err(condition_error(&condition, &op.table, &op.pk, &op.sk));
         }
-        let meta = self.next_meta(now, deleting);
+        let meta = self.next_meta(now, deleting, &op.trace);
         let fields = match &op.kind {
             WriteKind::Put(body) => build_fields(&op.pk, &op.sk, Some(body), &meta, &op.indexes, op.expires_at)?,
             WriteKind::Delete => build_fields(&op.pk, &op.sk, None, &meta, &[], Some(now + TOMBSTONE_TTL))?,
@@ -349,7 +355,7 @@ impl FirestoreDocs {
         }
         // patched fields never feed indexes or the expiry, so both carry over unchanged
         let expires_at = get_int(&current.fields, EXP_MS).map(Timestamp::from_millis);
-        let meta = self.next_meta(now, false);
+        let meta = self.next_meta(now, false, &op.trace);
         let fields = build_fields(&op.pk, &op.sk, Some(&patched), &meta, &index_keys(&current.fields), expires_at)?;
         let writes = self.version_writes(&op.table, name, fields, Some(&current), 0, now);
         Ok((writes, StoredDoc { pk: op.pk.clone(), sk: op.sk.clone(), body: Some(patched), meta }))
@@ -438,7 +444,7 @@ impl DocStore for FirestoreDocs {
             let now = now();
             let current = self.fs.batch_get(std::slice::from_ref(&name)).await.map_err(fs_err)?.remove(&name);
             let Some(p) = self.prepare(&op, &name, current.as_ref(), 0, now)? else {
-                return Ok(self.next_meta(now, true)); // nothing to delete
+                return Ok(self.next_meta(now, true, &op.trace)); // nothing to delete
             };
             match self.fs.commit(p.writes).await {
                 Ok(_) => return Ok(p.meta),
@@ -476,7 +482,7 @@ impl DocStore for FirestoreDocs {
                         writes.extend(p.writes);
                         metas.push(p.meta);
                     }
-                    None => metas.push(self.next_meta(now, true)),
+                    None => metas.push(self.next_meta(now, true, &op.trace)),
                 }
             }
             if writes.is_empty() {
@@ -604,6 +610,7 @@ mod tests {
             origin: "gcp-us".into(),
             updated_at: Timestamp::from_millis(10),
             deleted: false,
+            trace: Some("t".into()),
         };
         let ix = vec![IndexKey { index: "by_x".into(), pk: "p".into(), sk: "".into() }];
         let f = build_fields("pk1", "", Some(&body), &meta, &ix, Some(Timestamp::from_millis(5_000))).unwrap();

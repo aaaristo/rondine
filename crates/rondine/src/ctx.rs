@@ -84,7 +84,7 @@ impl Ctx {
 
     /// Typed access to the table of `T`.
     pub fn table<T: Entity>(&self) -> Table<T> {
-        Table::new(self.platform.docs())
+        Table::new(self.platform.docs(), Some(self.trace.traceparent()))
     }
 
     /// Typed access to bucket `B`.

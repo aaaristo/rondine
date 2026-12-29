@@ -150,6 +150,11 @@ async fn seen(ctx: &Ctx, kind: &str, id: &str) -> Result<Option<u32>> {
 
 #[on_change]
 async fn item_changed(ctx: Ctx, change: Change<Item>) -> Result<()> {
+    let key = match &change {
+        Change::Upsert(doc) => doc.key(),
+        Change::Delete(key) => key.clone(),
+    };
+    record(&ctx, "change-trace", &format!("{key}/{}", ctx.trace().id())).await?;
     match change {
         Change::Upsert(doc) => record(&ctx, "change", &format!("upsert/{}/{}/{}", doc.group, doc.id, doc.note)).await?,
         Change::Delete(key) => record(&ctx, "change", &format!("delete/{key}")).await?,
@@ -273,6 +278,7 @@ checks![
     queue_retry,
     queue_limits,
     change_feed,
+    change_trace,
     replication_apply,
     schedule_tick,
     config_and_secrets,
@@ -584,6 +590,32 @@ async fn change_feed(h: Arc<dyn Harness>) -> R {
     Ok(Outcome::Passed)
 }
 
+async fn change_trace(h: Arc<dyn Harness>) -> R {
+    // a change handler continues the trace of the write, however the write was made
+    let ctx = h.ctx();
+    let t = ctx.table::<Item>();
+    let (put, patched, deleted) = (Item::new("g", "put", "red", 1), Item::new("g", "patched", "red", 1), Item::new("g", "deleted", "red", 1));
+    t.batch(Item::partition(&"g".to_owned())).insert(&put).insert(&patched).insert(&deleted).commit().await.map_err(e2s)?;
+    h.drain().await.map_err(e2s)?;
+    let trace = ctx.trace().id();
+    let count = |id: &'static str| {
+        let (ctx, trace) = (ctx.clone(), trace.clone());
+        async move { seen(&ctx, "change-trace", &format!("g/{id}/{trace}")).await.map(|n| n.unwrap_or(0)).map_err(e2s) }
+    };
+    for id in ["put", "patched", "deleted"] {
+        ensure!(count(id).await? > 0, "the change of `{id}` in a batch lost its trace");
+    }
+    let before = (count("put").await?, count("patched").await?, count("deleted").await?);
+    t.put(&put).await.map_err(e2s)?;
+    t.patch(&patched.key()).set(field!(Item::note), &"new".to_owned()).await.map_err(e2s)?;
+    t.delete(&deleted.key()).await.map_err(e2s)?;
+    h.drain().await.map_err(e2s)?;
+    ensure!(count("put").await? > before.0, "a put lost its trace");
+    ensure!(count("patched").await? > before.1, "a patch lost its trace");
+    ensure!(count("deleted").await? > before.2, "a delete lost its trace");
+    Ok(Outcome::Passed)
+}
+
 async fn schedule_tick(h: Arc<dyn Harness>) -> R {
     h.tick("yearly").await.map_err(e2s)?;
     ensure!(seen(&h.ctx(), "tick", "yearly").await.map_err(e2s)?.is_some(), "schedule did not run");
@@ -614,6 +646,7 @@ async fn replication_apply(h: Arc<dyn Harness>) -> R {
                 origin: "elsewhere".into(),
                 updated_at: Timestamp::from_millis(millis),
                 deleted,
+                trace: None,
             },
             indexes: vec![IndexKey { index: "by_color".into(), pk: "green".into(), sk: 4i64.key_part() }],
             expires_at: None,

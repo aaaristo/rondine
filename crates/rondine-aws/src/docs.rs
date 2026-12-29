@@ -1,4 +1,4 @@
-use crate::attr::{self, Item, DELETED, ETAG, EXP_MS, HLC_C, HLC_MS, ORIGIN, PK, SK, UPDATED};
+use crate::attr::{self, Item, DELETED, ETAG, EXP_MS, HLC_C, HLC_MS, ORIGIN, PK, SK, TRACE, UPDATED};
 use crate::bindings::Bindings;
 use async_trait::async_trait;
 use aws_sdk_dynamodb::error::SdkError;
@@ -175,7 +175,7 @@ impl DynamoDocStore {
         DynamoDocStore { client, bindings, hlc: Mutex::new(Hlc::default()) }
     }
 
-    fn next_meta(&self, now: Timestamp, deleted: bool) -> Meta {
+    fn next_meta(&self, now: Timestamp, deleted: bool, trace: &Option<String>) -> Meta {
         let hlc = {
             let mut h = self.hlc.lock().unwrap_or_else(|p| p.into_inner());
             *h = h.tick(now);
@@ -187,6 +187,7 @@ impl DynamoDocStore {
             origin: self.bindings.region.clone(),
             updated_at: now,
             deleted,
+            trace: trace.clone(),
         }
     }
 
@@ -257,7 +258,7 @@ impl DynamoDocStore {
                 return Err(too_big(&op.table, size));
             }
             self.observe(doc.meta.version);
-            let meta = self.next_meta(now, false);
+            let meta = self.next_meta(now, false, &op.trace);
             let mut e = Names::default();
             let live = e.live(now);
             let (etag_name, etag_value) = (e.name(ETAG), e.value(Av::S(doc.meta.etag.clone())));
@@ -409,6 +410,8 @@ impl Names {
             (HLC_C, Av::N(meta.version.counter.to_string())),
             (ORIGIN, Av::S(meta.origin.clone())),
             (UPDATED, Av::N(meta.updated_at.as_millis().to_string())),
+            // never the one of the version before
+            (TRACE, meta.trace.clone().map_or(Av::Null(true), Av::S)),
         ]
         .into_iter()
         .map(|(attr, v)| format!("{} = {}", self.name(attr), self.value(v)))
@@ -457,7 +460,7 @@ impl DocStore for DynamoDocStore {
         let table = self.bindings.table(&op.table)?.to_owned();
         for attempt in 0..PATCH_ATTEMPTS {
             let now = now();
-            let meta = self.next_meta(now, false);
+            let meta = self.next_meta(now, false, &op.trace);
             let mut e = Names::default();
             let mut conds = vec![e.live(now)];
             for c in &op.conditions {
@@ -602,7 +605,7 @@ impl DocStore for DynamoDocStore {
         let table = self.bindings.table(&op.table)?;
         for attempt in 0..WRITE_ATTEMPTS {
             let now = now();
-            let meta = self.next_meta(now, deleting);
+            let meta = self.next_meta(now, deleting, &op.trace);
             let c = guarded(condition(&effective, now), &meta.version);
             let res = self
                 .client
@@ -660,7 +663,7 @@ impl DocStore for DynamoDocStore {
             let mut metas = Vec::with_capacity(ops.len());
             let mut items = Vec::with_capacity(ops.len());
             for op in &ops {
-                let meta = self.next_meta(now, matches!(op.kind, WriteKind::Delete));
+                let meta = self.next_meta(now, matches!(op.kind, WriteKind::Delete), &op.trace);
                 let c = guarded(condition(&op.condition, now), &meta.version);
                 let put = Put::builder()
                     .table_name(self.bindings.table(&op.table)?)
@@ -884,6 +887,7 @@ mod localstack_tests {
             conditions: conditions.into_iter().map(|(f, test)| FieldCondition { field: f.into(), test }).collect(),
             set: set.into_iter().map(|(k, v)| (k.to_owned(), v)).collect(),
             add: add.into_iter().map(|(k, v)| (k.to_owned(), v)).collect(),
+            trace: None,
         }
     }
 
@@ -896,6 +900,7 @@ mod localstack_tests {
             condition: Condition::None,
             indexes: vec![],
             expires_at: None,
+            trace: None,
         }
     }
 
