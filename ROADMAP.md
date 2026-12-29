@@ -13,6 +13,11 @@ if something here matters to you, or is missing, please
 - **Static files:** a web app's files at the same address as its API.
 - **Extensions:** an app can set up something Rondine doesn't know about.
 - **Calls between apps:** one app calls another in the same account, which can stay private.
+- **Logs, metrics and tracing:** `rondine logs` and `rondine metrics` for a deployed app, and one trace ID
+  that follows a request through queues, change handlers and calls to other apps. OpenTelemetry export is
+  optional.
+- **Durable workflows:** functions that save their progress step by step, survive crashes and can wait
+  for days without running, in the separate crate `rondine-workflows`.
 
 ## 1. Prove it on every cloud (almost done)
 
@@ -23,27 +28,17 @@ emulators.
 Alongside it, a smaller task: prebuilt downloads of the `rondine` command for macOS and Linux, so
 installing it no longer means compiling it.
 
-## 2. Logs, metrics and tracing
-
-`rondine logs` for an environment on any cloud, basic metrics without setup, and one trace ID that
-follows a request through queues, change handlers and calls to other apps.
-
-## 3. Durable workflows
-
-Functions that save their progress step by step, survive crashes and can wait for days without
-running. A separate crate on top of Rondine, with the same behavior on every cloud.
-
-## 4. Hosted models
+## 2. Hosted models
 
 Call a language or embedding model hosted by the cloud, with the cloud's own identity instead of an
 API key.
 
-## 5. Custom domains
+## 3. Custom domains
 
 Your own domain and certificate for an app, using what each cloud offers. Cloudflare in front of
 another cloud will be optional.
 
-## 6. Easier to start with
+## 4. Easier to start with
 
 A website with the documentation, and better guidance for coding agents.
 
