@@ -1291,10 +1291,7 @@ fn ask_aws_sign_in(target: &str, profile: &str) -> Result<AwsSignIn, String> {
 fn cloudflare_login(name: &str, env: &Env<'_>, t: &Value) -> Result<(), String> {
     let account = t["account"].as_str().ok_or_else(|| format!("{name}: declare the Cloudflare account id with `.account(..)`"))?;
     let tools = rondine_cloudflare::provision::Tools::for_project(&env.root);
-    if !tools.cf().exists() {
-        println!("{name}: installing cf, Cloudflare's CLI, in .rondine/tools…");
-    }
-    if let Err(e) = tools.ensure_cf() {
+    if let Err(e) = tools.ensure_cf(|| println!("{name}: installing cf, Cloudflare's CLI, in .rondine/tools…")) {
         println!("{name}: cannot use cf, so trying Wrangler instead: {}", e.message());
         return Ok(());
     }

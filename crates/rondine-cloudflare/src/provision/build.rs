@@ -99,12 +99,15 @@ impl Tools {
         self.root.join(format!("cf-{CF_VERSION}")).join("node_modules").join(".bin").join("cf")
     }
 
-    /// Installs `cf`, Cloudflare's CLI, if Node.js is recent enough for it.
-    pub fn ensure_cf(&self) -> Result<PathBuf> {
+    /// Installs `cf`, Cloudflare's CLI, if Node.js is recent enough for it. Calls `installing` first if that takes a download.
+    pub fn ensure_cf(&self, installing: impl FnOnce()) -> Result<PathBuf> {
         let out = Command::new("node").arg("--version").output().map_err(|e| Error::unavailable(format!("cf needs Node.js: {e}")))?;
         let version = String::from_utf8_lossy(&out.stdout).trim().to_owned();
         if node_version(&version).is_none_or(|v| v < CF_NODE) {
             return Err(Error::invalid(format!("cf needs Node.js {}.{} or later, this is {version}", CF_NODE.0, CF_NODE.1)));
+        }
+        if !self.cf().exists() {
+            installing();
         }
         self.npm_install("cf", CF_VERSION, self.cf())
     }
