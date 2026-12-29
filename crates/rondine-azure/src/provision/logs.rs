@@ -66,6 +66,26 @@ pub(super) async fn ensure(c: &Clients, t: &TargetSpec, ids: &Ids, n: &Names) ->
     connection(&made).map(Some).ok_or_else(|| Error::unavailable("Application Insights has no connection string"))
 }
 
+/// The table the app's lines are in.
+fn table(ids: &Ids, n: &Names) -> String {
+    format!("{}/tables/AppTraces", ids.workspace(n))
+}
+
+/// Whether `table` keeps lines for exactly `days`, also in long-term storage.
+fn kept(table: &Value, days: u32) -> bool {
+    let p = &table["properties"];
+    p["retentionInDays"] == days && p["totalRetentionInDays"] == days
+}
+
+/// Whether lines are kept for `days` already.
+pub(super) async fn keeps(c: &Clients, ids: &Ids, n: &Names, days: u32) -> Result<bool> {
+    Ok(c.arm.get(&table(ids, n), API_WORKSPACE).await?.is_some_and(|t| kept(&t, days)))
+}
+
+pub(super) async fn keep(c: &Clients, ids: &Ids, n: &Names, days: u32) -> Result<()> {
+    c.arm.patch(&table(ids, n), API_WORKSPACE, &json!({ "properties": { "retentionInDays": days, "totalRetentionInDays": days } })).await
+}
+
 /// Deletes the workspace for good: otherwise Azure keeps it, and its name, for 14 more days.
 pub(super) async fn delete(c: &Clients, ids: &Ids, n: &Names) -> Result<()> {
     c.arm.delete(&format!("{}?force=true", ids.workspace(n)), API_WORKSPACE).await
@@ -183,6 +203,13 @@ pub async fn logs(c: &Clients, t: &TargetSpec, q: &Query) -> Result<Vec<Stored>>
 mod tests {
     use super::*;
     use rondine::log::Level;
+
+    #[test]
+    fn retention_covers_long_term_storage() {
+        let table = |now: i64, total: i64| json!({ "properties": { "retentionInDays": now, "totalRetentionInDays": total } });
+        assert!(kept(&table(30, 30), 30));
+        assert!(!kept(&table(90, 90), 30) && !kept(&table(30, 90), 30));
+    }
 
     #[test]
     fn queries() {

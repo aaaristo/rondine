@@ -587,11 +587,17 @@ pub async fn plan(c: &Clients, t: &TargetSpec, m: &ManifestSpec, artifact_hash: 
     let have_storage = top("storage account", "Microsoft.Storage/storageAccounts", "blobs and queues", n.storage_account())?;
     let have_cosmos = top("cosmos account", "Microsoft.DocumentDB/databaseAccounts", "documents", n.cosmos_account())?;
     let have_vault = top("key vault", "Microsoft.KeyVault/vaults", "secrets", n.key_vault())?;
+    let mut have_logs = false;
     if t.logs == Logs::Managed {
-        top("log workspace", "Microsoft.OperationalInsights/workspaces", "logs", n.logs())?;
+        have_logs = top("log workspace", "Microsoft.OperationalInsights/workspaces", "logs", n.logs())?;
         top("application insights", "Microsoft.Insights/components", "logs", n.logs())?;
     }
     let _ = top("plan", "Microsoft.Web/serverfarms", "flex consumption", n.plan())?;
+    if let (Some(days), true) = (t.log_days, have_logs) {
+        if !logs::keeps(c, &ids, &n, days).await? {
+            steps.push(step("logs", "app", &n.logs(), Change::Update(format!("keep for {days} days"))));
+        }
+    }
 
     if t.logs != Logs::Managed && find("Microsoft.OperationalInsights/workspaces", &n.logs()).is_some() {
         steps.push(step("log workspace", "no longer used", &n.logs(), Change::Orphan));
@@ -1224,6 +1230,12 @@ pub async fn apply(c: &Clients, t: &TargetSpec, m: &ManifestSpec, artifact: &Art
     let insights = logs::ensure(c, t, &ids, &n).await?;
     if let Some(id) = logs::component(t, &ids, &n) {
         log(format!("application insights {}", id.rsplit('/').next().unwrap_or(&id)));
+    }
+    if let (Logs::Managed, Some(days)) = (&t.logs, t.log_days) {
+        if !logs::keeps(c, &ids, &n, days).await? {
+            logs::keep(c, &ids, &n, days).await?;
+            log(format!("logs, kept for {days} days"));
+        }
     }
     let settings = app_settings(t, &n, m, &access::access_of(&called), insights.as_deref());
     ensure_owned(c, t, "plan", &ids.plan(&n), API_WEB, &n.plan()).await?;

@@ -227,6 +227,23 @@ fn backups_fit_the_cloud() {
 }
 
 #[test]
+fn logs_are_kept_as_long_as_the_cloud_can() {
+    use rondine::prelude::*;
+    let app = App::new("shop");
+    let errs = |days: u64, azure: fn(azure::AzureTarget) -> azure::AzureTarget| {
+        let env = Env::new()
+            .target(aws::target("aws-eu").account("1").region("eu-west-1").keep_logs(std::time::Duration::from_secs(days * 86_400)))
+            .target(azure(azure::target("azure-eu").tenant("t").subscription("s").region("westeurope")).keep_logs(std::time::Duration::from_secs(days * 86_400)));
+        check(&app.manifest(), &Environments::new().env("prod", env)).join("\n")
+    };
+    assert_eq!(errs(30, |t| t), "");
+    let bad = errs(31, |t| t);
+    assert!(bad.contains("keeps logs for 31 days, but target `aws-eu` (aws) offers [1, 3,") && !bad.contains("azure-eu"), "{bad}");
+    assert!(errs(3, |t| t).contains("target `azure-eu` (azure) offers 4 to 730 days"));
+    assert!(errs(30, |t| t.no_logs()).contains("`keep_logs` only works with"));
+}
+
+#[test]
 fn the_log_level_is_described() {
     let level = |e: Env| describe(&app(), &Environments::new().env("dev", e)).environments[0].log_level;
     assert_eq!((level(Env::new()), level(Env::new().log_level(Level::Debug))), (None, Some(Level::Debug)));

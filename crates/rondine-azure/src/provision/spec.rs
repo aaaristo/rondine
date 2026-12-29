@@ -133,6 +133,8 @@ pub struct TargetSpec {
     pub lock_data: Option<bool>,
     /// Days of backups to keep: 0 turns them off, `None` leaves them as they are.
     pub backup_days: Option<u32>,
+    /// Days to keep logs; `None` leaves that as it is.
+    pub log_days: Option<u32>,
     /// The web app's static files; uploaded before the app switches to them.
     pub assets: Option<std::sync::Arc<rondine::assets::AssetSet>>,
     /// Only apps that declare a call to this one can reach it.
@@ -291,6 +293,7 @@ pub(crate) mod tests {
             data_since: None,
             lock_data: None,
             backup_days: None,
+            log_days: None,
             assets: None,
             private: false,
             app_registration: None,

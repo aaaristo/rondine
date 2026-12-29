@@ -7,6 +7,9 @@ use rondine::schedule::RunPolicy;
 use rondine::ResourceKind;
 use std::collections::HashSet;
 
+/// The periods CloudWatch Logs accepts.
+const AWS_LOG_DAYS: [u32; 22] = [1, 3, 5, 7, 14, 30, 60, 90, 120, 150, 180, 365, 400, 545, 731, 1096, 1827, 2192, 2557, 2922, 3288, 3653];
+
 /// Checks a topology against the app before anything is deployed.
 pub fn check(manifest: &Manifest, envs: &Environments) -> Vec<String> {
     let mut errs = Vec::new();
@@ -152,7 +155,20 @@ pub fn check(manifest: &Manifest, envs: &Environments) -> Vec<String> {
             }
         }
         for t in &env.targets {
+            let (days, ok, offers) = match t {
+                crate::Target::Aws(a) => (a.log_days, a.log_days.is_none_or(|d| AWS_LOG_DAYS.contains(&d)), format!("{AWS_LOG_DAYS:?} days")),
+                crate::Target::Azure(a) => (a.log_days, a.log_days.is_none_or(|d| (4..=730).contains(&d)), "4 to 730 days".to_owned()),
+                _ => continue,
+            };
+            if let (Some(days), false) = (days, ok) {
+                errs.push(p(format!("keeps logs for {days} days, but target `{}` ({}) offers {offers}", t.name(), t.provider())));
+            }
+        }
+        for t in &env.targets {
             let crate::Target::Azure(a) = t else { continue };
+            if a.log_days.is_some() && a.logs != crate::azure::Logs::Managed {
+                errs.push(p(format!("target `{}`: `keep_logs` only works with the Application Insights resource Rondine creates", a.name)));
+            }
             if let crate::azure::Logs::Existing(id) = &a.logs {
                 let parts: Vec<String> = id.split('/').map(str::to_lowercase).collect();
                 let shape = matches!(&parts[..], [e, s, _, g, _, p, k, c, _] if [e, s, g, p, k, c] == ["", "subscriptions", "resourcegroups", "providers", "microsoft.insights", "components"]);

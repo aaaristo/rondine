@@ -271,6 +271,7 @@ async fn target_ctx(app: &str, env: &Env<'_>, t: &Value, assets: Option<Arc<Asse
     let suffix = t["suffix"].as_str().map(str::to_owned);
     let lock_data = env.lock_data();
     let backup_days = env.json["backup_days"].as_u64().map(|d| d as u32);
+    let log_days = t["log_days"].as_u64().map(|d| d as u32);
     let private = env.json["private"] == true;
     let callees: BTreeMap<String, rondine::calls::Callee> = serde_json::from_value(env.json["callees"].clone()).unwrap_or_default();
     Ok(match Provider::of(t)? {
@@ -288,6 +289,7 @@ async fn target_ctx(app: &str, env: &Env<'_>, t: &Value, assets: Option<Arc<Asse
                 allowed_origins,
                 data: None,
                 lock_data,
+                log_days,
                 backup_days,
                 assets,
                 private,
@@ -313,6 +315,7 @@ async fn target_ctx(app: &str, env: &Env<'_>, t: &Value, assets: Option<Arc<Asse
                 data: None,
                 data_since: None,
                 lock_data,
+                log_days,
                 backup_days,
                 assets,
                 private,
