@@ -42,10 +42,12 @@ pub mod store;
 pub mod stream;
 pub mod table;
 pub mod time;
+pub mod upload;
 pub mod watch;
 
 pub use app::App;
 pub use blob::{Blob, BlobRange, BlobRef, Bucket, PresignedRequest};
+pub use upload::UploadRef;
 pub use change::Change;
 pub use ctx::{Ctx, Platform};
 pub use encrypted::Encrypted;
@@ -68,6 +70,7 @@ pub type BoxFuture<'a, T> = futures::future::BoxFuture<'a, T>;
 pub mod prelude {
     pub use crate::app::App;
     pub use crate::blob::{Blob, BlobInfo, BlobRange, BlobRef, PresignedRequest};
+    pub use crate::upload::UploadRef;
     pub use crate::fetch::{FetchResponse, FetchStream};
     pub use crate::change::Change;
     pub use crate::ctx::Ctx;

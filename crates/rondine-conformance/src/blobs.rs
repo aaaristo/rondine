@@ -1,10 +1,11 @@
-//! Blobs: basics and byte ranges.
+//! Blobs: basics, byte ranges and uploads in parts.
 
 use super::fixtures::{Files, OtherFiles};
 use super::{e2s, ensure, kind, Harness, Outcome, R};
 use rondine::prelude::*;
 use rondine::ErrorKind;
 use std::sync::Arc;
+use std::time::Duration;
 
 pub(super) async fn blobs_basic(h: Arc<dyn Harness>) -> R {
     let ctx = h.ctx();
@@ -56,5 +57,88 @@ pub(super) async fn blobs_range(h: Arc<dyn Harness>) -> R {
     check(b.get_last("range/data.bin", 5000).await.map_err(e2s)?, 0, 1000)?;
     kind(b.get_range("range/data.bin", 1000..).await, ErrorKind::Invalid)?;
     kind(b.get_range("range/missing.bin", 0..10).await, ErrorKind::NotFound)?;
+    Ok(Outcome::Passed)
+}
+
+/// A file uploaded in parts: in any order, one of them twice, and after an interruption.
+pub(super) async fn blobs_upload(h: Arc<dyn Harness>) -> R {
+    const PART: usize = rondine::limits::MIN_PART_BYTES as usize;
+    const KEY: &str = "up/a movie.mov";
+    let ctx = h.ctx();
+    let files = ctx.bucket::<Files>();
+    let data: Vec<u8> = (0..PART + 1000).map(|i| (i % 251) as u8).collect();
+    let upload = files.upload(KEY).content_type("video/quicktime").size(data.len() as u64).part_size(PART as u64).start().await.map_err(e2s)?;
+    ensure!(upload.part_count() == Some(2), "{:?} parts", upload.part_count());
+    ensure!(upload.parts().await.map_err(e2s)?.is_empty(), "parts before anything was uploaded");
+    upload.put_part(2, data[PART..].to_vec()).await.map_err(e2s)?;
+
+    // another request, which only has what was stored
+    let stored: rondine::UploadRef = serde_json::from_value(serde_json::to_value(upload.reference()).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
+    let upload = files.resume_upload(&stored).map_err(e2s)?;
+    kind(ctx.bucket::<OtherFiles>().resume_upload(&stored).map(|_| ()), ErrorKind::Invalid)?;
+    kind(upload.complete().await, ErrorKind::Invalid)?;
+    ensure!(files.head(KEY).await.map_err(e2s)?.is_none(), "the file is there although a part is missing");
+    kind(upload.put_part(1, "too short").await, ErrorKind::Invalid)?;
+    kind(upload.put_part(3, "x").await, ErrorKind::Invalid)?;
+
+    // the wrong bytes first, then the right ones, with a link if the harness's storage has an address
+    upload.put_part(1, vec![7u8; PART]).await.map_err(e2s)?;
+    let first = data[..PART].to_vec();
+    let link = upload.presign_part(1, 5.minutes()).await.map_err(e2s)?;
+    ensure!(link.method == "PUT" && link.url.starts_with("http") && link.expires_at > ctx.now(), "presigned part was {link:?}");
+    if h.fetch_url().is_some() {
+        let mut req = ctx.fetch(Method::PUT, &link.url).timeout(Duration::from_secs(20)).body(first);
+        for (k, v) in &link.headers {
+            req = req.header(k, v);
+        }
+        let res = req.await.map_err(e2s)?;
+        ensure!(res.status.is_success(), "the link answered {}: {}", res.status, String::from_utf8_lossy(&res.body));
+    } else {
+        upload.put_part(1, first).await.map_err(e2s)?;
+    }
+    let parts: Vec<(u32, u64)> = upload.parts().await.map_err(e2s)?.iter().map(|p| (p.number, p.size)).collect();
+    ensure!(parts == [(1, PART as u64), (2, 1000)], "parts {parts:?}");
+
+    let file = upload.complete().await.map_err(e2s)?;
+    let info = files.head(&file).await.map_err(e2s)?.ok_or("no file after complete")?;
+    ensure!(info.size == data.len() as u64 && info.content_type.as_deref() == Some("video/quicktime"), "the file is {info:?}");
+    let middle = files.get_range(&file, PART as u64 - 10..PART as u64 + 10).await.map_err(e2s)?;
+    ensure!(middle.bytes[..] == data[PART - 10..PART + 10], "the parts don't fit together");
+    kind(upload.parts().await, ErrorKind::NotFound)?;
+    kind(upload.complete().await, ErrorKind::NotFound)?;
+
+    // given up: the file from before stays
+    let upload = files.upload(KEY).start().await.map_err(e2s)?;
+    upload.put_part(1, "never").await.map_err(e2s)?;
+    upload.abort().await.map_err(e2s)?;
+    upload.abort().await.map_err(e2s)?;
+    kind(upload.put_part(2, "too late").await, ErrorKind::NotFound)?;
+    kind(upload.complete().await, ErrorKind::NotFound)?;
+    ensure!(files.head(KEY).await.map_err(e2s)?.map(|i| i.size) == Some(data.len() as u64), "an aborted upload changed the file");
+    Ok(Outcome::Passed)
+}
+
+/// Files written piece by piece, smaller and larger than one part.
+pub(super) async fn blobs_writer(h: Arc<dyn Harness>) -> R {
+    const PART: usize = rondine::limits::MIN_PART_BYTES as usize;
+    let files = h.ctx().bucket::<Files>();
+    for (key, pieces) in [("out/empty", 0), ("out/small", 3), ("out/one-part", 80), ("out/large", 81)] {
+        let mut out = files.writer(key).content_type("text/plain").part_size(PART as u64);
+        for n in 0..pieces {
+            out.write(vec![n as u8; PART / 80]).await.map_err(e2s)?;
+        }
+        ensure!(files.head(key).await.map_err(e2s)?.is_none(), "{key} is there before it is finished");
+        let file = out.finish().await.map_err(e2s)?;
+        let info = files.head(&file).await.map_err(e2s)?.ok_or("no file after finish")?;
+        ensure!(info.size == (pieces * (PART / 80)) as u64 && info.content_type.as_deref() == Some("text/plain"), "{key} is {info:?}");
+        if pieces > 0 {
+            let last = files.get_last(&file, 1).await.map_err(e2s)?;
+            ensure!(last.bytes[..] == [pieces as u8 - 1], "{key} ends with {:?}", last.bytes);
+        }
+    }
+    let mut out = files.writer("out/never").part_size(PART as u64);
+    out.write(vec![0u8; PART + 1]).await.map_err(e2s)?;
+    out.abort().await.map_err(e2s)?;
+    ensure!(files.head("out/never").await.map_err(e2s)?.is_none(), "an aborted file is there");
     Ok(Outcome::Passed)
 }

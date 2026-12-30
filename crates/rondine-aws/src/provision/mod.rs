@@ -26,6 +26,7 @@ mod spec;
 mod tables;
 mod target;
 
+pub use backup::uploads as ensure_uploads_expire;
 pub use buckets::{bucket_cors, ensure_bucket, ensure_bucket_cors};
 pub use cron::to_aws_cron;
 pub use lock::data_locked;

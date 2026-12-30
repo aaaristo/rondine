@@ -100,8 +100,14 @@ pub(super) async fn plan(c: &Clients, t: &TargetSpec, m: &ManifestSpec, n: &Name
         let physical = n.bucket(&b.name, account, &t.region);
         if c.s3.head_bucket().bucket(&physical).send().await.is_ok() {
             check_owner("bucket", &physical, &bucket_tags(c, &physical).await?, t)?;
-            let same = bucket_cors(&c.s3, &physical).await? == wanted_cors(&t.allowed_origins)?;
-            let change = if same { Change::Keep } else { Change::Update("websites that may use presigned URLs".into()) };
+            let mut changes = Vec::new();
+            if bucket_cors(&c.s3, &physical).await? != wanted_cors(&t.allowed_origins)? {
+                changes.push("websites that may use presigned URLs");
+            }
+            if backup::uploads(&c.s3, &physical, true).await? {
+                changes.push("delete unfinished uploads after 7 days");
+            }
+            let change = if changes.is_empty() { Change::Keep } else { Change::Update(changes.join(", ")) };
             steps.push(step("bucket", &b.name, &physical, change));
         } else {
             steps.push(step("bucket", &b.name, &physical, Change::Create));

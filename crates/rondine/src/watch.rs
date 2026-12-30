@@ -23,6 +23,7 @@ use crate::patch::PatchOp;
 use crate::queue::QueueStore;
 use crate::store::{DocStore, QueryPage, QueryRequest, ReplicatedWrite, StoredDoc, WriteKind, WriteOp};
 use crate::time::Timestamp;
+use crate::upload::{UploadAt, UploadPart};
 use crate::BoxFuture;
 use async_trait::async_trait;
 use bytes::Bytes;
@@ -654,6 +655,45 @@ impl BlobStore for Blobs {
         let started = self.w.platform.now();
         let done = self.inner.presign(bucket, key, method, expires_in).await;
         self.end("presign", bucket, key, started, &done, |l| l.field("method", &format!("{method:?}").to_uppercase()));
+        done
+    }
+    async fn create_upload(&self, bucket: &str, key: &str, content_type: Option<String>) -> Result<String> {
+        let started = self.w.platform.now();
+        let done = self.inner.create_upload(bucket, key, content_type).await;
+        self.end("create_upload", bucket, key, started, &done, |l| l);
+        done
+    }
+    async fn put_part(&self, at: UploadAt<'_>, number: u32, bytes: Bytes) -> Result<()> {
+        let (started, size) = (self.w.platform.now(), bytes.len());
+        let done = self.inner.put_part(at, number, bytes).await;
+        self.end("put_part", at.bucket, at.key, started, &done, |l| l.field("part", &number).field("bytes", &size));
+        done
+    }
+    async fn presign_part(&self, at: UploadAt<'_>, number: u32, expires_in: Duration) -> Result<PresignedRequest> {
+        let started = self.w.platform.now();
+        let done = self.inner.presign_part(at, number, expires_in).await;
+        self.end("presign_part", at.bucket, at.key, started, &done, |l| l.field("part", &number));
+        done
+    }
+    async fn parts(&self, at: UploadAt<'_>) -> Result<Vec<UploadPart>> {
+        let started = self.w.platform.now();
+        let done = self.inner.parts(at).await;
+        self.end("parts", at.bucket, at.key, started, &done, |l| match &done {
+            Ok(p) => l.field("count", &p.len()),
+            Err(_) => l,
+        });
+        done
+    }
+    async fn complete_upload(&self, at: UploadAt<'_>, parts: &[UploadPart]) -> Result<()> {
+        let started = self.w.platform.now();
+        let done = self.inner.complete_upload(at, parts).await;
+        self.end("complete_upload", at.bucket, at.key, started, &done, |l| l.field("count", &parts.len()).field("bytes", &parts.iter().map(|p| p.size).sum::<u64>()));
+        done
+    }
+    async fn abort_upload(&self, at: UploadAt<'_>) -> Result<()> {
+        let started = self.w.platform.now();
+        let done = self.inner.abort_upload(at).await;
+        self.end("abort_upload", at.bucket, at.key, started, &done, |l| l);
         done
     }
 }

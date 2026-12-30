@@ -1,9 +1,10 @@
 use crate::bindings::Bindings;
 use crate::storage::{blob_path, Storage};
-use crate::util::{now, xml_all, xml_text};
+use crate::util::{b64, hex, now, pct, random_bytes, unb64, xml_all, xml_text};
 use async_trait::async_trait;
 use bytes::Bytes;
 use rondine::blob::{Blob, BlobInfo, BlobList, BlobRange, BlobStore, ByteRange, PresignMethod, PresignedRequest};
+use rondine::upload::{UploadAt, UploadPart};
 use rondine::{Error, Result};
 use reqwest::Method;
 use std::collections::BTreeMap;
@@ -32,6 +33,28 @@ fn empty_blob(key: &str) -> Error {
     Error::invalid(format!("blob {key} is empty, so no byte range of it exists"))
 }
 
+/// Azure has no uploads in parts, only blocks of a blob that nobody committed yet, which it deletes after a
+/// week. So the id of an upload is a random name, which its blocks start with, and the content type, which
+/// Azure takes only at the end. Two blocks that never become part of the file mark that the upload
+/// was started and that it was aborted.
+const STARTED: u32 = 0;
+const ABORTED: u32 = 99_999;
+
+/// All of a blob's block ids need the same length.
+fn block_id(upload: &str, number: u32) -> String {
+    b64(format!("{}-{number:05}", upload.split(':').next().unwrap_or_default()).as_bytes())
+}
+
+/// The number of a block, if it is one of this upload.
+fn block_number(upload: &str, id: &str) -> Option<u32> {
+    let id = String::from_utf8(unb64(id)?).ok()?;
+    let (name, number) = id.split_once('-')?;
+    if upload.split(':').next() != Some(name) {
+        return None;
+    }
+    number.parse().ok()
+}
+
 /// Blobs in Blob Storage: one container per logical bucket, block blobs, SAS for presigning.
 pub struct AzureBlobStore {
     storage: Arc<Storage>,
@@ -41,6 +64,13 @@ pub struct AzureBlobStore {
 impl AzureBlobStore {
     pub fn new(storage: Arc<Storage>, bindings: Arc<Bindings>) -> Self {
         AzureBlobStore { storage, bindings }
+    }
+
+    async fn put_block(&self, at: UploadAt<'_>, number: u32, bytes: Bytes) -> Result<()> {
+        let s = &self.storage;
+        let query = [("comp", "block".to_owned()), ("blockid", block_id(at.id, number))];
+        let r = s.send(Method::PUT, &s.blob_endpoint, &blob_path(self.bindings.bucket(at.bucket)?, at.key), &query, &[], bytes, "Blob Storage put block").await?;
+        if r.status == 201 { Ok(()) } else { Err(r.error("Blob Storage put block")) }
     }
 }
 
@@ -216,6 +246,71 @@ impl BlobStore for AzureBlobStore {
         };
         let url = self.storage.sas_url(container, key, permissions, expires_at).await?;
         Ok(PresignedRequest { method: verb.to_owned(), url, headers, expires_at })
+    }
+
+    async fn create_upload(&self, bucket: &str, key: &str, content_type: Option<String>) -> Result<String> {
+        let id = format!("{}:{}", hex(&random_bytes::<8>()), content_type.unwrap_or_default());
+        self.put_block(UploadAt { bucket, key, id: &id }, STARTED, Bytes::from_static(b"-")).await?;
+        Ok(id)
+    }
+
+    async fn put_part(&self, at: UploadAt<'_>, number: u32, bytes: Bytes) -> Result<()> {
+        self.parts(at).await?; // Azure would take a block for an upload that is over
+        self.put_block(at, number, bytes).await
+    }
+
+    /// Azure can't limit a signature to one block: this one lets its owner write the whole file.
+    async fn presign_part(&self, at: UploadAt<'_>, number: u32, expires_in: Duration) -> Result<PresignedRequest> {
+        let expires_at = now() + expires_in;
+        let url = self.storage.sas_url(self.bindings.bucket(at.bucket)?, at.key, "cw", expires_at).await?;
+        let url = format!("{url}&comp=block&blockid={}", pct(&block_id(at.id, number), false));
+        Ok(PresignedRequest { method: "PUT".to_owned(), url, headers: BTreeMap::new(), expires_at })
+    }
+
+    async fn parts(&self, at: UploadAt<'_>) -> Result<Vec<UploadPart>> {
+        let s = &self.storage;
+        let query = [("comp", "blocklist".to_owned()), ("blocklisttype", "uncommitted".to_owned())];
+        let r = s.send(Method::GET, &s.blob_endpoint, &blob_path(self.bindings.bucket(at.bucket)?, at.key), &query, &[], Bytes::new(), "Blob Storage block list").await?;
+        match r.status {
+            200 => {}
+            404 => return Err(at.gone()),
+            _ => return Err(r.error("Blob Storage block list")),
+        }
+        let xml = r.text();
+        let mut parts: Vec<UploadPart> = xml_all(&xml, "Block")
+            .into_iter()
+            .filter_map(|b| {
+                let id = xml_text(b, "Name")?;
+                Some(UploadPart { number: block_number(at.id, &id)?, size: xml_text(b, "Size")?.parse().ok()?, etag: id })
+            })
+            .collect();
+        if !parts.iter().any(|p| p.number == STARTED) || parts.iter().any(|p| p.number == ABORTED) {
+            return Err(at.gone());
+        }
+        parts.retain(|p| p.number != STARTED);
+        Ok(parts)
+    }
+
+    async fn complete_upload(&self, at: UploadAt<'_>, parts: &[UploadPart]) -> Result<()> {
+        let blocks: String = parts.iter().map(|p| format!("<Uncommitted>{}</Uncommitted>", block_id(at.id, p.number))).collect();
+        let body = format!("<?xml version=\"1.0\" encoding=\"utf-8\"?><BlockList>{blocks}</BlockList>");
+        let mut headers = vec![("content-type", "application/xml".to_owned())];
+        if let Some((_, ct)) = at.id.split_once(':').filter(|(_, ct)| !ct.is_empty()) {
+            headers.push(("x-ms-blob-content-type", ct.to_owned()));
+        }
+        let s = &self.storage;
+        let query = [("comp", "blocklist".to_owned())];
+        let r = s.send(Method::PUT, &s.blob_endpoint, &blob_path(self.bindings.bucket(at.bucket)?, at.key), &query, &headers, body.into(), "Blob Storage commit blocks").await?;
+        match r.status {
+            201 => Ok(()),
+            400 if r.text().contains("InvalidBlockList") => Err(at.gone()), // completed or replaced meanwhile
+            _ => Err(r.error("Blob Storage commit blocks")),
+        }
+    }
+
+    async fn abort_upload(&self, at: UploadAt<'_>) -> Result<()> {
+        self.parts(at).await?;
+        self.put_block(at, ABORTED, Bytes::from_static(b"-")).await
     }
 }
 

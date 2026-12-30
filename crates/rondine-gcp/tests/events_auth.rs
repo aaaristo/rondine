@@ -93,9 +93,9 @@ async fn signed_urls_verify() {
     let signer = KeySigner::from_pkcs8_der("sa@acme.iam.gserviceaccount.com", &k.der).unwrap();
     let t = rondine::Timestamp::parse_rfc3339("2026-12-25T10:00:00Z").unwrap();
     let ttl = std::time::Duration::from_secs(600);
-    let url = signed_url(&signer, "https://storage.googleapis.com", "PUT", "bkt", "up/a b.bin", t, ttl).await.unwrap();
+    let url = signed_url(&signer, "https://storage.googleapis.com", "PUT", "bkt", "up/a b.bin", &[], t, ttl).await.unwrap();
     let (unsigned, sig_hex) = url.rsplit_once("&X-Goog-Signature=").unwrap();
-    let req = v4_request("https://storage.googleapis.com", "PUT", "bkt", "up/a b.bin", "sa@acme.iam.gserviceaccount.com", t, ttl);
+    let req = v4_request("https://storage.googleapis.com", "PUT", "bkt", "up/a b.bin", &[], "sa@acme.iam.gserviceaccount.com", t, ttl);
     assert_eq!(unsigned, req.url_without_signature);
     let sig: Vec<u8> = (0..sig_hex.len()).step_by(2).map(|i| u8::from_str_radix(&sig_hex[i..i + 2], 16).unwrap()).collect();
     ring::signature::RsaPublicKeyComponents { n: &k.n, e: &k.e }

@@ -1,13 +1,14 @@
 use crate::bindings::Bindings;
 use async_trait::async_trait;
 use aws_sdk_s3::config::http::HttpResponse;
-use aws_sdk_s3::config::ResponseChecksumValidation;
+use aws_sdk_s3::config::{RequestChecksumCalculation, ResponseChecksumValidation};
 use aws_sdk_s3::error::{ProvideErrorMetadata, SdkError};
 use aws_sdk_s3::presigning::PresigningConfig;
 use aws_sdk_s3::primitives::ByteStream;
 use aws_sdk_s3::Client;
 use bytes::Bytes;
 use rondine::blob::{Blob, BlobInfo, BlobList, BlobRange, BlobStore, ByteRange, PresignMethod, PresignedRequest};
+use rondine::upload::{UploadAt, UploadPart};
 use rondine::{Error, Result};
 use std::sync::Arc;
 use std::time::Duration;
@@ -37,12 +38,34 @@ fn etag(s: Option<&str>) -> String {
 /// Blobs in S3: one bucket per logical bucket.
 pub struct S3BlobStore {
     client: Client,
+    /// For uploads in parts, without the SDK's own checksums: whoever uploads with a link sends none, and S3
+    /// refuses to mix. S3 computes one of the whole file itself.
+    plain: Client,
     bindings: Arc<Bindings>,
+}
+
+fn upload_err<E: ProvideErrorMetadata + std::fmt::Debug>(at: UploadAt<'_>, e: SdkError<E, HttpResponse>) -> Error {
+    match e.code() {
+        Some("NoSuchUpload") => at.gone(),
+        Some("InvalidPart") => Error::conflict(format!("a part of {} was replaced meanwhile", at.key)),
+        _ => s3_err(e),
+    }
+}
+
+fn presigned(req: &aws_sdk_s3::presigning::PresignedRequest, expires_in: Duration) -> PresignedRequest {
+    let headers = req
+        .headers()
+        // inside Lambda the SDK adds a trace header; it is never signed, so the caller doesn't need it
+        .filter(|(k, _)| !k.eq_ignore_ascii_case("host") && !k.eq_ignore_ascii_case("x-amzn-trace-id"))
+        .map(|(k, v)| (k.to_owned(), v.to_owned()))
+        .collect();
+    PresignedRequest { method: req.method().to_owned(), url: req.uri().to_owned(), headers, expires_at: crate::docs::now() + expires_in }
 }
 
 impl S3BlobStore {
     pub fn new(client: Client, bindings: Arc<Bindings>) -> Self {
-        S3BlobStore { client, bindings }
+        let config = client.config().to_builder().request_checksum_calculation(RequestChecksumCalculation::WhenRequired).build();
+        S3BlobStore { plain: Client::from_conf(config), client, bindings }
     }
 }
 
@@ -157,18 +180,54 @@ impl BlobStore for S3BlobStore {
             PresignMethod::Get => self.client.get_object().bucket(bucket).key(key).presigned(cfg).await.map_err(s3_err)?,
             PresignMethod::Put => self.client.put_object().bucket(bucket).key(key).presigned(cfg).await.map_err(s3_err)?,
         };
-        let headers = req
-            .headers()
-            // inside Lambda the SDK adds a trace header; it is never signed, so the caller doesn't need it
-            .filter(|(k, _)| !k.eq_ignore_ascii_case("host") && !k.eq_ignore_ascii_case("x-amzn-trace-id"))
-            .map(|(k, v)| (k.to_owned(), v.to_owned()))
-            .collect();
-        Ok(PresignedRequest {
-            method: req.method().to_owned(),
-            url: req.uri().to_owned(),
-            headers,
-            expires_at: crate::docs::now() + expires_in,
-        })
+        Ok(presigned(&req, expires_in))
+    }
+
+    async fn create_upload(&self, bucket: &str, key: &str, content_type: Option<String>) -> Result<String> {
+        let out = self.plain.create_multipart_upload().bucket(self.bindings.bucket(bucket)?).key(key).set_content_type(content_type).send().await.map_err(s3_err)?;
+        out.upload_id().map(str::to_owned).ok_or_else(|| Error::internal("S3 returned no upload id"))
+    }
+
+    async fn put_part(&self, at: UploadAt<'_>, number: u32, bytes: Bytes) -> Result<()> {
+        let req = self.plain.upload_part().bucket(self.bindings.bucket(at.bucket)?).key(at.key).upload_id(at.id).part_number(number as i32);
+        req.body(ByteStream::from(bytes)).send().await.map_err(|e| upload_err(at, e))?;
+        Ok(())
+    }
+
+    async fn presign_part(&self, at: UploadAt<'_>, number: u32, expires_in: Duration) -> Result<PresignedRequest> {
+        let cfg = PresigningConfig::expires_in(expires_in).map_err(|e| Error::invalid(e.to_string()))?;
+        let req = self.plain.upload_part().bucket(self.bindings.bucket(at.bucket)?).key(at.key).upload_id(at.id).part_number(number as i32);
+        Ok(presigned(&req.presigned(cfg).await.map_err(s3_err)?, expires_in))
+    }
+
+    async fn parts(&self, at: UploadAt<'_>) -> Result<Vec<UploadPart>> {
+        let (mut parts, mut after) = (Vec::new(), None);
+        loop {
+            let req = self.client.list_parts().bucket(self.bindings.bucket(at.bucket)?).key(at.key).upload_id(at.id);
+            let page = req.set_part_number_marker(after).send().await.map_err(|e| upload_err(at, e))?;
+            parts.extend(page.parts().iter().map(|p| UploadPart {
+                number: p.part_number().unwrap_or(0).max(0) as u32,
+                size: p.size().unwrap_or(0).max(0) as u64,
+                etag: etag(p.e_tag()),
+            }));
+            after = page.next_part_number_marker().map(str::to_owned);
+            if page.is_truncated() != Some(true) || after.is_none() {
+                return Ok(parts);
+            }
+        }
+    }
+
+    async fn complete_upload(&self, at: UploadAt<'_>, parts: &[UploadPart]) -> Result<()> {
+        use aws_sdk_s3::types::{CompletedMultipartUpload, CompletedPart};
+        let parts = parts.iter().map(|p| CompletedPart::builder().part_number(p.number as i32).e_tag(format!("\"{}\"", p.etag)).build()).collect();
+        let req = self.client.complete_multipart_upload().bucket(self.bindings.bucket(at.bucket)?).key(at.key).upload_id(at.id);
+        req.multipart_upload(CompletedMultipartUpload::builder().set_parts(Some(parts)).build()).send().await.map_err(|e| upload_err(at, e))?;
+        Ok(())
+    }
+
+    async fn abort_upload(&self, at: UploadAt<'_>) -> Result<()> {
+        self.client.abort_multipart_upload().bucket(self.bindings.bucket(at.bucket)?).key(at.key).upload_id(at.id).send().await.map_err(|e| upload_err(at, e))?;
+        Ok(())
     }
 }
 

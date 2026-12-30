@@ -184,3 +184,21 @@ async fn log_retention() {
     assert_eq!(retention(&logs, &group).await.unwrap(), Some(Some(30)));
     assert_eq!(retention(&logs, &format!("{group}-b")).await.unwrap(), Some(Some(7)));
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn unfinished_uploads_expire() {
+    use rondine_aws::provision::ensure_uploads_expire;
+    let Ok(endpoint) = std::env::var("RONDINE_TEST_LOCALSTACK") else {
+        eprintln!("skipped: set RONDINE_TEST_LOCALSTACK=http://localhost:4566 to run");
+        return;
+    };
+    let config = aws_sdk_s3::config::Builder::from(&sdk(&endpoint).await).force_path_style(true).build();
+    let s3 = aws_sdk_s3::Client::from_conf(config);
+    let bucket = format!("rn-uploads-{}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos());
+    s3.create_bucket().bucket(&bucket).send().await.unwrap();
+    assert!(ensure_uploads_expire(&s3, &bucket, true).await.unwrap());
+    assert!(ensure_uploads_expire(&s3, &bucket, false).await.unwrap(), "the check before changed nothing");
+    assert!(!ensure_uploads_expire(&s3, &bucket, true).await.unwrap());
+    let rules = s3.get_bucket_lifecycle_configuration().bucket(&bucket).send().await.unwrap();
+    assert_eq!(rules.rules()[0].abort_incomplete_multipart_upload().and_then(|a| a.days_after_initiation()), Some(7));
+}

@@ -49,5 +49,15 @@ pub const MAX_MESSAGE_BYTES: usize = 64 * 1024;
 pub const MAX_MESSAGE_DELAY: Duration = Duration::from_secs(15 * 60);
 /// Blob key length in bytes.
 pub const MAX_BLOB_KEY_BYTES: usize = 1024;
+/// The smallest part of an upload, except the last one (S3, Cloud Storage and R2).
+pub const MIN_PART_BYTES: u64 = 5 * 1024 * 1024;
+/// The largest part: Cloudflare takes requests of up to 100 MB on its Free and Pro plans.
+pub const MAX_PART_BYTES: u64 = 95 * 1024 * 1024;
+/// Parts in one upload (S3, Cloud Storage and R2).
+pub const MAX_PARTS: u32 = 10_000;
+/// The largest file, about 927 GiB: [`MAX_PARTS`] of [`MAX_PART_BYTES`].
+pub const MAX_UPLOAD_BYTES: u64 = MAX_PARTS as u64 * MAX_PART_BYTES;
+/// How long an upload in parts can take before the cloud deletes its parts.
+pub const UPLOAD_TTL: Duration = Duration::from_secs(7 * 24 * 3600);
 /// Longest validity of a presigned URL (S3 SigV4 limit).
 pub const MAX_PRESIGN_EXPIRY: Duration = Duration::from_secs(7 * 24 * 3600);

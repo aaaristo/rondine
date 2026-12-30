@@ -16,6 +16,7 @@ impl Local {
         let addr = listener.local_addr().expect("address");
         let server = rt.clone();
         tokio::spawn(async move { server.serve_listener(listener).await });
+        tokio::task::yield_now().await; // the server starts, and presigned URLs get its address
         Local(rt, addr)
     }
 }

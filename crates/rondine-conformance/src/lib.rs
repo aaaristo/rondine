@@ -194,6 +194,8 @@ checks![
     docs_patch_concurrent,
     docs_get_many,
     blobs_range,
+    blobs_upload,
+    blobs_writer,
     fetch_outbound,
     docs_versions_monotonic,
     workflows,

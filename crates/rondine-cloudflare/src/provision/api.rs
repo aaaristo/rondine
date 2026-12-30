@@ -4,6 +4,7 @@ use rondine::blob::{Blob, BlobInfo, BlobList, BlobRange, BlobStore, ByteRange, P
 use super::build::Tools;
 use super::cf::Temporary;
 use super::spec::TargetSpec;
+use rondine::upload::{UploadAt, UploadPart};
 use rondine::{Error, Result};
 use serde_json::Value;
 use std::sync::{Arc, Mutex};
@@ -371,6 +372,24 @@ impl BlobStore for R2Rest<'_> {
         unsupported()
     }
     async fn presign(&self, _: &str, _: &str, _: PresignMethod, _: std::time::Duration) -> Result<PresignedRequest> {
+        unsupported()
+    }
+    async fn create_upload(&self, _: &str, _: &str, _: Option<String>) -> Result<String> {
+        unsupported()
+    }
+    async fn put_part(&self, _: UploadAt<'_>, _: u32, _: bytes::Bytes) -> Result<()> {
+        unsupported()
+    }
+    async fn presign_part(&self, _: UploadAt<'_>, _: u32, _: std::time::Duration) -> Result<PresignedRequest> {
+        unsupported()
+    }
+    async fn parts(&self, _: UploadAt<'_>) -> Result<Vec<UploadPart>> {
+        unsupported()
+    }
+    async fn complete_upload(&self, _: UploadAt<'_>, _: &[UploadPart]) -> Result<()> {
+        unsupported()
+    }
+    async fn abort_upload(&self, _: UploadAt<'_>) -> Result<()> {
         unsupported()
     }
 }
