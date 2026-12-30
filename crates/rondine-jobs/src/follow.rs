@@ -385,16 +385,20 @@ async fn take_over(ctx: &Ctx, run: &mut Run, report: &Report) -> Result<()> {
     Ok(())
 }
 
+/// Two messages may bring the same report at the same time, and then both complete its uploads.
 async fn complete(blobs: &dyn BlobStore, upload: &UploadRef, count: u32, size: u64) -> Result<()> {
-    let mut parts = match blobs.parts(at(upload)).await {
-        Ok(p) => p,
-        // completed before, but that wasn't saved
+    match complete_parts(blobs, upload, count, size).await {
+        // completed before, by somebody else or by a program that ended before it saved that
         Err(e) if e.kind() == ErrorKind::NotFound => {
             let there = blobs.head(&upload.bucket, &upload.key).await?;
-            return if there.is_some_and(|f| f.size == size) { Ok(()) } else { Err(e) };
+            if there.is_some_and(|f| f.size == size) { Ok(()) } else { Err(e) }
         }
-        Err(e) => return Err(e),
-    };
+        done => done,
+    }
+}
+
+async fn complete_parts(blobs: &dyn BlobStore, upload: &UploadRef, count: u32, size: u64) -> Result<()> {
+    let mut parts = blobs.parts(at(upload)).await?;
     parts.sort_by_key(|p| p.number);
     let whole = parts.iter().map(|p| p.number).eq(1..=count) && parts.iter().map(|p| p.size).sum::<u64>() == size;
     if !whole {

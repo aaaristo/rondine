@@ -30,6 +30,8 @@ enum Fault {
     AnswerIsLost,
     DiesBefore,
     DiesAfter,
+    /// Somebody else completes every upload a moment earlier.
+    IsLate,
 }
 const FAULTS: [Fault; 4] = [Fault::FailsBefore, Fault::AnswerIsLost, Fault::DiesBefore, Fault::DiesAfter];
 const START: i64 = 1_800_000_000_000;
@@ -160,6 +162,9 @@ impl BlobStore for Sim {
         self.op("parts", self.blobs().parts(at)).await
     }
     async fn complete_upload(&self, at: UploadAt<'_>, parts: &[UploadPart]) -> Result<()> {
+        if self.0.fault == Fault::IsLate {
+            self.blobs().complete_upload(at, parts).await?;
+        }
         self.op("complete_upload", self.blobs().complete_upload(at, parts)).await
     }
     async fn abort_upload(&self, at: UploadAt<'_>) -> Result<()> {
@@ -504,4 +509,11 @@ async fn cancel() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn workflow() {
     all("flow").await;
+}
+
+#[tokio::test]
+async fn two_take_over_the_same_report() {
+    for plan in ["plain", "killed"] {
+        one(plan, Fault::IsLate, 0).await;
+    }
 }
