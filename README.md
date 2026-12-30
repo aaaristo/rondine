@@ -652,6 +652,53 @@ your tests.
 Inputs and results can have 128 KB, results of steps 350 KB, events 64 KB; a step can take 9 minutes. Finished
 runs are kept for 30 days. A run stays in the region that started it.
 
+## Long jobs
+
+> New and not finished: jobs run in `rondine start` and in tests. Deploying them to the clouds comes next.
+
+A function has minutes and little memory. For work that needs hours, or 8 GB of it, add the crate
+`rondine-jobs`. A job runs in a container of its own until it is finished, and nothing runs in between:
+
+```rust
+use rondine_jobs::prelude::*;
+
+#[job(size = "large")]
+async fn clean(job: Job, options: Options) -> Result<Summary> {
+    let mut rows = job.open("export.csv").await?;
+    let mut out = job.create("rows.jsonl").await?;
+    let mut count = 0;
+    while let Some(line) = rows.line().await? {
+        out.write(convert(&line, &options)?).await?;
+        count += 1;
+    }
+    out.finish().await?;
+    Ok(Summary { count })
+}
+
+async fn cleaned(ctx: Ctx, run: Info<Summary>) -> Result<()> { .. }   // in the app, when a run has ended
+
+App::new("shop").jobs(jobs![clean.on_end(cleaned)])
+
+// in any handler
+ctx.job(clean).start_plan("import-2026-12", clean.input(&options).file_in("export.csv", &upload)).await?;
+```
+
+**Files in, files out.** A job has no access to tables, queues or buckets. The app names the files it reads,
+and uses what it writes. So half-finished work never reaches the tables, and a second try does the same work.
+
+- Sizes: `small` (1 processor, 2 GB, the default), `medium` (2 and 4 GB) and `large` (4 and 8 GB).
+- An output file appears when it is finished: in the place given with `.file_out(name, &file)`, or else in the
+  bucket `jobs` until `ctx.job(clean).clean_up(id)` deletes it.
+- Input, result and checkpoints are JSON of up to 350 KB. Everything larger is a file.
+- A run ends as `Completed`, `Failed`, `Interrupted`, `TimedOut` or `Cancelled`. `Interrupted` means that the
+  container disappeared, which can happen on every cloud and says nothing about the job.
+- Rondine doesn't start a run again by itself. `ctx.job(clean).again(id)` does, with the last
+  `job.save_checkpoint(&position)` and the files that are finished.
+- There is no time limit unless you set one with `.timeout(d)`.
+- `ctx.job(clean)` also has `start`, `get` and `cancel`. `job.stopping().await` lets a job tidy up in its last seconds.
+
+In tests, `rt.drain_jobs().await?` waits for the jobs, and `rt.kill_jobs()` ends them like a broken machine.
+
 ## Language models
 
 Add the crate `rondine-models` to ask a language model, or to turn texts into vectors:
@@ -792,6 +839,7 @@ Schedules use 5-field cron in UTC, and idle SSE streams get a keep-alive every 1
 | `crates/rondine` | Core types, traits and limits. The only rondine dependency of app code. No provider SDKs, no web framework, no async runtime. |
 | `crates/rondine-macros` | `#[derive(Entity, KeyPart, Bucket, Message)]`, `#[endpoint]`, `#[on_change]`, `#[on_message]`, `#[on_upload]`, `#[schedule]` |
 | `crates/rondine-workflows` | Durable workflows, built only on what `crates/rondine` offers |
+| `crates/rondine-jobs` | Long jobs in containers of their own, with files in and files out |
 | `crates/rondine-models` | Language and embedding models, with the provider chosen per environment |
 | `crates/rondine-local` | Local adapter: one process per region, SQLite and the filesystem, replication between local regions, chaos mode. In-memory mode for tests. |
 | `crates/rondine-conformance` | Behaviour every adapter must show. A feature joins the core only when every adapter passes. |

@@ -14,6 +14,10 @@ use std::collections::BTreeSet;
 
 /// `preview`, and `up` or `repoint`, which go on after the plan.
 pub(super) fn preview_or_up(rt: &tokio::runtime::Runtime, p: &Project, d: &Value, app: &str, env: &Env<'_>, cmd: &Command, artifact: &Option<String>) -> Result<(), String> {
+    // before anything is built
+    if d["manifest"]["jobs"].as_array().is_some_and(|j| !j.is_empty()) {
+        return Err("this app has jobs (`rondine-jobs`), which can't be deployed yet; they only run on your computer with `rondine start`".to_owned());
+    }
     let (release, dir) = match artifact {
         Some(a) => release::load(&p.root, a)?,
         None => {
