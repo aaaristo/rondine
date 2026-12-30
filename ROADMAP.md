@@ -36,7 +36,8 @@ API key.
 ## 3. Persistence enhancements
 
 More changes in one atomic step: conditional updates and deletes in a batch, and several kinds of documents
-in one table.
+in one table. And encrypted fields, for example for a customer's access token, with the key in the cloud's own
+secret store.
 
 ## 4. Uploads
 
