@@ -1,6 +1,6 @@
 use crate::provider::{self, Setting};
-use crate::turn::{Part, ToolCall, Turn};
-use crate::Model;
+use crate::turn::{Part, Role, ToolCall, Turn};
+use crate::{File, Model};
 use futures::stream::BoxStream;
 use futures::StreamExt;
 use rondine::limits::MAX_FETCH_TIMEOUT;
@@ -83,6 +83,15 @@ impl Ask {
     /// Adds something the user says.
     pub fn user(self, text: impl Into<String>) -> Self {
         self.turn(Turn::user(text))
+    }
+    /// Shows the model an image or a file, together with what the user said last:
+    /// `.user("What does it cost?").attach(File::new("application/pdf", bytes))`. Call it again for more.
+    pub fn attach(mut self, file: File) -> Self {
+        let turn = match self.turns.pop_if(|t| t.role == Role::User) {
+            Some(t) => t,
+            None => Turn { role: Role::User, parts: Vec::new() },
+        };
+        self.turn(turn.attach(file))
     }
     pub fn turn(mut self, turn: Turn) -> Self {
         self.turns.push(turn);

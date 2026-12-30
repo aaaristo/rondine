@@ -2,6 +2,7 @@
 
 use super::{Assemble, Progress, Setting};
 use crate::ask::{Ask, Stop};
+use crate::file::Content;
 use crate::turn::{Part, Role, ToolCall};
 use rondine::{Error, Result};
 use serde_json::{json, Map, Value};
@@ -10,18 +11,27 @@ pub(super) const VERSION: &str = "2026-10-21";
 /// The API needs a limit. All current models can write this much.
 const MAX_TOKENS: u32 = 64_000;
 
-pub(super) fn request(ask: &Ask, setting: &Setting) -> Value {
-    let block = |p: &Part| match p {
+pub(super) fn request(ask: &Ask, setting: &Setting) -> Result<Value> {
+    let block = |p: &Part| Ok(match p {
         Part::Text { text } if text.is_empty() => None, // not allowed
         Part::Text { text } => Some(json!({ "type": "text", "text": text })),
+        Part::File(f) => Some(match f.content()? {
+            Content::Text(text) => json!({ "type": "text", "text": text }),
+            image_or_pdf => {
+                let kind = if matches!(image_or_pdf, Content::Pdf) { "document" } else { "image" };
+                json!({ "type": kind, "source": { "type": "base64", "media_type": f.media_type(), "data": f.base64() } })
+            }
+        }),
         Part::ToolCall(c) => Some(json!({ "type": "tool_use", "id": c.id, "name": c.name, "input": c.input })),
         Part::ToolResult { id, content, failed } => Some(json!({ "type": "tool_result", "tool_use_id": id, "content": content, "is_error": failed })),
         Part::Opaque { provider, block } => (provider == setting.provider()).then(|| block.clone()),
-    };
+    });
     let messages: Vec<Value> = ask
         .turns
         .iter()
-        .map(|t| (if t.role == Role::User { "user" } else { "assistant" }, t.parts.iter().filter_map(block).collect::<Vec<_>>()))
+        .map(|t| Ok((if t.role == Role::User { "user" } else { "assistant" }, t.parts.iter().filter_map(|p| block(p).transpose()).collect::<Result<Vec<_>>>()?)))
+        .collect::<Result<Vec<_>>>()?
+        .into_iter()
         .filter(|(_, content)| !content.is_empty())
         .map(|(role, content)| json!({ "role": role, "content": content }))
         .collect();
@@ -49,17 +59,17 @@ pub(super) fn request(ask: &Ask, setting: &Setting) -> Value {
     if !output.is_empty() {
         body["output_config"] = output.into();
     }
-    body
+    Ok(body)
 }
 
 /// Vertex AI has the model in the address, and the version in the body.
-pub(super) fn on_vertex(ask: &Ask, setting: &Setting) -> Value {
-    let mut body = request(ask, setting);
+pub(super) fn on_vertex(ask: &Ask, setting: &Setting) -> Result<Value> {
+    let mut body = request(ask, setting)?;
     if let Some(b) = body.as_object_mut() {
         b.remove("model");
         b.insert("anthropic_version".into(), VERSION.into());
     }
-    body
+    Ok(body)
 }
 
 #[derive(Default)]

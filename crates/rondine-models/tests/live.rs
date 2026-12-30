@@ -70,6 +70,27 @@ async fn real_vectors() {
     assert!(near > far);
 }
 
+/// Set `RONDINE_TEST_FILES` to a model that can read files; each request says what came back, so that a model
+/// that takes only images is no failure of the others.
+#[tokio::test]
+async fn real_files() {
+    let Ok(setting) = std::env::var("RONDINE_TEST_FILES") else { return eprintln!("skipped: set RONDINE_TEST_FILES") };
+    let ctx = hosted(&setting).await.expect("a model of a cloud");
+    let image = File::new("image/png", include_bytes!("files/red-circle.png"));
+    let pdf = File::new("application/pdf", include_bytes!("files/invoice.pdf")).named("invoice.pdf");
+    let csv = File::new("text/csv", "item,euros\nbooks,86\n").named("invoice.csv");
+    let mut failed = Vec::new();
+    for (file, question, expected) in [(image, "Which color and shape is this? Two words.", "red"), (pdf, "What is the total of the invoice?", "86"), (csv, "How much are the books?", "86")] {
+        let kind = file.media_type().to_owned();
+        let said = ctx.model(M).effort(Effort::Low).max_tokens(2000).user(question).attach(file).await.and_then(|a| Ok((a.text()?, a.usage)));
+        println!("{kind}: {said:?}");
+        if !said.is_ok_and(|(text, _)| text.to_lowercase().contains(expected)) {
+            failed.push(kind);
+        }
+    }
+    assert!(failed.is_empty(), "{failed:?}");
+}
+
 #[tokio::test]
 async fn a_real_model() {
     let Ok(setting) = std::env::var("RONDINE_TEST_MODEL") else { return eprintln!("skipped: set RONDINE_TEST_MODEL") };

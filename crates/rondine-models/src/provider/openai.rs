@@ -2,6 +2,7 @@
 
 use super::{Assemble, Progress, Setting};
 use crate::ask::{Ask, Stop};
+use crate::file::{Content, File};
 use crate::turn::{Part, Role, ToolCall};
 use rondine::{Error, Result};
 use serde_json::{json, Value};
@@ -10,12 +11,24 @@ use serde_json::{json, Value};
 /// a [`Part::Opaque`] of this provider before the call, as `{"call": id, "extra_content": ..}`.
 const SIGNED: &str = "google";
 
-pub(super) fn request(ask: &Ask, setting: &Setting) -> Value {
+fn shown(f: &File, setting: &Setting) -> Result<Value> {
+    Ok(match f.content()? {
+        Content::Text(text) => json!({ "type": "text", "text": text }),
+        // Google takes every kind of file as an `image_url`, and has no `file`
+        Content::Pdf if !setting.signs_calls() => json!({ "type": "file", "file": { "filename": f.name().unwrap_or("file.pdf"), "file_data": f.data_url() } }),
+        Content::Image | Content::Pdf => json!({ "type": "image_url", "image_url": { "url": f.data_url() } }),
+    })
+}
+
+pub(super) fn request(ask: &Ask, setting: &Setting) -> Result<Value> {
     let mut messages: Vec<Value> = ask.system.iter().map(|s| json!({ "role": "system", "content": s })).collect();
     // some models there refuse `null` as the text beside a tool call
     let needs_text = setting.service == Some("workers-ai");
     for turn in &ask.turns {
         let mut calls = Vec::new();
+        // with files the text is one of several parts, without them it is a string, which every server takes
+        let mut content = Vec::new();
+        let files = turn.parts.iter().any(|p| matches!(p, Part::File(_)));
         let signature = |id: &str| {
             let block = turn.parts.iter().find_map(|p| match p {
                 Part::Opaque { provider, block } if provider == SIGNED && block["call"] == id => Some(block),
@@ -33,14 +46,21 @@ pub(super) fn request(ask: &Ask, setting: &Setting) -> Value {
                     }
                     calls.push(call);
                 }
+                Part::File(f) => content.push(shown(f, setting)?),
+                Part::Text { text } if files && !text.is_empty() => content.push(json!({ "type": "text", "text": text })),
                 Part::Text { .. } | Part::Opaque { .. } => {}
             }
         }
         let text = turn.text();
-        if text.is_empty() && calls.is_empty() {
+        if text.is_empty() && calls.is_empty() && !files {
             continue;
         }
-        let mut m = json!({ "role": if turn.role == Role::User { "user" } else { "assistant" }, "content": if text.is_empty() && !needs_text { Value::Null } else { text.into() } });
+        let content = match text {
+            _ if files => content.into(),
+            t if t.is_empty() && !needs_text => Value::Null,
+            t => t.into(),
+        };
+        let mut m = json!({ "role": if turn.role == Role::User { "user" } else { "assistant" }, "content": content });
         if !calls.is_empty() {
             m["tool_calls"] = calls.into();
         }
@@ -68,7 +88,7 @@ pub(super) fn request(ask: &Ask, setting: &Setting) -> Value {
     if let Some(s) = &ask.schema {
         body["response_format"] = json!({ "type": "json_schema", "json_schema": { "name": "answer", "schema": s, "strict": true } });
     }
-    body
+    Ok(body)
 }
 
 #[derive(Default)]

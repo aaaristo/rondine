@@ -1,3 +1,4 @@
+use crate::File;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -25,6 +26,8 @@ pub struct Turn {
 #[non_exhaustive]
 pub enum Part {
     Text { text: String },
+    /// Something the user shows the model. Saved with its turn, it takes a third more than its own size.
+    File(File),
     /// The model wants a tool to run.
     ToolCall(ToolCall),
     /// What the tool returned.
@@ -64,6 +67,13 @@ impl Turn {
     }
     pub fn assistant(text: impl Into<String>) -> Self {
         Turn { role: Role::Assistant, parts: vec![Part::Text { text: text.into() }] }
+    }
+    /// Adds an image or a file, in front of the text, where models read it best. Only the user's turns can have
+    /// one. A turn with tool results can too: that is how a tool shows something to the model.
+    pub fn attach(mut self, file: File) -> Self {
+        let at = self.parts.iter().position(|p| matches!(p, Part::Text { .. })).unwrap_or(self.parts.len());
+        self.parts.insert(at, Part::File(file));
+        self
     }
     /// The results of every tool call of the last answer.
     pub fn results(results: impl IntoIterator<Item = Part>) -> Self {
