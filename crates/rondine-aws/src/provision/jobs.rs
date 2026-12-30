@@ -198,28 +198,36 @@ pub(super) async fn apply(c: &Clients, t: &TargetSpec, m: &ManifestSpec, n: &Nam
     Ok(Some(place))
 }
 
-/// Takes all revisions but `newest` out of use. Tasks that already run are not affected.
+/// Takes all revisions but `newest` out of use, and without a newest one deletes them all, also those of earlier
+/// deployments. Tasks that already run are not affected.
 async fn retire(c: &Clients, name: &str, newest: Option<&str>) -> Result<()> {
-    let mut next = Value::Null;
+    for arn in revisions(c, name, "ACTIVE").await? {
+        if Some(arn.as_str()) != newest {
+            do_ecs(c, "DeregisterTaskDefinition", json!({ "taskDefinition": arn })).await?;
+        }
+    }
+    if newest.is_none() {
+        for arn in revisions(c, name, "INACTIVE").await? {
+            do_ecs(c, "DeleteTaskDefinitions", json!({ "taskDefinitions": [arn] })).await?;
+        }
+    }
+    Ok(())
+}
+
+async fn revisions(c: &Clients, name: &str, status: &str) -> Result<Vec<String>> {
+    let (mut found, mut next) = (Vec::new(), Value::Null);
     loop {
-        let mut ask = json!({ "familyPrefix": name, "status": "ACTIVE" });
+        let mut ask = json!({ "familyPrefix": name, "status": status });
         if !next.is_null() {
             ask["nextToken"] = next;
         }
         let page = do_ecs(c, "ListTaskDefinitions", ask).await?;
-        for arn in page["taskDefinitionArns"].as_array().into_iter().flatten().filter_map(Value::as_str) {
-            // it is a prefix: another app's name may begin with ours
-            let ours = arn.rsplit('/').next().and_then(|f| f.split(':').next()) == Some(name);
-            if ours && Some(arn) != newest {
-                do_ecs(c, "DeregisterTaskDefinition", json!({ "taskDefinition": arn })).await?;
-                if newest.is_none() {
-                    do_ecs(c, "DeleteTaskDefinitions", json!({ "taskDefinitions": [arn] })).await?;
-                }
-            }
-        }
+        let arns = page["taskDefinitionArns"].as_array().into_iter().flatten().filter_map(Value::as_str);
+        // it is a prefix: another app's name may begin with ours
+        found.extend(arns.filter(|a| a.rsplit('/').next().and_then(|f| f.split(':').next()) == Some(name)).map(str::to_owned));
         next = page["nextToken"].clone();
         if next.is_null() {
-            return Ok(());
+            return Ok(found);
         }
     }
 }
