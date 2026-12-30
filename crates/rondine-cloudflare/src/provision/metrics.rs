@@ -1,7 +1,8 @@
 //! Cloudflare's own analytics of the Worker, and the state of its queues, for `rondine metrics`.
 
 use super::spec::{ManifestSpec, Names, TargetSpec};
-use super::target::{identity, queue_id, queues, Clients};
+use super::queues::{queue_id, queues};
+use super::target::{identity, Clients};
 use rondine::metrics::{Metrics, QueueMetrics, Window};
 use rondine::{Error, Result, Timestamp};
 use serde_json::{json, Value};

@@ -1,7 +1,9 @@
 //! `rondine rollback`: drives the steps of [`crate::rollback`].
 
 use super::spec::{Names, TargetSpec};
-use super::target::{account_subdomain, identity, public_url, random_hex, script, Clients};
+use super::function::{account_subdomain, public_url, script};
+use super::secrets::random_hex;
+use super::target::{identity, Clients};
 use super::script::check_owner;
 use crate::bindings::PARTITION_CLASS;
 use crate::rollback::{Answer, Job, Step, KEY_BINDING, KEY_HEADER, REGISTRIES, ROUTE};
@@ -96,7 +98,7 @@ pub async fn rollback(c: &Clients, t: &TargetSpec, to: Option<Timestamp>, log: &
     let secrets = format!("/accounts/{account}/workers/scripts/{name}/secrets");
     let paused = Paused { c, url: format!("{}{ROUTE}", base.trim_end_matches('/')), key: random_hex(32) };
     // left by a rollback that stopped halfway: whatever happens now, only finishing it starts the app
-    let was_paused = super::target::secrets(c, &account, &name).await?.contains(KEY_BINDING);
+    let was_paused = super::secrets::secrets(c, &account, &name).await?.contains(KEY_BINDING);
     c.api.put(&secrets, &json!({ "name": KEY_BINDING, "text": paused.key, "type": "secret_text" })).await?;
     let resume = || async { c.api.delete(&format!("{secrets}/{KEY_BINDING}")).await };
     let job = match paused.step(&Step::Begin { to: to.map(|t| t.as_millis()) }).await {

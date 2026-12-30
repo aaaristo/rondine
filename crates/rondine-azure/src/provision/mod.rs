@@ -40,13 +40,22 @@
 
 mod access;
 mod arm;
+mod buckets;
 mod cron;
+mod function;
+mod lock;
 mod logs;
 mod metrics;
 mod models;
 mod package;
+mod permissions;
+mod providers;
+mod queues;
+mod resources;
 mod restore;
+mod secrets;
 mod spec;
+mod tables;
 mod target;
 
 pub use access::Access;

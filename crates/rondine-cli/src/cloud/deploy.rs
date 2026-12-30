@@ -1,0 +1,142 @@
+//! `rondine preview`, `up`, `repoint` and `down`.
+
+use super::env::Env;
+use super::plan::{add_extension_steps, confirm, missing_keys, print_plan};
+use super::release::{build_release, check_release, load_built, Manifests};
+use super::secrets::{encryption_keys, key_values, store_keys, with_telemetry};
+use super::target::{compute_of, target_ctx, TargetCtx};
+use super::{log, Command};
+use crate::extension::Phase;
+use crate::project::Project;
+use crate::release;
+use serde_json::Value;
+use std::collections::BTreeSet;
+
+/// `preview`, and `up` or `repoint`, which go on after the plan.
+pub(super) fn preview_or_up(rt: &tokio::runtime::Runtime, p: &Project, d: &Value, app: &str, env: &Env<'_>, cmd: &Command, artifact: &Option<String>) -> Result<(), String> {
+    let (release, dir) = match artifact {
+        Some(a) => release::load(&p.root, a)?,
+        None => {
+            let r = build_release(p, d, &env.providers())?;
+            release::load(&p.root, &r.id)?
+        }
+    };
+    check_release(&release, app, env)?;
+    // code and resources always come from the same release
+    let manifests = Manifests::from_json(&with_telemetry(release.manifest.clone(), env))?;
+    let built = load_built(&release, &dir, env)?;
+    println!("rondine: release {}", release.id);
+    let keys = encryption_keys(&release.manifest, env);
+    let data = match cmd {
+        Command::Up { data, .. } => data.clone(),
+        _ => None,
+    };
+    rt.block_on(async {
+        let mut plans = Vec::new();
+        for t in &env.targets {
+            let mut ctx = target_ctx(app, env, t, built.assets.clone()).await?;
+            ctx.use_data(&manifests, data.as_deref()).await?;
+            let mut plan = ctx.plan(&manifests, &built).await?;
+            let steps = ctx.extensions(p, app, env, t, &manifests, Phase::Plan).await?;
+            let extend = add_extension_steps(&mut plan, &steps);
+            let missing = missing_keys(&mut plan, &keys);
+            let one_more = rondine::encrypted::key_name(keys.len() as u32 + 1);
+            if !keys.is_empty() && ctx.secret_is_set(&one_more).await? {
+                return Err(format!("{} has the encryption key `{one_more}`; without `.encryption_keys({})`, the app couldn't read the values that use it", ctx.target(), keys.len() + 1));
+            }
+            print_plan(ctx.target(), &plan);
+            for n in compute_of(t).notes(t["provider"].as_str().unwrap_or_default()) {
+                println!("  note: {n}");
+            }
+            plans.push((ctx, plan, *t, extend, missing));
+        }
+        let Command::Up { yes, .. } = cmd else {
+            println!("\napply exactly this with: rondine up {} --artifact {}", env.name, release.id);
+            return Ok(());
+        };
+        if !plans.iter().any(|(_, p, _, extend, missing)| p.changes || *extend || !missing.is_empty()) {
+            println!("\nenvironment `{}` is up to date", env.name);
+            return Ok(());
+        }
+        let missing: BTreeSet<String> = plans.iter().flat_map(|p| p.4.iter().cloned()).collect();
+        let values = key_values(app, env, &missing).await?;
+        if !missing.is_empty() {
+            // a key that only Cloudflare has can't be read again, so if something fails, it is not there first
+            plans.sort_by_key(|p| matches!(p.0, TargetCtx::Cloudflare(..)));
+        }
+        let (prompt, expected) = if env.production {
+            (format!("\n`{}` is a production environment. Type its name to apply:", env.name), env.name.clone())
+        } else {
+            ("\nApply these changes? [y/N]".to_owned(), "y".to_owned())
+        };
+        if let Some(d) = &data {
+            println!("\nThe app will use the tables of `{d}`. What was written to the ones it uses now stays there.");
+        }
+        if !yes && !confirm(&prompt, &expected) {
+            return Err("cancelled".to_owned());
+        }
+        for (ctx, plan, t, extend, missing) in &plans {
+            if !plan.changes && !extend && missing.is_empty() {
+                continue;
+            }
+            println!("\napplying {}:", ctx.target());
+            // before the new version, if there is a place for them already
+            let early = !missing.is_empty() && ctx.status().await?.deployed;
+            if early {
+                store_keys(ctx, missing, &values).await?;
+            }
+            if plan.changes {
+                if let Some(url) = ctx.apply(&manifests, &built, &log).await? {
+                    println!("  {} is live at {url}", ctx.target());
+                }
+            }
+            if !early {
+                store_keys(ctx, missing, &values).await?;
+            }
+            // also when only the app changed: an extension may depend on it
+            ctx.extensions(p, app, env, t, &manifests, Phase::Apply).await?;
+        }
+        Ok(())
+    })
+}
+
+pub(super) fn down(rt: &tokio::runtime::Runtime, p: &Project, manifest: &Value, app: &str, env: &Env<'_>, yes: bool, delete_data: bool) -> Result<(), String> {
+    rt.block_on(async {
+        let manifests = Manifests::from_json(manifest)?;
+        let what = if delete_data {
+            "the app, its triggers, its extensions AND ALL DATA (tables, buckets, queues, secrets)"
+        } else {
+            "the app, its triggers and its extensions (data is kept)"
+        };
+        // every target is checked before anything is removed from any of them
+        if delete_data {
+            let mut locked = env.lock_data() == Some(true);
+            for t in &env.targets {
+                locked = locked || target_ctx(app, env, t, None).await?.data_locked(&manifests).await?;
+            }
+            if locked {
+                return Err(format!(
+                    "the data of environment `{0}` is locked, because it is or was production; nothing was removed.\n\
+                     To delete the data anyway: add `.allow_data_deletion()` to the environment, run `rondine up {0}`, then \
+                     try again. To remove only the app: `rondine down {0}`",
+                    env.name
+                ));
+            }
+        }
+        println!("This removes {what} of environment `{}`.", env.name);
+        // `--yes` is not enough to delete the data of a production environment
+        let must_ask = !yes || (delete_data && env.production);
+        if must_ask && !confirm(&format!("Type `{}` to continue:", env.name), &env.name) {
+            return Err("cancelled".to_owned());
+        }
+        for t in &env.targets {
+            let mut ctx = target_ctx(app, env, t, None).await?;
+            // a copy that is incomplete must not stop `down`
+            let _ = ctx.use_data(&manifests, None).await;
+            println!("{}:", ctx.target());
+            ctx.extensions(p, app, env, t, &manifests, Phase::Down { delete_data }).await?;
+            ctx.down(&manifests, delete_data, &log).await?;
+        }
+        Ok(())
+    })
+}

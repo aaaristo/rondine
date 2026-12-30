@@ -56,12 +56,20 @@ use rondine::{Error, Result};
 use serde_json::{json, Map, Value};
 use std::collections::HashMap;
 
+mod buckets;
+mod events;
+mod function;
 pub mod image;
 mod iam;
 mod logs;
 mod metrics;
+mod permissions;
+mod queues;
 mod restore;
+mod schedules;
+mod secrets;
 mod spec;
+mod tables;
 mod target;
 mod token;
 

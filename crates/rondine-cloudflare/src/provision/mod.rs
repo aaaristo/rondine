@@ -54,13 +54,18 @@
 //! a leader); and the workers.dev route. Declared app secrets are reported until set.
 
 pub mod api;
+mod buckets;
 pub mod build;
 mod cf;
+mod function;
 mod logs;
 mod metrics;
+mod queues;
 mod rollback;
 pub mod script;
+mod secrets;
 mod spec;
+mod tables;
 mod target;
 
 pub use api::{Api, Part};
@@ -69,4 +74,5 @@ pub use metrics::metrics;
 pub use build::{Bundle, Tools};
 pub use rollback::rollback;
 pub use spec::{BucketSpec, IndexSpec, ManifestSpec, Names, QueueSpec, ScheduleSpec, TableSpec, TargetSpec};
-pub use target::{apply, data_locked, down, operate, plan, secret_set, secret_status, status, Artifact, Change, Clients, Outputs, Plan, SecretStatus, Status, Step};
+pub use secrets::{secret_set, secret_status, SecretStatus};
+pub use target::{apply, data_locked, down, operate, plan, status, Artifact, Change, Clients, Outputs, Plan, Status, Step};
