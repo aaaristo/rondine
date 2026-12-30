@@ -573,6 +573,10 @@ On Azure, `foundry:<resource>/<deployment>` is a model you deployed in Microsoft
 without a key. `rondine up` doesn't create the deployment, because that has its own capacity and price; it only
 allows the app to use the resource. The name of a Claude deployment has to contain `claude`.
 
+On Cloudflare, `workers-ai:<model>` is a model on Workers AI, such as `workers-ai:@cf/openai/gpt-oss-20b`, also without
+a key: `rondine up` gives the Worker a binding to it. It works with the models whose answers have `choices` in
+Cloudflare's documentation, and with embedding models.
+
 These models only work on their own cloud, so give your local environment another one. In an environment with
 several clouds, a target can have its own: `aws::target("aws-eu").var("MODEL_ASSISTANT", "bedrock:<model>")`.
 
@@ -581,7 +585,8 @@ several clouds, a target can have its own: `aws::target("aws-eu").var("MODEL_ASS
 - `.schema(json_schema)` and `answer.json::<T>()` for answers with a fixed structure.
 - `.tool(Tool::new(..))` and `.run(max, |call| ..)` let the model call your code until it has the answer.
 - `.turns(saved)` continues a conversation. A `Turn` can be saved in a table.
-- `ctx.embed(MODEL, &texts)` gives one vector for each text. Vectors of different models can't be compared.
+- `ctx.embed(MODEL, &texts)` gives one vector for each text. Vectors of different models can't be compared,
+  so a cloud's own embedding model isn't portable: on another cloud you would have to compute all vectors again.
 - In tests, `testing::answers([Say::text("Hello!")])` answers instead of a model.
 
 An answer may take up to 14 minutes, but a handler has its own [limit](#portable-limits): stream it, give the

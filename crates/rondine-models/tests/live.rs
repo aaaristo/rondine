@@ -34,14 +34,13 @@ struct City {
     country: String,
 }
 
-#[tokio::test]
-async fn a_real_model() {
-    let Ok(setting) = std::env::var("RONDINE_TEST_MODEL") else { return eprintln!("skipped: set RONDINE_TEST_MODEL") };
-    let ctx = if setting.starts_with("bedrock:") {
-        std::env::set_var(M.var(), &setting);
+/// The app in the model's own cloud, with the login of this computer. `None` for a provider with a key.
+async fn hosted(setting: &str) -> Option<Ctx> {
+    Some(if setting.starts_with("bedrock:") {
+        std::env::set_var(M.var(), setting);
         Ctx::new(Arc::new(AwsPlatform::new(&rondine_aws::sdk_config().await, Default::default())))
     } else if setting.starts_with("vertex:") {
-        std::env::set_var(M.var(), &setting);
+        std::env::set_var(M.var(), setting);
         let b = Bindings::from_env();
         let services = Services { auth: rondine_gcp::provision::gcloud_token(), ..Services::production(&b) };
         Ctx::new(Arc::new(GcpPlatform::new(b, services)))
@@ -49,8 +48,33 @@ async fn a_real_model() {
         use rondine_azure::{auth::DefaultCredential, http_client, AzurePlatform, SecretSource};
         let http = http_client();
         let credential = Arc::new(DefaultCredential::developer(http.clone(), None));
-        let vars = [(M.var(), setting.clone())].into_iter().collect();
+        let vars = [(M.var(), setting.to_owned())].into_iter().collect();
         Ctx::new(Arc::new(AzurePlatform::with_parts(http, Default::default(), credential, SecretSource::Fixed(Default::default())).unwrap().with_vars(vars)))
+    } else {
+        return None;
+    })
+}
+
+/// Set `RONDINE_TEST_EMBED` to an embedding model of a cloud. Two or three short texts.
+#[tokio::test]
+async fn real_vectors() {
+    let Ok(setting) = std::env::var("RONDINE_TEST_EMBED") else { return eprintln!("skipped: set RONDINE_TEST_EMBED") };
+    let ctx = hosted(&setting).await.expect("a model of a cloud");
+    let v = ctx.embed(M, &["The cat sleeps on the sofa.", "A kitten is napping on the couch.", "Interest rates rose in March."]).await.unwrap();
+    let cosine = |a: &[f32], b: &[f32]| {
+        let dot = |a: &[f32], b: &[f32]| a.iter().zip(b).map(|(x, y)| x * y).sum::<f32>();
+        dot(a, b) / (dot(a, a) * dot(b, b)).sqrt()
+    };
+    let (near, far) = (cosine(&v[0], &v[1]), cosine(&v[0], &v[2]));
+    println!("{} dimensions, similar {near:.2}, different {far:.2}", v[0].len());
+    assert!(near > far);
+}
+
+#[tokio::test]
+async fn a_real_model() {
+    let Ok(setting) = std::env::var("RONDINE_TEST_MODEL") else { return eprintln!("skipped: set RONDINE_TEST_MODEL") };
+    let ctx = if let Some(ctx) = hosted(&setting).await {
+        ctx
     } else {
         // a wrong key first: it costs nothing, and must not be repeated
         let e = runtime("wrong").unwrap().ctx().model(M).user("Hi").await.unwrap_err();

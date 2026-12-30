@@ -55,6 +55,7 @@ impl Setting {
                     }
                     _ => return Err(wrong("it has to be `foundry:<resource>/<deployment>`".into())),
                 },
+                "workers-ai" => (Kind::OpenAi, h.model.to_owned(), format!("/{}", h.model)),
                 _ if h.model.contains("anthropic.") => (Kind::Anthropic, h.model.to_owned(), "/anthropic/v1".to_owned()),
                 _ => (Kind::OpenAi, h.model.to_owned(), "/openai/v1".to_owned()),
             };
@@ -64,7 +65,7 @@ impl Setting {
         let (kind, own) = match provider {
             "anthropic" => (Kind::Anthropic, "https://api.anthropic.com/v1"),
             "openai" => (Kind::OpenAi, "https://api.openai.com/v1"),
-            _ => return Err(wrong(format!("the provider `{provider}` is not `anthropic`, `openai`, `bedrock`, `vertex` or `foundry`"))),
+            _ => return Err(wrong(format!("the provider `{provider}` is not `anthropic`, `openai`, `bedrock`, `vertex`, `foundry` or `workers-ai`"))),
         };
         // some model names contain `@`, for example for a date
         let at = rest.find("@https://").or_else(|| rest.find("@http://"));
@@ -142,6 +143,7 @@ pub(crate) async fn stream(ask: Ask) -> Result<Answers> {
         // the model's whole address
         Kind::Anthropic if setting.service == Some("vertex") => ("", anthropic::on_vertex(&ask, &setting), Box::<anthropic::Reply>::default()),
         Kind::Anthropic => ("/messages", anthropic::request(&ask, &setting), Box::<anthropic::Reply>::default()),
+        Kind::OpenAi if setting.service == Some("workers-ai") => ("", openai::request(&ask, &setting), Box::new(openai::Reply::new(&setting))),
         Kind::OpenAi => ("/chat/completions", openai::request(&ask, &setting), Box::new(openai::Reply::new(&setting))),
     };
     for (_, name, value) in ask.options.iter().filter(|(p, ..)| p == setting.provider()) {
@@ -287,7 +289,7 @@ async fn send(ctx: &Ctx, model: Model, setting: &Setting, path: &str, body: &Val
 /// `Unavailable` is worth another try. The rest is a mistake in the app or its settings, so what the provider
 /// says goes to the log and not to the app's users.
 fn refused(model: &str, status: StatusCode, body: &str) -> Error {
-    let why = serde_json::from_str::<Value>(body).ok().and_then(|v| v.get("error").or_else(|| v.get(0)?.get("error")).map(reason)).unwrap_or_else(|| body.chars().take(300).collect());
+    let why = serde_json::from_str::<Value>(body).ok().and_then(|v| v.get("error").or_else(|| v.get(0)?.get("error")).or_else(|| v.get("message").map(|_| &v)).map(reason)).unwrap_or_else(|| body.chars().take(300).collect());
     let text = format!("{model} answered {}: {why}", status.as_u16());
     match status.as_u16() {
         408 | 409 | 429 | 500.. => Error::unavailable(text),
@@ -296,16 +298,49 @@ fn refused(model: &str, status: StatusCode, body: &str) -> Error {
     }
 }
 
+/// Requests for vectors at the same time.
+const AT_ONCE: usize = 8;
+
+/// Bedrock and Vertex AI have their own format for embeddings, with one text in a request: the address, and
+/// the name of the field with the text.
+fn one_by_one(setting: &Setting) -> Option<(String, &'static str)> {
+    match setting.service? {
+        "bedrock" => Some((format!("/model/{}/invoke", setting.model.replace(':', "%3A")), "inputText")),
+        "vertex" => {
+            let (publisher, model) = setting.model.split_once('/')?;
+            let at = setting.base.strip_suffix("/endpoints/openapi")?;
+            Some((format!("{at}/publishers/{publisher}/models/{model}:predict"), "content"))
+        }
+        _ => None,
+    }
+}
+
 pub(crate) async fn embed(ctx: &Ctx, model: Model, texts: Vec<String>) -> Result<Vec<Vec<f32>>> {
     let setting = setting(ctx, model)?;
     if texts.is_empty() {
         return Ok(Vec::new());
     }
-    if setting.service.is_some_and(|s| s != "foundry") {
-        return Err(Error::internal(format!("{}: Rondine can't use embedding models of `{}` yet", model.var(), setting.name())));
-    }
     if setting.kind == Kind::Anthropic {
         return Err(Error::internal(format!("{}: Anthropic has no embedding models", model.var())));
+    }
+    if let Some((url, field)) = one_by_one(&setting) {
+        let known = field == "content" || setting.model.starts_with("amazon.titan-embed-text");
+        if !known {
+            return Err(Error::internal(format!("{}: on Bedrock, Rondine can only use Amazon's Titan text embedding models, not `{}`", model.var(), setting.model)));
+        }
+        let setting = &Setting { base: url, ..setting };
+        let each = texts.into_iter().map(|text| async move {
+            let body = if field == "content" { serde_json::json!({ "instances": [{ "content": text }] }) } else { serde_json::json!({ "inputText": text }) };
+            let res = send(ctx, model, setting, "", &body, Duration::from_secs(60)).await?.collect().await?;
+            openai::single_vector(&res.body).ok_or_else(|| Error::unavailable(format!("{}: the answer has no vector", setting.name())))
+        });
+        let all: Vec<Result<Vec<f32>>> = futures::stream::iter(each).buffered(AT_ONCE).collect().await;
+        return all.into_iter().collect();
+    }
+    if setting.service == Some("workers-ai") {
+        let body = serde_json::json!({ "text": texts });
+        let res = send(ctx, model, &setting, "", &body, Duration::from_secs(60)).await?.collect().await?;
+        return openai::plain_vectors(&res.body, texts.len()).map_err(|why| Error::unavailable(format!("{}: {why}", setting.name())));
     }
     let body = serde_json::json!({ "model": setting.model, "input": texts, "encoding_format": "float" });
     let res = send(ctx, model, &setting, "/embeddings", &body, Duration::from_secs(60)).await?.collect().await?;
@@ -330,7 +365,8 @@ mod tests {
         assert_eq!(v("vertex:eu/claude-opus-5-6"), pair("vertex:claude-opus-5-6", "/locations/eu/publishers/anthropic/models/claude-opus-5-6:streamRawPredict"));
         assert_eq!(v("foundry:acme/gpt-next"), pair("foundry:gpt-next", "/acme/openai/v1"));
         assert_eq!(v("foundry:acme/claude-opus-5-6"), pair("foundry:claude-opus-5-6", "/acme/anthropic/v1"));
-        for wrong in ["foundry:gpt", "foundry:/gpt", "vertex:", "vertex:eu/", "claude-opus-5-6", "mistral:x", "anthropic:", "openai:@https://example.com", "openai:a b"] {
+        assert_eq!(v("workers-ai:@cf/google/gemma"), pair("workers-ai:@cf/google/gemma", "/@cf/google/gemma"));
+        for wrong in ["workers-ai:", "foundry:gpt", "foundry:/gpt", "vertex:", "vertex:eu/", "claude-opus-5-6", "mistral:x", "anthropic:", "openai:@https://example.com", "openai:a b"] {
             assert_eq!(s(wrong).unwrap_err().kind(), ErrorKind::Invalid, "{wrong}");
         }
     }

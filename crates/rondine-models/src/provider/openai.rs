@@ -195,6 +195,26 @@ pub(super) fn input(text: &str) -> Result<Value> {
     serde_json::from_str(text).map_err(|e| Error::unavailable(format!("the model wrote a tool call that is not JSON: {e}")))
 }
 
+/// The answer of Titan, `{"embedding": [..]}`, or of Vertex AI, `{"predictions": [{"embeddings": {"values": [..]}}]}`.
+pub(super) fn single_vector(body: &[u8]) -> Option<Vec<f32>> {
+    let mut v: Value = serde_json::from_slice(body).ok()?;
+    let vector = if v["embedding"].is_array() { v["embedding"].take() } else { v["predictions"][0]["embeddings"]["values"].take() };
+    serde_json::from_value(vector).ok().filter(|v: &Vec<f32>| !v.is_empty())
+}
+
+/// Cloudflare's own format, without an index: `{"data": [[..], ..]}`.
+pub(super) fn plain_vectors(body: &[u8], count: usize) -> std::result::Result<Vec<Vec<f32>>, String> {
+    #[derive(serde::Deserialize)]
+    struct List {
+        data: Vec<Vec<f32>>,
+    }
+    let list: List = serde_json::from_slice(body).map_err(|e| format!("not a list of vectors: {e}"))?;
+    if list.data.len() != count || list.data.iter().any(Vec::is_empty) {
+        return Err(format!("{} vectors for {count} texts", list.data.len()));
+    }
+    Ok(list.data)
+}
+
 pub(super) fn vectors(body: &[u8], count: usize) -> std::result::Result<Vec<Vec<f32>>, String> {
     #[derive(serde::Deserialize)]
     struct Entry {

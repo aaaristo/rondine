@@ -53,6 +53,9 @@ pub struct FetchRequest {
     pub timeout: Duration,
     /// `false`: a redirect is returned as it is.
     pub follow_redirects: bool,
+    /// The service of the target's own cloud this goes to (see [`crate::hosted`]). Only the core sets it, so
+    /// an address from a user can't lead there.
+    pub service: Option<&'static str>,
 }
 
 /// A response to [`Ctx::fetch`](crate::Ctx::fetch), fully buffered.
@@ -170,7 +173,7 @@ pub struct Fetch {
 
 impl Fetch {
     pub(crate) fn new(platform: Arc<dyn Platform>, method: Method, url: impl Into<String>) -> Self {
-        let req = FetchRequest { method, url: url.into(), headers: HeaderMap::new(), body: Bytes::new(), timeout: DEFAULT_FETCH_TIMEOUT, follow_redirects: true };
+        let req = FetchRequest { method, url: url.into(), headers: HeaderMap::new(), body: Bytes::new(), timeout: DEFAULT_FETCH_TIMEOUT, follow_redirects: true, service: None };
         Fetch { platform, req, error: None, service: None }
     }
 
@@ -262,6 +265,7 @@ impl Fetch {
         let (platform, service) = (self.platform.clone(), self.service);
         let mut req = self.checked()?;
         if let Some(service) = service {
+            req.service = Some(service);
             req = platform.authorize(service, req).await?;
         }
         if !(req.url.starts_with("https://") || req.url.starts_with("http://")) {

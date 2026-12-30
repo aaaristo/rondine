@@ -28,6 +28,7 @@
 //! | `bedrock:<model>` | a model on Amazon Bedrock, on AWS targets; needs no key |
 //! | `vertex:<model>`, `vertex:<location>/<model>` | a model on Google's Vertex AI, on Google Cloud targets; needs no key |
 //! | `foundry:<resource>/<deployment>` | a model you deployed in Microsoft Foundry or Azure OpenAI, on Azure targets; needs no key |
+//! | `workers-ai:<model>` | a model on Workers AI, on Cloudflare targets; needs no key |
 //!
 //! **Models of the cloud itself** need no key: `rondine up` allows the app to use the ones its environment
 //! chose. They only work on that cloud, so other environments, such as the local one, choose another model.
@@ -43,6 +44,14 @@
 //! On Azure you deploy the model yourself, because a deployment has its own capacity and price. The setting has
 //! the subdomain of the Azure AI resource and the name of the deployment. The name of a Claude deployment has
 //! to contain `claude`. The app can use the whole resource; Azure has no access control for single deployments.
+//!
+//! On Cloudflare the model has its full name, `@cf/openai/gpt-oss-20b`. It has to be one whose answers have
+//! `choices` in Cloudflare's documentation; the older format isn't supported.
+//!
+//! **Embedding models of a cloud** are not portable: vectors of different models can't be compared, so to move the
+//! data to another cloud you have to compute all of them again. A model that you can reach from everywhere, with
+//! `openai:`, avoids that. On Bedrock only Amazon's Titan text models work, on Vertex AI those with `predict`, such as
+//! `gemini-embedding-001`. Both take one text in a request, so many texts are many requests.
 //!
 //! [`Model::new`] has the default. An environment replaces it with the variable `MODEL_<NAME>`, here
 //! `.var("MODEL_ASSISTANT", "openai:..")`, and has its own value of the secret.

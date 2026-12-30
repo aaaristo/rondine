@@ -299,6 +299,7 @@ mod tests {
             body: Default::default(),
             timeout: Duration::from_secs(5),
             follow_redirects: false,
+            service: None,
         };
         let by_key = format!("key:rondine-call-billing@{}", called_app("x-functions-key: k-new").await);
         assert_eq!(p.call(&by_key, req()).await.unwrap().status, 200);

@@ -382,6 +382,46 @@ async fn vertex() {
     assert!(e.contains("404: no such model"), "{e}");
 }
 
+/// As a real Worker got it: usage in every event, but only the last one has all of it.
+#[tokio::test]
+async fn workers_ai() {
+    const HOSTED: Model = Model::new("hosted", "workers-ai:@cf/google/gemma");
+    let chunk = |delta: Value, why: Value, read: u32, wrote: u32| {
+        json!({ "choices": [{ "index": 0, "delta": delta, "finish_reason": why }], "usage": { "prompt_tokens": read, "completion_tokens": wrote, "total_tokens": read + wrote } })
+    };
+    let says = events(&[
+        chunk(json!({ "role": "assistant", "content": "", "reasoning_content": null }), Value::Null, 23, 0),
+        chunk(json!({ "reasoning_content": "*" }), Value::Null, 0, 4),
+        chunk(json!({ "content": "Rome", "reasoning_content": null }), Value::Null, 0, 1),
+        chunk(json!({}), json!("stop"), 0, 0),
+        json!({ "choices": [], "usage": { "prompt_tokens": 0, "completion_tokens": 1, "total_tokens": 1 } }),
+        json!({ "response": "", "usage": { "prompt_tokens": 23, "completion_tokens": 57, "total_tokens": 80, "prompt_tokens_details": { "cached_tokens": 0 } } }),
+    ]);
+    let refused = json!({ "name": "AiError", "internalCode": 5007, "httpCode": 400, "message": "AiError: No such model" }).to_string();
+    let vectors = json!({ "data": [[1.0, 0.0], [0.0, 1.0]], "meta": {} }).to_string();
+    let seen = Seen::default();
+    let replies = Arc::new(Mutex::new(vec![says, (400, refused), (200, vectors.clone()), (200, vectors)].into_iter()));
+    let requests = seen.clone();
+    let rt = LocalRuntime::builder(App::new("hosted").models([HOSTED]))
+        .fetch_handler(move |req| {
+            requests.lock().unwrap().push(req);
+            let (status, body) = replies.lock().unwrap().next().expect("one more answer");
+            async move { Ok(FetchResponse { status: StatusCode::from_u16(status).unwrap(), headers: HeaderMap::new(), body: body.into() }) }
+        })
+        .build()
+        .unwrap();
+
+    let answer = rt.ctx().model(HOSTED).user("?").await.unwrap();
+    assert_eq!((answer.text().unwrap().as_str(), answer.usage.input, answer.usage.output), ("Rome", 23, 57));
+    let sent = seen.lock().unwrap()[0].clone();
+    assert_eq!((sent.url.as_str(), sent.service), ("https://workers-ai.test/@cf/google/gemma", Some("workers-ai")));
+    let e = rt.ctx().model(HOSTED).user("?").await.unwrap_err().to_string();
+    assert!(e.contains("answered 400: AiError: No such model"), "{e}");
+    assert_eq!(rt.ctx().embed(HOSTED, &["a", "b"]).await.unwrap(), [[1.0, 0.0], [0.0, 1.0]]);
+    assert_eq!(body(&seen, 2), json!({ "text": ["a", "b"] }));
+    assert_eq!(rt.ctx().embed(HOSTED, &["a"]).await.unwrap_err().kind(), ErrorKind::Unavailable);
+}
+
 const HOSTED_NAME: &str = "bedrock:openai.gpt-oss-20b-1:0";
 
 #[tokio::test]
@@ -393,6 +433,44 @@ async fn embeddings() {
     assert_eq!(rt.ctx().embed(VECTORS, &["a", "b", "c"]).await.unwrap_err().kind(), ErrorKind::Unavailable, "one is missing");
     assert_eq!(rt.ctx().embed(CLAUDE, &["a"]).await.unwrap_err().kind(), ErrorKind::Internal);
     assert!(rt.ctx().embed::<&str>(VECTORS, &[]).await.unwrap().is_empty());
+}
+
+/// One text in a request, and the vectors in the order of the texts.
+#[tokio::test]
+async fn embeddings_of_bedrock_and_vertex() {
+    const HOSTED: Model = Model::new("hosted", "bedrock:amazon.titan-embed-text-v2:0");
+    let run = |setting: &'static str| {
+        let urls = Seen::default();
+        let seen = urls.clone();
+        let rt = LocalRuntime::builder(App::new("hosted").models([HOSTED]))
+            .var("MODEL_HOSTED", setting)
+            .fetch_handler(move |req| {
+                let b: Value = serde_json::from_slice(&req.body).unwrap();
+                seen.lock().unwrap().push(req);
+                let answer = match (b["inputText"].as_str(), b["instances"][0]["content"].as_str()) {
+                    (Some(t), _) => json!({ "embedding": [t.len()], "inputTextTokenCount": 1 }),
+                    (_, Some(t)) => json!({ "predictions": [{ "embeddings": { "values": [t.len()] } }] }),
+                    _ => json!({}),
+                };
+                async move { Ok(FetchResponse { status: StatusCode::OK, headers: HeaderMap::new(), body: answer.to_string().into() }) }
+            })
+            .build()
+            .unwrap();
+        (rt, urls)
+    };
+    let texts: Vec<String> = (1..30).map(|n| "x".repeat(n)).collect();
+    let want: Vec<Vec<f32>> = (1..30).map(|n| vec![n as f32]).collect();
+    for (setting, url) in [
+        ("bedrock:amazon.titan-embed-text-v2:0", "https://bedrock.test/model/amazon.titan-embed-text-v2%3A0/invoke"),
+        ("vertex:gemini-embedding-001", "https://vertex.test/publishers/google/models/gemini-embedding-001:predict"),
+        ("vertex:eu/gemini-embedding-001", "https://vertex.test/locations/eu/publishers/google/models/gemini-embedding-001:predict"),
+    ] {
+        let (rt, seen) = run(setting);
+        assert_eq!(rt.ctx().embed(HOSTED, &texts).await.unwrap(), want, "{setting}");
+        assert_eq!(seen.lock().unwrap()[0].url, url);
+    }
+    let e = run("bedrock:cohere.embed-v4:0").0.ctx().embed(HOSTED, &["a"]).await.unwrap_err().to_string();
+    assert!(e.contains("Titan"), "{e}");
 }
 
 #[tokio::test]
