@@ -33,26 +33,31 @@ installing it no longer means compiling it.
 Call a language or embedding model hosted by the cloud, with the cloud's own identity instead of an
 API key.
 
-## 3. Uploads
+## 3. Persistence enhancements
+
+More changes in one atomic step: conditional updates and deletes in a batch, and several kinds of documents
+in one table.
+
+## 4. Uploads
 
 Upload huge files in parts, and go on after an interruption instead of starting again. Then run a handler
 when a new file has arrived in a bucket.
 
-## 4. User sign-in
+## 5. User sign-in
 
 Handlers that know who is calling. Rondine checks the tokens of any OpenID Connect service, the same way on
 every cloud. Passwords and accounts stay with that service.
 
-## 5. Email
+## 6. Email
 
 One way to send email, with the provider chosen per environment: the cloud's own service, or another one.
 
-## 6. Custom domains
+## 7. Custom domains
 
 Your own domain and certificate for an app, using what each cloud offers. Cloudflare in front of
 another cloud will be optional.
 
-## 7. Easier to start with
+## 8. Easier to start with
 
 A website with the documentation, and better guidance for coding agents.
 
