@@ -50,6 +50,8 @@ pub mod arrivals;
 pub mod bindings;
 pub mod cron;
 pub mod presign;
+#[cfg(any(target_arch = "wasm32", test))]
+mod refusals;
 pub mod rollback;
 pub mod wire;
 

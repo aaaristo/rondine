@@ -3,7 +3,7 @@
 
 use super::d1;
 use super::platform::now;
-use super::send::send;
+use super::send::{again, send};
 use super::worker_err;
 use crate::bindings::Bindings;
 use crate::rollback::PAUSED;
@@ -52,6 +52,14 @@ fn to_wire(op: &WriteOp) -> WireOp {
     }
 }
 
+/// Cloudflare's own word for errors that may pass. An overloaded object is not among them: asking it more makes it
+/// worse. See <https://developers.cloudflare.com/durable-objects/best-practices/error-handling/>.
+fn is_retryable(e: &worker::Error) -> bool {
+    let e = e.to_js_value();
+    let flag = |name: &str| js_sys::Reflect::get(&e, &name.into()).ok().and_then(|v| v.as_bool()) == Some(true);
+    flag("retryable") && !flag("overloaded")
+}
+
 impl PartitionDocs {
     pub fn new(env: Env, bindings: Arc<Bindings>) -> Self {
         PartitionDocs { env, bindings }
@@ -82,11 +90,16 @@ impl PartitionDocs {
         let (env, docs) = (self.env.clone(), self.bindings.docs.clone());
         send(async move {
             let ns = env.durable_object(&docs).map_err(worker_err("Durable Object namespace"))?;
-            let stub = ns.get_by_name(&req.id().object_name()).map_err(worker_err("Durable Object stub"))?;
-            let mut init = RequestInit::new();
-            init.with_method(Method::Post).with_body(Some(serde_json::to_string(&req)?.into()));
-            let r = Request::new_with_init("https://partition/", &init).map_err(worker_err("request"))?;
-            let mut res = stub.fetch_with_request(r).await.map_err(worker_err("partition object"))?;
+            let (name, body) = (req.id().object_name(), serde_json::to_string(&req)?);
+            // a write may have happened although its answer got lost
+            let passing = |e: &worker::Error| req.only_reads() && is_retryable(e);
+            // with a stub of its own each time: one that has failed stays broken
+            let ask = || async {
+                let mut init = RequestInit::new();
+                init.with_method(Method::Post).with_body(Some(body.as_str().into()));
+                ns.get_by_name(&name)?.fetch_with_request(Request::new_with_init("https://partition/", &init)?).await
+            };
+            let mut res = again(passing, ask).await.map_err(worker_err("partition object"))?;
             let text = res.text().await.map_err(worker_err("partition object"))?;
             if res.status_code() != 200 {
                 return Err(Error::unavailable(format!("partition object answered {}: {text}", res.status_code())));
@@ -134,7 +147,8 @@ impl PartitionDocs {
         let rows: Vec<Row> = send(async move {
             let db = env.d1(&binding).map_err(worker_err("D1 binding"))?;
             d1::ensure_schema(&db).await?;
-            let res = d1::prepare(&db, &stmt)?.all().await.map_err(worker_err("D1 query"))?;
+            let query = d1::prepare(&db, &stmt)?;
+            let res = again(|e| crate::refusals::d1(&e.to_string()), || query.all()).await.map_err(worker_err("D1 query"))?;
             res.results::<Row>().map_err(worker_err("D1 rows"))
         })
         .await?;

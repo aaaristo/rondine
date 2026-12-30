@@ -892,6 +892,13 @@ strictest value, and the core enforces it on every target. Your own machine has 
 | Fan-out | 500 pieces, 32 at once; 1 MiB for each input and each answer | Cloudflare Free, AWS Lambda |
 | Outbound HTTP | 225 s timeout (10 s default), 20 MB responses | Rondine |
 
+**When a cloud service is busy** (such as HTTP 429), Rondine asks it again, with pauses that grow and are partly
+random. This holds for tables, files, queues, secrets, refused pieces of a fan-out, and on AWS for calls to other apps
+that didn't start. It takes about 3 seconds at most, or longer if the service says so; then your handler gets
+`ErrorKind::Unavailable`. A write that may have happened, although its answer got lost, is only repeated if that changes
+nothing. An overloaded partition on Cloudflare is not asked again, because that would make it worse. `ctx.fetch` never
+repeats a request: only you know whether that's safe.
+
 An instance can handle several messages of a queue at the same time (up to 10 on AWS and Cloudflare, 16 on
 Azure and locally), so handlers share its memory.
 

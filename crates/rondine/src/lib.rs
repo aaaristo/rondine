@@ -37,6 +37,8 @@ pub mod names;
 pub mod operate;
 pub mod otel;
 pub mod patch;
+#[doc(hidden)]
+pub mod pauses;
 pub mod queue;
 pub mod resource;
 pub mod restore;

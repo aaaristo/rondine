@@ -2,6 +2,8 @@
 //! transactional batches, partition key ranges and the change feed. Authenticates with an
 //! Entra ID token (deployed apps) or the account key (emulators).
 
+use crate::util::{pause, retry_after};
+use rondine::pauses::Pauses;
 use crate::auth::{Credential, COSMOS_SCOPE};
 use crate::util::{b64, hmac_sha256, now, pct, rfc1123, transport, unb64};
 use rondine::{Error, Result};
@@ -124,7 +126,9 @@ impl Cosmos {
             self.endpoint,
             path.split('/').map(|seg| pct(seg, false)).collect::<Vec<_>>().join("/")
         );
-        for attempt in 0..10u32 {
+        let service = format!("Cosmos DB {what}");
+        let mut pauses = Pauses::new(Duration::from_millis(100), Duration::from_secs(1), 10);
+        loop {
             let date = rfc1123(now());
             let auth = self.authorization(method.as_str(), resource_type, link, &date).await?;
             let mut req = self
@@ -140,25 +144,18 @@ impl Cosmos {
             if let Some(b) = &body {
                 req = req.body(b.clone());
             }
-            let res = req.send().await.map_err(transport("Cosmos DB"))?;
+            let res = req.send().await.map_err(transport(&service))?;
             let status = res.status().as_u16();
             let headers = res.headers().clone();
-            let text = res.bytes().await.map_err(transport("Cosmos DB"))?;
+            let text = res.bytes().await.map_err(transport(&service))?;
             let body = if text.is_empty() { Value::Null } else { serde_json::from_slice(&text).unwrap_or(Value::Null) };
             // the emulator's word for 449: PostgreSQL rolled the transaction back
             let rolled_back = status == 500 && String::from_utf8_lossy(&text).contains("SqlState(E25P02)");
-            if (status == 429 || status == 449 || rolled_back) && attempt < 9 {
-                let wait = headers
-                    .get("x-ms-retry-after-ms")
-                    .and_then(|v| v.to_str().ok())
-                    .and_then(|v| v.parse::<f64>().ok())
-                    .unwrap_or(100.0 * f64::from(attempt + 1));
-                tokio::time::sleep(Duration::from_millis(wait.clamp(10.0, 5000.0) as u64)).await;
+            if (status == 429 || status == 449 || rolled_back) && pause(&mut pauses, retry_after(&headers)).await {
                 continue;
             }
             return Ok(Response { status, headers, body });
         }
-        Err(Error::unavailable(format!("Cosmos DB {what}: throttled")))
     }
 
     fn coll(db: &str, coll: &str) -> String {

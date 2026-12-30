@@ -1,5 +1,7 @@
 //! Key Vault secrets over REST (`GET {vault}/secrets/{name}?api-version=7.4`).
 
+use crate::util::{pause, retry_after};
+use rondine::pauses::Pauses;
 use crate::auth::{Credential, VAULT_SCOPE};
 use crate::util::{pct, transport};
 use rondine::{Error, Result};
@@ -30,15 +32,14 @@ impl KeyVault {
     /// The current value, or `None` if the secret does not exist (or is disabled).
     pub async fn get(&self, url: &str) -> Result<Option<String>> {
         let token = self.credential.token(VAULT_SCOPE).await?.token;
-        let res = self
-            .http
-            .get(url)
-            .query(&[("api-version", API_VERSION)])
-            .bearer_auth(token)
-            .timeout(Duration::from_secs(15))
-            .send()
-            .await
-            .map_err(transport("Key Vault"))?;
+        let mut pauses = Pauses::for_requests();
+        let res = loop {
+            let req = self.http.get(url).query(&[("api-version", API_VERSION)]).bearer_auth(&token).timeout(Duration::from_secs(15));
+            let res = req.send().await.map_err(transport("Key Vault"))?;
+            if !(matches!(res.status().as_u16(), 429 | 500 | 503) && pause(&mut pauses, retry_after(res.headers())).await) {
+                break res;
+            }
+        };
         let status = res.status().as_u16();
         let body: Value = res.bytes().await.ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or(Value::Null);
         match status {

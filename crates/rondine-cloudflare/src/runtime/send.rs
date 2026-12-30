@@ -24,3 +24,24 @@ pub use worker::send::{SendFuture, SendWrapper};
 pub fn send<F: std::future::Future>(f: F) -> SendFuture<F> {
     SendFuture::new(f)
 }
+
+/// Runs `attempt` again, after a pause, while `passing` says that its error may pass.
+pub async fn again<T, F: std::future::Future<Output = worker::Result<T>>>(passing: impl Fn(&worker::Error) -> bool, mut attempt: impl FnMut() -> F) -> worker::Result<T> {
+    let mut pauses = rondine::pauses::Pauses::for_requests();
+    loop {
+        let e = match attempt().await {
+            Err(e) if passing(&e) => e,
+            done => return done,
+        };
+        let mut random = [0u8; 16];
+        getrandom::getrandom(&mut random).expect("crypto.getRandomValues");
+        match pauses.next(u128::from_le_bytes(random), None) {
+            Some(d) => worker::Delay::from(d).await,
+            None => return Err(e),
+        }
+    }
+}
+
+pub fn r2(e: &worker::Error) -> bool {
+    crate::refusals::r2(&e.to_string())
+}

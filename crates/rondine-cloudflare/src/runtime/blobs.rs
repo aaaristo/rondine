@@ -3,7 +3,7 @@
 
 use super::docs::PartitionDocs;
 use super::platform::now;
-use super::send::send;
+use super::send::{again, r2, send};
 use super::worker_err;
 use crate::bindings::{Bindings, SIGNING_KEY_BINDING};
 use crate::presign::{parse_range, sign_part_url, sign_url, verify};
@@ -79,12 +79,17 @@ impl R2Blobs {
         self.uploads.write(op).await.map(|_| ())
     }
 
+    /// A part that comes as a stream, so it can't be sent twice: whoever sends it has to try again.
     fn upload_part<'a>(&'a self, at: UploadAt<'a>, number: u32, size: u64, data: Data) -> impl std::future::Future<Output = Result<()>> + Send + 'a {
         send(async move {
             let upload = self.bucket(at.bucket)?.resume_multipart_upload(at.key, at.id).map_err(worker_err("R2 upload"))?;
             let etag = upload.upload_part(number as u16, data).await.map_err(|e| upload_err(at, e))?.etag();
-            self.record(at, format!("part-{number:05}"), WriteKind::Put(serde_json::json!({ "number": number, "size": size, "etag": etag }))).await
+            self.record_part(at, number, size, etag).await
         })
+    }
+
+    async fn record_part(&self, at: UploadAt<'_>, number: u32, size: u64, etag: String) -> Result<()> {
+        self.record(at, format!("part-{number:05}"), WriteKind::Put(serde_json::json!({ "number": number, "size": size, "etag": etag }))).await
     }
 
     fn signing_key(&self) -> Result<String> {
@@ -121,21 +126,19 @@ const RANGE_ATTEMPTS: usize = 5;
 /// it) whatever R2 does with ranges that do not fit. `None` if the object does not exist.
 async fn read_range(bucket: &worker::Bucket, key: &str, range: ByteRange) -> Result<Option<RangeRead>> {
     for _ in 0..RANGE_ATTEMPTS {
-        let Some(head) = bucket.head(key).await.map_err(worker_err("R2 head"))? else { return Ok(None) };
+        let Some(head) = again(r2, || bucket.head(key)).await.map_err(worker_err("R2 head"))? else { return Ok(None) };
         let total = head.size();
         let (start, end) = range.resolve(total)?;
         if start == end {
             // a suffix of an empty object: nothing to read
             return Ok(Some(RangeRead { object: head, bytes: Vec::new(), start, total }));
         }
-        let only_if = Conditional { etag_matches: Some(head.etag()), ..Default::default() };
-        let got = bucket
-            .get(key)
-            .only_if(only_if)
-            .range(Range::OffsetWithLength { offset: start, length: end - start })
-            .execute()
-            .await
-            .map_err(worker_err("R2 get"))?;
+        let got = again(r2, || {
+            let only_if = Conditional { etag_matches: Some(head.etag()), ..Default::default() };
+            bucket.get(key).only_if(only_if).range(Range::OffsetWithLength { offset: start, length: end - start }).execute()
+        })
+        .await
+        .map_err(worker_err("R2 get"))?;
         let Some(object) = got else { continue }; // deleted meanwhile: `head` says so next time
         let Some(body) = object.body() else { continue }; // replaced meanwhile
         let bytes = body.bytes().await.map_err(worker_err("R2 body"))?;
@@ -150,7 +153,7 @@ impl BlobStore for R2Blobs {
         let b = self.bucket(bucket)?;
         let key = key.to_owned();
         send(async move {
-            let Some(o) = b.head(&key).await.map_err(worker_err("R2 head"))? else { return Ok(None) };
+            let Some(o) = again(r2, || b.head(&key)).await.map_err(worker_err("R2 head"))? else { return Ok(None) };
             Ok(Some(BlobInfo { key, size: o.size(), etag: o.etag(), content_type: o.http_metadata().content_type }))
         })
         .await
@@ -176,13 +179,12 @@ impl BlobStore for R2Blobs {
         let b = self.bucket(bucket)?;
         let key = key.to_owned();
         send(async move {
-            let meta = HttpMetadata { content_type: content_type.clone(), ..Default::default() };
-            let o = b
-                .put(&key, bytes.to_vec())
-                .http_metadata(meta)
-                .execute()
-                .await
-                .map_err(worker_err("R2 put"))?
+            let o = again(r2, || {
+                let meta = HttpMetadata { content_type: content_type.clone(), ..Default::default() };
+                b.put(&key, bytes.to_vec()).http_metadata(meta).execute()
+            })
+            .await
+            .map_err(worker_err("R2 put"))?
                 .ok_or_else(|| Error::unavailable("R2 put returned nothing"))?;
             Ok(BlobInfo { key, size: o.size(), etag: o.etag(), content_type })
         })
@@ -193,7 +195,7 @@ impl BlobStore for R2Blobs {
         let b = self.bucket(bucket)?;
         let key = key.to_owned();
         send(async move {
-            let Some(o) = b.get(&key).execute().await.map_err(worker_err("R2 get"))? else { return Ok(None) };
+            let Some(o) = again(r2, || b.get(&key).execute()).await.map_err(worker_err("R2 get"))? else { return Ok(None) };
             let content_type = o.http_metadata().content_type;
             let etag = o.etag();
             let bytes = match o.body() {
@@ -208,18 +210,22 @@ impl BlobStore for R2Blobs {
     async fn delete(&self, bucket: &str, key: &str) -> Result<()> {
         let b = self.bucket(bucket)?;
         let key = key.to_owned();
-        send(async move { b.delete(&key).await.map_err(worker_err("R2 delete")) }).await
+        send(async move { again(r2, || b.delete(&key)).await.map_err(worker_err("R2 delete")) }).await
     }
 
     async fn list(&self, bucket: &str, prefix: &str, cursor: Option<String>, limit: usize) -> Result<BlobList> {
         let b = self.bucket(bucket)?;
         let prefix = prefix.to_owned();
         send(async move {
-            let mut req = b.list().prefix(prefix).limit(limit.clamp(1, 1000) as u32).include(vec![Include::HttpMetadata]);
-            if let Some(c) = cursor {
-                req = req.cursor(c);
-            }
-            let page = req.execute().await.map_err(worker_err("R2 list"))?;
+            let page = again(r2, || {
+                let mut req = b.list().prefix(prefix.clone()).limit(limit.clamp(1, 1000) as u32).include(vec![Include::HttpMetadata]);
+                if let Some(c) = &cursor {
+                    req = req.cursor(c.clone());
+                }
+                req.execute()
+            })
+            .await
+            .map_err(worker_err("R2 list"))?;
             let items = page
                 .objects()
                 .iter()
@@ -256,7 +262,12 @@ impl BlobStore for R2Blobs {
     }
 
     async fn put_part(&self, at: UploadAt<'_>, number: u32, bytes: Bytes) -> Result<()> {
-        self.upload_part(at, number, bytes.len() as u64, Data::Bytes(bytes.to_vec())).await
+        let upload = self.bucket(at.bucket)?.resume_multipart_upload(at.key, at.id).map_err(worker_err("R2 upload"))?;
+        send(async move {
+            let part = again(r2, || upload.upload_part(number as u16, Data::Bytes(bytes.to_vec()))).await.map_err(|e| upload_err(at, e))?;
+            self.record_part(at, number, bytes.len() as u64, part.etag()).await
+        })
+        .await
     }
 
     async fn presign_part(&self, at: UploadAt<'_>, number: u32, expires_in: Duration) -> Result<PresignedRequest> {

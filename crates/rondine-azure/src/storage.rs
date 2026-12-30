@@ -2,6 +2,8 @@
 //! bearer tokens (deployed apps), plus SAS URLs (service SAS with a key, user delegation SAS
 //! with a token).
 
+use crate::util::{pause, retry_after};
+use rondine::pauses::Pauses;
 use crate::auth::{Credential, STORAGE_SCOPE};
 use crate::util::{b64, hmac_sha256, iso_seconds, now, pct, rfc1123, transport, unb64, xml_text};
 use bytes::Bytes;
@@ -214,7 +216,8 @@ impl Storage {
         let query_string: String = query.iter().map(|(k, v)| format!("{k}={}", pct(v, false))).collect::<Vec<_>>().join("&");
         let origin = endpoint.trim_end_matches(&base_path as &str).trim_end_matches('/');
         let url = if query_string.is_empty() { format!("{origin}{url_path}") } else { format!("{origin}{url_path}?{query_string}") };
-        for attempt in 0..4u32 {
+        let mut pauses = Pauses::for_requests();
+        loop {
             let mut all: Vec<(String, String)> = headers.iter().map(|(k, v)| ((*k).to_owned(), v.clone())).collect();
             all.push(("x-ms-date".into(), rfc1123(now())));
             all.push(("x-ms-version".into(), API_VERSION.into()));
@@ -235,22 +238,17 @@ impl Storage {
             }
             let res = match req.send().await {
                 Ok(r) => r,
-                Err(e) if attempt < 3 && (e.is_connect() || e.is_timeout()) => {
-                    tokio::time::sleep(Duration::from_millis(200 * u64::from(attempt + 1))).await;
-                    continue;
-                }
+                Err(e) if (e.is_connect() || e.is_timeout()) && pause(&mut pauses, None).await => continue,
                 Err(e) => return Err(transport(what)(e)),
             };
             let status = res.status().as_u16();
             let headers = res.headers().clone();
             let body = res.bytes().await.map_err(transport(what))?;
-            if (status == 503 || status == 500) && attempt < 3 {
-                tokio::time::sleep(Duration::from_millis(200 * u64::from(attempt + 1))).await;
+            if matches!(status, 429 | 500 | 503) && pause(&mut pauses, retry_after(&headers)).await {
                 continue;
             }
             return Ok(Response { status, headers, body });
         }
-        Err(Error::unavailable(format!("{what}: the storage service kept failing")))
     }
 
     async fn delegation_key(&self, until: Timestamp) -> Result<tokio::sync::MappedMutexGuard<'_, DelegationKey>> {
@@ -361,5 +359,54 @@ mod tests {
         let q = delegation_sas(&k, &r);
         assert!(q.contains("&skoid=o&sktid=t&skt=s&ske=e&sks=b&skv=2021-12-02&spr=https&sig="), "{q}");
         assert_eq!(blob_path("c", "dir/a b.txt"), "/c/dir/a%20b.txt");
+    }
+}
+
+#[cfg(test)]
+mod busy_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+    use std::sync::Arc;
+
+    /// Answers `refusals` requests with 429 and the others with `ok`; counts them all.
+    async fn busy(refusals: usize, header: &'static str, ok: &'static str) -> (String, Arc<AtomicUsize>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (address, asked) = (format!("http://{}", listener.local_addr().unwrap()), Arc::new(AtomicUsize::new(0)));
+        let count = asked.clone();
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let _ = socket.read(&mut [0u8; 8192]).await;
+                let answer = if count.fetch_add(1, SeqCst) < refusals {
+                    format!("HTTP/1.1 429 Too Many Requests\r\n{header}content-length: 0\r\nconnection: close\r\n\r\n")
+                } else {
+                    format!("HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{ok}", ok.len())
+                };
+                let _ = socket.write_all(answer.as_bytes()).await;
+            }
+        });
+        (address, asked)
+    }
+
+    async fn get(address: &str) -> Result<Response> {
+        let s = Storage::new(reqwest::Client::new(), "acc", address, address, StorageAuth::Key(b"k".to_vec()));
+        s.send(Method::GET, address, "/c/a", &[], &[], Bytes::new(), "get").await
+    }
+
+    #[tokio::test]
+    async fn a_busy_account_is_asked_again() {
+        let (address, asked) = busy(3, "", "x").await;
+        assert_eq!(&get(&address).await.unwrap().body[..], b"x");
+        assert_eq!(asked.load(SeqCst), 4);
+    }
+
+    #[tokio::test]
+    async fn but_not_without_end_nor_when_it_wants_a_long_pause() {
+        let (address, asked) = busy(usize::MAX, "", "").await;
+        assert_eq!(get(&address).await.unwrap().status, 429);
+        assert_eq!(asked.load(SeqCst), 6);
+        let (address, asked) = busy(usize::MAX, "retry-after: 60\r\n", "").await;
+        assert_eq!(get(&address).await.unwrap().status, 429);
+        assert_eq!(asked.load(SeqCst), 1);
     }
 }
