@@ -321,6 +321,7 @@ async fn look(ctx: &Ctx, mut run: Run, doc: Doc<Row>, chain: bool) -> Result<Nex
     }
 
     fresh |= now.millis_since(run.sheet_at) > RENEW.as_millis() as i64;
+    let days = days_passed(run.attempt_started.unwrap_or(now), run.sheet_at, now);
     if fresh {
         run.sheet_at = now;
     }
@@ -329,8 +330,18 @@ async fn look(ctx: &Ctx, mut run: Run, doc: Doc<Row>, chain: bool) -> Result<Nex
     }
     if fresh {
         write_sheet(ctx, &run).await?;
+        if let Some(days) = days {
+            rondine::warn!(ctx, "a job has been running for more than a day", job = run.job, run = run.id, days = days);
+        }
     }
     Ok(Next::Done)
+}
+
+/// The days since `start`, if another one has passed since `before`. The links are renewed several times a day,
+/// so somebody who forgot a job is told once a day.
+fn days_passed(start: Timestamp, before: Timestamp, now: Timestamp) -> Option<i64> {
+    let days = |t: Timestamp| t.millis_since(start) / 86_400_000;
+    (days(now) > days(before)).then(|| days(now))
 }
 
 fn at(u: &UploadRef) -> UploadAt<'_> {
@@ -520,4 +531,18 @@ pub(crate) async fn sweep(defs: &[Def], ctx: &Ctx, deadline: Timestamp) -> Resul
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_warning_a_day() {
+        let hour = |h: i64| Timestamp::from_millis(h * 3_600_000);
+        assert_eq!(days_passed(hour(1), hour(20), hour(24)), None);
+        assert_eq!(days_passed(hour(1), hour(24), hour(26)), Some(1));
+        assert_eq!(days_passed(hour(1), hour(26), hour(30)), None);
+        assert_eq!(days_passed(hour(1), hour(46), hour(98)), Some(4), "after a pause");
+    }
 }
