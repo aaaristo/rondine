@@ -28,20 +28,19 @@ fn request(s: &JobStart) -> Value {
     json!({ "overrides": { "containerOverrides": [{ "env": env }] } })
 }
 
-/// Before its end; the exit code is with the task.
-fn state_of(execution: &Value) -> Option<ContainerState> {
-    match execution {
-        e if e["completionTime"].is_string() => None,
-        e if e["runningCount"].as_i64().unwrap_or(0) > 0 => Some(ContainerState::Running),
-        _ => Some(ContainerState::Starting),
+/// Google has the exit code as a number only with the task, and the right to list the tasks can't be given for one
+/// job alone. The execution says it in words.
+fn state_of(e: &Value) -> ContainerState {
+    let some = |count: &str| e[count].as_i64().unwrap_or(0) > 0;
+    if !e["completionTime"].is_string() {
+        return if some("runningCount") { ContainerState::Running } else { ContainerState::Starting };
     }
-}
-
-/// Google leaves out a code of 0, but only a container that ran until its end has one.
-fn exit_code(tasks: &Value) -> Option<i32> {
-    let result = &tasks["tasks"][0]["lastAttemptResult"];
-    let ended_well = result.is_object() && result["status"]["code"].as_i64().unwrap_or(0) == 0;
-    result["exitCode"].as_i64().map(|c| c as i32).or(ended_well.then_some(0))
+    let end = e["conditions"].as_array().and_then(|c| c.iter().find(|c| c["type"] == "Completed"));
+    let code = end.and_then(|c| c["message"].as_str()?.split_once("exit code: ")).and_then(|(_, rest)| {
+        let digits = rest.find(|c: char| !c.is_ascii_digit()).unwrap_or(rest.len());
+        rest[..digits].parse().ok()
+    });
+    ContainerState::Exited(if some("succeededCount") { Some(0) } else { code })
 }
 
 impl CloudRunJobs {
@@ -61,12 +60,8 @@ impl JobRunner for CloudRunJobs {
 
     async fn state(&self, handle: &str) -> Result<ContainerState> {
         let url = self.execution(handle);
-        let Some(e) = self.rest.get_opt(&url).await.map_err(failed("look at a Cloud Run job"))? else { return Ok(ContainerState::Gone) };
-        if let Some(s) = state_of(&e) {
-            return Ok(s);
-        }
-        let tasks = self.rest.get(&format!("{url}/tasks")).await.map_err(failed("look at a Cloud Run job"))?;
-        Ok(ContainerState::Exited(exit_code(&tasks)))
+        let e = self.rest.get_opt(&url).await.map_err(failed("look at a Cloud Run job"))?;
+        Ok(e.map_or(ContainerState::Gone, |e| state_of(&e)))
     }
 
     async fn stop(&self, handle: &str) -> Result<()> {
@@ -91,14 +86,16 @@ mod tests {
     #[test]
     fn states() {
         // as Cloud Run answered on 2026-12-30
-        assert_eq!(state_of(&json!({ "createTime": "t" })), Some(ContainerState::Starting));
-        assert_eq!(state_of(&json!({ "runningCount": 1 })), Some(ContainerState::Running));
-        assert_eq!(state_of(&json!({ "completionTime": "t", "failedCount": 1 })), None);
-        let task = |result: Value| exit_code(&json!({ "tasks": [{ "lastAttemptResult": result }] }));
-        assert_eq!(task(json!({ "status": {} })), Some(0));
-        assert_eq!(task(json!({ "status": { "code": 10, "message": "The container exited with an error." }, "exitCode": 3 })), Some(3));
-        assert_eq!(task(json!({ "status": { "code": 1, "message": "Cancelled by user." } })), None);
-        assert_eq!(exit_code(&json!({})), None, "it never started");
+        assert_eq!(state_of(&json!({ "createTime": "t" })), ContainerState::Starting);
+        assert_eq!(state_of(&json!({ "runningCount": 1 })), ContainerState::Running);
+        let ended = |count: &str, message: &str| {
+            state_of(&json!({ "completionTime": "t", count: 1, "conditions": [{ "type": "Started" }, { "type": "Completed", "message": message }] }))
+        };
+        assert_eq!(ended("succeededCount", "Execution completed successfully in 35.69s."), ContainerState::Exited(Some(0)));
+        let failed = "Task app-small-rdqq7-task0 failed with exit code: 7 and message: The container exited with an error.";
+        assert_eq!(ended("failedCount", failed), ContainerState::Exited(Some(7)));
+        assert_eq!(ended("cancelledCount", "Cancelled by user."), ContainerState::Exited(None));
+        assert_eq!(state_of(&json!({ "completionTime": "t" })), ContainerState::Exited(None));
     }
 
     #[test]

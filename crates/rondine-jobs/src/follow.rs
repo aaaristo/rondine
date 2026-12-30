@@ -312,7 +312,9 @@ async fn look(ctx: &Ctx, mut run: Run, doc: Doc<Row>, chain: bool) -> Result<Nex
         runner.stop(&handle).await?;
     } else if gone {
         let how = match container {
-            ContainerState::Exited(Some(code)) => format!("it ended with exit code {code} and without a result; perhaps it ran out of memory"),
+            // the system killed it
+            ContainerState::Exited(Some(137)) => "it was killed, probably because it ran out of memory".into(),
+            ContainerState::Exited(Some(code)) => format!("it ended with exit code {code} and without a result"),
             ContainerState::Exited(None) => "it ended without a result".into(),
             _ => "the cloud no longer knows it".into(),
         };
