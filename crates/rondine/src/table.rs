@@ -1,5 +1,6 @@
 //! Typed access to one table: `ctx.table::<Order>()`.
 
+use crate::encrypted::{check_fields, to_table_value};
 use crate::entity::{Doc, Entity, IndexKey, Meta};
 use crate::error::{Error, ErrorKind, Result};
 use crate::key::{IndexPartition, Key, Partition, SortKey};
@@ -91,10 +92,12 @@ pub(crate) fn encode<T: Entity>(value: &T) -> Result<(String, String, Value, Vec
     }
     validate_key_value("partition key", &pk).map_err(Error::invalid)?;
     validate_key_value("sort key", &sk).map_err(Error::invalid)?;
-    let body = serde_json::to_value(value)?;
+    let (body, encrypted) = to_table_value(value);
+    let body = body?;
     let Value::Object(map) = &body else {
         return Err(Error::invalid(format!("{}: an entity must serialize to a JSON object", T::TABLE)));
     };
+    check_fields(T::TABLE, map, T::ENCRYPTED, encrypted)?;
     if let Some(k) = map.keys().find(|k| k.starts_with(RESERVED_PREFIX)) {
         return Err(Error::invalid(format!("{}: field `{k}` uses the reserved prefix `{RESERVED_PREFIX}`", T::TABLE)));
     }
@@ -214,6 +217,11 @@ impl<T: Entity> Table<T> {
         self.store.write(delete_op(key, Condition::None, &self.trace)).await.map(|_| ())
     }
 
+    /// Deletes the document only if it has not changed since it was read; fails with `PreconditionFailed` otherwise.
+    pub async fn delete_unchanged(&self, doc: &Doc<T>) -> Result<()> {
+        self.store.write(delete_op(&doc.value.key(), Condition::Etag(doc.meta.etag.clone()), &self.trace)).await.map(|_| ())
+    }
+
     /// Queries one partition of the table or of a declared index.
     pub fn query(&self, target: impl Into<QueryTarget<T>>) -> Query<T> {
         let (index, pk) = match target.into() {
@@ -296,15 +304,28 @@ impl<T: Entity> Patch<T> {
         self
     }
 
+    /// In a table with several kinds of documents, refuses a field of another kind than the document's.
+    fn of_kind(self, field: &str, kind: Option<&str>) -> Self {
+        match kind {
+            Some(k) if !self.op.sk.starts_with(k) => {
+                let e = Error::invalid(format!("{}: `{field}` is a field of `{}`, but the document is `{}`", T::TABLE, k.trim_end_matches('#'), self.op.sk));
+                self.fail(e)
+            }
+            _ => self,
+        }
+    }
+
     /// Runs the patch only if `cond` holds; several conditions must all hold.
     pub fn when(mut self, cond: Cond<T>) -> Self {
+        let kind = cond.kind;
         let c = cond.into_inner();
         if let FieldTest::Invalid(msg) = &c.test {
             let e = Error::invalid(msg.clone());
             return self.fail(e);
         }
+        let field = c.field.clone();
         self.op.conditions.push(c);
-        self
+        self.of_kind(&field, kind)
     }
 
     /// Sets a field.
@@ -312,10 +333,14 @@ impl<T: Entity> Patch<T> {
     where
         Field<T, V, K>: CanPatch,
     {
-        match serde_json::to_value(value) {
+        let (value, encrypted) = to_table_value(value);
+        match value {
+            Ok(_) if encrypted > usize::from(T::ENCRYPTED.contains(&field.name())) => {
+                self.fail(Error::invalid(format!("{}: `{}` contains an encrypted value, but is not an encrypted field", T::TABLE, field.name())))
+            }
             Ok(v) => {
                 self.op.set.push((field.name().to_owned(), v));
-                self
+                self.of_kind(field.name(), field.kind())
             }
             Err(e) => self.fail(Error::invalid(format!("{}: value does not serialize: {e}", field.name()))),
         }
@@ -327,7 +352,7 @@ impl<T: Entity> Patch<T> {
         Field<T, V, K>: CanPatch,
     {
         self.op.add.push((field.name().to_owned(), n));
-        self
+        self.of_kind(field.name(), field.kind())
     }
 
     /// Creates the document as `value` first if it does not exist, then applies the patch.
@@ -346,34 +371,43 @@ impl<T: Entity> Patch<T> {
     }
 }
 
+impl<T> Patch<T>
+where
+    T: Entity,
+{
+    /// The finished patch, or why it is not valid.
+    fn checked(self) -> Result<(PatchOp, Option<WriteOp>)> {
+        if let Some(e) = self.error {
+            return Err(e);
+        }
+        let ops = self.op.set.len() + self.op.add.len();
+        if ops == 0 {
+            return Err(Error::invalid(format!("{}: a patch needs at least one `set` or `add`", T::TABLE)));
+        }
+        if ops > MAX_PATCH_OPS {
+            return Err(Error::limit_exceeded(format!("{}: patch has {ops} changes, the portable limit is {MAX_PATCH_OPS}", T::TABLE)));
+        }
+        Ok((self.op, self.insert))
+    }
+}
+
 impl<T: Entity> IntoFuture for Patch<T> {
     type Output = Result<Doc<T>>;
     type IntoFuture = BoxFuture<'static, Result<Doc<T>>>;
     fn into_future(self) -> Self::IntoFuture {
         Box::pin(async move {
-            if let Some(e) = self.error {
-                return Err(e);
-            }
-            let ops = self.op.set.len() + self.op.add.len();
-            if ops == 0 {
-                return Err(Error::invalid(format!("{}: a patch needs at least one `set` or `add`", T::TABLE)));
-            }
-            if ops > MAX_PATCH_OPS {
-                return Err(Error::limit_exceeded(format!(
-                    "{}: patch has {ops} changes, the portable limit is {MAX_PATCH_OPS}",
-                    T::TABLE
-                )));
-            }
-            match self.store.patch(self.op.clone()).await {
-                Err(e) if e.kind() == ErrorKind::NotFound && self.insert.is_some() => {
-                    match self.store.write(self.insert.expect("checked")).await {
+            let store = self.store.clone();
+            let (op, insert) = self.checked()?;
+            match (store.patch(op.clone()).await, insert) {
+                (Err(e), Some(insert)) if e.kind() == ErrorKind::NotFound => {
+                    match store.write(insert).await {
                         Ok(_) => {}
                         Err(e) if e.kind() == ErrorKind::Conflict => {} // someone else created it
                         Err(e) => return Err(e),
                     }
-                    decode(self.store.patch(self.op).await?)
+                    decode(store.patch(op).await?)
                 }
-                other => decode(other?),
+                (other, _) => decode(other?),
             }
         })
     }
@@ -453,7 +487,8 @@ impl<T: Entity> IntoFuture for Query<T> {
     }
 }
 
-/// Atomic writes within one partition, at most [`MAX_BATCH_OPS`] operations.
+/// Atomic writes within one partition, at most [`MAX_BATCH_OPS`] operations: all of them happen, or none.
+/// Each document can be in it once.
 pub struct Batch<T> {
     store: Arc<dyn DocStore>,
     pk: String,
@@ -497,6 +532,27 @@ impl<T: Entity> Batch<T> {
         let op = Ok(delete_op(key, Condition::None, &self.trace));
         self.push(op)
     }
+    /// Deletes the document only if it has not changed since it was read; otherwise the batch fails with
+    /// `PreconditionFailed`.
+    pub fn delete_unchanged(self, doc: &Doc<T>) -> Self {
+        let op = Ok(delete_op(&doc.value.key(), Condition::Etag(doc.meta.etag.clone()), &self.trace));
+        self.push(op)
+    }
+    /// Changes fields as [`Table::patch`] does. If a condition doesn't hold, the batch fails with
+    /// `PreconditionFailed`, and with `NotFound` if the document is missing:
+    /// `.patch(&key, |p| p.when(field!(Account::balance).ge(&50)).add(field!(Account::balance), -50))`.
+    pub fn patch(self, key: &Key<T>, change: impl FnOnce(Patch<T>) -> Patch<T>) -> Self {
+        let table = Table::<T>::new(self.store.clone(), self.trace.clone());
+        let op = change(table.patch(key)).checked().map(|(patch, insert)| {
+            let (or_insert, indexes, expires_at) = match insert {
+                Some(WriteOp { kind: WriteKind::Put(body), indexes, expires_at, .. }) => (Some(body), indexes, expires_at),
+                _ => (None, Vec::new(), None),
+            };
+            let (table, pk, sk, trace) = (patch.table.clone(), patch.pk.clone(), patch.sk.clone(), patch.trace.clone());
+            WriteOp { table, pk, sk, kind: WriteKind::Patch { patch, or_insert }, condition: Condition::None, indexes, expires_at, trace }
+        });
+        self.push(op)
+    }
     pub async fn commit(self) -> Result<Vec<Meta>> {
         if let Some(e) = self.error {
             return Err(e);
@@ -507,6 +563,9 @@ impl<T: Entity> Batch<T> {
                 T::TABLE,
                 self.ops.len()
             )));
+        }
+        if let Some(twice) = self.ops.iter().enumerate().find(|(i, op)| self.ops[..*i].iter().any(|o| o.sk == op.sk)) {
+            return Err(Error::invalid(format!("{}: the batch writes `{}/{}` twice, put all its changes in one operation", T::TABLE, twice.1.pk, twice.1.sk)));
         }
         if self.ops.is_empty() {
             return Ok(Vec::new());

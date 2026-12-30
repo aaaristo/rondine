@@ -71,7 +71,7 @@ pub use metrics::metrics;
 pub use restore::{check_data, data_in_use, restore};
 pub use spec::{IndexSpec, ManifestSpec, Names, QueueSpec, ScheduleSpec, TableSpec, TargetSpec};
 pub use target::{
-    apply, data_locked, desired_indexes, down, operate, plan, secret_set, secret_status, status, Apis, Artifact, Change, Clients, IndexDef, Outputs, Plan,
+    apply, data_locked, desired_indexes, down, operate, plan, secret_set, secret_status, secret_value, status, Apis, Artifact, Change, Clients, IndexDef, Outputs, Plan,
     SecretStatus, Status, Step, REQUIRED_APIS,
 };
 pub use token::{adc_token, gcloud_token, service_account_token};

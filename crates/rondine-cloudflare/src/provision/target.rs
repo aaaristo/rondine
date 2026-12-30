@@ -575,7 +575,7 @@ pub async fn secret_status(c: &Clients, t: &TargetSpec, name: &str) -> Result<Se
 pub async fn secret_set(c: &Clients, t: &TargetSpec, name: &str, value: &str) -> Result<String> {
     check_refs(t)?;
     let account = identity(c, t).await?;
-    if name.starts_with("RONDINE_") {
+    if name.starts_with("RONDINE_") && !rondine::encrypted::is_key_name(name) {
         return Err(Error::invalid(format!("`{name}` is reserved for rondine")));
     }
     let script_name = Names::new(t).script();

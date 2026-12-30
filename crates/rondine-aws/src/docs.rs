@@ -11,7 +11,7 @@ use aws_sdk_dynamodb::Client;
 use rondine::entity::{Hlc, Meta};
 use rondine::limits::{MAX_BATCH_OPS, MAX_DOC_BYTES, MAX_GET_MANY, TOMBSTONE_TTL};
 use rondine::store::{
-    Condition, DocStore, FieldCondition, FieldTest, PatchOp, QueryPage, QueryRequest, ReplicatedWrite, StoredDoc, WriteKind,
+    Condition, DocStore, FieldCondition, FieldTest, Live, PatchOp, QueryPage, QueryRequest, ReplicatedWrite, StoredDoc, WriteKind,
     WriteOp,
 };
 use serde_json::Value;
@@ -201,11 +201,28 @@ impl DynamoDocStore {
         match &op.kind {
             WriteKind::Put(body) => attr::build_item(&op.pk, &op.sk, Some(body), meta, &op.indexes, op.expires_at),
             WriteKind::Delete => attr::build_item(&op.pk, &op.sk, None, meta, &[], Some(now + TOMBSTONE_TTL)),
+            WriteKind::Patch { .. } => Err(unresolved()),
         }
     }
 }
 
+fn unresolved() -> Error {
+    Error::internal("a patch has to be resolved first")
+}
+
 impl DynamoDocStore {
+    /// A patch in a batch as the put it amounts to now, on condition that the document stays as it is.
+    async fn resolved(&self, op: &WriteOp, now: Timestamp) -> Result<WriteOp> {
+        let item = self.get_item(self.bindings.table(&op.table)?, &op.pk, &op.sk).await?;
+        let Some(item) = item.filter(|i| attr::is_live(i, now)) else {
+            return Ok(WriteOp { condition: Condition::NotExists, ..op.resolve(None)? });
+        };
+        let doc = attr::doc_from_item(&item)?;
+        self.observe(doc.meta.version);
+        let live = Live { body: doc.body.unwrap_or_default(), indexes: attr::index_keys(&item), expires_at: attr::expires_at(&item) };
+        Ok(WriteOp { condition: Condition::Etag(doc.meta.etag), ..op.resolve(Some(live))? })
+    }
+
     /// The raw item (tombstones and expired ones included), read consistently.
     async fn get_item(&self, table_name: &str, pk: &str, sk: &str) -> Result<Option<Item>> {
         let out = self
@@ -670,8 +687,14 @@ impl DocStore for DynamoDocStore {
                 return Err(Error::invalid("a batch must stay within one partition of one table"));
             }
         }
-        for attempt in 0..WRITE_ATTEMPTS {
+        let given = ops;
+        let attempts = if given.iter().any(|op| matches!(op.kind, WriteKind::Patch { .. })) { PATCH_ATTEMPTS } else { WRITE_ATTEMPTS };
+        for attempt in 0..attempts {
             let now = now();
+            let ops = futures::future::try_join_all(given.iter().map(|op| async move {
+                if matches!(op.kind, WriteKind::Patch { .. }) { self.resolved(op, now).await } else { Ok(op.clone()) }
+            }))
+            .await?;
             let mut metas = Vec::with_capacity(ops.len());
             let mut items = Vec::with_capacity(ops.len());
             for op in &ops {
@@ -711,7 +734,8 @@ impl DocStore for DynamoDocStore {
                     Some(item) => Some(item.clone()),
                     None => self.get_item(self.bindings.table(&ops[i].table)?, &ops[i].pk, &ops[i].sk).await?,
                 };
-                if !holds(&ops[i].condition, old.as_ref(), now) {
+                // a patched document that changed since it was read is read again
+                if !matches!(given[i].kind, WriteKind::Patch { .. }) && !holds(&ops[i].condition, old.as_ref(), now) {
                     return Err(condition_error(&ops[i].condition, &ops[i]));
                 }
                 if let Some(v) = old.as_ref().and_then(item_version) {

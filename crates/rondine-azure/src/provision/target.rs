@@ -1424,12 +1424,24 @@ fn vault_client(c: &Clients) -> KeyVault {
 
 pub async fn secret_status(c: &Clients, t: &TargetSpec, name: &str) -> Result<SecretStatus> {
     let n = Names::new(t);
+    if !t.secret_refs.contains_key(name) {
+        let ids = Ids::new(&identity(c, t).await?, &n);
+        if c.arm.get(&ids.vault(&n), API_VAULT).await?.is_none() {
+            return Ok(SecretStatus::Missing); // never deployed, so there is no address to ask
+        }
+    }
     let url = secret_url(&vault_uri(&n), &secret_ref(t, &n, name));
     match vault_client(c).describe(&url).await {
         Ok(Some(_)) => Ok(SecretStatus::Set),
         Ok(None) => Ok(SecretStatus::Missing),
         Err(e) => Err(e),
     }
+}
+
+/// The value of a secret, for copying an encryption key to another target of the same environment.
+pub async fn secret_value(c: &Clients, t: &TargetSpec, name: &str) -> Result<Option<String>> {
+    let n = Names::new(t);
+    vault_client(c).get(&secret_url(&vault_uri(&n), &secret_ref(t, &n, name))).await
 }
 
 /// Stores a secret's value in the target's Key Vault (the vault must exist: run `up` first).

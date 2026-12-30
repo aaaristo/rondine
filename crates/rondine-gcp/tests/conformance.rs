@@ -111,9 +111,12 @@ async fn harness(app: App) -> Gcp {
         subscriptions.push((q.name.to_owned(), sub));
     }
 
-    let version = format!("projects/{PROJECT}/secrets/{prefix}{}/versions/latest", rondine_conformance::SECRET_NAME);
-    bindings.secrets.insert(rondine_conformance::SECRET_NAME.to_owned(), version.clone());
-    let secrets = StaticSecrets([(version, rondine_conformance::SECRET_VALUE.to_owned())].into_iter().collect());
+    let mut secrets = StaticSecrets::default();
+    for (name, value) in rondine_conformance::SECRETS {
+        let version = format!("projects/{PROJECT}/secrets/{prefix}{name}/versions/latest");
+        bindings.secrets.insert(name.to_owned(), version.clone());
+        secrets.0.insert(version, value.to_owned());
+    }
     let services = Services {
         auth: Arc::new(StaticToken("owner".into())),
         signer: Arc::new(KeySigner::from_pkcs8_der("conformance@rn-test.iam.gserviceaccount.com", &common::test_key().der).unwrap()),

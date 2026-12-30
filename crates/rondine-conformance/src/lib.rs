@@ -8,7 +8,7 @@
 //! handler, a schedule, a variable and a secret). Handlers record what they saw in the
 //! `rn-seen` table, so every check goes through the portable API only.
 //!
-//! Harnesses must provide the secret [`SECRET_NAME`] with the value [`SECRET_VALUE`], and allow the
+//! Harnesses must provide the secrets in [`SECRETS`], and allow the
 //! website [`ALLOWED_ORIGIN`] by setting [`rondine::cors::ALLOWED_ORIGINS_VAR`] to it.
 
 use async_trait::async_trait;
@@ -115,6 +115,47 @@ pub struct Seen {
     pub kind: String,
     pub id: String,
     pub count: u32,
+}
+
+/// Several kinds of documents in one table.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Entity)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+#[entity(table = "rn-bank", partition_key = bank, sort_key = id, index(name = by_owner, partition_key = owner))]
+pub enum Bank {
+    /// One per bank: it has no sort key.
+    Info { bank: String, transfers: i64 },
+    Account { bank: String, id: u32, owner: String, balance: i64 },
+    BankTransfer { bank: String, id: u32, from: u32, to: u32, amount: i64 },
+}
+
+/// With encrypted fields.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Entity)]
+#[entity(table = "rn-logins", partition_key = customer, sort_key = site)]
+pub struct Login {
+    pub customer: String,
+    pub site: String,
+    pub password: Encrypted<String>,
+    pub recovery: Option<Encrypted<Vec<String>>>,
+}
+
+/// The table of [`Login`] as it is stored.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Entity)]
+#[entity(table = "rn-logins", partition_key = customer, sort_key = site)]
+struct StoredLogin {
+    customer: String,
+    site: String,
+    password: serde_json::Value,
+    recovery: serde_json::Value,
+}
+
+#[on_change(Login)]
+async fn login_changed(ctx: Ctx, change: Change<Login>) -> Result<()> {
+    if let Change::Upsert(l) = change {
+        // only for the check: a real app must not write an exposed value anywhere
+        let id = format!("{}-{}", l.site, l.password.expose());
+        ctx.table::<Seen>().put(&Seen { kind: "login".into(), id, count: 1 }).await?;
+    }
+    Ok(())
 }
 
 #[derive(Bucket)]
@@ -237,6 +278,9 @@ async fn rn_hello(ctx: Ctx) -> Json<serde_json::Value> {
 
 pub const SECRET_NAME: &str = "RN_TOKEN";
 pub const SECRET_VALUE: &str = "conformance-token";
+/// Every secret with its value: [`SECRET_NAME`], and the key of the encrypted fields, which
+/// `rondine up` creates for a real app.
+pub const SECRETS: [(&str, &str); 2] = [(SECRET_NAME, SECRET_VALUE), ("RONDINE_ENCRYPTION_KEY", "cm9uZGluZS1jb25mb3JtYW5jZS1rZXktMzItYnl0ZXM=")];
 /// The website harnesses allow (CORS).
 pub const ALLOWED_ORIGIN: &str = "https://conformance.example.com";
 
@@ -246,10 +290,11 @@ pub fn app() -> App {
         .var_or("RN_GREETING", "hello")
         .secret(SECRET_NAME)
         .endpoints(endpoints![rn_events, rn_hello])
-        .tables(tables![Item, Seen])
+        .tables(tables![Item, Seen, Bank, Login])
         .bucket::<Files>()
         .bucket::<OtherFiles>()
         .on_change(item_changed)
+        .on_change(login_changed)
         .on_message(ping)
         .schedule(yearly)
         .workflows(workflows![rn_flow, rn_child])
@@ -297,6 +342,10 @@ checks![
     docs_query_partition,
     docs_query_index,
     docs_batch,
+    docs_batch_patch,
+    docs_transfers,
+    docs_kinds,
+    docs_encrypted,
     docs_ttl,
     docs_limits,
     blobs_basic,
@@ -489,6 +538,153 @@ async fn docs_batch(h: Arc<dyn Harness>) -> R {
         big = big.put(&Item::new("g", &format!("n{i:02}"), "red", i));
     }
     kind(big.commit().await, ErrorKind::LimitExceeded)?;
+    Ok(Outcome::Passed)
+}
+
+async fn docs_batch_patch(h: Arc<dyn Harness>) -> R {
+    let ctx = h.ctx();
+    let t = ctx.table::<Item>();
+    let g = "g".to_owned();
+    let batch = || t.batch(Item::partition(&g));
+    let (a, b) = (Item::new("g", "bp-a", "red", 1), Item::new("g", "bp-b", "red", 2));
+    batch().insert(&a).insert(&b).commit().await.map_err(e2s)?;
+    let read = t.get(&b.key()).await.map_err(e2s)?.ok_or("missing")?;
+
+    // a patch, a patch of a new document, an insert and a delete of an unchanged document
+    let new = Item::new("g", "bp-new", "red", 7);
+    let metas = batch()
+        .patch(&a.key(), |p| p.when(rondine::field!(Item::count).lt(&5)).add(rondine::field!(Item::count), 2).set(rondine::field!(Item::note), &"patched".to_owned()))
+        .patch(&new.key(), |p| p.or_insert(&new).add(rondine::field!(Item::count), 3))
+        .insert(&Item::new("g", "bp-c", "red", 3))
+        .delete_unchanged(&read)
+        .commit()
+        .await
+        .map_err(e2s)?;
+    let now = t.get(&a.key()).await.map_err(e2s)?.ok_or("missing after a patch in a batch")?;
+    ensure!(now.count == 2 && now.note == "patched" && now.color == "red", "after the batch: {:?}", *now);
+    ensure!(metas.len() == 4 && now.meta().etag == metas[0].etag, "the batch returned other versions: {metas:?}, stored {:?}", now.meta());
+    ensure!(t.get(&new.key()).await.map_err(e2s)?.is_some_and(|d| d.count == 3), "or_insert in a batch");
+    ensure!(t.get(&b.key()).await.map_err(e2s)?.is_none(), "delete_unchanged left the document");
+    let red = t.query(Item::by_color(&"red".to_owned())).await.map_err(e2s)?;
+    ensure!(red.items.iter().any(|d| d.id == "bp-a" && d.count == 2) && red.items.iter().any(|d| d.id == "bp-new"), "index after patches in a batch: {:?}", red.items);
+    h.drain().await.map_err(e2s)?;
+    ensure!(seen(&ctx, "change", "upsert/g/bp-a/patched").await.map_err(e2s)?.is_some(), "a patch in a batch did not reach the change feed");
+
+    // each reason to fail, and nothing of the batch happens
+    let c = Item::new("g", "bp-c", "red", 3);
+    let old = t.get(&c.key()).await.map_err(e2s)?.ok_or("missing")?;
+    t.patch(&c.key()).add(rondine::field!(Item::count), 1).await.map_err(e2s)?;
+    let first = || batch().patch(&a.key(), |p| p.add(rondine::field!(Item::count), 100));
+    kind(first().patch(&c.key(), |p| p.when(rondine::field!(Item::count).gt(&50)).add(rondine::field!(Item::count), 1)).commit().await, ErrorKind::PreconditionFailed)?;
+    kind(first().patch(&b.key(), |p| p.add(rondine::field!(Item::count), 1)).commit().await, ErrorKind::NotFound)?;
+    kind(first().delete_unchanged(&old).commit().await, ErrorKind::PreconditionFailed)?;
+    kind(first().insert(&c).commit().await, ErrorKind::Conflict)?;
+    kind(first().patch(&c.key(), |p| p).commit().await, ErrorKind::Invalid)?;
+    kind(first().put(&a).commit().await, ErrorKind::Invalid)?; // the same document twice
+    kind(t.delete_unchanged(&old).await, ErrorKind::PreconditionFailed)?;
+    let now = t.get(&a.key()).await.map_err(e2s)?.ok_or("missing")?;
+    ensure!(now.count == 2, "a failed batch was partly applied: {:?}", *now);
+    Ok(Outcome::Passed)
+}
+
+/// Transfers between two accounts at the same time: nothing is lost, and no account goes below zero.
+async fn docs_transfers(h: Arc<dyn Harness>) -> R {
+    let t = h.ctx().table::<Item>();
+    let g = "transfers".to_owned();
+    let (a, b) = (Item::new("transfers", "a", "red", 1), Item::new("transfers", "b", "red", 1));
+    let field = || rondine::field!(Item::count);
+    t.batch(Item::partition(&g)).insert(&a).insert(&b).commit().await.map_err(e2s)?;
+    t.patch(&a.key()).set(field(), &10).await.map_err(e2s)?;
+    t.patch(&b.key()).set(field(), &10).await.map_err(e2s)?;
+    let transfer = |i: usize| {
+        let (from, to) = if i % 4 == 0 { (b.key(), a.key()) } else { (a.key(), b.key()) };
+        let batch = t.batch(Item::partition(&g)).patch(&from, |p| p.when(field().ge(&3)).add(field(), -3)).patch(&to, |p| p.add(field(), 3));
+        async move { batch.commit().await }
+    };
+    let done = futures::future::join_all((0..16).map(transfer)).await;
+    let mut moved = 0;
+    for (i, r) in done.iter().enumerate() {
+        match r {
+            Ok(_) => moved += if i % 4 == 0 { 3 } else { -3 },
+            Err(e) if e.kind() == ErrorKind::PreconditionFailed => {}
+            Err(e) => return Err(format!("a transfer failed: {e}")),
+        }
+    }
+    let count = |d: Option<rondine::entity::Doc<Item>>| d.map_or(-1, |d| d.count);
+    let (a, b) = (count(t.get(&a.key()).await.map_err(e2s)?), count(t.get(&b.key()).await.map_err(e2s)?));
+    ensure!(a >= 0 && b >= 0 && a + b == 20 && a == 10 + moved, "after the transfers: {a} and {b}, {moved} moved");
+    Ok(Outcome::Passed)
+}
+
+/// Accounts, transfers and a counter share a table: one batch changes them together.
+async fn docs_kinds(h: Arc<dyn Harness>) -> R {
+    let t = h.ctx().table::<Bank>();
+    let bank = "b1".to_owned();
+    let account = |id: u32, balance| Bank::Account { bank: "b1".into(), id, owner: "ada".into(), balance };
+    let start = t.batch(Bank::partition(&bank)).insert(&Bank::Info { bank: bank.clone(), transfers: 0 }).insert(&account(1, 100)).insert(&account(2, 0));
+    start.commit().await.map_err(e2s)?;
+    let transfer = |id: u32, amount: i64| {
+        t.batch(Bank::partition(&bank))
+            .patch(&Bank::account_key(&bank, &1), |p| p.when(rondine::field!(Bank::Account.balance).ge(&amount)).add(rondine::field!(Bank::Account.balance), -amount))
+            .patch(&Bank::account_key(&bank, &2), |p| p.add(rondine::field!(Bank::Account.balance), amount))
+            .patch(&Bank::info_key(&bank), |p| p.add(rondine::field!(Bank::Info.transfers), 1))
+            .insert(&Bank::BankTransfer { bank: bank.clone(), id, from: 1, to: 2, amount })
+            .commit()
+    };
+    transfer(1, 70).await.map_err(e2s)?;
+    kind(transfer(2, 70).await, ErrorKind::PreconditionFailed)?;
+    // the same number in two kinds, and every kind comes back as what it is
+    let all = t.query(Bank::partition(&bank)).await.map_err(e2s)?;
+    let all: Vec<Bank> = all.items.into_iter().map(|d| d.into_inner()).collect();
+    let made = Bank::BankTransfer { bank: bank.clone(), id: 1, from: 1, to: 2, amount: 70 };
+    ensure!(all == [account(1, 30), account(2, 70), made.clone(), Bank::Info { bank: bank.clone(), transfers: 1 }], "the partition: {all:?}");
+    let only = t.query(Bank::partition(&bank)).sort_key(Bank::bank_transfer_keys()).await.map_err(e2s)?;
+    ensure!(only.items.len() == 1 && *only.items[0] == made, "only transfers: {:?}", only.items);
+    let owned = t.query(Bank::by_owner(&"ada".to_owned())).await.map_err(e2s)?;
+    ensure!(owned.items.len() == 2, "the index has only accounts: {:?}", owned.items);
+    kind(t.patch(&Bank::info_key(&bank)).add(rondine::field!(Bank::Account.balance), 1).await, ErrorKind::Invalid)?;
+    Ok(Outcome::Passed)
+}
+
+/// The app reads what it wrote, the table never has it in plain text, and change handlers get the values too.
+async fn docs_encrypted(h: Arc<dyn Harness>) -> R {
+    let ctx = h.ctx();
+    let (t, raw) = (ctx.table::<Login>(), ctx.table::<StoredLogin>());
+    let login = |site: &str, password: &str| Login { customer: "ada".into(), site: site.into(), password: password.into(), recovery: Some(vec!["blue-fish".to_owned()].into()) };
+    let (a, b) = (login("a", "hunter2"), login("b", "hunter2"));
+    t.insert(&a).await.map_err(e2s)?;
+    t.batch(Login::partition(&a.customer)).insert(&b).insert(&Login { recovery: None, ..login("c", "third") }).commit().await.map_err(e2s)?;
+
+    let read = t.get(&a.key()).await.map_err(e2s)?.ok_or("missing")?;
+    ensure!(*read == a, "read back something else");
+    let all = t.query(Login::partition(&a.customer)).await.map_err(e2s)?;
+    ensure!(all.items.len() == 3 && *all.items[1] == b && all.items[2].recovery.is_none(), "the query returned something else");
+    let many = t.get_many(&[b.key(), a.key()]).await.map_err(e2s)?;
+    ensure!(many.iter().flatten().map(|d| d.site.as_str()).eq(["b", "a"]) && many.iter().flatten().all(|d| d.password.expose() == "hunter2"), "get_many");
+
+    let stored = async |l: &Login| raw.get(&StoredLogin::key(&l.customer, &l.site)).await.map_err(e2s)?.ok_or("missing".to_owned());
+    let (sa, sb) = (stored(&a).await?, stored(&b).await?);
+    let text = serde_json::to_string(&*sa).unwrap_or_default();
+    ensure!(!text.contains("hunter2") && !text.contains("blue-fish"), "stored in plain text: {text}");
+    ensure!(sa.password != sb.password, "the same value has to look different each time");
+
+    // patches, alone and in a batch, with a new document too
+    let field = || rondine::field!(Login::password);
+    let patched = t.patch(&a.key()).when(field().exists()).set(field(), &"second".into()).await.map_err(e2s)?;
+    ensure!(patched.password.expose() == "second" && patched.recovery == a.recovery, "after a patch");
+    let d = login("d", "first");
+    t.batch(Login::partition(&a.customer)).patch(&d.key(), |p| p.or_insert(&d).set(field(), &"fourth".into())).commit().await.map_err(e2s)?;
+    let read = t.get(&d.key()).await.map_err(e2s)?.ok_or("missing")?;
+    ensure!(read.password.expose() == "fourth" && read.recovery == d.recovery, "after a patch in a batch");
+    h.drain().await.map_err(e2s)?;
+    ensure!(seen(&ctx, "login", "a-second").await.map_err(e2s)?.is_some(), "a change handler has to get the value");
+
+    // what was stored before the field was encrypted stays readable, and is encrypted when it is written again
+    raw.put(&StoredLogin { password: "old".into(), recovery: serde_json::Value::Null, ..(*sb).clone() }).await.map_err(e2s)?;
+    let old = t.get(&b.key()).await.map_err(e2s)?.ok_or("missing")?;
+    ensure!(old.password.expose() == "old", "a value from before");
+    t.replace(&old).await.map_err(e2s)?;
+    ensure!(stored(&b).await?.password.is_object(), "not encrypted after a new write");
     Ok(Outcome::Passed)
 }
 

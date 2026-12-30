@@ -258,6 +258,8 @@ pub struct Env {
     pub private: bool,
     /// See [`Env::memory_may_differ`].
     pub memory_may_differ: bool,
+    /// See [`Env::encryption_keys`].
+    pub encryption_keys: Option<u32>,
     /// Where the apps this one calls run.
     pub callees: std::collections::BTreeMap<String, Callee>,
 }
@@ -286,6 +288,14 @@ impl Env {
     /// Cloudflare always keeps what the account's plan includes. Longer periods cost more.
     pub fn backups(mut self, keep: std::time::Duration) -> Self {
         self.backup_days = Some((keep.as_secs() / 86_400) as u32);
+        self
+    }
+    /// How many keys the encrypted fields have had (see `rondine::encrypted`), 1 without this. With one more,
+    /// `rondine up` creates a new key, which every value written from then on uses. Values from before keep
+    /// their old key until their document is written again, so the old keys stay. While the new version
+    /// starts, instances of the old one can't read values that already have the new key.
+    pub fn encryption_keys(mut self, count: u32) -> Self {
+        self.encryption_keys = Some(count);
         self
     }
     /// Turns backups off, also in production.

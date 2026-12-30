@@ -282,6 +282,9 @@ async fn target_ctx(app: &str, env: &Env<'_>, t: &Value, assets: Option<Arc<Asse
     if env.json["telemetry"].is_object() {
         vars.insert(rondine::otel::OTLP_VAR.to_owned(), env.json["telemetry"].to_string());
     }
+    if let Some(n) = env.json["encryption_keys"].as_u64().filter(|n| *n > 1) {
+        vars.insert(rondine::encrypted::KEYS_VAR.to_owned(), n.to_string());
+    }
     let secret_refs = strings(&t["secret_refs"]);
     let allowed_origins: Vec<String> = string_list(&env.json["allowed_origins"]);
     let suffix = t["suffix"].as_str().map(str::to_owned);
@@ -696,7 +699,17 @@ impl TargetCtx {
         }
     }
 
-    /// Whether the secret has a value. Values are never read.
+    /// The value of an encryption key, to copy it to another target; `None` where it can't be read.
+    async fn key_value(&self, name: &str) -> Result<Option<String>, String> {
+        match self {
+            TargetCtx::Aws(t, c) => rondine_aws::provision::secret_value(c, t, name).await.map_err(s),
+            TargetCtx::Azure(t, c) => rondine_azure::provision::secret_value(c, t, name).await.map_err(s),
+            TargetCtx::Gcp(t, c) => rondine_gcp::provision::secret_value(c, t, name).await.map_err(s),
+            TargetCtx::Cloudflare(..) => Ok(None), // Workers secrets are write-only
+        }
+    }
+
+    /// Whether the secret has a value, without reading it.
     async fn secret_is_set(&self, name: &str) -> Result<bool, String> {
         use rondine_aws::provision::SecretStatus as AwsS;
         use rondine_azure::provision::SecretStatus as AzS;
@@ -803,6 +816,76 @@ fn add_extension_steps(plan: &mut PlanView, steps: &[Value]) -> bool {
     changes
 }
 
+// ---------------------------------------------------------------- encryption
+
+/// The secrets with the environment's encryption keys, if the app has encrypted fields.
+fn encryption_keys(manifest: &Value, env: &Env<'_>) -> Vec<String> {
+    let needed = manifest["tables"].as_array().into_iter().flatten().any(|t| t["encrypted"].as_array().is_some_and(|f| !f.is_empty()));
+    let count = if needed { env.json["encryption_keys"].as_u64().unwrap_or(1) } else { 0 };
+    (1..=count as u32).map(rondine::encrypted::key_name).collect()
+}
+
+/// Shows in the plan that `up` creates the keys that a target doesn't have yet, and returns them.
+fn missing_keys(plan: &mut PlanView, keys: &[String]) -> Vec<String> {
+    let mut missing = Vec::new();
+    for step in plan.steps.iter_mut().filter(|x| x.kind == "secret" && x.marker == "!" && x.text.contains("no value yet") && keys.contains(&x.logical)) {
+        step.marker = "+";
+        step.text = "create (encrypted fields can't be read without it)".to_owned();
+        missing.push(step.logical.clone());
+    }
+    missing
+}
+
+/// A value for each missing key: the one another target of the environment has, or else a new one.
+async fn key_values(app: &str, env: &Env<'_>, missing: &BTreeSet<String>) -> Result<BTreeMap<String, String>, String> {
+    let mut values = BTreeMap::new();
+    if missing.is_empty() {
+        return Ok(values);
+    }
+    let mut targets = Vec::new();
+    for t in env.json["targets"].as_array().into_iter().flatten() {
+        targets.push(target_ctx(app, env, t, None).await?);
+    }
+    for name in missing {
+        let mut unreadable = None;
+        for t in &targets {
+            if t.secret_is_set(name).await? {
+                match t.key_value(name).await? {
+                    Some(v) => {
+                        rondine::encrypted::parse_key(&v).map_err(|e| format!("{}: `{name}`: {e}", t.target()))?;
+                        values.insert(name.clone(), v);
+                        break;
+                    }
+                    None => unreadable = Some(t.target().to_owned()),
+                }
+            }
+        }
+        if values.contains_key(name) {
+            continue;
+        }
+        if let Some(t) = unreadable {
+            return Err(format!(
+                "`{t}` already has the encryption key `{name}`, and Cloudflare doesn't let anyone read it again, so the other targets can't \
+                 get the same one.\nTo give another target a key of its own (then never replicate tables between the two): \
+                 `openssl rand -base64 32`, and store it with `rondine secret set {} {name} --target <target>`",
+                env.name
+            ));
+        }
+        let mut random = [0u8; 32];
+        getrandom::getrandom(&mut random).map_err(|e| format!("no randomness for a key: {e}"))?;
+        values.insert(name.clone(), rondine::encrypted::key_text(random));
+    }
+    Ok(values)
+}
+
+async fn store_keys(ctx: &TargetCtx, missing: &[String], values: &BTreeMap<String, String>) -> Result<(), String> {
+    for name in missing {
+        let id = ctx.secret_set(name, &values[name]).await?;
+        println!("  encryption key stored in {id}");
+    }
+    Ok(())
+}
+
 // ------------------------------------------------------------------- helpers
 
 fn runtime() -> Result<tokio::runtime::Runtime, String> {
@@ -874,13 +957,18 @@ fn without_unneeded_keys(mut manifest: Value, env: &Env<'_>) -> Value {
     manifest
 }
 
-/// The manifest with exactly the secrets this environment needs, those of its telemetry included.
+/// The manifest with exactly the secrets this environment needs, those of its telemetry and its encryption
+/// keys included.
 fn with_telemetry(manifest: Value, env: &Env<'_>) -> Value {
     let mut manifest = without_unneeded_keys(manifest, env);
     for name in env.json["telemetry"]["secret_headers"].as_object().into_iter().flat_map(|h| h.values()) {
         if let Some(have) = manifest["secrets"].as_array_mut().filter(|a| !a.iter().any(|s| s["name"] == *name)) {
             have.push(serde_json::json!({ "name": name }));
         }
+    }
+    let keys = encryption_keys(&manifest, env);
+    if let Some(have) = manifest["secrets"].as_array_mut() {
+        have.extend(keys.iter().map(|name| serde_json::json!({ "name": name })));
     }
     manifest
 }
@@ -889,7 +977,7 @@ fn check_secret(declared: &[String], env: &Env<'_>, name: &str) -> Result<(), St
     if !declared.iter().any(|d| d == name) {
         return Err(format!("the app does not declare a secret named `{name}`"));
     }
-    if !env.json["secrets"].as_array().is_some_and(|a| a.iter().any(|s| s == name)) {
+    if !rondine::encrypted::is_key_name(name) && !env.json["secrets"].as_array().is_some_and(|a| a.iter().any(|s| s == name)) {
         return Err(format!("environment `{}` does not provide `{name}`; add `.secret(\"{name}\")` to it", env.name));
     }
     Ok(())
@@ -917,6 +1005,9 @@ pub fn run(p: &Project, cmd: Command, sel: Selection) -> Result<(), String> {
             Command::SecretSet { name } => {
                 check_secret(&declared_secrets, &env, &name)?;
                 let value = read_secret(&format!("value for {name} in `{}`: ", env.name))?;
+                if rondine::encrypted::is_key_name(&name) {
+                    rondine::encrypted::parse_key(&value)?;
+                }
                 let mut all = local_secrets(p);
                 all.insert(name.clone(), value);
                 let path = local_secrets_path(p);
@@ -958,6 +1049,7 @@ pub fn run(p: &Project, cmd: Command, sel: Selection) -> Result<(), String> {
             let manifests = Manifests::from_json(&with_telemetry(release.manifest.clone(), &env))?;
             let built = load_built(&release, &dir, &env)?;
             println!("rondine: release {}", release.id);
+            let keys = encryption_keys(&release.manifest, &env);
             let data = match &cmd {
                 Command::Up { data, .. } => data.clone(),
                 _ => None,
@@ -970,19 +1062,30 @@ pub fn run(p: &Project, cmd: Command, sel: Selection) -> Result<(), String> {
                     let mut plan = ctx.plan(&manifests, &built).await?;
                     let steps = ctx.extensions(p, &app, &env, t, &manifests, Phase::Plan).await?;
                     let extend = add_extension_steps(&mut plan, &steps);
+                    let missing = missing_keys(&mut plan, &keys);
+                    let one_more = rondine::encrypted::key_name(keys.len() as u32 + 1);
+                    if !keys.is_empty() && ctx.secret_is_set(&one_more).await? {
+                        return Err(format!("{} has the encryption key `{one_more}`; without `.encryption_keys({})`, the app couldn't read the values that use it", ctx.target(), keys.len() + 1));
+                    }
                     print_plan(ctx.target(), &plan);
                     for n in compute_of(t).notes(t["provider"].as_str().unwrap_or_default()) {
                         println!("  note: {n}");
                     }
-                    plans.push((ctx, plan, *t, extend));
+                    plans.push((ctx, plan, *t, extend, missing));
                 }
                 let Command::Up { yes, .. } = cmd else {
                     println!("\napply exactly this with: rondine up {} --artifact {}", env.name, release.id);
                     return Ok(());
                 };
-                if !plans.iter().any(|(_, p, _, extend)| p.changes || *extend) {
+                if !plans.iter().any(|(_, p, _, extend, missing)| p.changes || *extend || !missing.is_empty()) {
                     println!("\nenvironment `{}` is up to date", env.name);
                     return Ok(());
+                }
+                let missing: BTreeSet<String> = plans.iter().flat_map(|p| p.4.iter().cloned()).collect();
+                let values = key_values(&app, &env, &missing).await?;
+                if !missing.is_empty() {
+                    // a key that only Cloudflare has can't be read again, so if something fails, it is not there first
+                    plans.sort_by_key(|p| matches!(p.0, TargetCtx::Cloudflare(..)));
                 }
                 let (prompt, expected) = if env.production {
                     (format!("\n`{}` is a production environment. Type its name to apply:", env.name), env.name.clone())
@@ -995,15 +1098,23 @@ pub fn run(p: &Project, cmd: Command, sel: Selection) -> Result<(), String> {
                 if !yes && !confirm(&prompt, &expected) {
                     return Err("cancelled".to_owned());
                 }
-                for (ctx, plan, t, extend) in &plans {
-                    if !plan.changes && !extend {
+                for (ctx, plan, t, extend, missing) in &plans {
+                    if !plan.changes && !extend && missing.is_empty() {
                         continue;
                     }
                     println!("\napplying {}:", ctx.target());
+                    // before the new version, if there is a place for them already
+                    let early = !missing.is_empty() && ctx.status().await?.deployed;
+                    if early {
+                        store_keys(ctx, missing, &values).await?;
+                    }
                     if plan.changes {
                         if let Some(url) = ctx.apply(&manifests, &built, &log).await? {
                             println!("  {} is live at {url}", ctx.target());
                         }
+                    }
+                    if !early {
+                        store_keys(ctx, missing, &values).await?;
                     }
                     // also when only the app changed: an extension may depend on it
                     ctx.extensions(p, &app, &env, t, &manifests, Phase::Apply).await?;
@@ -1251,7 +1362,20 @@ pub fn run(p: &Project, cmd: Command, sel: Selection) -> Result<(), String> {
         Command::SecretSet { name } => {
             check_secret(&declared_secrets, &env, &name)?;
             let value = read_secret(&format!("value for {name} in `{}`: ", env.name))?;
+            let is_key = rondine::encrypted::is_key_name(&name);
+            if is_key {
+                rondine::encrypted::parse_key(&value)?;
+            }
             rt.block_on(async {
+                for t in env.targets.iter().filter(|_| is_key) {
+                    let ctx = target_ctx(&app, &env, t, None).await?;
+                    if ctx.secret_is_set(&name).await? {
+                        return Err(format!(
+                            "{} already has `{name}`; another key would make every value that uses it unreadable. For a new key, add `.encryption_keys(..)` to the environment",
+                            ctx.target()
+                        ));
+                    }
+                }
                 for t in &env.targets {
                     let ctx = target_ctx(&app, &env, t, None).await?;
                     let id = ctx.secret_set(&name, &value).await?;
@@ -1531,5 +1655,29 @@ mod tests {
         // the target's own value wins
         let own = |model: &str| serde_json::json!({ "vars": { "MODEL_A": "openai:z" }, "extension_vars": { "aws": { "MODEL_A": model } }, "secrets": ["S"] });
         assert_eq!((secrets(own("bedrock:y")), secrets(own("openai:y"))), (vec!["S".to_owned()], vec!["KEY".to_owned(), "S".to_owned()]));
+    }
+
+    #[test]
+    fn up_creates_the_keys_that_are_missing() {
+        let target = serde_json::json!({ "name": "aws" });
+        let keys = |encrypted: Value, count: u64| {
+            let json = serde_json::json!({ "encryption_keys": count, "secrets": [] });
+            let env = Env { name: "e".into(), production: false, targets: vec![&target], leader: None, json: &json, local: false, root: Default::default() };
+            let manifest = with_telemetry(serde_json::json!({ "tables": [{ "name": "a", "encrypted": [] }, { "name": "b", "encrypted": encrypted }], "secrets": [] }), &env);
+            assert_eq!(manifest["secrets"].as_array().unwrap().len(), encryption_keys(&manifest, &env).len(), "the adapters get them like other secrets");
+            encryption_keys(&manifest, &env)
+        };
+        assert!(keys(serde_json::json!([]), 1).is_empty());
+        let two = keys(serde_json::json!(["token"]), 2);
+        assert_eq!(two, ["RONDINE_ENCRYPTION_KEY", "RONDINE_ENCRYPTION_KEY_2"]);
+
+        let step = |logical: &str, marker, text: &str| StepView { kind: "secret".into(), logical: logical.into(), physical: String::new(), marker, text: text.into() };
+        let steps = vec![step(&two[0], " ", "no change"), step(&two[1], "!", "attention: no value yet: x"), step("OTHER", "!", "attention: no value yet: x")];
+        let mut plan = PlanView { account: String::new(), steps, changes: false };
+        assert_eq!(missing_keys(&mut plan, &two), [two[1].clone()]);
+        assert_eq!(plan.steps.iter().map(|s| s.marker).collect::<Vec<_>>(), [" ", "+", "!"]);
+        // a referenced secret that doesn't exist is somebody else's to create
+        plan.steps = vec![step(&two[0], "!", "attention: the referenced secret does not exist")];
+        assert!(missing_keys(&mut plan, &two).is_empty());
     }
 }

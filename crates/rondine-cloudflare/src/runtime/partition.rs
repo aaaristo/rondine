@@ -42,7 +42,7 @@ use super::worker_err;
 use crate::bindings::{Bindings, BINDINGS_VAR};
 use crate::wire::{
     index_statements, sort_sql, version_key, IndexUpdate, OutboxEntry, Param, PartitionId, PartitionRequest, PartitionResponse,
-    WireCondition, WireDoc, WireOp, WirePatch, Stmt,
+    WireChange, WireCondition, WireDoc, WireOp, WirePatch, Stmt,
 };
 use crate::rollback::{Job, ObjectAnswer, ObjectStep, Plan, HISTORY_DAYS, PAUSED};
 use rondine::entity::{Hlc, IndexKey, Meta};
@@ -365,16 +365,21 @@ impl Partition {
     /// A server-side update of one live document. Inside a transaction: a failed condition
     /// rolls everything back. Patched fields never feed indexes or the expiry, so the stored
     /// index entries and expiry carry over (the D1 rows get the new image and version).
-    fn patch(&self, id: &PartitionId, feeds: bool, p: &WirePatch, origin: &str, fx: &mut Effects) -> Result<WireDoc> {
+    /// Without a live document, the patch applies to `or_insert`.
+    fn patch(&self, id: &PartitionId, feeds: bool, p: &WirePatch, or_insert: Option<&WireOp>, origin: &str, fx: &mut Effects) -> Result<WireDoc> {
         let now = now().as_millis();
         let current = self.current(&p.sk)?;
         if let Some(c) = &current {
             self.observe(c.meta().version)?;
         }
-        let Some(row) = current.as_ref().filter(|r| r.live(now)) else {
-            return Err(Error::not_found(format!("{} {}/{} not found", id.table, id.pk, p.sk)));
+        let (body, indexes, exp): (_, Vec<IndexKey>, _) = match (current.as_ref().filter(|r| r.live(now)), or_insert) {
+            (Some(row), _) => {
+                let body = row.to_wire(&id.pk)?.body.ok_or_else(|| Error::internal("live document without a body"))?;
+                (body, serde_json::from_str(&row.idx)?, row.exp)
+            }
+            (None, Some(WireOp { put: Some(body), indexes, expires_at, .. })) => (body.clone(), indexes.clone(), *expires_at),
+            (None, _) => return Err(Error::not_found(format!("{} {}/{} not found", id.table, id.pk, p.sk))),
         };
-        let body = row.to_wire(&id.pk)?.body.ok_or_else(|| Error::internal("live document without a body"))?;
         let patched = p.to_op(id).apply(&body)?;
         let size = serde_json::to_vec(&patched)?.len() + id.pk.len() + p.sk.len();
         if size > MAX_DOC_BYTES {
@@ -383,10 +388,9 @@ impl Partition {
                 id.table
             )));
         }
-        let indexes: Vec<IndexKey> = serde_json::from_str(&row.idx)?;
         let meta = self.next_meta(now, origin, false, &p.trace)?;
-        let version = Version { sk: &p.sk, body: Some(&patched), meta: &meta, exp: row.exp, indexes: &indexes };
-        self.store(id, feeds, Some(row), version, fx)?;
+        let version = Version { sk: &p.sk, body: Some(&patched), meta: &meta, exp, indexes: &indexes };
+        self.store(id, feeds, current.as_ref(), version, fx)?;
         Ok(WireDoc { pk: id.pk.clone(), sk: p.sk.clone(), body: Some(patched), meta })
     }
 
@@ -501,7 +505,7 @@ impl Partition {
             self.set_kv("marks_since", &now.to_string())?;
             self.set_kv("id", &serde_json::to_string(&id)?)?;
         }
-        let writes = matches!(req, PartitionRequest::Write { .. } | PartitionRequest::Patch { .. } | PartitionRequest::Replicate { .. });
+        let writes = matches!(req, PartitionRequest::Write { .. } | PartitionRequest::Change { .. } | PartitionRequest::Patch { .. } | PartitionRequest::Replicate { .. });
         if writes && self.kv("registered")?.is_none() {
             // before the first write, so a rollback can't miss this partition
             super::rollback::register(&self.env, &self.state.id().to_string()).await?;
@@ -525,7 +529,7 @@ impl Partition {
             PartitionRequest::Patch { feeds, patch, .. } => {
                 let origin = self.bindings()?.region;
                 let mut fx = Effects::default();
-                let doc = self.transaction(|| self.patch(&id, feeds, &patch, &origin, &mut fx))?;
+                let doc = self.transaction(|| self.patch(&id, feeds, &patch, None, &origin, &mut fx))?;
                 self.after_write(fx).await;
                 Ok(PartitionResponse::Doc(Some(doc)))
             }
@@ -533,6 +537,22 @@ impl Partition {
                 let origin = self.bindings()?.region;
                 let mut fx = Effects::default();
                 let metas = self.transaction(|| self.write_ops(&id, feeds, &ops, &origin, &mut fx))?;
+                self.after_write(fx).await;
+                Ok(PartitionResponse::Metas(metas))
+            }
+            PartitionRequest::Change { feeds, ops, .. } => {
+                let origin = self.bindings()?.region;
+                let mut fx = Effects::default();
+                let metas = self.transaction(|| {
+                    let mut metas = Vec::with_capacity(ops.len());
+                    for op in &ops {
+                        match op {
+                            WireChange::Write(op) => metas.extend(self.write_ops(&id, feeds, std::slice::from_ref(op), &origin, &mut fx)?),
+                            WireChange::Patch { patch, or_insert } => metas.push(self.patch(&id, feeds, patch, or_insert.as_ref(), &origin, &mut fx)?.meta),
+                        }
+                    }
+                    Ok(metas)
+                })?;
                 self.after_write(fx).await;
                 Ok(PartitionResponse::Metas(metas))
             }

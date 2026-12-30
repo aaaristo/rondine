@@ -21,9 +21,28 @@ pub enum Replicate {
 ///          index(name = by_status, partition_key = status, sort_key = created_at))]
 /// pub struct Order { /* ... */ }
 /// ```
+///
+/// An enum puts several kinds of documents in one table, so that one batch can change them together:
+///
+/// ```ignore
+/// #[derive(Entity, Serialize, Deserialize)]
+/// #[serde(tag = "kind", rename_all = "snake_case")]
+/// #[entity(table = "bank", partition_key = bank, sort_key = id)]
+/// pub enum Bank {
+///     Account { bank: BankId, id: AccountId, balance: i64 },
+///     Transfer { bank: BankId, id: TransferId, from: AccountId, to: AccountId, amount: i64 },
+/// }
+/// ```
+///
+/// Each kind gets its own helpers: `Bank::account_key(&bank, &id)`, `Bank::account_keys()` for the
+/// `sort_key` of a query, and `field!(Bank::Account.balance)`. The sort key in the table starts with the kind's
+/// serialized name (`account#..`), so renaming a kind changes its keys. A kind without the sort key field exists
+/// once per partition, and one without the fields of an index is not in that index.
 pub trait Entity: Serialize + DeserializeOwned + Send + Sync + 'static {
     /// Logical table name.
     const TABLE: &'static str;
+    /// Fields that are stored encrypted, by their serialized name; see [`crate::encrypted`].
+    const ENCRYPTED: &'static [&'static str] = &[];
     fn descriptor() -> TableDescriptor;
     fn partition_key(&self) -> String;
     /// Empty when the table has no sort key.
@@ -58,6 +77,8 @@ pub struct TableDescriptor {
     pub indexes: Vec<IndexDescriptor>,
     pub ttl: Option<&'static str>,
     pub replicate: Replicate,
+    /// See [`Entity::ENCRYPTED`].
+    pub encrypted: &'static [&'static str],
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]

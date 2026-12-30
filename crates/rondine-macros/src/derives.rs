@@ -16,13 +16,18 @@ struct IndexSpec {
     sk: Option<Ident>,
 }
 
-pub fn entity(input: DeriveInput) -> Result<TokenStream> {
-    no_generics(&input, "Entity")?;
+/// `#[entity(..)]` of a struct or an enum.
+struct EntityAttr {
+    table: LitStr,
+    pk: Ident,
+    sk: Option<Ident>,
+    ttl: Option<Ident>,
+    replicate: TokenStream,
+    indexes: Vec<IndexSpec>,
+}
+
+fn entity_attr(input: &DeriveInput) -> Result<EntityAttr> {
     let ty = &input.ident;
-    let fields = match &input.data {
-        Data::Struct(DataStruct { fields: Fields::Named(f), .. }) => &f.named,
-        _ => return Err(Error::new_spanned(ty, "#[derive(Entity)] needs a struct with named fields")),
-    };
     let attr = input
         .attrs
         .iter()
@@ -76,18 +81,31 @@ pub fn entity(input: DeriveInput) -> Result<TokenStream> {
     validate_resource_name("table", &table.value()).map_err(|m| Error::new_spanned(&table, m))?;
     let pk = pk.ok_or_else(|| Error::new_spanned(attr, "missing `partition_key = field`"))?;
 
+    let replicate = match replicate.as_ref().map(|i| i.to_string()).as_deref() {
+        None | Some("lww") => quote!(::rondine::entity::Replicate::Lww),
+        Some("none") => quote!(::rondine::entity::Replicate::None),
+        Some(_) => return Err(Error::new_spanned(replicate, "expected `replicate = lww` or `replicate = none`")),
+    };
+
+    Ok(EntityAttr { table, pk, sk, ttl, replicate, indexes })
+}
+
+pub fn entity(input: DeriveInput) -> Result<TokenStream> {
+    no_generics(&input, "Entity")?;
+    let ty = &input.ident;
+    let fields = match &input.data {
+        Data::Struct(DataStruct { fields: Fields::Named(f), .. }) => &f.named,
+        Data::Enum(e) => return entity_enum(&input, e),
+        _ => return Err(Error::new_spanned(ty, "#[derive(Entity)] needs a struct with named fields, or an enum of them")),
+    };
+    let EntityAttr { table, pk, sk, ttl, replicate, indexes } = entity_attr(&input)?;
+
     let field_type = |id: &Ident| -> Result<&Type> {
         fields
             .iter()
             .find(|f| f.ident.as_ref() == Some(id))
             .map(|f| &f.ty)
             .ok_or_else(|| Error::new_spanned(id, format!("`{ty}` has no field `{id}`")))
-    };
-
-    let replicate = match replicate.as_ref().map(|i| i.to_string()).as_deref() {
-        None | Some("lww") => quote!(::rondine::entity::Replicate::Lww),
-        Some("none") => quote!(::rondine::entity::Replicate::None),
-        Some(_) => return Err(Error::new_spanned(replicate, "expected `replicate = lww` or `replicate = none`")),
     };
 
     let kp = quote!(::rondine::key::KeyPart::key_part);
@@ -173,7 +191,7 @@ pub fn entity(input: DeriveInput) -> Result<TokenStream> {
     };
 
     // typed field handles for patches: `field!(Order::status)`
-    let rename_all = serde_rename_all(&input.attrs)?;
+    let rename_all = serde_value(&input.attrs, "rename_all")?;
     let mut protected: Vec<String> = vec![pk.to_string()];
     protected.extend(sk.iter().map(|i| i.to_string()));
     protected.extend(ttl.iter().map(|i| i.to_string()));
@@ -183,6 +201,7 @@ pub fn entity(input: DeriveInput) -> Result<TokenStream> {
     }
     let fields_ty = quote::format_ident!("__CmFields{}", ty);
     let vis = &input.vis;
+    let mut encrypted: Vec<String> = Vec::new();
     let mut handle_decls = Vec::new();
     let mut handle_inits = Vec::new();
     for f in fields {
@@ -192,6 +211,9 @@ pub fn entity(input: DeriveInput) -> Result<TokenStream> {
         let fvis = &f.vis;
         let kind = if protected.contains(&id.to_string()) {
             quote!(::rondine::patch::KeyField)
+        } else if is_encrypted(fty) {
+            encrypted.push(json_name.clone());
+            quote!(::rondine::patch::EncryptedField)
         } else {
             quote!(::rondine::patch::Patchable)
         };
@@ -220,6 +242,7 @@ pub fn entity(input: DeriveInput) -> Result<TokenStream> {
 
         impl ::rondine::entity::Entity for #ty {
             const TABLE: &'static str = #table;
+            const ENCRYPTED: &'static [&'static str] = &[#(#encrypted),*];
             fn descriptor() -> ::rondine::entity::TableDescriptor {
                 ::rondine::entity::TableDescriptor {
                     name: #table,
@@ -228,6 +251,7 @@ pub fn entity(input: DeriveInput) -> Result<TokenStream> {
                     indexes: ::std::vec![#(#index_descs),*],
                     ttl: #ttl_desc,
                     replicate: #replicate,
+                    encrypted: &[#(#encrypted),*],
                 }
             }
             fn partition_key(&self) -> ::std::string::String {
@@ -253,6 +277,238 @@ pub fn entity(input: DeriveInput) -> Result<TokenStream> {
             #(#index_fns)*
         }
     })
+}
+
+/// Several kinds of documents in one table: one variant with named fields per kind. The sort key starts with the
+/// kind, so that documents of different kinds never meet.
+fn entity_enum(input: &DeriveInput, data: &syn::DataEnum) -> Result<TokenStream> {
+    let ty = &input.ident;
+    let vis = &input.vis;
+    let EntityAttr { table, pk, sk, ttl, replicate, indexes } = entity_attr(input)?;
+    if serde_value(&input.attrs, "tag")?.is_none() || serde_value(&input.attrs, "content")?.is_some() {
+        return Err(Error::new_spanned(ty, "an enum entity needs `#[serde(tag = \"kind\")]` (and no `content`), so that each document says what it is"));
+    }
+    let rename_variants = serde_value(&input.attrs, "rename_all")?;
+    let rename_fields = serde_value(&input.attrs, "rename_all_fields")?;
+    let kp = quote!(::rondine::key::KeyPart::key_part);
+    let string = quote!(::std::string::String);
+    let mut protected: Vec<&Ident> = vec![&pk];
+    protected.extend(sk.iter().chain(&ttl));
+    protected.extend(indexes.iter().flat_map(|ix| std::iter::once(&ix.pk).chain(&ix.sk)));
+
+    let mut pk_ty: Option<&Type> = None;
+    let mut index_tys: Vec<Option<&Type>> = vec![None; indexes.len()];
+    let mut used: Vec<&Ident> = Vec::new();
+    let mut encrypted: Vec<String> = Vec::new();
+    let (mut pk_arms, mut sk_arms, mut index_arms, mut ttl_arms) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    let (mut fns, mut structs, mut all_decls, mut all_inits) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    for v in &data.variants {
+        let name = &v.ident;
+        let Fields::Named(fields) = &v.fields else {
+            return Err(Error::new_spanned(v, "each kind of an enum entity needs named fields: `Account { bank: BankId, id: AccountId, .. }`"));
+        };
+        let field = |id: &Ident| fields.named.iter().find(|f| f.ident.as_ref() == Some(id));
+        for id in &protected {
+            if field(id).is_some() {
+                used.push(id);
+            }
+        }
+        let own = field(&pk).ok_or_else(|| Error::new_spanned(v, format!("every kind needs the partition key `{pk}`")))?;
+        same_type(&mut pk_ty, &own.ty, &pk)?;
+        let kind = match serde_value(&v.attrs, "rename")? {
+            Some(n) => n,
+            None => variant_name(&name.to_string(), rename_variants.as_deref()).map_err(|m| Error::new_spanned(v, m))?,
+        };
+        let prefix = format!("{kind}#");
+        pk_arms.push(quote!(#ty::#name { #pk, .. } => #kp(#pk)));
+
+        let snake = snake_case(&name.to_string());
+        let key_fn = quote::format_ident!("{snake}_key");
+        let keys_fn = quote::format_ident!("{snake}_keys");
+        let own_pk = &own.ty;
+        match sk.as_ref().and_then(|sk| field(sk).map(|f| (sk, &f.ty))) {
+            Some((sk, sk_ty)) => {
+                sk_arms.push(quote!(#ty::#name { #sk, .. } => ::std::format!("{}{}", #prefix, #kp(#sk))));
+                fns.push(quote! {
+                    /// The key of one document of this kind.
+                    pub fn #key_fn(#pk: &#own_pk, #sk: &#sk_ty) -> ::rondine::key::Key<Self> {
+                        ::rondine::key::Key::from_parts(#kp(#pk), ::std::format!("{}{}", #prefix, #kp(#sk)))
+                    }
+                });
+            }
+            None => {
+                sk_arms.push(quote!(#ty::#name { .. } => #string::from(#prefix)));
+                fns.push(quote! {
+                    /// The key of the one document of this kind in a partition.
+                    pub fn #key_fn(#pk: &#own_pk) -> ::rondine::key::Key<Self> {
+                        ::rondine::key::Key::from_parts(#kp(#pk), #string::from(#prefix))
+                    }
+                });
+            }
+        }
+        fns.push(quote! {
+            /// Only documents of this kind, for `sort_key` of a query of one partition.
+            pub fn #keys_fn() -> ::rondine::key::SortKey {
+                ::rondine::key::SortKey::BeginsWith(#string::from(#prefix))
+            }
+        });
+
+        // a kind without the index's field is not in the index
+        let mut keys = Vec::new();
+        let mut binds: Vec<&Ident> = Vec::new();
+        for (ix, seen) in indexes.iter().zip(&mut index_tys) {
+            let Some(f) = field(&ix.pk) else { continue };
+            same_type(seen, &f.ty, &ix.pk)?;
+            let (ix_name, ipk) = (ix.name.to_string(), &ix.pk);
+            let isk = match &ix.sk {
+                Some(isk) if field(isk).is_none() => {
+                    return Err(Error::new_spanned(v, format!("the index `{ix_name}` contains this kind through `{ipk}`, so it needs `{isk}` too")));
+                }
+                Some(isk) => quote!(#kp(#isk)),
+                None => quote!(#string::new()),
+            };
+            binds.extend(std::iter::once(ipk).chain(&ix.sk));
+            keys.push(quote!(::rondine::entity::IndexKey { index: #string::from(#ix_name), pk: #kp(#ipk), sk: #isk }));
+        }
+        binds.sort();
+        binds.dedup();
+        index_arms.push(quote!(#ty::#name { #(#binds,)* .. } => ::std::vec![#(#keys),*]));
+        ttl_arms.push(match ttl.as_ref().filter(|t| field(t).is_some()) {
+            Some(t) => quote!(#ty::#name { #t, .. } => ::rondine::entity::TtlField::ttl(#t)),
+            None => quote!(#ty::#name { .. } => ::std::option::Option::None),
+        });
+
+        let rename = serde_value(&v.attrs, "rename_all")?.or_else(|| rename_fields.clone());
+        let handles = quote::format_ident!("__CmFields{}{}", ty, name);
+        let (mut decls, mut inits) = (Vec::new(), Vec::new());
+        for f in &fields.named {
+            let Some(id) = &f.ident else { continue };
+            let Some(json_name) = serde_field_name(f, rename.as_deref())? else { continue };
+            let fty = &f.ty;
+            let mark = if protected.contains(&id) {
+                quote!(::rondine::patch::KeyField)
+            } else if is_encrypted(fty) {
+                if !encrypted.contains(&json_name) {
+                    encrypted.push(json_name.clone());
+                }
+                quote!(::rondine::patch::EncryptedField)
+            } else {
+                quote!(::rondine::patch::Patchable)
+            };
+            decls.push(quote!(#vis #id: ::rondine::patch::Field<#ty, #fty, #mark>));
+            inits.push(quote!(#id: ::rondine::patch::Field::of_kind(#json_name, #prefix)));
+        }
+        structs.push(quote! {
+            #[doc(hidden)]
+            #[allow(non_camel_case_types, dead_code)]
+            #vis struct #handles { #(#decls),* }
+        });
+        all_decls.push(quote!(#vis #name: #handles));
+        all_inits.push(quote!(#name: #handles { #(#inits),* }));
+    }
+    if let Some(missing) = protected.iter().find(|p| !used.contains(p)) {
+        return Err(Error::new_spanned(missing, format!("no kind of `{ty}` has a field `{missing}`")));
+    }
+
+    let (pk_str, sk_str) = (pk.to_string(), sk.as_ref().map_or_else(|| "kind".to_owned(), |s| s.to_string()));
+    let option = |id: &Option<Ident>| match id.as_ref().map(|i| i.to_string()) {
+        Some(s) => quote!(::std::option::Option::Some(#s)),
+        None => quote!(::std::option::Option::None),
+    };
+    let ttl_desc = option(&ttl);
+    let index_descs = indexes.iter().map(|ix| {
+        let (name, ipk, isk) = (ix.name.to_string(), ix.pk.to_string(), option(&ix.sk));
+        quote!(::rondine::entity::IndexDescriptor { name: #name, partition_key: #ipk, sort_key: #isk })
+    });
+    let index_fns = indexes.iter().zip(&index_tys).map(|(ix, ity)| {
+        let (name, name_str, ipk) = (&ix.name, ix.name.to_string(), &ix.pk);
+        quote! {
+            /// One partition of the index.
+            pub fn #name(#ipk: &#ity) -> ::rondine::key::IndexPartition<Self> {
+                ::rondine::key::IndexPartition::from_key(#name_str, #kp(#ipk))
+            }
+        }
+    });
+    let fields_ty = quote::format_ident!("__CmFields{}", ty);
+    Ok(quote! {
+        #(#structs)*
+        #[doc(hidden)]
+        #[allow(non_snake_case, non_camel_case_types, dead_code)]
+        #vis struct #fields_ty { #(#all_decls),* }
+
+        impl ::rondine::resource::Resource for #ty {
+            const KIND: ::rondine::resource::ResourceKind = ::rondine::resource::ResourceKind::Table;
+            const NAME: &'static str = #table;
+        }
+
+        impl ::rondine::entity::Entity for #ty {
+            const TABLE: &'static str = #table;
+            const ENCRYPTED: &'static [&'static str] = &[#(#encrypted),*];
+            fn descriptor() -> ::rondine::entity::TableDescriptor {
+                ::rondine::entity::TableDescriptor {
+                    name: #table,
+                    partition_key: #pk_str,
+                    sort_key: ::std::option::Option::Some(#sk_str),
+                    indexes: ::std::vec![#(#index_descs),*],
+                    ttl: #ttl_desc,
+                    replicate: #replicate,
+                    encrypted: &[#(#encrypted),*],
+                }
+            }
+            fn partition_key(&self) -> #string {
+                match self { #(#pk_arms),* }
+            }
+            fn sort_key(&self) -> #string {
+                match self { #(#sk_arms),* }
+            }
+            fn index_keys(&self) -> ::std::vec::Vec<::rondine::entity::IndexKey> {
+                match self { #(#index_arms),* }
+            }
+            fn expires_at(&self) -> ::std::option::Option<::rondine::time::Timestamp> {
+                match self { #(#ttl_arms),* }
+            }
+        }
+
+        impl #ty {
+            #[doc(hidden)]
+            pub fn __rn_fields() -> #fields_ty {
+                #fields_ty { #(#all_inits),* }
+            }
+
+            /// One partition of the table, with documents of every kind.
+            pub fn partition(#pk: &#pk_ty) -> ::rondine::key::Partition<Self> {
+                ::rondine::key::Partition::from_key(#kp(#pk))
+            }
+
+            #(#fns)*
+            #(#index_fns)*
+        }
+    })
+}
+
+/// Whether a field is written as `Encrypted<..>` or `Option<Encrypted<..>>`. What hides behind another name is
+/// found when a document is written.
+fn is_encrypted(ty: &Type) -> bool {
+    let Type::Path(p) = ty else { return false };
+    let Some(last) = p.path.segments.last() else { return false };
+    match &last.arguments {
+        _ if last.ident == "Encrypted" => true,
+        syn::PathArguments::AngleBracketed(a) if last.ident == "Option" => {
+            a.args.iter().any(|a| matches!(a, syn::GenericArgument::Type(Type::Path(p)) if p.path.segments.last().is_some_and(|s| s.ident == "Encrypted")))
+        }
+        _ => false,
+    }
+}
+
+/// Fields that make up a key must have one type in every kind.
+fn same_type<'a>(seen: &mut Option<&'a Type>, ty: &'a Type, field: &Ident) -> Result<()> {
+    match seen {
+        Some(first) if quote!(#first).to_string() != quote!(#ty).to_string() => Err(Error::new_spanned(ty, format!("`{field}` needs the same type in every kind"))),
+        _ => {
+            *seen = Some(ty);
+            Ok(())
+        }
+    }
 }
 
 pub fn key_part(input: DeriveInput) -> Result<TokenStream> {
@@ -395,12 +651,12 @@ pub fn message(input: DeriveInput) -> Result<TokenStream> {
     })
 }
 
-/// `#[serde(rename_all = "...")]` on the struct, if any.
-fn serde_rename_all(attrs: &[syn::Attribute]) -> Result<Option<String>> {
+/// `#[serde(<name> = "...")]`, such as `rename_all`, if any.
+fn serde_value(attrs: &[syn::Attribute], name: &str) -> Result<Option<String>> {
     let mut out = None;
     for a in attrs.iter().filter(|a| a.path().is_ident("serde")) {
         a.parse_nested_meta(|m| {
-            if m.path.is_ident("rename_all") {
+            if m.path.is_ident(name) {
                 if m.input.peek(syn::Token![=]) {
                     out = Some(m.value()?.parse::<LitStr>()?.value());
                 } else {
@@ -473,6 +729,25 @@ fn serde_field_name(f: &syn::Field, rename_all: Option<&str>) -> Result<Option<S
         Some(rule) => apply_rename_rule(&id, rule).map_err(|m| Error::new_spanned(f, m))?,
         None => id,
     }))
+}
+
+/// serde's name of an enum variant.
+fn variant_name(variant: &str, rule: Option<&str>) -> std::result::Result<String, String> {
+    match rule {
+        None | Some("PascalCase") => Ok(variant.to_owned()),
+        Some("lowercase") => Ok(variant.to_lowercase()),
+        Some("UPPERCASE") => Ok(variant.to_uppercase()),
+        Some(rule) => {
+            let mut snake = String::new();
+            for (i, c) in variant.char_indices() {
+                if i > 0 && c.is_uppercase() {
+                    snake.push('_');
+                }
+                snake.extend(c.to_lowercase());
+            }
+            apply_rename_rule(&snake, rule)
+        }
+    }
 }
 
 /// serde's `rename_all` rules, applied to a snake_case field name.

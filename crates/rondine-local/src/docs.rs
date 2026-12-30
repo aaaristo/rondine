@@ -3,7 +3,7 @@ use crate::db::{hex, lock, sql, unhex, Db};
 use async_trait::async_trait;
 use rondine::entity::{Hlc, Meta};
 use rondine::limits::{MAX_BATCH_OPS, TOMBSTONE_TTL};
-use rondine::store::{Condition, DocStore, PatchOp, QueryPage, QueryRequest, ReplicatedWrite, StoredDoc, WriteKind, WriteOp};
+use rondine::store::{Condition, DocStore, Live, PatchOp, QueryPage, QueryRequest, ReplicatedWrite, StoredDoc, WriteKind, WriteOp};
 use rondine::{Error, Result, SortKey, Timestamp};
 use rusqlite::types::Value as SqlValue;
 use rusqlite::{params, params_from_iter, OptionalExtension, Transaction};
@@ -168,6 +168,7 @@ impl SqliteDocStore {
         };
         let body = match &op.kind {
             WriteKind::Put(v) => Some(serde_json::to_string(v)?),
+            WriteKind::Patch { .. } => return Err(Error::internal("a patch has to be resolved first")),
             WriteKind::Delete => {
                 if live_etag.is_none() {
                     // nothing to delete: no state change, no change event
@@ -320,6 +321,26 @@ fn record_change(
     Ok(())
 }
 
+/// The live document that `op` is about, with its index entries.
+fn live(tx: &Transaction<'_>, op: &WriteOp, now: Timestamp) -> Result<Option<Live>> {
+    let found: Option<(String, Option<i64>)> = tx
+        .query_row(
+            "SELECT body, expires_at FROM docs WHERE tbl = ?1 AND pk = ?2 AND sk = ?3 AND deleted = 0
+             AND (expires_at IS NULL OR expires_at > ?4)",
+            params![op.table, op.pk, op.sk, now.as_millis()],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()
+        .map_err(sql)?;
+    let Some((body, expires_at)) = found else { return Ok(None) };
+    let mut stmt = tx.prepare("SELECT name, ipk, isk FROM idx WHERE tbl = ?1 AND pk = ?2 AND sk = ?3").map_err(sql)?;
+    let rows = stmt
+        .query_map(params![op.table, op.pk, op.sk], |r| Ok(rondine::entity::IndexKey { index: r.get(0)?, pk: r.get(1)?, sk: r.get(2)? }))
+        .map_err(sql)?;
+    let indexes = rows.collect::<rusqlite::Result<Vec<_>>>().map_err(sql)?;
+    Ok(Some(Live { body: serde_json::from_str(&body)?, indexes, expires_at: expires_at.map(Timestamp::from_millis) }))
+}
+
 #[async_trait]
 impl DocStore for SqliteDocStore {
     async fn get(&self, table: &str, pk: &str, sk: &str) -> Result<Option<StoredDoc>> {
@@ -362,7 +383,11 @@ impl DocStore for SqliteDocStore {
         let tx = conn.transaction().map_err(sql)?;
         let mut metas = Vec::with_capacity(ops.len());
         for op in &ops {
-            metas.push(self.apply(&tx, op, now)?); // an error drops `tx`, rolling everything back
+            // an error drops `tx`, rolling everything back
+            metas.push(match &op.kind {
+                WriteKind::Patch { .. } => self.apply(&tx, &op.resolve(live(&tx, op, now)?)?, now)?,
+                _ => self.apply(&tx, op, now)?,
+            });
         }
         tx.commit().map_err(sql)?;
         Ok(metas)
@@ -372,47 +397,13 @@ impl DocStore for SqliteDocStore {
         let now = self.clock.now();
         let mut conn = lock(&self.db);
         let tx = conn.transaction().map_err(sql)?;
-        let current: Option<(String, String, Option<i64>)> = tx
-            .query_row(
-                "SELECT body, etag, expires_at FROM docs WHERE tbl = ?1 AND pk = ?2 AND sk = ?3 AND deleted = 0
-                 AND (expires_at IS NULL OR expires_at > ?4)",
-                params![op.table, op.pk, op.sk, now.as_millis()],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-            )
-            .optional()
-            .map_err(sql)?;
-        let Some((body, etag, expires_at)) = current else {
-            return Err(Error::not_found(format!("{} {}/{} not found", op.table, op.pk, op.sk)));
-        };
-        let body: serde_json::Value = serde_json::from_str(&body)?;
-        let patched = op.apply(&body)?;
-        let size = serde_json::to_vec(&patched)?.len() + op.pk.len() + op.sk.len();
-        if size > rondine::limits::MAX_DOC_BYTES {
-            return Err(Error::limit_exceeded(format!("{}: patched document is {size} bytes, the portable limit is {}", op.table, rondine::limits::MAX_DOC_BYTES)));
-        }
-        // patched fields never feed indexes or the expiry, so both carry over unchanged
-        let indexes = {
-            let mut stmt = tx.prepare("SELECT name, ipk, isk FROM idx WHERE tbl = ?1 AND pk = ?2 AND sk = ?3").map_err(sql)?;
-            let rows = stmt
-                .query_map(params![op.table, op.pk, op.sk], |r| {
-                    Ok(rondine::entity::IndexKey { index: r.get(0)?, pk: r.get(1)?, sk: r.get(2)? })
-                })
-                .map_err(sql)?;
-            rows.collect::<rusqlite::Result<Vec<_>>>().map_err(sql)?
-        };
-        let write = WriteOp {
-            table: op.table.clone(),
-            pk: op.pk.clone(),
-            sk: op.sk.clone(),
-            kind: WriteKind::Put(patched.clone()),
-            condition: Condition::Etag(etag),
-            indexes,
-            expires_at: expires_at.map(Timestamp::from_millis),
-            trace: op.trace.clone(),
-        };
+        let (table, pk, sk, trace) = (op.table.clone(), op.pk.clone(), op.sk.clone(), op.trace.clone());
+        let write = WriteOp { table, pk, sk, kind: WriteKind::Patch { patch: op, or_insert: None }, condition: Condition::None, indexes: Vec::new(), expires_at: None, trace };
+        let write = write.resolve(live(&tx, &write, now)?)?;
         let meta = self.apply(&tx, &write, now)?;
         tx.commit().map_err(sql)?;
-        Ok(StoredDoc { pk: op.pk, sk: op.sk, body: Some(patched), meta })
+        let WriteKind::Put(patched) = write.kind else { return Err(Error::internal("a patch resolves to a put")) };
+        Ok(StoredDoc { pk: write.pk, sk: write.sk, body: Some(patched), meta })
     }
 
     async fn apply_replicated(&self, write: ReplicatedWrite) -> Result<bool> {

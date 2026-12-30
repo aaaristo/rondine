@@ -118,6 +118,13 @@ pub fn check(manifest: &Manifest, envs: &Environments) -> Vec<String> {
         if locals > 0 && env.targets.len() > locals {
             errs.push(p("mixes a local target with cloud targets; use separate environments".to_owned()));
         }
+        if let Some(n) = env.encryption_keys {
+            if !(1..=rondine::encrypted::MAX_KEYS).contains(&n) {
+                errs.push(p(format!("has {n} encryption keys; 1 to {} are allowed", rondine::encrypted::MAX_KEYS)));
+            } else if manifest.tables.iter().all(|t| t.encrypted.is_empty()) {
+                errs.push(p("has `.encryption_keys(..)`, but the app has no encrypted field".to_owned()));
+            }
+        }
         // configuration: everything declared is provided, nothing undeclared is set
         for var in env.vars.keys() {
             if !manifest.vars.iter().any(|v| v.name == var) {

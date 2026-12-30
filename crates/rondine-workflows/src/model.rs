@@ -310,6 +310,7 @@ impl Entity for Row {
             ttl: Some("expires"),
             // a run belongs to the region that started it
             replicate: Replicate::None,
+            encrypted: &[],
         }
     }
     fn partition_key(&self) -> String {

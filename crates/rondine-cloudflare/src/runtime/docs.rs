@@ -8,7 +8,7 @@ use super::worker_err;
 use crate::bindings::Bindings;
 use crate::rollback::PAUSED;
 use crate::wire::{
-    encode_cursor, index_query, unexpected, IndexQuery, PartitionId, PartitionRequest, PartitionResponse, WireCondition, WireDoc, WireOp,
+    encode_cursor, index_query, unexpected, IndexQuery, PartitionId, PartitionRequest, PartitionResponse, WireChange, WireCondition, WireDoc, WireOp,
     WirePatch, WireSort,
 };
 use async_trait::async_trait;
@@ -30,12 +30,20 @@ pub struct PartitionDocs {
     bindings: Arc<Bindings>,
 }
 
+fn to_change(op: &WriteOp) -> WireChange {
+    match &op.kind {
+        WriteKind::Patch { patch, or_insert } => WireChange::Patch { patch: WirePatch::from(patch), or_insert: or_insert.as_ref().map(|_| to_wire(op)) },
+        _ => WireChange::Write(to_wire(op)),
+    }
+}
+
 fn to_wire(op: &WriteOp) -> WireOp {
     WireOp {
         sk: op.sk.clone(),
         put: match &op.kind {
             WriteKind::Put(v) => Some(v.clone()),
             WriteKind::Delete => None,
+            WriteKind::Patch { or_insert, .. } => or_insert.clone(),
         },
         condition: WireCondition::from(&op.condition),
         indexes: op.indexes.clone(),
@@ -217,10 +225,11 @@ impl DocStore for PartitionDocs {
         if !ops.iter().all(|o| seen.insert(o.sk.as_str())) {
             return Err(Error::invalid("a batch writes the same document more than once"));
         }
-        let req = PartitionRequest::Write {
-            id: self.partition(&first.table, &first.pk),
-            feeds: self.bindings.feeds_changes(&first.table),
-            ops: ops.iter().map(to_wire).collect(),
+        let (id, feeds) = (self.partition(&first.table, &first.pk), self.bindings.feeds_changes(&first.table));
+        let req = if ops.iter().any(|o| matches!(o.kind, WriteKind::Patch { .. })) {
+            PartitionRequest::Change { id, feeds, ops: ops.iter().map(to_change).collect() }
+        } else {
+            PartitionRequest::Write { id, feeds, ops: ops.iter().map(to_wire).collect() }
         };
         match self.call(req).await? {
             PartitionResponse::Metas(m) if m.len() == ops.len() => Ok(m),

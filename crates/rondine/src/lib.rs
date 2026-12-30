@@ -19,6 +19,7 @@ pub mod change;
 pub mod compute;
 pub mod cors;
 pub mod ctx;
+pub mod encrypted;
 pub mod entity;
 pub mod error;
 pub mod fetch;
@@ -47,6 +48,7 @@ pub use app::App;
 pub use blob::{Blob, BlobRange, BlobRef, Bucket, PresignedRequest};
 pub use change::Change;
 pub use ctx::{Ctx, Platform};
+pub use encrypted::Encrypted;
 pub use entity::{Doc, Entity, Meta};
 pub use error::{Error, ErrorKind, OptionExt, Result};
 pub use id::Ulid;
@@ -69,6 +71,7 @@ pub mod prelude {
     pub use crate::fetch::{FetchResponse, FetchStream};
     pub use crate::change::Change;
     pub use crate::ctx::Ctx;
+    pub use crate::encrypted::Encrypted;
     pub use crate::entity::{Doc, Meta};
     // trait + derive macro of the same name, re-exported together from the crate root
     pub use crate::{Bucket, Entity, KeyPart, Message};
@@ -97,14 +100,21 @@ macro_rules! endpoints {
 }
 
 /// A typed handle to a field of an entity, for [`table::Table::patch`]: `field!(Order::status)`
-/// (or `field!(model::Order, status)` with a path). Fails to compile if the field doesn't exist.
+/// (or `field!(model::Order, status)` with a path). In an enum entity, `field!(Bank::Account.balance)`.
+/// Fails to compile if the field doesn't exist.
 #[macro_export]
 macro_rules! field {
     ($ty:ident :: $field:ident) => {
         <$ty>::__rn_fields().$field
     };
+    ($ty:ident :: $kind:ident . $field:ident) => {
+        <$ty>::__rn_fields().$kind.$field
+    };
     ($ty:ty, $field:ident) => {
         <$ty>::__rn_fields().$field
+    };
+    ($ty:ty, $kind:ident . $field:ident) => {
+        <$ty>::__rn_fields().$kind.$field
     };
 }
 
