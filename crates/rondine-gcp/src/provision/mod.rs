@@ -61,6 +61,7 @@ mod events;
 mod function;
 pub mod image;
 mod iam;
+mod jobs;
 mod logs;
 mod metrics;
 mod permissions;

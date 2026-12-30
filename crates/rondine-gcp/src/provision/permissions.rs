@@ -91,6 +91,11 @@ pub(crate) fn desired_grants(c: &Clients, x: &Target<'_>, m: &ManifestSpec) -> V
         let api = PolicyApi::ReadWithGet { resource_url: format!("{}/v1/{}", a.secretmanager, x.secret(&s.name).0) };
         add(api, "roles/secretmanager.secretAccessor", &runtime, format!("secret {}", s.name));
     }
+    for size in super::jobs::sizes(m) {
+        let job = PolicyApi::ReadWithGet { resource_url: super::jobs::url(c, x, size) };
+        add(job.clone(), "roles/run.jobsExecutorWithOverrides", &runtime, format!("{} jobs", size.name()));
+        add(job, "roles/run.viewer", &runtime, format!("{} jobs", size.name()));
+    }
     let service = PolicyApi::ReadWithGet { resource_url: format!("{}/v2/{}", a.run, x.service_name()) };
     // public: the app authenticates its own users; internal deliveries are verified in-process
     if !x.t.private {
@@ -158,7 +163,11 @@ pub(super) async fn plan_access(c: &Clients, x: &Target<'_>, m: &ManifestSpec, s
 }
 
 pub(super) async fn ensure_service_account(c: &Clients, x: &Target<'_>, role: &str, display: &str) -> Result<String> {
-    let id = if role == "runtime" { x.n.runtime_account() } else { x.n.events_account() };
+    let id = match role {
+        "runtime" => x.n.runtime_account(),
+        "jobs" => x.n.jobs_account(),
+        _ => x.n.events_account(),
+    };
     let email = x.email(&id);
     match service_account(c, x, &email).await? {
         Some(sa) => check_owner("service account", &email, &labels_in_description(sa["description"].as_str().unwrap_or_default()), x.t)?,
@@ -271,7 +280,7 @@ pub(super) async fn delete_permissions(c: &Clients, x: &Target<'_>, m: &Manifest
             revoke(&c.rest, &project, role, &Member::ServiceAccount(email), "remove project grant").await?;
         }
     }
-    for email in [x.runtime_email(), x.events_email()] {
+    for email in [x.runtime_email(), x.events_email(), x.email(&x.n.jobs_account())] {
         if let Some(sa) = service_account(c, x, &email).await? {
             check_owner("service account", &email, &labels_in_description(sa["description"].as_str().unwrap_or_default()), t)?;
             if delete(&c.rest, &format!("{}/v1/projects/{}/serviceAccounts/{email}", c.apis.iam, x.project), "delete service account").await? {

@@ -6,9 +6,11 @@ use rondine::log::{Query, Stored, MAX_STORED};
 use rondine::{Result, Timestamp};
 use serde_json::{json, Value};
 
-fn filter(service: &str, region: &str, q: &Query) -> String {
+fn filter(service: &str, jobs: &str, region: &str, q: &Query) -> String {
     let mut f = format!(
-        "resource.type=\"cloud_run_revision\" AND resource.labels.service_name=\"{service}\" AND resource.labels.location=\"{region}\" \
+        "((resource.type=\"cloud_run_revision\" AND resource.labels.service_name=\"{service}\") \
+         OR (resource.type=\"cloud_run_job\" AND resource.labels.job_name=(\"{jobs}small\" OR \"{jobs}medium\" OR \"{jobs}large\"))) \
+         AND resource.labels.location=\"{region}\" \
          AND timestamp>=\"{}\" AND NOT log_id(\"run.googleapis.com/requests\") AND NOT log_id(\"cloudaudit.googleapis.com/activity\") \
          AND NOT log_id(\"cloudaudit.googleapis.com/system_event\")",
         q.since
@@ -30,7 +32,7 @@ pub async fn logs(c: &Clients, t: &TargetSpec, q: &Query) -> Result<Vec<Stored>>
     let x = identity(c, t).await?;
     let mut body = json!({
         "resourceNames": [format!("projects/{}", x.project)],
-        "filter": filter(&x.n.service(), &t.region, q),
+        "filter": filter(&x.n.service(), &x.n.jobs(), &t.region, q),
         // recent lines are found quickly only in this order
         "orderBy": "timestamp desc",
         "pageSize": 1000,
@@ -56,7 +58,7 @@ mod tests {
     #[test]
     fn entries() {
         let q = Query { since: Timestamp::from_millis(0), trace: Some("abc".into()) };
-        let f = filter("orders-prod", "europe-west6", &q);
+        let f = filter("orders-prod", "orders-prod-", "europe-west6", &q);
         assert!(f.contains("timestamp>=\"1970-01-01T00:00:00.000Z\"") && f.ends_with("jsonPayload.trace=\"abc\""), "{f}");
         let s = stored(&json!({ "insertId": "a", "timestamp": "1970-01-01T00:00:01.5Z", "jsonPayload": { "message": "paid", "level": "info" } }));
         assert_eq!((s.time.as_millis(), s.message.as_str(), s.level), (1500, "paid", Some(rondine::log::Level::Info)));

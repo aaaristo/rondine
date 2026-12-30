@@ -10,6 +10,7 @@
 //! | blobs | one Cloud Storage bucket per logical bucket, V4 signed URLs |
 //! | queues | one Pub/Sub topic per queue, push subscription → the same service, dead-letter topic; delays via Cloud Tasks |
 //! | cron | Cloud Scheduler HTTP jobs (UTC) → the same service |
+//! | jobs | one execution of a Cloud Run job per attempt, with the same image |
 //! | secrets | Secret Manager, cached for 5 minutes |
 //!
 //! A generated wrapper is just `fn main() { rondine_gcp::run(orders::app()) }`. The
@@ -49,6 +50,7 @@ mod blobs;
 mod docs;
 pub mod events;
 mod firestore;
+mod jobs;
 pub mod oidc;
 pub mod outbox;
 mod platform;

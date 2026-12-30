@@ -52,6 +52,10 @@ pub(crate) fn service_env(x: &Target<'_>, m: &ManifestSpec) -> BTreeMap<String, 
         set("RONDINE_CHANGE_TABLES".into(), changes.join(","));
     }
     set("RONDINE_OPERATE".into(), x.n.operate());
+    if !m.jobs.is_empty() {
+        // the same address for every target of Google Cloud, also in tests
+        set(crate::jobs::JOBS_VAR.into(), format!("https://run.googleapis.com/v2/{}/jobs/{}", x.location(), x.n.jobs()));
+    }
     for s in &m.secrets {
         set(format!("RONDINE_SECRET_{}", s.name), x.secret(&s.name).1);
     }

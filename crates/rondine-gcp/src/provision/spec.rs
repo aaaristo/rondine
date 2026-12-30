@@ -91,6 +91,14 @@ pub struct ManifestSpec {
     pub calls: Vec<String>,
     #[serde(default)]
     pub models: Vec<ModelSpec>,
+    #[serde(default)]
+    pub jobs: Vec<JobSpec>,
+}
+
+/// A job, for the size of its container.
+#[derive(Debug, Clone, Deserialize)]
+pub struct JobSpec {
+    pub size: rondine::jobs::Size,
 }
 
 impl ManifestSpec {
@@ -257,6 +265,13 @@ impl Names {
     /// `https://<service>-<project number>.<region>.run.app` fits in a DNS label.
     pub fn service(&self) -> String {
         fit(&self.base, 49).trim_end_matches('-').to_owned()
+    }
+    /// What the names of the Cloud Run jobs start with; the size follows.
+    pub fn jobs(&self) -> String {
+        format!("{}-", self.service())
+    }
+    pub fn jobs_account(&self) -> String {
+        fit(&format!("{}-job", self.base), 30)
     }
     /// Service account ids are 6–30 characters.
     pub fn runtime_account(&self) -> String {
