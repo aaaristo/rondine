@@ -12,6 +12,8 @@ const SIGNED: &str = "google";
 
 pub(super) fn request(ask: &Ask, setting: &Setting) -> Value {
     let mut messages: Vec<Value> = ask.system.iter().map(|s| json!({ "role": "system", "content": s })).collect();
+    // some models there refuse `null` as the text beside a tool call
+    let needs_text = setting.service == Some("workers-ai");
     for turn in &ask.turns {
         let mut calls = Vec::new();
         let signature = |id: &str| {
@@ -38,7 +40,7 @@ pub(super) fn request(ask: &Ask, setting: &Setting) -> Value {
         if text.is_empty() && calls.is_empty() {
             continue;
         }
-        let mut m = json!({ "role": if turn.role == Role::User { "user" } else { "assistant" }, "content": if text.is_empty() { Value::Null } else { text.into() } });
+        let mut m = json!({ "role": if turn.role == Role::User { "user" } else { "assistant" }, "content": if text.is_empty() && !needs_text { Value::Null } else { text.into() } });
         if !calls.is_empty() {
             m["tool_calls"] = calls.into();
         }

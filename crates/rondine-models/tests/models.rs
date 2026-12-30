@@ -400,7 +400,7 @@ async fn workers_ai() {
     let refused = json!({ "name": "AiError", "internalCode": 5007, "httpCode": 400, "message": "AiError: No such model" }).to_string();
     let vectors = json!({ "data": [[1.0, 0.0], [0.0, 1.0]], "meta": {} }).to_string();
     let seen = Seen::default();
-    let replies = Arc::new(Mutex::new(vec![says, (400, refused), (200, vectors.clone()), (200, vectors)].into_iter()));
+    let replies = Arc::new(Mutex::new(vec![says.clone(), (400, refused), says, (200, vectors.clone()), (200, vectors)].into_iter()));
     let requests = seen.clone();
     let rt = LocalRuntime::builder(App::new("hosted").models([HOSTED]))
         .fetch_handler(move |req| {
@@ -417,8 +417,11 @@ async fn workers_ai() {
     assert_eq!((sent.url.as_str(), sent.service), ("https://workers-ai.test/@cf/google/gemma", Some("workers-ai")));
     let e = rt.ctx().model(HOSTED).user("?").await.unwrap_err().to_string();
     assert!(e.contains("answered 400: AiError: No such model"), "{e}");
+    let call = Turn { role: rondine_models::Role::Assistant, parts: vec![rondine_models::Part::ToolCall(ToolCall { id: "c1".into(), name: "weather".into(), input: json!({}) })] };
+    rt.ctx().model(HOSTED).user("?").turns([call]).user("!").await.unwrap();
+    assert_eq!(body(&seen, 2)["messages"][1]["content"], "", "gpt-oss there refuses null");
     assert_eq!(rt.ctx().embed(HOSTED, &["a", "b"]).await.unwrap(), [[1.0, 0.0], [0.0, 1.0]]);
-    assert_eq!(body(&seen, 2), json!({ "text": ["a", "b"] }));
+    assert_eq!(body(&seen, 3), json!({ "text": ["a", "b"] }));
     assert_eq!(rt.ctx().embed(HOSTED, &["a"]).await.unwrap_err().kind(), ErrorKind::Unavailable);
 }
 
