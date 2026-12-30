@@ -26,7 +26,9 @@ fn same(have: &Value, want: &Value) -> bool {
 /// What to add to a bucket, and the ids of what to delete. All rules for our queue are ours.
 fn differences(config: &Value, queue_id: &str, handlers: &[&UploadHandlerSpec]) -> (Vec<Value>, Vec<String>) {
     let queues = config["queues"].as_array().cloned().unwrap_or_default();
-    let ours: Vec<Value> = queues.iter().filter(|q| q["queueId"] == queue_id).flat_map(|q| q["rules"].as_array().cloned().unwrap_or_default()).collect();
+    // the same id has hyphens here, and none in the list of queues
+    let id = |v: &str| v.replace('-', "");
+    let ours: Vec<Value> = queues.iter().filter(|q| q["queueId"].as_str().is_some_and(|q| id(q) == id(queue_id))).flat_map(|q| q["rules"].as_array().cloned().unwrap_or_default()).collect();
     let want: Vec<Value> = handlers.iter().map(|h| rule(h)).collect();
     let missing = want.iter().filter(|w| !ours.iter().any(|o| same(o, w))).cloned().collect();
     let extra = ours.iter().filter(|o| !want.iter().any(|w| same(o, w))).filter_map(|o| o["ruleId"].as_str().map(str::to_owned)).collect();
@@ -96,12 +98,12 @@ mod tests {
         let (a, b) = (h("a", "raw/"), h("b", "in/"));
         let config = json!({ "bucketName": "x", "queues": [
             { "queueId": "theirs", "rules": [{ "ruleId": "9", "actions": ["DeleteObject"] }] },
-            { "queueId": "q", "rules": [
+            { "queueId": "3ce7e602-d2d4-48ad-b563-ecc9a4d3b26b", "rules": [
                 { "ruleId": "1", "prefix": "raw/", "suffix": "", "actions": ["CompleteMultipartUpload", "CopyObject", "PutObject"] },
                 { "ruleId": "2", "actions": ACTIONS },
             ] },
         ] });
-        let (missing, extra) = differences(&config, "q", &[&a, &b]);
+        let (missing, extra) = differences(&config, "3ce7e602d2d448adb563ecc9a4d3b26b", &[&a, &b]);
         assert_eq!((missing, extra), (vec![rule(&b)], vec!["2".to_owned()]));
         assert_eq!(differences(&Value::Null, "q", &[]), (vec![], vec![]));
     }
