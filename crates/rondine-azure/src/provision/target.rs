@@ -485,11 +485,9 @@ pub async fn down(c: &Clients, t: &TargetSpec, m: &ManifestSpec, delete_data: bo
     }
     removed?;
     let inventory = c.arm.list(&format!("{}/resources", ids.group()), API_RG).await?;
-    jobs::delete(c, t, &ids, &n, &[], &inventory, log).await?;
     if !delete_data {
-        return Ok(());
+        return jobs::delete(c, t, &ids, &n, &[], &inventory, log).await;
     }
-    let inventory = c.arm.list(&format!("{}/resources", ids.group()), API_RG).await?;
     for r in inventory.iter().filter(|r| !logs::added_by_azure(r)) {
         let name = r["name"].as_str().unwrap_or_default();
         check_owner(r["type"].as_str().unwrap_or("resource"), name, &tag_map(r), t)?;
@@ -500,6 +498,8 @@ pub async fn down(c: &Clients, t: &TargetSpec, m: &ManifestSpec, delete_data: bo
         }
     }
     logs::delete(c, &ids, &n).await?;
+    // Azure deletes the rest meanwhile, if one resource takes long
+    log(format!("waiting for Azure to delete the resource group {} (can take 20 minutes or more after jobs)", ids.rg));
     c.arm.delete(&ids.group(), API_RG).await?;
     log(format!("resource group {} (data deleted; the key vault stays soft-deleted for 7 days and is recovered by the next `up`)", ids.rg));
     Ok(())

@@ -167,7 +167,7 @@ impl Arm {
             }
             delay = p.retry_after.unwrap_or(delay + 1).clamp(1, 15);
         }
-        Err(Error::unavailable(format!("{what} did not finish within {} minutes", self.timeout.as_secs() / 60)))
+        Err(Error::unavailable(format!("{what} did not finish within {} minutes; Azure goes on with it", self.timeout.as_secs() / 60)))
     }
 
     /// Waits until the resource's `provisioningState` is final.
