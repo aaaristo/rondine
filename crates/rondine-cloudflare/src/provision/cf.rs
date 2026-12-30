@@ -15,8 +15,8 @@ use std::time::{Duration, Instant};
 
 /// Permission groups a deployment can't do without.
 const REQUIRED: [&str; 5] = ["Account Settings Read", "Workers Scripts Write", "D1 Write", "Queues Write", "Workers R2 Storage Write"];
-/// Only `rondine metrics` and `rondine logs` need these.
-const OPTIONAL: [&str; 2] = ["Account Analytics Read", "Workers Observability Read"];
+/// Only `rondine metrics`, `rondine logs` and apps with jobs need these.
+const OPTIONAL: [&str; 3] = ["Account Analytics Read", "Workers Observability Read", "Workers Containers Write"];
 
 const LIFETIME: Duration = Duration::from_secs(3600);
 /// A new token replaces one that is older than this, so that none expires in use.

@@ -5,6 +5,7 @@ pub mod blobs;
 pub mod changes;
 mod d1;
 pub mod docs;
+pub mod jobs;
 pub mod partition;
 pub mod platform;
 pub mod queues;

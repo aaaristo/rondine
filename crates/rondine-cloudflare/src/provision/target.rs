@@ -3,13 +3,14 @@
 //! marker) are the only state.
 
 use super::api::{Api, Part};
+use super::jobs;
 use super::buckets::{delete_buckets, ensure_buckets, plan_buckets};
 use super::build::Bundle;
 use super::function::{account_subdomain, public_url, reported_config, schedules, script, upload, workers_dev_enabled};
 use super::queues::{delete_consumers, ensure_consumers, plan_consumers, queue_id, queues};
 use super::script::{
     check_owner, config_bindings, config_hash, crons, delete_migration, marker, metadata, migrations_for, queue_names,
-    workers_dev_url, Deployment, ScriptBinding, EMPTY_SCRIPT, MIGRATION_TAG, PARKED_SCRIPT,
+    workers_dev_url, Deployment, ScriptBinding, EMPTY_SCRIPT, PARKED_SCRIPT,
 };
 use super::secrets::{check_refs, ensure_signing_key, plan_secrets, random_hex, secrets};
 use super::spec::{ManifestSpec, Names, TargetSpec};
@@ -153,6 +154,10 @@ pub(super) async fn identity(c: &Clients, t: &TargetSpec) -> Result<String> {
 
 // ------------------------------------------------------------------- plan
 
+fn deployed_code(state: &Option<super::function::ScriptState>) -> Option<String> {
+    state.as_ref()?.deployment.as_deref().and_then(Deployment::parse).map(|d| d.code)
+}
+
 /// Read-only: what `apply` would change. `artifact_hash` is the bundle about to be deployed.
 pub async fn plan(c: &Clients, t: &TargetSpec, m: &ManifestSpec, artifact_hash: Option<&str>) -> Result<Plan> {
     check_refs(t)?;
@@ -186,7 +191,7 @@ pub async fn plan(c: &Clients, t: &TargetSpec, m: &ManifestSpec, artifact_hash: 
         None => steps.push(step("worker", "app", &script_name, Change::Create)),
         Some(s) => {
             let deployed = check_owner(t, &script_name, s.deployment.as_deref())?;
-            migrations_for(s.migration_tag.as_deref())?;
+            migrations_for(s.migration_tag.as_deref(), !m.jobs.is_empty())?;
             // the D1 id is only known once it exists; compare with a placeholder otherwise
             let want = config_bindings(t, m, Some(db.as_deref().unwrap_or("<new>")), url.clone())?;
             let change = if deployed.code == "parked" {
@@ -201,6 +206,9 @@ pub async fn plan(c: &Clients, t: &TargetSpec, m: &ManifestSpec, artifact_hash: 
             steps.push(step("worker", "app", &script_name, change));
         }
     }
+
+    let new_code = deployed_code(&state).zip(artifact_hash).is_some_and(|(have, want)| have != want);
+    jobs::plan(c, &account, &n, m, state.as_ref().and_then(|s| s.migration_tag.as_deref()), new_code, &mut steps).await?;
 
     // secrets: values are never read, only whether they exist
     let have_secrets = if state.is_some() { secrets(c, &account, &script_name).await? } else { BTreeSet::new() };
@@ -243,16 +251,21 @@ pub async fn apply(c: &Clients, t: &TargetSpec, m: &ManifestSpec, artifact: &Art
 
     // ownership first, before creating anything
     let state = script(c, &account, &script_name).await?;
-    let was_locked = match &state {
-        Some(s) => check_owner(t, &script_name, s.deployment.as_deref())?.locked,
-        None => false,
+    let before = match &state {
+        Some(s) => Some(check_owner(t, &script_name, s.deployment.as_deref())?),
+        None => None,
     };
+    let was_locked = before.as_ref().is_some_and(|d| d.locked);
     for (app, at) in t.deployed_callees(&m.calls) {
         if script(c, &account, &Names::new(&at).script()).await?.is_none() {
             return Err(Error::invalid(format!("this app calls `{app}`, which is not deployed in env `{}`, target `{}`; deploy it first", at.env, at.target)));
         }
     }
-    let migrations = migrations_for(state.as_ref().and_then(|s| s.migration_tag.as_deref()))?;
+    let tag = state.as_ref().and_then(|s| s.migration_tag.as_deref());
+    let has_jobs = !m.jobs.is_empty();
+    let migrations = migrations_for(tag, has_jobs)?;
+    // before anything changes, because it can take minutes or fail
+    let image = if has_jobs { Some(jobs::publish(c, &account, &n, artifact, log).await?) } else { None };
 
     let db = if m.has_indexes() { Some(ensure_d1(c, &account, &n.index_db(), log).await?) } else { None };
     ensure_buckets(c, &account, &n, m, log).await?;
@@ -274,8 +287,19 @@ pub async fn apply(c: &Clients, t: &TargetSpec, m: &ManifestSpec, artifact: &Art
     let mut bindings = config_bindings(t, m, db.as_deref(), url.clone())?;
     let config = config_hash(&bindings);
     bindings.push(marker(t, &artifact.hash, &config, t.lock_data.unwrap_or(was_locked)));
-    upload(c, &account, &script_name, &metadata(&artifact.main_module, &bindings, migrations), &artifact.modules).await?;
+    let mut meta = metadata(&artifact.main_module, &bindings, migrations);
+    if let Some(image) = &image {
+        jobs::attach(&mut meta, &n, image);
+    }
+    upload(c, &account, &script_name, &meta, &artifact.modules).await?;
     log(format!("worker {script_name} (code {})", artifact.hash));
+    if has_jobs {
+        jobs::ensure_application(c, &account, &n, log).await?;
+        jobs::tidy(c, &account, &n, &artifact.hash, before.as_ref(), log).await;
+    } else if tag == Some(super::script::JOBS_TAG) {
+        jobs::delete_application(c, &account, &n, log).await?;
+        jobs::delete_images(c, &account, &n, &[]).await?;
+    }
 
     ensure_signing_key(c, &account, &script_name, log).await?;
 
@@ -374,11 +398,15 @@ pub async fn down(c: &Clients, t: &TargetSpec, m: &ManifestSpec, delete_data: bo
         }
         delete_consumers(c, &account, &script_name, &have_queues, &all_queues, log).await?;
         c.api.put(&format!("/accounts/{account}/workers/scripts/{script_name}/schedules"), &json!([])).await?;
+        if s.migration_tag.as_deref() == Some(super::script::JOBS_TAG) {
+            jobs::delete_application(c, &account, &n, log).await?;
+            jobs::delete_images(c, &account, &n, &[]).await?;
+        }
         if delete_data {
-            if s.migration_tag.as_deref() == Some(MIGRATION_TAG) {
+            if let Some(migration) = delete_migration(s.migration_tag.as_deref()) {
                 let parts = [Part { name: "index.js".into(), content_type: "application/javascript+module".into(), bytes: EMPTY_SCRIPT.into() }];
                 let bindings = vec![marker(t, "deleted", "", false)];
-                upload(c, &account, &script_name, &metadata("index.js", &bindings, Some(delete_migration())), &parts).await?;
+                upload(c, &account, &script_name, &metadata("index.js", &bindings, Some(migration)), &parts).await?;
                 log(format!("documents of {script_name} (data deleted)"));
             }
             c.api.delete(&format!("/accounts/{account}/workers/scripts/{script_name}?force=true")).await?;
@@ -390,7 +418,7 @@ pub async fn down(c: &Clients, t: &TargetSpec, m: &ManifestSpec, delete_data: bo
                 ScriptBinding::DurableObjectNamespace { name: DOCS_BINDING.into(), class_name: PARTITION_CLASS.into() },
                 marker(t, "parked", "", deployed.locked),
             ];
-            let migrations = migrations_for(s.migration_tag.as_deref())?;
+            let migrations = migrations_for(s.migration_tag.as_deref(), false)?;
             upload(c, &account, &script_name, &metadata("index.js", &bindings, migrations), &parts).await?;
             log(format!("worker {script_name} (stopped; documents kept)"));
         }

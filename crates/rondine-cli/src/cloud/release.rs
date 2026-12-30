@@ -29,7 +29,13 @@ pub(super) fn build_release(p: &Project, d: &Value, providers: &BTreeSet<Provide
     for provider in providers {
         let name = provider.name();
         let files = match provider {
-            Provider::Cloudflare => crate::build::cloudflare_bundle(p)?.modules.into_iter().map(|m| (m.name, m.bytes)).collect(),
+            Provider::Cloudflare => {
+                let mut files: Files = crate::build::cloudflare_bundle(p)?.modules.into_iter().map(|m| (m.name, m.bytes)).collect();
+                if d["manifest"]["jobs"].as_array().is_some_and(|j| !j.is_empty()) {
+                    files.insert(rondine_cloudflare::provision::build::PROGRAM.to_owned(), crate::build::cloudflare_container(p)?);
+                }
+                files
+            }
             _ => Files::from([(PROGRAM.to_owned(), crate::build::binary(p, name)?)]),
         };
         out.insert(name.to_owned(), files);

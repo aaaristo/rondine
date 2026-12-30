@@ -279,6 +279,9 @@ impl Platform for CloudflarePlatform {
     fn queues(&self) -> Arc<dyn QueueStore> {
         self.queues.clone()
     }
+    fn jobs(&self) -> Option<Arc<dyn rondine::jobs::JobRunner>> {
+        super::jobs::Containers::new(&self.env).map(|c| Arc::new(c) as Arc<dyn rondine::jobs::JobRunner>)
+    }
     fn region(&self) -> &str {
         &self.bindings.region
     }

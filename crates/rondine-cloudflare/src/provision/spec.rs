@@ -91,6 +91,14 @@ pub struct ManifestSpec {
     pub calls: Vec<String>,
     #[serde(default)]
     pub models: Vec<ModelSpec>,
+    #[serde(default)]
+    pub jobs: Vec<JobSpec>,
+}
+
+/// A job; its containers get their size when they start.
+#[derive(Debug, Clone, Deserialize)]
+pub struct JobSpec {
+    pub name: String,
 }
 
 impl ManifestSpec {
@@ -215,6 +223,10 @@ impl Names {
     /// Worker script name (also the workers.dev hostname label): at most 63 characters.
     pub fn script(&self) -> String {
         fit(&self.base, 63)
+    }
+    /// The container application of the jobs, and its image: lower case letters, digits and single dashes.
+    pub fn jobs(&self) -> String {
+        fit(&format!("{}-jobs", self.base), 63)
     }
     /// The D1 database holding secondary indexes.
     pub fn index_db(&self) -> String {

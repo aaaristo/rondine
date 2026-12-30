@@ -2990,6 +2990,7 @@ dependencies = [
  "rondine",
  "rondine-cloudflare",
  "rondine-conformance",
+ "rondine-fetch",
  "serde",
  "serde_json",
  "sha2 0.10.9",

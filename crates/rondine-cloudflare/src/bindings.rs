@@ -11,6 +11,7 @@
 //! | `RONDINE_R2_<NAME>` | R2 bucket | a logical bucket |
 //! | `RONDINE_Q_<NAME>` | Queue producer | a logical queue (the script is also its consumer) |
 //! | `RONDINE_CHANGES` | Queue producer | internal: change-feed wake-ups (the script is also its consumer) |
+//! | `RONDINE_JOBS` | Durable Object namespace, class `RondineJob` (SQLite) with a container image `job` | one object per container of a job |
 //! | `RONDINE_SIGNING_KEY` | secret | HMAC key of presigned blob URLs |
 //! | `<SECRET>` | secret | every secret the app declares, under its own name |
 //! | `<VAR>` | plain text | every variable the app declares (defaults apply when unset) |
@@ -38,6 +39,12 @@ pub const AI_BINDING: &str = "RONDINE_AI";
 pub const SIGNING_KEY_BINDING: &str = "RONDINE_SIGNING_KEY";
 /// The exported Durable Object class (its name is part of the script's migrations).
 pub const PARTITION_CLASS: &str = "RondinePartition";
+/// Durable Object namespace of the containers that jobs run in, for apps that have jobs.
+pub const JOBS_BINDING: &str = "RONDINE_JOBS";
+/// The exported class of those objects.
+pub const JOB_CLASS: &str = "RondineJob";
+/// What the class calls its container image.
+pub const JOB_IMAGE: &str = "job";
 
 /// `render-invoice` → `RENDER_INVOICE`.
 pub fn env_key(logical: &str) -> String {

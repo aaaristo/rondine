@@ -58,6 +58,7 @@ mod buckets;
 pub mod build;
 mod cf;
 mod function;
+mod jobs;
 mod logs;
 mod metrics;
 mod queues;
