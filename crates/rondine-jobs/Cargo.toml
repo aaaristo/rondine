@@ -22,5 +22,10 @@ futures.workspace = true
 [dev-dependencies]
 # without a version, so that publishing doesn't need it: its own tests use this crate
 rondine-local = { path = "../rondine-local" }
+rondine-fetch = { path = "../rondine-fetch", features = ["jobs"] }
 tokio.workspace = true
 async-trait.workspace = true
+
+[[test]]
+name = "container"
+harness = false

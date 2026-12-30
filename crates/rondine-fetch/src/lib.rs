@@ -1,5 +1,8 @@
 //! `ctx.fetch` for adapters that run natively (local, AWS, Azure, GCP): shared HTTP clients, with rustls. Cloudflare uses the Workers runtime's `fetch` instead.
 
+#[cfg(feature = "jobs")]
+pub mod job;
+
 use rondine::fetch::{FetchRequest, FetchResponse, FetchStream};
 use rondine::limits::MAX_FETCH_RESPONSE_BYTES;
 use rondine::{BoxFuture, Error, Result};

@@ -119,6 +119,15 @@ pub struct Def {
     pub(crate) on_end: Option<OnEnd>,
 }
 
+impl Def {
+    /// Runs the job another way, for testing what surrounds it.
+    #[doc(hidden)]
+    pub fn run_by(mut self, run: impl Fn(Arc<dyn rondine::jobs::JobHost>) -> BoxFuture<'static, ()> + Send + Sync + 'static) -> Self {
+        self.job.run = Arc::new(run);
+        self
+    }
+}
+
 pub trait IntoJob {
     fn into_job(self) -> Def;
 }
