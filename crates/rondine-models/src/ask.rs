@@ -257,7 +257,11 @@ impl Answer {
     pub fn json<T: DeserializeOwned>(&self) -> Result<T> {
         self.finished()?;
         let last = self.turn.parts.iter().rev().find_map(|p| if let Part::Text { text } = p { Some(text) } else { None });
-        serde_json::from_str(last.map_or("", |t| t)).map_err(|e| Error::unavailable(format!("the model's answer is not the expected JSON: {e}")))
+        let text = last.map_or("", |t| t);
+        // gpt-oss on Bedrock sometimes writes a word before the JSON: `You{"city": ..}`
+        let inner = || text.get(text.find(['{', '['])?..=text.rfind(['}', ']'])?);
+        let read = serde_json::from_str(text).or_else(|e| inner().and_then(|t| serde_json::from_str(t).ok()).ok_or(e));
+        read.map_err(|e| Error::unavailable(format!("the model's answer is not the expected JSON: {e}")))
     }
 
     /// The tools the model wants to run. Empty unless it stopped for that, so a call is always complete.

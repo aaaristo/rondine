@@ -204,10 +204,12 @@ struct City {
 #[tokio::test]
 async fn json_answers() {
     let schema = json!({"type": "object", "properties": {"name": {"type": "string"}}, "required": ["name"], "additionalProperties": false});
-    let (rt, seen) = with(vec![claude_says(r#"{"name": "Roma"}"#), claude_says("Roma")]);
+    let (rt, seen) = with(vec![claude_says(r#"{"name": "Roma"}"#), claude_says("Roma"), claude_says(r#"You{ "name": "Roma" }"#), claude_says("} no {")]);
     let ask = || rt.ctx().model(CLAUDE).user("Capital of Italy?").schema(schema.clone());
     assert_eq!(ask().await.unwrap().json::<City>().unwrap(), City { name: "Roma".into() });
     assert_eq!(body(&seen, 0)["output_config"], json!({"format": {"type": "json_schema", "schema": schema}}));
+    assert_eq!(ask().await.unwrap().json::<City>().unwrap_err().kind(), ErrorKind::Unavailable);
+    assert_eq!(ask().await.unwrap().json::<City>().unwrap(), City { name: "Roma".into() }, "as gpt-oss wrote it on Bedrock");
     assert_eq!(ask().await.unwrap().json::<City>().unwrap_err().kind(), ErrorKind::Unavailable);
 }
 
