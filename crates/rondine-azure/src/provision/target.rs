@@ -18,7 +18,7 @@ use super::package::{functions, Artifact};
 use super::providers::{providers, register, unregistered};
 use super::resources::{names_of, tenant_of};
 use super::spec::{Logs, ManifestSpec, Names, TargetSpec, DEPLOYMENT_CONTAINER, LEASE_CONTAINER};
-use super::{buckets, lock, logs, models, permissions, queues, restore, secrets, tables};
+use super::{buckets, lock, logs, models, permissions, queues, restore, secrets, tables, uploads};
 use crate::auth::{Credential, DefaultCredential};
 use rondine::{Error, Result};
 use serde_json::{json, Value};
@@ -181,7 +181,7 @@ pub async fn plan(c: &Clients, t: &TargetSpec, m: &ManifestSpec, artifact_hash: 
         steps.push(step("lock", "data", &ids.rg, change));
     }
     let inventory = if group.is_some() { c.arm.list(&format!("{}/resources", ids.group()), API_RG).await? } else { Vec::new() };
-    for provider in unregistered(c, &account, &providers(t), &inventory).await? {
+    for provider in unregistered(c, &account, &providers(t, !m.upload_handlers.is_empty()), &inventory).await? {
         steps.push(step("service", "used by the app", provider, Change::Update("register in this subscription".into())));
     }
     let find = |kind: &str, name: &str| {
@@ -233,6 +233,7 @@ pub async fn plan(c: &Clients, t: &TargetSpec, m: &ManifestSpec, artifact_hash: 
     let (have_blobs, have_queues) = (names_of(&blobs), names_of(&queues));
     buckets::plan(m, &n, &have_blobs, &mut steps);
     queues::plan(m, &n, &have_queues, &mut steps);
+    uploads::plan(c, m, &ids, &n, find(uploads::TOPICS, &n.upload_topic()).is_some(), &mut steps).await?;
 
     secrets::plan(c, t, m, &n, have_vault, &mut steps).await?;
 
@@ -338,7 +339,7 @@ pub async fn apply(c: &Clients, t: &TargetSpec, m: &ManifestSpec, artifact: &Art
     };
 
     let inventory = c.arm.list(&format!("{}/resources", ids.group()), API_RG).await?;
-    let missing = unregistered(c, &account, &providers(t), &inventory).await?;
+    let missing = unregistered(c, &account, &providers(t, !m.upload_handlers.is_empty()), &inventory).await?;
     if !missing.is_empty() {
         log(format!("registering {} (can take a few minutes)", missing.join(", ")));
         register(c, &account, &missing, Duration::from_secs(10)).await?;
@@ -349,6 +350,7 @@ pub async fn apply(c: &Clients, t: &TargetSpec, m: &ManifestSpec, artifact: &Art
 
     buckets::apply(c, t, m, &ids, &n, log).await?;
     queues::apply(c, m, &ids, &n, log).await?;
+    uploads::apply(c, t, m, &ids, &n, log).await?;
     buckets::publish_assets(c, t, &ids, &n, log).await?;
     tables::apply(c, t, m, &ids, &n, log).await?;
 
@@ -518,6 +520,7 @@ pub(crate) mod tests {
             queues: vec![QueueSpec { name: "render-invoice".into(), max_attempts: 5 }],
             change_handlers: vec![],
             message_handlers: vec![],
+            upload_handlers: vec![],
             schedules: vec![],
             vars: vec![VarSpec { name: "SUPPORT_EMAIL".into(), default: None }, VarSpec { name: "FOOTER".into(), default: Some("thanks".into()) }],
             secrets: vec![SecretSpec { name: "WEBHOOK_TOKEN".into() }, SecretSpec { name: "STRIPE_KEY".into() }],

@@ -60,6 +60,10 @@ impl Harness for Gcp {
     fn advance(&self, _: Duration) -> bool {
         false // real clock
     }
+    async fn uploaded(&self, bucket: &str, key: &str, size: u64) -> Result<()> {
+        let event = serde_json::json!({ "kind": "storage#object", "bucket": self.bindings.bucket(bucket)?, "name": key, "size": size.to_string() });
+        self.ctx().platform().queues().send(rondine::arrivals::QUEUE, event.to_string().into(), Duration::ZERO).await
+    }
     fn fetch_url(&self) -> Option<String> {
         Some(self.fetch_url.clone())
     }

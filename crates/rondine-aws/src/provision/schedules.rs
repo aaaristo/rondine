@@ -206,6 +206,7 @@ mod tests {
             queues: vec![],
             change_handlers: vec![],
             message_handlers: vec![],
+            upload_handlers: vec![],
             schedules: vec![
                 ScheduleSpec { name: "once".into(), cron: "0 3 * * *".into(), run: "once_globally".into() },
                 ScheduleSpec { name: "everywhere".into(), cron: "0 4 * * *".into(), run: "every_region".into() },

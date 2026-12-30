@@ -2,8 +2,9 @@
 
 use super::spec::{ManifestSpec, Names, TargetSpec};
 use super::target::{step, Change, Clients, Step};
-use rondine::Result;
+use rondine::{Error, ErrorKind, Result};
 use serde_json::{json, Value};
+use std::time::Duration;
 
 async fn bucket_exists(c: &Clients, account: &str, name: &str) -> Result<bool> {
     Ok(c.api.get(&format!("/accounts/{account}/r2/buckets/{name}")).await?.is_some())
@@ -22,6 +23,31 @@ async fn empty_bucket(c: &Clients, account: &str, bucket: &str) -> Result<()> {
             c.api.delete(&format!("/accounts/{account}/r2/buckets/{bucket}/objects/{key}")).await?;
         }
     }
+}
+
+/// Deletes an emptied bucket. One with uploads that nobody finished is not empty for Cloudflare, and only its
+/// own job for emptying a bucket gets rid of them. That job doesn't work while there are rules for new files.
+async fn delete_bucket(c: &Clients, account: &str, bucket: &str) -> Result<()> {
+    let path = format!("/accounts/{account}/r2/buckets/{bucket}");
+    let refused = |r: &Result<()>| r.as_ref().is_err_and(|e| e.kind() == ErrorKind::Conflict);
+    let mut res = c.api.delete(&path).await;
+    if refused(&res) {
+        c.api.post(&format!("{path}/jobs"), &json!({ "jobType": "prefixDelete", "prefix": "" })).await?;
+        for _ in 0..20 {
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            res = c.api.delete(&path).await;
+            if !refused(&res) {
+                break;
+            }
+        }
+    }
+    if refused(&res) {
+        return Err(Error::conflict(format!(
+            "Cloudflare doesn't delete the bucket `{bucket}` yet, probably because of uploads that were not finished. \
+             Run the same command again later: it goes on where it stopped"
+        )));
+    }
+    res
 }
 
 /// The buckets' part of `plan`.
@@ -55,7 +81,7 @@ pub(super) async fn delete_buckets(c: &Clients, account: &str, n: &Names, m: &Ma
         let physical = n.bucket(&b.name);
         if bucket_exists(c, account, &physical).await? {
             empty_bucket(c, account, &physical).await?;
-            c.api.delete(&format!("/accounts/{account}/r2/buckets/{physical}")).await?;
+            delete_bucket(c, account, &physical).await?;
             log(format!("bucket {physical} (data deleted)"));
         }
     }

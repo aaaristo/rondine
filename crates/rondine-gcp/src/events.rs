@@ -76,7 +76,12 @@ async fn queue_push(app: &App, ctx: &Ctx, platform: &GcpPlatform, queue: &str, b
     let Ok(data) = data else { return status(StatusCode::BAD_REQUEST, "message data is not base64") };
     let attempt = envelope["deliveryAttempt"].as_u64().map_or(1, |a| a.max(1) as u32);
     let max = app.max_attempts(queue);
-    let raw = RawMessage { queue: queue.to_owned(), id: id.clone(), body: data.clone().into(), attempt };
+    // dead letters keep the message as it came
+    let mut read = data.clone().into();
+    if queue == rondine::arrivals::QUEUE {
+        read = crate::arrivals::from_storage(read, platform.bindings());
+    }
+    let raw = RawMessage { queue: queue.to_owned(), id: id.clone(), body: read, attempt };
     // the app has logged a failure
     if app.handle_message(ctx, raw).await.is_ok() {
         return status(StatusCode::NO_CONTENT, "");

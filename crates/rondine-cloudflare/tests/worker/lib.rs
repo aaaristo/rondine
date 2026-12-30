@@ -222,6 +222,12 @@ impl Harness for CfHarness {
         false // the Workers clock is real
     }
 
+    async fn uploaded(&self, bucket: &str, key: &str, size: u64) -> Result<()> {
+        let physical = self.platform.bindings().upload_buckets.iter().find(|(_, b)| *b == bucket).map(|(p, _)| p.clone());
+        let event = serde_json::json!({ "action": "PutObject", "bucket": physical, "object": { "key": key, "size": size } });
+        self.ctx().platform().queues().send(rondine::arrivals::QUEUE, event.to_string().into(), Duration::ZERO).await
+    }
+
     fn fetch_url(&self) -> Option<String> {
         // the app's own route, through workerd's real outbound `fetch`
         Some(format!("{}/rn/hello", self.origin))

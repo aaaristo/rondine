@@ -99,6 +99,15 @@ impl Harness for Azure {
     fn advance(&self, _: Duration) -> bool {
         false // real clock
     }
+    async fn uploaded(&self, bucket: &str, key: &str, size: u64) -> Result<()> {
+        let container = self.handler.platform.bindings().bucket(bucket)?.to_owned();
+        let event = serde_json::json!({
+            "eventType": "Microsoft.Storage.BlobCreated",
+            "subject": format!("/blobServices/default/containers/{container}/blobs/{key}"),
+            "data": { "api": "PutBlob", "contentLength": size },
+        });
+        self.ctx().platform().queues().send(rondine::arrivals::QUEUE, event.to_string().into(), Duration::ZERO).await
+    }
     fn fetch_url(&self) -> Option<String> {
         Some(self.fetch_url.clone())
     }

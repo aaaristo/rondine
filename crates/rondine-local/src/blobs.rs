@@ -77,11 +77,13 @@ pub struct SqliteBlobStore {
     dir: Option<PathBuf>,
     clock: Clock,
     pub presigner: Presigner,
+    /// Who wants to know about new files.
+    on_upload: Vec<rondine::app::UploadHandlerDef>,
 }
 
 impl SqliteBlobStore {
-    pub fn new(db: Db, dir: Option<PathBuf>, clock: Clock, presigner: Presigner) -> Self {
-        SqliteBlobStore { db, dir, clock, presigner }
+    pub fn new(db: Db, dir: Option<PathBuf>, clock: Clock, presigner: Presigner, on_upload: Vec<rondine::app::UploadHandlerDef>) -> Self {
+        SqliteBlobStore { db, dir, clock, presigner, on_upload }
     }
 
     fn path(&self, bucket: &str, key: &str) -> Option<PathBuf> {
@@ -129,6 +131,10 @@ impl SqliteBlobStore {
         if record {
             conn.execute("INSERT INTO blob_changes (bucket, key, deleted) VALUES (?1, ?2, 0)", params![bucket, key])
                 .map_err(sql)?;
+            if self.on_upload.iter().any(|h| h.wants(bucket, key)) {
+                let file = rondine::BlobRef { bucket: bucket.to_owned(), key: key.to_owned() };
+                crate::queue::enqueue(&conn, self.clock.now(), rondine::arrivals::QUEUE, &rondine::arrivals::message(&[file]), Duration::ZERO)?;
+            }
         }
         Ok(BlobInfo { key: key.to_owned(), size: bytes.len() as u64, etag, content_type })
     }

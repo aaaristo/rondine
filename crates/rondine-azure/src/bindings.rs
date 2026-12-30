@@ -164,6 +164,11 @@ impl Bindings {
         self.tables.iter().find(|(_, p)| p.as_str() == container).map(|(k, _)| logical_of(k))
     }
 
+    /// Blob container → logical bucket (for Event Grid's messages about new blobs).
+    pub fn logical_bucket(&self, container: &str) -> Option<String> {
+        self.buckets.iter().find(|(_, p)| p.as_str() == container).map(|(k, _)| logical_of(k))
+    }
+
     /// Physical queue → logical queue (for queue trigger invocations).
     pub fn logical_queue(&self, physical: &str) -> Option<String> {
         self.queues.iter().find(|(_, p)| p.as_str() == physical).map(|(k, _)| logical_of(k))

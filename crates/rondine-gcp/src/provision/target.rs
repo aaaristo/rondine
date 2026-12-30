@@ -6,6 +6,7 @@ use super::events::{apply_trigger, delete_trigger, plan_trigger};
 use super::function::{apply_service, code_label, delete_repository, delete_service, ensure_repository, plan_repository, plan_service, run_service};
 use super::image::{self, ContainerImage};
 use super::permissions::{apply_permissions, delete_permissions, ensure_service_account, plan_access, plan_models_role, plan_service_accounts, uses_vertex};
+use super::uploads::{apply_uploads, plan_uploads};
 use super::queues::{apply_push_subscriptions, apply_queues, delete_push_subscriptions, delete_queues, plan_orphan_topics, plan_queues};
 use super::restore;
 use super::schedules::{apply_schedules, check_cron, delete_schedules, plan_schedules};
@@ -357,6 +358,7 @@ pub async fn plan(c: &Clients, t: &TargetSpec, m: &ManifestSpec, artifact_hash: 
     plan_tables(c, &x, m, &mut steps).await?;
     plan_buckets(c, &x, m, &mut steps).await?;
     plan_queues(c, &x, m, &mut steps).await?;
+    plan_uploads(c, &x, m, &mut steps).await?;
     plan_secrets(c, &x, m, &mut steps).await?;
     plan_repository(c, &x, &mut steps).await?;
     plan_service(c, &x, m, artifact_hash, &mut steps).await?;
@@ -447,6 +449,7 @@ pub async fn apply(c: &Clients, t: &TargetSpec, m: &ManifestSpec, artifact: &Art
     apply_buckets(c, &x, m, log).await?;
     publish_assets(c, &x, log).await?;
     apply_queues(c, &x, m, log).await?;
+    apply_uploads(c, &x, m, log).await?;
     apply_secrets(c, &x, m).await?;
 
     // code
@@ -556,6 +559,7 @@ pub(super) mod tests {
             queues: vec![QueueSpec { name: "render-invoice".into(), max_attempts: 3 }, QueueSpec { name: "audit".into(), max_attempts: 10 }],
             change_handlers: vec![ChangeHandlerSpec { table: "orders".into() }],
             message_handlers: vec![MessageHandlerSpec { queue: "render-invoice".into() }],
+            upload_handlers: vec![],
             schedules: vec![
                 ScheduleSpec { name: "expire_abandoned".into(), cron: "0 3 * * *".into(), run: "once_globally".into() },
                 ScheduleSpec { name: "warm".into(), cron: "*/5 * * * *".into(), run: "every_region".into() },

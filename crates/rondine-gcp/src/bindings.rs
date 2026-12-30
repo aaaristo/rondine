@@ -210,6 +210,11 @@ impl Bindings {
         self.tables.iter().find(|(_, c)| c.as_str() == collection).map(|(k, _)| logical(k))
     }
 
+    /// Physical bucket → logical bucket (for Cloud Storage's messages about new files).
+    pub fn logical_bucket(&self, physical: &str) -> Option<String> {
+        self.buckets.iter().find(|(_, b)| b.as_str() == physical).map(|(k, _)| logical(k))
+    }
+
     /// Whether writes to this logical table go to the outbox.
     pub fn feeds_changes(&self, logical_table: &str) -> bool {
         self.outbox.is_some() && self.change_tables.as_ref().is_none_or(|t| t.contains(logical_table))

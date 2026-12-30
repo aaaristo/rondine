@@ -61,6 +61,15 @@ pub struct ModelSpec {
     pub var: String,
 }
 
+/// A handler for new files in a bucket.
+#[derive(Debug, Clone, Deserialize)]
+pub struct UploadHandlerSpec {
+    pub name: String,
+    pub bucket: String,
+    /// Empty for every file.
+    pub prefix: String,
+}
+
 /// The app's logical resources, deserialized from the manifest JSON.
 #[derive(Debug, Clone, Deserialize)]
 pub struct ManifestSpec {
@@ -70,6 +79,8 @@ pub struct ManifestSpec {
     pub queues: Vec<QueueSpec>,
     pub change_handlers: Vec<ChangeHandlerSpec>,
     pub message_handlers: Vec<MessageHandlerSpec>,
+    #[serde(default)]
+    pub upload_handlers: Vec<UploadHandlerSpec>,
     pub schedules: Vec<ScheduleSpec>,
     #[serde(default)]
     pub vars: Vec<VarSpec>,
@@ -267,6 +278,14 @@ impl Names {
     /// The Log Analytics workspace (4-63 characters) and the Application Insights component on it.
     pub fn logs(&self) -> String {
         format!("{}-logs", fit(&dns(&self.base), 63 - 5))
+    }
+    /// The Event Grid topic of the storage account (3-50 characters).
+    pub fn upload_topic(&self) -> String {
+        format!("{}-uploads", fit(&dns(&self.base), 50 - 8))
+    }
+    /// The subscription of an `#[on_upload]` handler (3-64 letters, digits and hyphens).
+    pub fn upload_subscription(&self, handler: &str) -> String {
+        format!("rondine-{}", fit(&dns(handler), 64 - 8))
     }
     /// A logical bucket's blob container (logical names fit the 3-63 limit).
     pub fn blob_container(&self, logical: &str) -> String {

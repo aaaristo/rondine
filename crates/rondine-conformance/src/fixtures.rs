@@ -128,6 +128,14 @@ pub(super) async fn ping(ctx: Ctx, msg: Ping) -> Result<()> {
     Ok(())
 }
 
+/// Only what `blobs_on_upload` writes.
+#[on_upload(Files, prefix = "arrivals/")]
+pub(super) async fn arrived(ctx: Ctx, file: BlobRef) -> Result<()> {
+    let size = ctx.bucket::<Files>().head(&file).await?.map_or(0, |i| i.size);
+    record(&ctx, "arrived", &format!("{}/{}:{size}", file.bucket, file.key)).await?;
+    Ok(())
+}
+
 #[schedule(cron = "0 0 1 1 *", run = once_globally)]
 pub(super) async fn yearly(ctx: Ctx, tick: Tick) -> Result<()> {
     record(&ctx, "tick", &tick.name).await?;

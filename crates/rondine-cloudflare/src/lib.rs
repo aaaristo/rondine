@@ -46,6 +46,7 @@
 //! With the `provision` feature (native only), [`provision`] reconciles a Cloudflare account
 //! with the app (plan, apply, down, status, secrets) and builds the Worker bundle.
 
+pub mod arrivals;
 pub mod bindings;
 pub mod cron;
 pub mod presign;

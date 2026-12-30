@@ -19,6 +19,7 @@ pub struct Manifest {
     pub queues: Vec<QueueDescriptor>,
     pub change_handlers: Vec<ChangeHandlerInfo>,
     pub message_handlers: Vec<MessageHandlerInfo>,
+    pub upload_handlers: Vec<UploadHandlerInfo>,
     pub schedules: Vec<ScheduleInfo>,
     pub vars: Vec<VarDescriptor>,
     pub secrets: Vec<SecretDescriptor>,
@@ -59,6 +60,12 @@ pub struct MessageHandlerInfo {
     pub queue: &'static str,
 }
 #[derive(Debug, Clone, Serialize)]
+pub struct UploadHandlerInfo {
+    pub name: &'static str,
+    pub bucket: &'static str,
+    pub prefix: &'static str,
+}
+#[derive(Debug, Clone, Serialize)]
 pub struct ScheduleInfo {
     pub name: &'static str,
     pub cron: String,
@@ -87,6 +94,13 @@ impl App {
                 .message_handlers
                 .iter()
                 .map(|h| MessageHandlerInfo { name: h.name, queue: h.queue.name })
+                // the queue of new files is consumed like any other
+                .chain((!self.upload_handlers.is_empty()).then_some(MessageHandlerInfo { name: "on_upload", queue: crate::arrivals::QUEUE }))
+                .collect(),
+            upload_handlers: self
+                .upload_handlers
+                .iter()
+                .map(|h| UploadHandlerInfo { name: h.name, bucket: h.bucket, prefix: h.prefix })
                 .collect(),
             schedules: self
                 .schedules

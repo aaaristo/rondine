@@ -27,7 +27,7 @@ use blobs::*;
 use changes::*;
 use docs::*;
 use encrypted::*;
-use fixtures::{item_changed, login_changed, ping, rn_child, rn_events, rn_flow, rn_hello, yearly};
+use fixtures::{arrived, item_changed, login_changed, ping, rn_child, rn_events, rn_flow, rn_hello, yearly};
 pub use fixtures::{Bank, Files, Item, Login, OtherFiles, Ping, Seen};
 pub use http::check_http;
 use http::http_streaming;
@@ -52,6 +52,11 @@ pub trait Harness: Send + Sync {
     async fn tick(&self, schedule: &str) -> Result<()>;
     /// Moves time forward. Return `false` if the adapter cannot; time-based checks are then skipped.
     fn advance(&self, d: Duration) -> bool;
+    /// Tells the app about a new file the way its cloud does, for emulators that don't. Called right after the
+    /// file was written; the message goes to the queue [`rondine::arrivals::QUEUE`].
+    async fn uploaded(&self, _bucket: &str, _key: &str, _size: u64) -> Result<()> {
+        Ok(())
+    }
     /// A URL that answers `GET` with the JSON `{"greeting": "hello"}` (such as the app's own
     /// `/rn/hello` on the harness's server), for the outbound HTTP check. `None` skips it.
     fn fetch_url(&self) -> Option<String> {
@@ -127,6 +132,7 @@ pub fn app() -> App {
         .on_change(item_changed)
         .on_change(login_changed)
         .on_message(ping)
+        .on_upload(arrived)
         .schedule(yearly)
         .workflows(workflows![rn_flow, rn_child])
 }
@@ -196,6 +202,7 @@ checks![
     blobs_range,
     blobs_upload,
     blobs_writer,
+    blobs_on_upload,
     fetch_outbound,
     docs_versions_monotonic,
     workflows,

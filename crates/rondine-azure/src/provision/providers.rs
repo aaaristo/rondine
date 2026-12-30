@@ -12,19 +12,20 @@ use std::time::Duration;
 /// The Azure services (resource providers) a target uses, with a resource type of each that
 /// every deployed target has. A new subscription has them switched off, and creating a
 /// resource through the REST API does not switch them on.
-const PROVIDERS: [(&str, &str); 6] = [
+const PROVIDERS: [(&str, &str); 7] = [
     ("Microsoft.Storage", "Microsoft.Storage/storageAccounts"),
     ("Microsoft.DocumentDB", "Microsoft.DocumentDB/databaseAccounts"),
     ("Microsoft.KeyVault", "Microsoft.KeyVault/vaults"),
     ("Microsoft.Web", "Microsoft.Web/serverfarms"),
     ("Microsoft.OperationalInsights", "Microsoft.OperationalInsights/workspaces"),
     ("Microsoft.Insights", "Microsoft.Insights/components"),
+    ("Microsoft.EventGrid", super::uploads::TOPICS),
 ];
 
-/// Those of [`PROVIDERS`] that `t` uses.
-pub(super) fn providers(t: &TargetSpec) -> Vec<(&'static str, &'static str)> {
+/// Those of [`PROVIDERS`] that `t` uses; `uploads`: the app has `#[on_upload]`.
+pub(super) fn providers(t: &TargetSpec, uploads: bool) -> Vec<(&'static str, &'static str)> {
     let logs = ["Microsoft.OperationalInsights", "Microsoft.Insights"];
-    PROVIDERS.into_iter().filter(|(p, _)| t.logs == Logs::Managed || !logs.contains(p)).collect()
+    PROVIDERS.into_iter().filter(|(p, _)| (t.logs == Logs::Managed || !logs.contains(p)) && (uploads || *p != "Microsoft.EventGrid")).collect()
 }
 
 async fn is_registered(c: &Clients, sub: &str, provider: &str) -> Result<bool> {
@@ -106,7 +107,7 @@ mod tests {
         let (c, calls) = fake_arm(&["Microsoft.Storage"]).await;
         // a vault exists already, so Key Vault is not even asked about
         let inventory = [json!({ "type": "microsoft.keyvault/vaults", "name": "v" })];
-        let missing = unregistered(&c, "s", &PROVIDERS, &inventory).await.unwrap();
+        let missing = unregistered(&c, "s", &PROVIDERS[..6], &inventory).await.unwrap();
         assert_eq!(missing, ["Microsoft.DocumentDB", "Microsoft.Web", "Microsoft.OperationalInsights", "Microsoft.Insights"]);
         assert!(!calls.lock().unwrap().iter().any(|l| l.contains("KeyVault") || l.starts_with("POST")), "asking changes nothing");
 

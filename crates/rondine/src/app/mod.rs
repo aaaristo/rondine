@@ -8,10 +8,10 @@ mod routing;
 mod work;
 
 pub use handlers::{
-    ChangeHandlerDef, EndpointDef, HandlerResult, IntoChangeHandler, IntoEndpoint, IntoMessageHandler, IntoSchedule, MessageHandlerDef,
-    ScheduleDef,
+    ChangeHandlerDef, EndpointDef, HandlerResult, IntoChangeHandler, IntoEndpoint, IntoMessageHandler, IntoSchedule, IntoUploadHandler,
+    MessageHandlerDef, ScheduleDef, UploadHandlerDef,
 };
-pub use manifest::{ChangeHandlerInfo, EndpointInfo, Manifest, MessageHandlerInfo, ScheduleInfo, SecretDescriptor, VarDescriptor};
+pub use manifest::{ChangeHandlerInfo, EndpointInfo, Manifest, MessageHandlerInfo, ScheduleInfo, SecretDescriptor, UploadHandlerInfo, VarDescriptor};
 pub use routing::{parse_route, percent_decode, too_late};
 
 use crate::blob::{Bucket, BucketDescriptor};
@@ -32,6 +32,7 @@ pub struct App {
     queues: Vec<QueueDescriptor>,
     change_handlers: Vec<ChangeHandlerDef>,
     message_handlers: Vec<MessageHandlerDef>,
+    upload_handlers: Vec<UploadHandlerDef>,
     schedules: Vec<ScheduleDef>,
     vars: Vec<VarDescriptor>,
     secrets: Vec<SecretDescriptor>,
@@ -53,6 +54,7 @@ impl App {
             queues: Vec::new(),
             change_handlers: Vec::new(),
             message_handlers: Vec::new(),
+            upload_handlers: Vec::new(),
             schedules: Vec::new(),
             vars: Vec::new(),
             secrets: Vec::new(),
@@ -157,6 +159,17 @@ impl App {
         self
     }
 
+    /// Registers a handler for new files in a bucket. See [`crate::arrivals`].
+    pub fn on_upload(mut self, handler: impl IntoUploadHandler) -> Self {
+        self.add_queue(crate::arrivals::DESCRIPTOR);
+        self.upload_handlers.push(handler.into_upload_handler());
+        self
+    }
+
+    pub fn upload_handlers(&self) -> &[UploadHandlerDef] {
+        &self.upload_handlers
+    }
+
     pub fn schedule(mut self, schedule: impl IntoSchedule) -> Self {
         self.schedules.push(schedule.into_schedule());
         self
@@ -212,6 +225,26 @@ impl App {
         }
         if self.calls.is_empty() && self.queues.iter().any(|q| q.name == crate::calls::QUEUE) {
             errs.push(format!("queue name `{}` is reserved for calls to other apps", crate::calls::QUEUE));
+        }
+        let declared = self.queues.iter().any(|q| q.name == crate::arrivals::QUEUE && self.upload_handlers.is_empty());
+        if declared || self.message_handlers.iter().any(|h| h.queue.name == crate::arrivals::QUEUE) {
+            errs.push(format!("queue name `{}` is reserved for new files", crate::arrivals::QUEUE));
+        }
+        for (i, h) in self.upload_handlers.iter().enumerate() {
+            if !self.buckets.iter().any(|b| b.name == h.bucket) {
+                errs.push(format!("upload handler `{}` watches bucket `{}`, which is not registered", h.name, h.bucket));
+            }
+            if let Err(e) = crate::arrivals::check_prefix(h.prefix) {
+                errs.push(format!("upload handler `{}`: {e}", h.name));
+            }
+            if self.upload_handlers[..i].iter().any(|o| o.name == h.name) {
+                errs.push(format!("there are two upload handlers `{}`", h.name));
+            }
+            // S3 and R2 refuse this, and a retry would run both again
+            let both = |o: &&UploadHandlerDef| o.bucket == h.bucket && (o.prefix.starts_with(h.prefix) || h.prefix.starts_with(o.prefix));
+            if let Some(o) = self.upload_handlers[..i].iter().find(both) {
+                errs.push(format!("upload handlers `{}` and `{}` would both get the same files of bucket `{}`; give them prefixes that don't overlap", o.name, h.name, h.bucket));
+            }
         }
         for t in &self.tables {
             if let Err(e) = validate_resource_name("table", t.name) {

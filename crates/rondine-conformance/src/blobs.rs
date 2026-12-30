@@ -1,6 +1,6 @@
 //! Blobs: basics, byte ranges and uploads in parts.
 
-use super::fixtures::{Files, OtherFiles};
+use super::fixtures::{seen, Files, OtherFiles};
 use super::{e2s, ensure, kind, Harness, Outcome, R};
 use rondine::prelude::*;
 use rondine::ErrorKind;
@@ -141,4 +141,34 @@ pub(super) async fn blobs_writer(h: Arc<dyn Harness>) -> R {
     out.abort().await.map_err(e2s)?;
     ensure!(files.head("out/never").await.map_err(e2s)?.is_none(), "an aborted file is there");
     Ok(Outcome::Passed)
+}
+
+/// The app hears about every new file with its prefix, however it was written, by its key as it is.
+pub(super) async fn blobs_on_upload(h: Arc<dyn Harness>) -> R {
+    let ctx = h.ctx();
+    let files = ctx.bucket::<Files>();
+    let odd = "arrivals/a b+c%20ü.txt";
+    files.put(odd, "abc").await.map_err(e2s)?;
+    h.uploaded("rn-files", odd, 3).await.map_err(e2s)?;
+    files.put("elsewhere/x.txt", "x").await.map_err(e2s)?;
+    let parts = files.upload("arrivals/parts.bin").start().await.map_err(e2s)?;
+    parts.put_part(1, "1234").await.map_err(e2s)?;
+    parts.complete().await.map_err(e2s)?;
+    h.uploaded("rn-files", "arrivals/parts.bin", 4).await.map_err(e2s)?;
+    let want = [format!("rn-files/{odd}:3"), "rn-files/arrivals/parts.bin:4".to_owned()];
+    // the cloud's own message can take a moment to get into the queue
+    for _ in 0..50 {
+        h.drain().await.map_err(e2s)?;
+        let mut missing = 0;
+        for w in &want {
+            missing += usize::from(seen(&ctx, "arrived", w).await.map_err(e2s)?.is_none());
+        }
+        if missing == 0 {
+            let other = seen(&ctx, "arrived", "rn-files/elsewhere/x.txt:1").await.map_err(e2s)?;
+            ensure!(other.is_none(), "a file without the prefix was reported");
+            return Ok(Outcome::Passed);
+        }
+        ctx.sleep(Duration::from_millis(200)).await;
+    }
+    Err("the app didn't hear about its new files".into())
 }

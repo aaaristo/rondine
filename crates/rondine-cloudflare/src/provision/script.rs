@@ -135,6 +135,9 @@ pub fn runtime_bindings(t: &TargetSpec, m: &ManifestSpec, public_url: Option<Str
     for bucket in &m.buckets {
         b.buckets.insert(bucket.name.clone(), bucket_binding(&bucket.name));
     }
+    for h in &m.upload_handlers {
+        b.upload_buckets.insert(n.bucket(&h.bucket), h.bucket.clone());
+    }
     for q in &m.queues {
         b.queues.insert(q.name.clone(), QueueBinding { binding: queue_binding(&q.name), name: n.queue(&q.name) });
     }

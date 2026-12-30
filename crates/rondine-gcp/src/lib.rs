@@ -43,6 +43,7 @@
 //! app declares (plan, apply, down, status, secrets) and builds and pushes the container
 //! image. See its module docs for the public API.
 
+mod arrivals;
 pub mod bindings;
 mod blobs;
 mod docs;

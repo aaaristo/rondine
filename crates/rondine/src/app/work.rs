@@ -71,7 +71,7 @@ pub(super) fn finished(ctx: &Ctx, kind: &str, name: &str, started: Timestamp, do
     if let Some(o) = &ctx.otel {
         let about = match kind {
             "message" => vec![("messaging.destination.name", name.to_owned()), ("messaging.operation.name", "process".to_owned())],
-            "change" => vec![("rondine.handler", name.to_owned())],
+            "change" | "upload" => vec![("rondine.handler", name.to_owned())],
             _ => vec![("rondine.schedule", name.to_owned())],
         };
         let error = done.as_ref().err().map(|e| (format!("{:?}", e.kind()), e.message().to_owned()));

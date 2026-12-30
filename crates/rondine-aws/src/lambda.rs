@@ -272,7 +272,10 @@ async fn sqs_message(app: &App, ctx: &Ctx, bindings: &Bindings, sqs: Option<&aws
         return Some(id);
     };
     let attempt = r["attributes"]["ApproximateReceiveCount"].as_str().and_then(|n| n.parse().ok()).unwrap_or(1);
-    let body = r["body"].as_str().unwrap_or_default().as_bytes().to_vec().into();
+    let mut body = r["body"].as_str().unwrap_or_default().as_bytes().to_vec().into();
+    if queue == rondine::arrivals::QUEUE {
+        body = crate::arrivals::from_s3(body, bindings);
+    }
     if app.handle_message(ctx, RawMessage { queue: queue.clone(), id: id.clone(), body, attempt }).await.is_ok() {
         return None;
     }

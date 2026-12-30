@@ -85,12 +85,16 @@ pub async fn consume(app: &App, platform: &CloudflarePlatform, batch: MessageBat
     let max_attempts = app.max_attempts(logical);
     let all = batch.raw_iter().map(|msg| async move {
         let attempt = msg.attempts();
-        let decoded = msg
-            .body()
-            .as_string()
-            .ok_or_else(|| Error::invalid("queue message is not text"))
-            .and_then(|t| decode_message(&t));
-        let (ns, body) = match decoded {
+        let arrivals = logical == rondine::arrivals::QUEUE;
+        let decoded = match msg.body().as_string() {
+            Some(t) => decode_message(&t),
+            // R2 sends an object, not text
+            None if arrivals => js_sys::JSON::stringify(&msg.body())
+                .map(|s| (String::new(), String::from(s).into_bytes()))
+                .map_err(|_| Error::invalid("queue message is not JSON")),
+            None => Err(Error::invalid("queue message is not text")),
+        };
+        let (ns, mut body) = match decoded {
             Ok(d) => d,
             Err(e) => {
                 // not ours and never will be: retrying cannot help, the DLQ keeps it
@@ -99,6 +103,9 @@ pub async fn consume(app: &App, platform: &CloudflarePlatform, batch: MessageBat
                 return;
             }
         };
+        if arrivals {
+            body = crate::arrivals::from_r2(body.into(), platform.bindings()).to_vec();
+        }
         let p = platform.with_namespace(&ns);
         let ctx = Ctx::new(Arc::new(p));
         let raw = RawMessage { queue: logical.to_owned(), id: msg.id(), body: body.into(), attempt };

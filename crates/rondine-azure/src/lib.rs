@@ -41,6 +41,7 @@
 //! `tests/conformance.rs` runs the conformance suite against the Cosmos DB Linux emulator,
 //! Azurite and Lowkey Vault when `RONDINE_TEST_AZURE_EMULATORS=1` is set (see that file).
 
+mod arrivals;
 pub mod auth;
 mod bindings;
 mod blobs;

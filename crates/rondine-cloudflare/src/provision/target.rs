@@ -13,6 +13,7 @@ use super::script::{
 };
 use super::secrets::{check_refs, ensure_signing_key, plan_secrets, random_hex, secrets};
 use super::spec::{ManifestSpec, Names, TargetSpec};
+use super::uploads::{apply_uploads, plan_uploads};
 use super::tables::{delete_d1, ensure_d1, find_d1, plan_d1};
 use crate::bindings::{DOCS_BINDING, PARTITION_CLASS};
 use rondine::{Error, Result};
@@ -167,6 +168,8 @@ pub async fn plan(c: &Clients, t: &TargetSpec, m: &ManifestSpec, artifact_hash: 
         steps.push(step("queue", &q, &q, if have_queues.contains_key(&q) { Change::Keep } else { Change::Create }));
     }
 
+    plan_uploads(c, &account, &n, m, &have_queues, &mut steps).await?;
+
     let subdomain = account_subdomain(c, &account).await?;
     let url = public_url(t, &script_name, subdomain.as_deref());
     let state = script(c, &account, &script_name).await?;
@@ -278,6 +281,8 @@ pub async fn apply(c: &Clients, t: &TargetSpec, m: &ManifestSpec, artifact: &Art
 
     have_queues = queues(c, &account).await?;
     ensure_consumers(c, t, &account, &script_name, m, &have_queues, log).await?;
+    // last: R2 sends its messages in a form that the code before didn't know
+    apply_uploads(c, &account, &n, m, &have_queues, log).await?;
 
     let body: Vec<Value> = crons(t, m)?.into_iter().map(|cron| json!({ "cron": cron })).collect();
     c.api.put(&format!("/accounts/{account}/workers/scripts/{script_name}/schedules"), &Value::Array(body)).await?;
@@ -394,6 +399,9 @@ pub async fn down(c: &Clients, t: &TargetSpec, m: &ManifestSpec, delete_data: bo
         return Ok(());
     }
     delete_d1(c, &account, &n, log).await?;
+    // a bucket or queue that rules refer to may refuse to go
+    let without = ManifestSpec { upload_handlers: Vec::new(), ..m.clone() };
+    apply_uploads(c, &account, &n, &without, &have_queues, log).await?;
     delete_buckets(c, &account, &n, m, log).await?;
     for q in &all_queues {
         if let Some(v) = have_queues.get(q) {

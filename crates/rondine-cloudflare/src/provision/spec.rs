@@ -61,6 +61,15 @@ pub struct ModelSpec {
     pub var: String,
 }
 
+/// A handler for new files in a bucket.
+#[derive(Debug, Clone, Deserialize)]
+pub struct UploadHandlerSpec {
+    pub name: String,
+    pub bucket: String,
+    /// Empty for every file.
+    pub prefix: String,
+}
+
 /// The app's logical resources, deserialized from the manifest JSON.
 #[derive(Debug, Clone, Deserialize)]
 pub struct ManifestSpec {
@@ -70,6 +79,8 @@ pub struct ManifestSpec {
     pub queues: Vec<QueueSpec>,
     pub change_handlers: Vec<ChangeHandlerSpec>,
     pub message_handlers: Vec<MessageHandlerSpec>,
+    #[serde(default)]
+    pub upload_handlers: Vec<UploadHandlerSpec>,
     pub schedules: Vec<ScheduleSpec>,
     #[serde(default)]
     pub vars: Vec<VarSpec>,
