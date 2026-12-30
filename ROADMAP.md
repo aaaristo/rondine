@@ -18,6 +18,8 @@ if something here matters to you, or is missing, please
   optional.
 - **Durable workflows:** functions that save their progress step by step, survive crashes and can wait
   for days without running, in the separate crate `rondine-workflows`.
+- **Language and embedding models:** hosted by each cloud, with the app's own identity instead of a key, or
+  from a provider with a key, in the separate crate `rondine-models`. Tested on all four clouds.
 
 ## 1. Prove it on every cloud (almost done)
 
@@ -28,37 +30,32 @@ emulators.
 Alongside it, a smaller task: prebuilt downloads of the `rondine` command for macOS and Linux, so
 installing it no longer means compiling it.
 
-## 2. Hosted models
-
-Call a language or embedding model hosted by the cloud, with the cloud's own identity instead of an
-API key.
-
-## 3. Persistence enhancements
+## 2. Persistence enhancements
 
 More changes in one atomic step: conditional updates and deletes in a batch, and several kinds of documents
 in one table. And encrypted fields, for example for a customer's access token, with the key in the cloud's own
 secret store.
 
-## 4. Uploads
+## 3. Uploads
 
 Upload huge files in parts, and go on after an interruption instead of starting again. Then run a handler
 when a new file has arrived in a bucket.
 
-## 5. User sign-in
+## 4. User sign-in
 
 Handlers that know who is calling. Rondine checks the tokens of any OpenID Connect service, the same way on
 every cloud. Passwords and accounts stay with that service.
 
-## 6. Email
+## 5. Email
 
 One way to send email, with the provider chosen per environment: the cloud's own service, or another one.
 
-## 7. Custom domains
+## 6. Custom domains
 
 Your own domain and certificate for an app, using what each cloud offers. Cloudflare in front of
 another cloud will be optional.
 
-## 8. Easier to start with
+## 7. Easier to start with
 
 A website with the documentation, and better guidance for coding agents.
 
