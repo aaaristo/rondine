@@ -4,6 +4,19 @@ All notable changes to this project are documented in this file. All crates shar
 
 ## [Unreleased]
 
+## [0.0.11](https://github.com/aaaristo/rondine/compare/v0.0.10...v0.0.11) - 2026-12-30
+
+### Added
+
+- run a handler for every new file in a bucket, with #[on_upload] ([#28](https://github.com/aaaristo/rondine/pull/28))
+- upload large files in parts, and go on after an interruption ([#27](https://github.com/aaaristo/rondine/pull/27))
+- atomic patches and deletes in a batch, several kinds of documents in one table, encrypted fields ([#25](https://github.com/aaaristo/rondine/pull/25))
+- *(models)* images, PDFs and text files as input ([#23](https://github.com/aaaristo/rondine/pull/23))
+
+### Other
+
+- split the largest files by topic ([#26](https://github.com/aaaristo/rondine/pull/26))
+
 ## [0.0.10](https://github.com/aaaristo/rondine/compare/v0.0.9...v0.0.10) - 2026-12-30
 
 ### Added
