@@ -9,8 +9,6 @@ readme.workspace = true
 keywords = ["llm", "ai", "embeddings", "serverless", "multi-cloud"]
 categories = ["api-bindings", "web-programming"]
 rust-version.workspace = true
-# until its first release: crates.io needs that one to be published by hand
-publish = false
 
 [dependencies]
 rondine.workspace = true
