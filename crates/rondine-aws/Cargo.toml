@@ -19,7 +19,7 @@ pump = ["dep:aws-sdk-dynamodbstreams"]
 
 [dependencies]
 rondine.workspace = true
-rondine-fetch.workspace = true
+rondine-fetch = { workspace = true, features = ["jobs"] }
 async-trait.workspace = true
 bytes.workspace = true
 futures.workspace = true
