@@ -350,6 +350,39 @@ environment. **Without the key the values are lost, also those in backups.** `ro
 `.encryption_keys(2)` to the environment: values written from then on use it, and the old one stays
 for those from before. `rondine start` uses a fixed key that is not secret.
 
+## Large files
+
+A phone that uploads a long video can lose its connection. Uploaded in parts, it goes on where it
+stopped, and a part that failed is repeated alone:
+
+```rust
+// POST /videos: start, and remember whose upload it is
+let upload = ctx.bucket::<Videos>().upload("holiday.mov").size(bytes).start().await?;
+uploads.insert(&Pending { id, user, upload: upload.reference().clone() }).await?;
+
+// GET /videos/{id}/parts/{n}: a link for one part, straight to the bucket
+let upload = ctx.bucket::<Videos>().resume_upload(&pending.upload)?;
+let link = upload.presign_part(n, 1.hours()).await?;
+
+// GET /videos/{id}: the parts the bucket has, not the ones the client believes it sent
+let arrived = upload.parts().await?;
+
+// POST /videos/{id}/complete: now the file exists
+let video: BlobRef = upload.complete().await?;
+```
+
+The client cuts the file into pieces of `upload.part_size()` bytes and sends each one with its link, in any
+order and several at the same time. `complete` fails if a part is missing or has the wrong size, so
+nobody ever reads half a file. Uploads that nobody completes are deleted after 7 days.
+
+A handler that writes a large file itself needs the memory of one part only:
+
+```rust
+let mut out = ctx.bucket::<Exports>().writer("orders.jsonl");
+out.write(&line).await?;                // as often as needed
+let file: BlobRef = out.finish().await?;
+```
+
 ## More building blocks
 
 - `table.get_many(&keys)`: up to 100 documents in one call, in order.
@@ -702,6 +735,8 @@ strictest value, and the core enforces it on every target. Your own machine has 
 | Operations in one batch | 25, within one partition | Rondine |
 | Queue message | 64 KB | Azure Storage Queues |
 | Queue delivery delay | 15 minutes | AWS SQS |
+| Upload in one request, with a presigned URL | 100 MB | Cloudflare, Free and Pro plans |
+| Upload in parts | 10,000 parts of 5 to 95 MiB, so 927 GiB; 7 days | S3, Cloudflare |
 | Presigned URL validity | 7 days | AWS S3 |
 | Outbound HTTP | 225 s timeout (10 s default), 20 MB responses | Rondine |
 

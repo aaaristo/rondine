@@ -83,6 +83,8 @@ async fn harness(app: App) -> Gcp {
     let buckets: Vec<&str> = app.bucket_descriptors().iter().map(|b| b.name).collect();
     let queues: Vec<&str> = app.queue_descriptors().iter().map(|q| q.name).collect();
     let mut bindings = Bindings::prefixed("emulators", PROJECT, &prefix, &tables, &buckets, &queues);
+    let storage = storage_with_uploads(bindings.endpoints.storage.clone()).await;
+    (bindings.endpoints.storage, bindings.endpoints.storage_public) = (storage.clone(), storage);
     let rest = Rest::new(Arc::new(StaticToken("owner".into())));
     let labels = Labels { app: app.name().to_owned(), env: "test".into(), target: "emulators".into() };
 
@@ -149,6 +151,97 @@ async fn hello_server() -> String {
         }
     });
     format!("http://{addr}/hello")
+}
+
+/// The storage emulator has no uploads in parts, so this answers those requests of the XML API itself, as Google
+/// documents them, and passes everything else on. Returns its address.
+async fn storage_with_uploads(emulator: String) -> String {
+    use http_body_util::{BodyExt, Full};
+    use hyper_util::rt::TokioIo;
+    use std::collections::{BTreeMap, HashMap};
+    type Uploads = Arc<std::sync::Mutex<HashMap<String, (String, String, BTreeMap<u32, bytes::Bytes>)>>>;
+
+    async fn answer(req: hyper::Request<hyper::body::Incoming>, emulator: &str, uploads: Uploads) -> hyper::Response<Full<bytes::Bytes>> {
+        let (head, body) = req.into_parts();
+        let body = body.collect().await.expect("request body").to_bytes();
+        let path = head.uri.path().to_owned();
+        let query = head.uri.query().unwrap_or_default().to_owned();
+        let param = |name: &str| query.split('&').find_map(|p| p.strip_prefix(name)?.strip_prefix('=')).map(str::to_owned);
+        let reply = |status: u16, text: String| hyper::Response::builder().status(status).body(Full::new(text.into())).unwrap();
+        let etag = |b: &[u8]| format!("&quot;{:x}-{}&quot;", b.iter().fold(7u64, |h, x| h.wrapping_mul(31).wrapping_add(u64::from(*x))), b.len());
+        let http = reqwest::Client::new();
+        if query == "uploads" {
+            assert_eq!((head.method.as_str(), head.headers["content-length"].to_str().unwrap()), ("POST", "0"));
+            let id = format!("id+/{}", random_prefix());
+            let content_type = head.headers["content-type"].to_str().unwrap().to_owned();
+            uploads.lock().unwrap().insert(id.clone(), (path, content_type, BTreeMap::new()));
+            return reply(200, format!("<InitiateMultipartUploadResult><UploadId>{id}</UploadId></InitiateMultipartUploadResult>"));
+        }
+        if let Some(id) = param("uploadId").map(|id| rondine::app::percent_decode(&id).unwrap()) {
+            let missing = || reply(404, "<Error><Code>NoSuchUpload</Code></Error>".into());
+            let finished = {
+                let mut all = uploads.lock().unwrap();
+                let Some(upload) = all.get_mut(&id).filter(|u| u.0 == path) else { return missing() };
+                match head.method.as_str() {
+                    "PUT" => {
+                        upload.2.insert(param("partNumber").unwrap().parse().unwrap(), body);
+                        return reply(200, String::new());
+                    }
+                    "GET" => {
+                        // pages of one part, to see that all are read
+                        let after: u32 = param("part-number-marker").unwrap().parse().unwrap();
+                        let mut rest = upload.2.range(after + 1..);
+                        let part = rest.next().map(|(n, b)| format!("<NextPartNumberMarker>{n}</NextPartNumberMarker><Part><PartNumber>{n}</PartNumber><ETag>{}</ETag><Size>{}</Size></Part>", etag(b), b.len()));
+                        return reply(200, format!("<ListPartsResult><IsTruncated>{}</IsTruncated>{}</ListPartsResult>", rest.next().is_some(), part.unwrap_or_default()));
+                    }
+                    "DELETE" => {
+                        all.remove(&id);
+                        return reply(204, String::new());
+                    }
+                    _ => {
+                        let parts: String = upload.2.iter().map(|(n, b)| format!("<Part><PartNumber>{n}</PartNumber><ETag>{}</ETag></Part>", etag(b))).collect();
+                        let sent = String::from_utf8_lossy(&body).replace("&quot;", "\"");
+                        assert_eq!(sent, format!("<CompleteMultipartUpload>{parts}</CompleteMultipartUpload>").replace("&quot;", "\""));
+                        all.remove(&id).unwrap()
+                    }
+                }
+            };
+            let (bucket, key) = path[1..].split_once('/').unwrap();
+            let url = format!("{emulator}/upload/storage/v1/b/{bucket}/o?uploadType=media&name={}", key.replace('/', "%2F"));
+            let file: Vec<u8> = finished.2.values().flat_map(|b| b.to_vec()).collect();
+            let res = http.post(url).header("content-type", finished.1).body(file).send().await.unwrap();
+            assert!(res.status().is_success(), "{}", res.status());
+            return reply(200, "<CompleteMultipartUploadResult></CompleteMultipartUploadResult>".into());
+        }
+        let mut out = http.request(head.method, format!("{emulator}{}", head.uri)).body(body);
+        for (k, v) in &head.headers {
+            if !["host", "content-length", "transfer-encoding"].contains(&k.as_str()) {
+                out = out.header(k, v);
+            }
+        }
+        let res = out.send().await.expect("the storage emulator");
+        let mut back = hyper::Response::builder().status(res.status());
+        for (k, v) in res.headers() {
+            if !["content-length", "transfer-encoding", "connection"].contains(&k.as_str()) {
+                back = back.header(k, v);
+            }
+        }
+        back.body(Full::new(res.bytes().await.expect("the emulator's answer"))).unwrap()
+    }
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind the storage server");
+    let addr = listener.local_addr().unwrap();
+    let uploads = Uploads::default();
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            let (emulator, uploads) = (emulator.clone(), uploads.clone());
+            tokio::spawn(async move {
+                let svc = hyper::service::service_fn(|req| async { Ok::<_, std::convert::Infallible>(answer(req, &emulator, uploads.clone()).await) });
+                let _ = hyper::server::conn::http1::Builder::new().serve_connection(TokioIo::new(stream), svc).await;
+            });
+        }
+    });
+    format!("http://{addr}")
 }
 
 fn enabled() -> bool {

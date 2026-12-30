@@ -8,6 +8,7 @@ use async_trait::async_trait;
 use bytes::Bytes;
 use serde::{Deserialize, Serialize};
 use crate::time::Timestamp;
+use crate::upload::{UploadAt, UploadPart};
 use std::collections::BTreeMap;
 use std::future::IntoFuture;
 use std::marker::PhantomData;
@@ -119,6 +120,21 @@ pub trait BlobStore: Send + Sync {
     /// A presigned GET must work as a plain GET with no extra headers (so it can be a redirect
     /// target), and must honour a `Range` header the client adds.
     async fn presign(&self, bucket: &str, key: &str, method: PresignMethod, expires_in: Duration) -> Result<PresignedRequest>;
+
+    // Uploads in parts (see `crate::upload`). The core checks numbers, sizes and that no part is missing.
+    // Once an upload is complete, aborted or expired, all of these fail with `NotFound` (`UploadAt::gone`).
+
+    /// Starts an upload and returns its id. The file doesn't change before `complete_upload`.
+    async fn create_upload(&self, bucket: &str, key: &str, content_type: Option<String>) -> Result<String>;
+    /// Stores a part, or replaces it.
+    async fn put_part(&self, at: UploadAt<'_>, number: u32, bytes: Bytes) -> Result<()>;
+    /// A request that does what `put_part` does. It needs no answer of the client's to be reported back.
+    async fn presign_part(&self, at: UploadAt<'_>, number: u32, expires_in: Duration) -> Result<PresignedRequest>;
+    /// Every part that has arrived, in any order.
+    async fn parts(&self, at: UploadAt<'_>) -> Result<Vec<UploadPart>>;
+    /// Makes the file out of `parts`, which are in order and came from [`BlobStore::parts`].
+    async fn complete_upload(&self, at: UploadAt<'_>, parts: &[UploadPart]) -> Result<()>;
+    async fn abort_upload(&self, at: UploadAt<'_>) -> Result<()>;
 }
 
 /// Something that names a blob in a bucket: a key, or a [`BlobRef`] to that bucket.
@@ -155,7 +171,7 @@ impl<K: BlobKey + ?Sized> BlobKey for &K {
 
 /// Typed handle to one bucket.
 pub struct BucketHandle<B> {
-    store: Arc<dyn BlobStore>,
+    pub(crate) store: Arc<dyn BlobStore>,
     _b: PhantomData<fn() -> B>,
 }
 
@@ -253,6 +269,7 @@ impl<B: Bucket> BucketHandle<B> {
 
     /// A short-lived upload request a client replays as-is (method, URL and headers) to upload
     /// directly to storage, avoiding the 6 MB body limit. Serialize it and send it to the client.
+    /// For files over 100 MB, or over bad connections, see [`crate::upload`].
     pub async fn presign_put(&self, key: impl BlobKey, expires_in: Duration) -> Result<PresignedRequest> {
         let key = key.blob_key(B::NAME)?;
         check_expiry(expires_in)?;
@@ -260,7 +277,7 @@ impl<B: Bucket> BucketHandle<B> {
     }
 }
 
-fn check_expiry(d: Duration) -> Result<()> {
+pub(crate) fn check_expiry(d: Duration) -> Result<()> {
     if d.is_zero() || d > MAX_PRESIGN_EXPIRY {
         return Err(Error::invalid("presigned URL expiry must be between 1 second and 7 days"));
     }

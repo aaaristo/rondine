@@ -45,6 +45,17 @@ fn wanted_cors(t: &TargetSpec) -> Value {
     }])
 }
 
+/// The bucket's lifecycle with a rule that deletes the parts of uploads nobody completed, unless it has one.
+fn lifecycle_for_uploads(bucket: &Value) -> Option<Value> {
+    const ACTION: &str = "AbortIncompleteMultipartUpload";
+    let mut rules = bucket["lifecycle"]["rule"].as_array().cloned().unwrap_or_default();
+    if rules.iter().any(|r| r["action"]["type"] == ACTION) {
+        return None;
+    }
+    rules.push(json!({ "action": { "type": ACTION }, "condition": { "age": rondine::limits::UPLOAD_TTL.as_secs() / 86_400 } }));
+    Some(json!({ "rule": rules }))
+}
+
 fn cors_of(bucket: &Value) -> Value {
     bucket.get("cors").cloned().unwrap_or_else(|| json!([]))
 }
@@ -56,7 +67,14 @@ pub(super) async fn plan_buckets(c: &Clients, x: &Target<'_>, m: &ManifestSpec, 
         match get_opt(c, &format!("{}/storage/v1/b/{physical}", c.apis.storage), "get bucket").await? {
             Some(v) => {
                 check_owner("bucket", &physical, &labels_of(&v), t)?;
-                let change = if cors_of(&v) == wanted_cors(t) { Change::Keep } else { Change::Update("websites that may use presigned URLs".into()) };
+                let mut changes = Vec::new();
+                if cors_of(&v) != wanted_cors(t) {
+                    changes.push("websites that may use presigned URLs");
+                }
+                if lifecycle_for_uploads(&v).is_some() {
+                    changes.push("delete unfinished uploads after 7 days");
+                }
+                let change = if changes.is_empty() { Change::Keep } else { Change::Update(changes.join(", ")) };
                 steps.push(step("bucket", &b.name, &physical, change));
             }
             None => steps.push(step("bucket", &b.name, &physical, Change::Create)),
@@ -79,6 +97,9 @@ pub(super) async fn apply_buckets(c: &Clients, x: &Target<'_>, m: &ManifestSpec,
         if let Some(seconds) = longer_soft_delete(t, &bucket) {
             let body = json!({ "softDeletePolicy": { "retentionDurationSeconds": seconds.to_string() } });
             c.rest.json(Method::PATCH, &url, Some(&body)).await.map_err(api_err("keep deleted files"))?;
+        }
+        if let Some(lifecycle) = lifecycle_for_uploads(&bucket) {
+            c.rest.json(Method::PATCH, &url, Some(&json!({ "lifecycle": lifecycle }))).await.map_err(api_err("set bucket lifecycle"))?;
         }
         let have = cors_of(&bucket);
         let want = wanted_cors(t);
@@ -138,5 +159,14 @@ mod tests {
         t.allowed_origins = vec!["https://app.acme.com".into()];
         assert_eq!(wanted_cors(&t)[0]["origin"], json!(["https://app.acme.com"]));
         assert_ne!(cors_of(&json!({ "name": "b" })), wanted_cors(&t));
+    }
+
+    #[test]
+    fn unfinished_uploads_expire() {
+        let theirs = json!({ "action": { "type": "Delete" }, "condition": { "age": 90 } });
+        let first = lifecycle_for_uploads(&json!({ "lifecycle": { "rule": [theirs] } })).unwrap();
+        assert_eq!(first["rule"], json!([theirs, { "action": { "type": "AbortIncompleteMultipartUpload" }, "condition": { "age": 7 } }]));
+        assert_eq!(lifecycle_for_uploads(&json!({ "lifecycle": first })), None);
+        assert!(lifecycle_for_uploads(&json!({})).is_some());
     }
 }

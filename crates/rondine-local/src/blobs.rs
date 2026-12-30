@@ -3,6 +3,8 @@ use crate::db::{hex, lock, sql, Db};
 use async_trait::async_trait;
 use bytes::Bytes;
 use rondine::blob::{Blob, BlobInfo, BlobList, BlobRange, BlobStore, ByteRange, PresignMethod, PresignedRequest};
+use rondine::limits::UPLOAD_TTL;
+use rondine::upload::{UploadAt, UploadPart};
 use rondine::{Error, Result, Timestamp};
 use hmac::{Hmac, Mac};
 use rusqlite::{params, OptionalExtension};
@@ -38,10 +40,23 @@ impl Presigner {
         format!("{base}/_rondine/blobs/{bucket}/{}?method={method}&exp={exp}&sig={sig}", encode_key(key))
     }
 
+    /// Allows one part of one upload. What is signed can't be a method, so no other URL has this signature.
+    pub fn part_url(&self, at: UploadAt<'_>, number: u32, exp: i64) -> String {
+        let url = self.url("PUT", at.bucket, at.key, exp);
+        let sig = hex(&self.mac(&part_scope(at.id, number), at.bucket, at.key, exp).finalize().into_bytes());
+        let base = url.split('?').next().unwrap_or_default();
+        format!("{base}?method=PUT&exp={exp}&upload={}&part={number}&sig={sig}", at.id)
+    }
+
     pub fn verify(&self, method: &str, bucket: &str, key: &str, exp: i64, sig: &str, now: Timestamp) -> bool {
         let Some(sig) = crate::db::unhex(sig) else { return false };
         exp > now.as_millis() && self.mac(method, bucket, key, exp).verify_slice(&sig).is_ok()
     }
+}
+
+/// What the signature of a part's URL covers in place of the method.
+pub fn part_scope(upload: &str, number: u32) -> String {
+    format!("PUT part {number} of {upload}")
 }
 
 fn encode_key(key: &str) -> String {
@@ -76,6 +91,19 @@ impl SqliteBlobStore {
 }
 
 impl SqliteBlobStore {
+    fn check_upload(conn: &rusqlite::Connection, at: UploadAt<'_>) -> Result<Option<String>> {
+        conn.query_row("SELECT content_type FROM uploads WHERE id = ?1 AND bucket = ?2 AND key = ?3", params![at.id, at.bucket, at.key], |r| r.get(0))
+            .optional()
+            .map_err(sql)?
+            .ok_or_else(|| at.gone())
+    }
+
+    fn drop_upload(conn: &rusqlite::Connection, id: &str) -> Result<()> {
+        conn.execute("DELETE FROM upload_parts WHERE upload = ?1", params![id]).map_err(sql)?;
+        conn.execute("DELETE FROM uploads WHERE id = ?1", params![id]).map_err(sql)?;
+        Ok(())
+    }
+
     /// `record`: append to the blob outbox so the change replicates (false for replicated writes).
     pub fn put_inner(&self, bucket: &str, key: &str, bytes: Bytes, content_type: Option<String>, record: bool) -> Result<BlobInfo> {
         let etag = hex(&Sha256::digest(&bytes))[..32].to_owned();
@@ -222,5 +250,66 @@ impl BlobStore for SqliteBlobStore {
             headers: Default::default(),
             expires_at,
         })
+    }
+
+    async fn create_upload(&self, bucket: &str, key: &str, content_type: Option<String>) -> Result<String> {
+        let mut id = [0u8; 16];
+        getrandom::getrandom(&mut id).map_err(|e| Error::internal(format!("no randomness: {e}")))?;
+        let id = hex(&id);
+        let now = self.clock.now().as_millis();
+        let conn = lock(&self.db);
+        let mut stmt = conn.prepare("SELECT id FROM uploads WHERE started_at < ?1").map_err(sql)?;
+        let old = stmt.query_map(params![now - UPLOAD_TTL.as_millis() as i64], |r| r.get::<_, String>(0)).map_err(sql)?.collect::<rusqlite::Result<Vec<_>>>().map_err(sql)?;
+        for id in old {
+            Self::drop_upload(&conn, &id)?;
+        }
+        conn.execute("INSERT INTO uploads (id, bucket, key, content_type, started_at) VALUES (?1, ?2, ?3, ?4, ?5)", params![id, bucket, key, content_type, now]).map_err(sql)?;
+        Ok(id)
+    }
+
+    async fn put_part(&self, at: UploadAt<'_>, number: u32, bytes: Bytes) -> Result<()> {
+        let etag = hex(&Sha256::digest(&bytes))[..32].to_owned();
+        let conn = lock(&self.db);
+        Self::check_upload(&conn, at)?;
+        conn.execute("INSERT OR REPLACE INTO upload_parts (upload, number, etag, data) VALUES (?1, ?2, ?3, ?4)", params![at.id, number, etag, &bytes[..]]).map_err(sql)?;
+        Ok(())
+    }
+
+    async fn presign_part(&self, at: UploadAt<'_>, number: u32, expires_in: Duration) -> Result<PresignedRequest> {
+        let expires_at = self.clock.now() + expires_in;
+        let url = self.presigner.part_url(at, number, expires_at.as_millis());
+        Ok(PresignedRequest { method: "PUT".to_owned(), url, headers: Default::default(), expires_at })
+    }
+
+    async fn parts(&self, at: UploadAt<'_>) -> Result<Vec<UploadPart>> {
+        let conn = lock(&self.db);
+        Self::check_upload(&conn, at)?;
+        let mut stmt = conn.prepare("SELECT number, length(data), etag FROM upload_parts WHERE upload = ?1 ORDER BY number").map_err(sql)?;
+        let parts = stmt.query_map(params![at.id], |r| Ok(UploadPart { number: r.get(0)?, size: r.get::<_, i64>(1)? as u64, etag: r.get(2)? })).map_err(sql)?;
+        parts.collect::<rusqlite::Result<Vec<_>>>().map_err(sql)
+    }
+
+    async fn complete_upload(&self, at: UploadAt<'_>, parts: &[UploadPart]) -> Result<()> {
+        let mut file = Vec::with_capacity(parts.iter().map(|p| p.size as usize).sum());
+        let content_type = {
+            let conn = lock(&self.db);
+            let content_type = Self::check_upload(&conn, at)?;
+            for p in parts {
+                let data: Option<Vec<u8>> = conn
+                    .query_row("SELECT data FROM upload_parts WHERE upload = ?1 AND number = ?2 AND etag = ?3", params![at.id, p.number, p.etag], |r| r.get(0))
+                    .optional()
+                    .map_err(sql)?;
+                file.extend(data.ok_or_else(|| Error::conflict(format!("part {} was replaced meanwhile", p.number)))?);
+            }
+            content_type
+        };
+        self.put_inner(at.bucket, at.key, file.into(), content_type, true)?;
+        Self::drop_upload(&lock(&self.db), at.id)
+    }
+
+    async fn abort_upload(&self, at: UploadAt<'_>) -> Result<()> {
+        let conn = lock(&self.db);
+        Self::check_upload(&conn, at)?;
+        Self::drop_upload(&conn, at.id)
     }
 }

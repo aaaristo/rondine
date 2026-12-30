@@ -245,6 +245,7 @@ pub async fn apply(c: &Clients, t: &TargetSpec, m: &ManifestSpec, artifact: &Art
         let physical = n.bucket(&b.name, &account, &t.region);
         ensure_bucket(&c.s3, &physical, &b.name, &t.region, &tags).await?;
         ensure_bucket_cors(&c.s3, &physical, &t.allowed_origins).await?;
+        backup::uploads(&c.s3, &physical, false).await?;
         log(format!("bucket {physical}"));
     }
     buckets::publish_assets(c, t, &n, &account, log).await?;

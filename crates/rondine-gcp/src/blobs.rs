@@ -1,9 +1,10 @@
 use crate::bindings::Bindings;
-use crate::rest::{enc, ApiError, Rest};
+use crate::rest::{enc, enc_path, ApiError, Rest};
 use crate::sign::{signed_url, Signer};
 use async_trait::async_trait;
 use bytes::Bytes;
 use rondine::blob::{Blob, BlobInfo, BlobList, BlobStore, ByteRange, PresignMethod, PresignedRequest};
+use rondine::upload::{UploadAt, UploadPart};
 use rondine::{BlobRange, Error, Result};
 use reqwest::Method;
 use serde_json::Value;
@@ -30,7 +31,25 @@ fn info(o: &Value) -> BlobInfo {
     }
 }
 
-/// Blobs in Cloud Storage (JSON API): one bucket per logical bucket.
+fn upload_err(at: UploadAt<'_>, e: ApiError) -> Error {
+    match (e.status, e.message.contains("InvalidPart")) {
+        (404, _) => at.gone(),
+        (400, true) => Error::conflict(format!("a part of {} was replaced meanwhile", at.key)),
+        _ => gcs_err(e),
+    }
+}
+
+/// The contents of every `<tag>`, in the XML that uploads in parts use.
+fn xml_all<'a>(xml: &'a str, tag: &str) -> Vec<&'a str> {
+    let (open, close) = (format!("<{tag}>"), format!("</{tag}>"));
+    xml.split(&open).skip(1).filter_map(|rest| rest.split_once(&close).map(|(inside, _)| inside)).collect()
+}
+
+fn xml_text(xml: &str, tag: &str) -> Option<String> {
+    xml_all(xml, tag).first().map(|t| t.replace("&quot;", "\"").replace("&lt;", "<").replace("&gt;", ">").replace("&amp;", "&"))
+}
+
+/// Blobs in Cloud Storage (JSON API, and the XML API for uploads in parts): one bucket per logical bucket.
 pub struct GcsBlobs {
     rest: Rest,
     bindings: Arc<Bindings>,
@@ -44,6 +63,17 @@ impl GcsBlobs {
 
     fn api(&self) -> &str {
         &self.bindings.endpoints.storage
+    }
+
+    /// A request of the XML API; its answer.
+    async fn xml(&self, method: Method, bucket: &str, key: &str, query: &str, content_type: Option<&str>, body: Bytes) -> Result<String, ApiError> {
+        let bucket = self.bindings.bucket(bucket).map_err(|e| ApiError { status: 0, code: "INTERNAL".into(), message: e.message().to_owned() })?;
+        let mut rb = self.rest.http().request(method, format!("{}/{}/{}?{query}", self.api(), enc(bucket), enc_path(key))).header("content-length", body.len()).body(body);
+        if let Some(ct) = content_type {
+            rb = rb.header("content-type", ct);
+        }
+        let res = self.rest.send(rb).await?;
+        res.text().await.map_err(|e| ApiError { status: 0, code: "UNAVAILABLE".into(), message: e.to_string() })
     }
 }
 
@@ -176,11 +206,66 @@ impl BlobStore for GcsBlobs {
             method,
             self.bindings.bucket(bucket)?,
             key,
+            &[],
             now,
             expires_in,
         )
         .await?;
         Ok(PresignedRequest { method: method.to_owned(), url, headers: Default::default(), expires_at: now + expires_in })
+    }
+
+    async fn create_upload(&self, bucket: &str, key: &str, content_type: Option<String>) -> Result<String> {
+        let content_type = content_type.as_deref().unwrap_or("application/octet-stream");
+        let xml = self.xml(Method::POST, bucket, key, "uploads", Some(content_type), Bytes::new()).await.map_err(gcs_err)?;
+        xml_text(&xml, "UploadId").ok_or_else(|| Error::internal("Cloud Storage returned no upload id"))
+    }
+
+    async fn put_part(&self, at: UploadAt<'_>, number: u32, bytes: Bytes) -> Result<()> {
+        let query = format!("partNumber={number}&uploadId={}", enc(at.id));
+        self.xml(Method::PUT, at.bucket, at.key, &query, None, bytes).await.map_err(|e| upload_err(at, e))?;
+        Ok(())
+    }
+
+    async fn presign_part(&self, at: UploadAt<'_>, number: u32, expires_in: Duration) -> Result<PresignedRequest> {
+        let now = crate::docs::now();
+        let extra = [("partNumber", number.to_string()), ("uploadId", at.id.to_owned())];
+        let base = &self.bindings.endpoints.storage_public;
+        let url = signed_url(self.signer.as_ref(), base, "PUT", self.bindings.bucket(at.bucket)?, at.key, &extra, now, expires_in).await?;
+        Ok(PresignedRequest { method: "PUT".to_owned(), url, headers: Default::default(), expires_at: now + expires_in })
+    }
+
+    async fn parts(&self, at: UploadAt<'_>) -> Result<Vec<UploadPart>> {
+        let (mut parts, mut after) = (Vec::new(), 0u32);
+        loop {
+            let query = format!("max-parts=1000&part-number-marker={after}&uploadId={}", enc(at.id));
+            let xml = self.xml(Method::GET, at.bucket, at.key, &query, None, Bytes::new()).await.map_err(|e| upload_err(at, e))?;
+            for p in xml_all(&xml, "Part") {
+                let part = (|| Some(UploadPart { number: xml_text(p, "PartNumber")?.parse().ok()?, size: xml_text(p, "Size")?.parse().ok()?, etag: xml_text(p, "ETag")? }))();
+                parts.push(part.ok_or_else(|| Error::internal("Cloud Storage listed a part without its number, size or ETag"))?);
+            }
+            let next = xml_text(&xml, "NextPartNumberMarker").and_then(|n| n.parse().ok()).unwrap_or(0);
+            if xml_text(&xml, "IsTruncated").as_deref() != Some("true") || next <= after {
+                return Ok(parts);
+            }
+            after = next;
+        }
+    }
+
+    async fn complete_upload(&self, at: UploadAt<'_>, parts: &[UploadPart]) -> Result<()> {
+        let parts: String = parts.iter().map(|p| format!("<Part><PartNumber>{}</PartNumber><ETag>{}</ETag></Part>", p.number, p.etag)).collect();
+        let body = format!("<CompleteMultipartUpload>{parts}</CompleteMultipartUpload>");
+        let query = format!("uploadId={}", enc(at.id));
+        let xml = self.xml(Method::POST, at.bucket, at.key, &query, Some("application/xml"), body.into()).await.map_err(|e| upload_err(at, e))?;
+        // like S3, it may start to answer before it knows
+        if xml.contains("<Error>") {
+            return Err(Error::unavailable(format!("Cloud Storage: {}", xml_text(&xml, "Code").unwrap_or_default())));
+        }
+        Ok(())
+    }
+
+    async fn abort_upload(&self, at: UploadAt<'_>) -> Result<()> {
+        self.xml(Method::DELETE, at.bucket, at.key, &format!("uploadId={}", enc(at.id)), None, Bytes::new()).await.map_err(|e| upload_err(at, e))?;
+        Ok(())
     }
 }
 

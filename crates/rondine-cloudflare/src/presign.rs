@@ -12,6 +12,7 @@
 //! - A presigned PUT is `PUT <url>` with no required headers; the client's `content-type`
 //!   is stored with the object. It can be replayed until it expires (the same bytes give
 //!   the same object).
+//! - One part of an upload has `&u=<upload>&n=<number>` too, and the signature covers both.
 //! - Trade-off: transfers go through the Worker (Workers request bodies are limited to
 //!   100 MB on the Free and Pro plans), and each one is billed as a request.
 
@@ -56,11 +57,25 @@ pub fn sign_url(base: &str, key: &[u8], method: &str, bucket: &str, blob_key: &s
     format!("{}{BLOB_ROUTE}{bucket}/{}?x={expires}&s={sig}", base.trim_end_matches('/'), encode_path(blob_key))
 }
 
+/// What the signature of a part's URL covers in place of the method, which it can't be confused with.
+fn part_scope(upload: &str, number: u32) -> String {
+    format!("PUT part {number} of {upload}")
+}
+
+/// The presigned URL that uploads one part.
+pub fn sign_part_url(base: &str, key: &[u8], at: rondine::upload::UploadAt<'_>, number: u32, expires: i64) -> String {
+    let sig = hex(&mac(key, &part_scope(at.id, number), at.bucket, at.key, expires).finalize().into_bytes());
+    let id = encode_path(at.id).replace('/', "%2F");
+    format!("{}{BLOB_ROUTE}{}/{}?x={expires}&u={id}&n={number}&s={sig}", base.trim_end_matches('/'), at.bucket, encode_path(at.key))
+}
+
 /// A verified presigned request: logical bucket and key.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Verified {
     pub bucket: String,
     pub key: String,
+    /// The upload and the number of the part, if it uploads one.
+    pub part: Option<(String, u32)>,
 }
 
 /// Checks a request on [`BLOB_ROUTE`]. `path` is the raw (still percent-encoded) path,
@@ -69,20 +84,28 @@ pub fn verify(key: &[u8], method: &str, path: &str, query: Option<&str>, now: i6
     let rest = path.strip_prefix(BLOB_ROUTE).ok_or("not a blob URL")?;
     let (bucket, raw_key) = rest.split_once('/').ok_or("no blob key")?;
     let blob_key = rondine::app::percent_decode(raw_key).ok_or("bad key encoding")?;
-    let (mut expires, mut sig) = (None, None);
+    let (mut expires, mut sig, mut upload, mut number) = (None, None, None, None);
     for pair in query.unwrap_or("").split('&') {
         match pair.split_once('=') {
             Some(("x", v)) => expires = v.parse::<i64>().ok(),
             Some(("s", v)) => sig = unhex(v),
+            Some(("u", v)) => upload = Some(rondine::app::percent_decode(v).ok_or("bad upload encoding")?),
+            Some(("n", v)) => number = v.parse::<u32>().ok(),
             _ => {}
         }
     }
     let (expires, sig) = (expires.ok_or("missing expiry")?, sig.ok_or("missing signature")?);
-    mac(key, method, bucket, &blob_key, expires).verify_slice(&sig).map_err(|_| "bad signature")?;
+    let part = match upload {
+        Some(_) if method != "PUT" => return Err("bad signature"),
+        Some(u) => Some((u, number.ok_or("missing part number")?)),
+        None => None,
+    };
+    let scope = part.as_ref().map_or_else(|| method.to_owned(), |(u, n)| part_scope(u, *n));
+    mac(key, &scope, bucket, &blob_key, expires).verify_slice(&sig).map_err(|_| "bad signature")?;
     if now > expires {
         return Err("expired");
     }
-    Ok(Verified { bucket: bucket.to_owned(), key: blob_key })
+    Ok(Verified { bucket: bucket.to_owned(), key: blob_key, part })
 }
 
 /// A single-range `Range` header of a presigned GET: `bytes=0-99`, `bytes=100-` or
@@ -126,12 +149,25 @@ mod tests {
         assert!(url.starts_with("https://x.workers.dev/_rondine/blobs/invoices/c1/a%20b%2B%C3%A9.pdf?x=1000&s="), "{url}");
         let (path, query) = url.trim_start_matches("https://x.workers.dev").split_once('?').unwrap();
         let ok = verify(b"k", "GET", path, Some(query), 999).unwrap();
-        assert_eq!(ok, Verified { bucket: "invoices".into(), key: "c1/a b+é.pdf".into() });
+        assert_eq!(ok, Verified { bucket: "invoices".into(), key: "c1/a b+é.pdf".into(), part: None });
         assert_eq!(verify(b"k", "GET", path, Some(query), 1001), Err("expired"));
         assert_eq!(verify(b"k", "PUT", path, Some(query), 999), Err("bad signature"));
         assert_eq!(verify(b"other", "GET", path, Some(query), 999), Err("bad signature"));
         let tampered = path.replace("invoices", "secrets");
         assert_eq!(verify(b"k", "GET", &tampered, Some(query), 999), Err("bad signature"));
         assert_eq!(verify(b"k", "GET", path, Some("x=1000"), 999), Err("missing signature"));
+    }
+
+    #[test]
+    fn a_link_for_one_part_is_only_that() {
+        let at = rondine::upload::UploadAt { bucket: "videos", key: "a b.mov", id: "x/+&=y" };
+        let url = sign_part_url("https://w.dev", b"k", at, 3, 1000);
+        let (path, query) = url.strip_prefix("https://w.dev").unwrap().split_once('?').unwrap();
+        let ok = verify(b"k", "PUT", path, Some(query), 999).unwrap();
+        assert_eq!(ok, Verified { bucket: "videos".into(), key: "a b.mov".into(), part: Some(("x/+&=y".into(), 3)) });
+        assert!(verify(b"k", "PUT", path, Some(&query.replace("n=3", "n=4")), 999).is_err(), "another part");
+        assert!(verify(b"k", "GET", path, Some(query), 999).is_err(), "reading");
+        let whole = query.split('&').filter(|p| !p.starts_with("u=") && !p.starts_with("n=")).collect::<Vec<_>>().join("&");
+        assert!(verify(b"k", "PUT", path, Some(&whole), 999).is_err(), "the whole file");
     }
 }

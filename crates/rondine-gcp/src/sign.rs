@@ -110,9 +110,10 @@ pub struct V4Request {
     pub string_to_sign: String,
 }
 
-/// Builds the canonical request and string to sign (signed headers: `host` only, so a
+/// Builds the canonical request and string to sign, with the parameters `extra` (signed headers: `host` only, so a
 /// presigned GET is a plain GET and a presigned PUT needs no extra headers).
-pub fn v4_request(base: &str, method: &str, bucket: &str, key: &str, email: &str, now: Timestamp, expires_in: Duration) -> V4Request {
+#[allow(clippy::too_many_arguments)]
+pub fn v4_request(base: &str, method: &str, bucket: &str, key: &str, extra: &[(&str, String)], email: &str, now: Timestamp, expires_in: Duration) -> V4Request {
     let (datetime, date) = goog_dates(now);
     let scope = format!("{date}/auto/storage/goog4_request");
     let host = base.split("://").nth(1).unwrap_or(base).split('/').next().unwrap_or_default().to_owned();
@@ -125,6 +126,7 @@ pub fn v4_request(base: &str, method: &str, bucket: &str, key: &str, email: &str
         ("X-Goog-SignedHeaders", "host".to_owned()),
     ]
     .iter()
+    .chain(extra)
     .map(|(k, v)| format!("{}={}", enc(k), enc(v)))
     .collect::<Vec<_>>();
     query.sort();
@@ -134,17 +136,19 @@ pub fn v4_request(base: &str, method: &str, bucket: &str, key: &str, email: &str
     V4Request { url_without_signature: format!("{base}{path}?{query}"), string_to_sign }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn signed_url(
     signer: &dyn Signer,
     base: &str,
     method: &str,
     bucket: &str,
     key: &str,
+    extra: &[(&str, String)],
     now: Timestamp,
     expires_in: Duration,
 ) -> Result<String> {
     let email = signer.email().await?;
-    let req = v4_request(base, method, bucket, key, &email, now, expires_in);
+    let req = v4_request(base, method, bucket, key, extra, &email, now, expires_in);
     let sig = signer.sign(req.string_to_sign.as_bytes()).await?;
     let hex: String = sig.iter().map(|b| format!("{b:02x}")).collect();
     Ok(format!("{}&X-Goog-Signature={hex}", req.url_without_signature))
@@ -158,7 +162,7 @@ mod tests {
     fn canonical_request() {
         let t = Timestamp::parse_rfc3339("2026-12-25T03:04:05Z").unwrap();
         assert_eq!(goog_dates(t), ("20261225T030405Z".into(), "20261225".into()));
-        let r = v4_request("https://storage.googleapis.com", "GET", "bkt", "dir/a b.txt", "sa@p.iam.gserviceaccount.com", t, Duration::from_secs(300));
+        let r = v4_request("https://storage.googleapis.com", "GET", "bkt", "dir/a b.txt", &[], "sa@p.iam.gserviceaccount.com", t, Duration::from_secs(300));
         assert!(r.url_without_signature.starts_with("https://storage.googleapis.com/bkt/dir/a%20b.txt?X-Goog-Algorithm=GOOG4-RSA-SHA256&X-Goog-Credential=sa%40p.iam.gserviceaccount.com%2F20261225%2Fauto%2Fstorage%2Fgoog4_request&X-Goog-Date=20261225T030405Z&X-Goog-Expires=300&X-Goog-SignedHeaders=host"), "{}", r.url_without_signature);
         let lines: Vec<&str> = r.string_to_sign.lines().collect();
         assert_eq!(lines[..3], ["GOOG4-RSA-SHA256", "20261225T030405Z", "20261225/auto/storage/goog4_request"]);

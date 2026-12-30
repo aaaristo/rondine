@@ -77,7 +77,7 @@ pub(super) fn function_policy(t: &TargetSpec, n: &Names, m: &ManifestSpec, accou
         tables.iter().chain(&indexes).cloned().collect(),
     );
     add(&["dynamodb:DescribeStream", "dynamodb:GetRecords", "dynamodb:GetShardIterator", "dynamodb:ListStreams"], streams);
-    add(&["s3:GetObject", "s3:PutObject", "s3:DeleteObject"], objects);
+    add(&["s3:GetObject", "s3:PutObject", "s3:DeleteObject", "s3:AbortMultipartUpload", "s3:ListMultipartUploadParts"], objects);
     add(&["s3:ListBucket"], buckets);
     add(
         &["sqs:SendMessage", "sqs:ReceiveMessage", "sqs:DeleteMessage", "sqs:GetQueueAttributes", "sqs:ChangeMessageVisibility"],

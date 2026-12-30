@@ -3,7 +3,7 @@ use bytes::Bytes;
 use rondine::app::percent_decode;
 use rondine::blob::BlobStore;
 use rondine::http::{ApiError, IntoResponse, RawRequest, RawResponse, StatusCode};
-use rondine::limits::MAX_BODY_BYTES;
+use rondine::limits::{MAX_BODY_BYTES, MAX_PART_BYTES};
 use rondine::{Error, Result};
 use http_body_util::{BodyExt, Full, Limited};
 use hyper::body::Incoming;
@@ -16,6 +16,9 @@ use std::net::SocketAddr;
 use tokio::net::TcpListener;
 
 const BLOB_PREFIX: &str = "/_rondine/blobs/";
+/// What one request can upload to a bucket, as on Cloudflare's Free and Pro plans. A larger file needs parts.
+const MAX_LINK_BYTES: usize = 100_000_000;
+const _: () = assert!(MAX_PART_BYTES <= MAX_LINK_BYTES as u64);
 const REPLICATE_PREFIX: &str = "/_rondine/replicate";
 
 #[derive(serde::Deserialize)]
@@ -60,7 +63,8 @@ impl LocalRuntime {
     async fn handle_hyper(&self, req: hyper::Request<Incoming>) -> hyper::Response<ResBody> {
         let (parts, body) = req.into_parts();
         let uri = parts.uri.path_and_query().map(|p| p.as_str().to_owned()).unwrap_or_else(|| "/".to_owned());
-        let res = match Limited::new(body, MAX_BODY_BYTES).collect().await {
+        let to_bucket = uri.starts_with(BLOB_PREFIX);
+        let res = match Limited::new(body, if to_bucket { MAX_LINK_BYTES } else { MAX_BODY_BYTES }).collect().await {
             Ok(collected) => {
                 let mut raw = RawRequest::new(parts.method.clone(), &uri);
                 raw.headers = parts.headers;
@@ -77,6 +81,7 @@ impl LocalRuntime {
                     self.call(raw).await
                 }
             }
+            Err(_) if to_bucket => ApiError::new(StatusCode::PAYLOAD_TOO_LARGE, "one request uploads up to 100 MB; upload larger files in parts").into_response(),
             Err(_) => ApiError::new(StatusCode::PAYLOAD_TOO_LARGE, "request body is larger than the portable 6 MB").into_response(),
         };
         let mut builder = hyper::Response::builder().status(res.status);
@@ -149,6 +154,16 @@ impl LocalRuntime {
             return forbidden();
         }
         let blobs = &self.platform().blobs;
+        if let Some(id) = q.get("upload") {
+            let Some(number) = q.get("part").and_then(|n| n.parse().ok()) else { return forbidden() };
+            if method != "PUT" || !blobs.presigner.verify(&crate::blobs::part_scope(id, number), bucket, &key, exp, sig, self.now()) {
+                return forbidden();
+            }
+            return match blobs.put_part(rondine::upload::UploadAt { bucket, key: &key, id }, number, req.body).await {
+                Ok(()) => RawResponse::new(StatusCode::OK),
+                Err(e) => e.into_response(),
+            };
+        }
         if !blobs.presigner.verify(method, bucket, &key, exp, sig, self.now()) {
             return forbidden();
         }

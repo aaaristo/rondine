@@ -1,30 +1,55 @@
 //! Blobs in R2, one bucket binding per logical bucket; presigned URLs are served by the
 //! Worker (see [`crate::presign`]).
 
+use super::docs::PartitionDocs;
 use super::platform::now;
 use super::send::send;
 use super::worker_err;
 use crate::bindings::{Bindings, SIGNING_KEY_BINDING};
-use crate::presign::{parse_range, sign_url, verify};
+use crate::presign::{parse_range, sign_part_url, sign_url, verify};
 use async_trait::async_trait;
 use bytes::Bytes;
 use rondine::blob::{Blob, BlobInfo, BlobList, BlobRange, BlobStore, ByteRange, PresignMethod, PresignedRequest};
+use rondine::limits::{MAX_PART_BYTES, MAX_QUERY_LIMIT, UPLOAD_TTL};
+use rondine::store::{Condition, DocStore, QueryRequest, WriteKind, WriteOp};
+use rondine::upload::{UploadAt, UploadPart};
 use rondine::{Error, Result};
+use sha2::Digest;
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use worker::{Conditional, Env, HttpMetadata, Include, Range, Request, Response};
+use worker::{Conditional, Data, Env, HttpMetadata, Include, Range, Request, Response};
 
 pub struct R2Blobs {
     env: Env,
     bindings: Arc<Bindings>,
     /// Origin of the request being served, used when no `public_url` is bound.
     origin: Mutex<Option<String>>,
+    uploads: PartitionDocs,
+}
+
+/// R2 doesn't tell a Worker which parts of an upload it has, so the Worker writes that down, as documents of
+/// this table: one partition per upload, with one document per part and [`STARTED`].
+const UPLOADS: &str = "_rn_uploads";
+const STARTED: &str = "started";
+
+fn upload_partition(at: UploadAt<'_>) -> String {
+    sha2::Sha256::digest(format!("{}\n{}\n{}", at.bucket, at.key, at.id)).iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn upload_err(at: UploadAt<'_>, e: worker::Error) -> Error {
+    let text = e.to_string();
+    if text.contains("10024") || text.contains("does not exist") {
+        return at.gone();
+    }
+    worker_err("R2 upload")(e)
 }
 
 impl R2Blobs {
     pub fn new(env: Env, bindings: Arc<Bindings>) -> Self {
-        R2Blobs { env, bindings, origin: Mutex::new(None) }
+        // buckets have no namespace, so neither have their uploads
+        let uploads = PartitionDocs::new(env.clone(), Arc::new(bindings.with_namespace("")));
+        R2Blobs { uploads, env, bindings, origin: Mutex::new(None) }
     }
 
     pub(crate) fn set_fallback_origin(&self, url: &str) {
@@ -37,6 +62,29 @@ impl R2Blobs {
 
     fn bucket(&self, logical: &str) -> Result<worker::Bucket> {
         self.env.bucket(self.bindings.bucket(logical)?).map_err(worker_err("R2 binding"))
+    }
+
+    async fn record(&self, at: UploadAt<'_>, sk: String, kind: WriteKind) -> Result<()> {
+        let op = WriteOp {
+            table: UPLOADS.to_owned(),
+            pk: upload_partition(at),
+            sk,
+            kind,
+            condition: Condition::None,
+            indexes: Vec::new(),
+            // R2 forgets the parts first
+            expires_at: Some(now() + UPLOAD_TTL + Duration::from_secs(86_400)),
+            trace: None,
+        };
+        self.uploads.write(op).await.map(|_| ())
+    }
+
+    fn upload_part<'a>(&'a self, at: UploadAt<'a>, number: u32, size: u64, data: Data) -> impl std::future::Future<Output = Result<()>> + Send + 'a {
+        send(async move {
+            let upload = self.bucket(at.bucket)?.resume_multipart_upload(at.key, at.id).map_err(worker_err("R2 upload"))?;
+            let etag = upload.upload_part(number as u16, data).await.map_err(|e| upload_err(at, e))?.etag();
+            self.record(at, format!("part-{number:05}"), WriteKind::Put(serde_json::json!({ "number": number, "size": size, "etag": etag }))).await
+        })
     }
 
     fn signing_key(&self) -> Result<String> {
@@ -193,6 +241,67 @@ impl BlobStore for R2Blobs {
         let url = sign_url(&self.base_url()?, key_bytes.as_bytes(), method, bucket, key, expires_at.as_millis().div_euclid(1000));
         Ok(PresignedRequest { method: method.to_owned(), url, headers: BTreeMap::new(), expires_at })
     }
+
+    async fn create_upload(&self, bucket: &str, key: &str, content_type: Option<String>) -> Result<String> {
+        let b = self.bucket(bucket)?;
+        let name = key.to_owned();
+        let id = send(async move {
+            let meta = HttpMetadata { content_type, ..Default::default() };
+            let upload = b.create_multipart_upload(name).http_metadata(meta).execute().await.map_err(worker_err("R2 upload"))?;
+            Ok::<_, Error>(upload.upload_id().await)
+        })
+        .await?;
+        self.record(UploadAt { bucket, key, id: &id }, STARTED.to_owned(), WriteKind::Put(serde_json::json!({}))).await?;
+        Ok(id)
+    }
+
+    async fn put_part(&self, at: UploadAt<'_>, number: u32, bytes: Bytes) -> Result<()> {
+        self.upload_part(at, number, bytes.len() as u64, Data::Bytes(bytes.to_vec())).await
+    }
+
+    async fn presign_part(&self, at: UploadAt<'_>, number: u32, expires_in: Duration) -> Result<PresignedRequest> {
+        self.bindings.bucket(at.bucket)?;
+        let expires_at = now() + expires_in;
+        let key = self.signing_key()?;
+        let url = sign_part_url(&self.base_url()?, key.as_bytes(), at, number, expires_at.as_millis().div_euclid(1000));
+        Ok(PresignedRequest { method: "PUT".to_owned(), url, headers: BTreeMap::new(), expires_at })
+    }
+
+    async fn parts(&self, at: UploadAt<'_>) -> Result<Vec<UploadPart>> {
+        let mut q = QueryRequest { table: UPLOADS.to_owned(), index: None, pk: upload_partition(at), sort: None, descending: false, limit: MAX_QUERY_LIMIT, cursor: None };
+        let (mut parts, mut started) = (Vec::new(), false);
+        loop {
+            let page = self.uploads.query(q.clone()).await?;
+            for d in page.items {
+                match d.body {
+                    _ if d.sk == STARTED => started = true,
+                    Some(b) => parts.push(serde_json::from_value(b)?),
+                    None => {}
+                }
+            }
+            q.cursor = page.cursor;
+            if q.cursor.is_none() {
+                return if started { Ok(parts) } else { Err(at.gone()) };
+            }
+        }
+    }
+
+    async fn complete_upload(&self, at: UploadAt<'_>, parts: &[UploadPart]) -> Result<()> {
+        let upload = self.bucket(at.bucket)?.resume_multipart_upload(at.key, at.id).map_err(worker_err("R2 upload"))?;
+        let parts = parts.to_vec();
+        let done = send(async move {
+            let parts: Vec<_> = parts.into_iter().map(|p| worker::UploadedPart::new(p.number as u16, p.etag)).collect();
+            Ok::<_, Error>(upload.complete(parts).await.map(|_| ()))
+        });
+        done.await?.map_err(|e| upload_err(at, e))?;
+        self.record(at, STARTED.to_owned(), WriteKind::Delete).await // the parts expire
+    }
+
+    async fn abort_upload(&self, at: UploadAt<'_>) -> Result<()> {
+        let upload = self.bucket(at.bucket)?.resume_multipart_upload(at.key, at.id).map_err(worker_err("R2 upload"))?;
+        send(async move { Ok::<_, Error>(upload.abort().await) }).await?.map_err(|e| upload_err(at, e))?;
+        self.record(at, STARTED.to_owned(), WriteKind::Delete).await
+    }
 }
 
 /// Serves a presigned request on [`crate::presign::BLOB_ROUTE`].
@@ -280,6 +389,23 @@ pub async fn serve(blobs: &R2Blobs, mut req: Request) -> worker::Result<Response
                 }
                 None => res.with_headers(headers),
             })
+        }
+        "PUT" if v.part.is_some() => {
+            let (id, number) = v.part.unwrap_or_default();
+            // R2 has to know the length of a stream; the part never is in the Worker's memory
+            let size = req.headers().get("content-length")?.and_then(|l| l.parse::<u64>().ok());
+            let (Some(size), Some(body)) = (size, req.inner().body()) else { return Response::error("a part needs a body and its content-length", 411) };
+            if size > MAX_PART_BYTES {
+                return Response::error("the part is too large", 413);
+            }
+            match blobs.upload_part(UploadAt { bucket: &v.bucket, key: &v.key, id: &id }, number, size, body.into()).await {
+                Ok(()) => Ok(Response::empty()?.with_status(200)),
+                Err(e) if e.kind() == rondine::ErrorKind::NotFound => Response::error(e.message(), 404),
+                Err(e) => {
+                    worker::console_error!("rondine: part {number}: {e}");
+                    Response::error("storage unavailable", 503)
+                }
+            }
         }
         "PUT" => {
             let content_type = req.headers().get("content-type")?;

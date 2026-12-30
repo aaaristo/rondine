@@ -48,6 +48,13 @@ CREATE TABLE IF NOT EXISTS blobs (
     content_type TEXT, updated_at INTEGER NOT NULL, data BLOB,
     PRIMARY KEY (bucket, key)
 ) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS uploads (
+    id TEXT PRIMARY KEY, bucket TEXT NOT NULL, key TEXT NOT NULL, content_type TEXT, started_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS upload_parts (
+    upload TEXT NOT NULL REFERENCES uploads (id), number INTEGER NOT NULL, etag TEXT NOT NULL, data BLOB NOT NULL,
+    PRIMARY KEY (upload, number)
+);
 CREATE TABLE IF NOT EXISTS settings (k TEXT PRIMARY KEY, v BLOB NOT NULL);
 "#;
 
