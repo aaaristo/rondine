@@ -1,10 +1,11 @@
+use crate::blobs::SqliteBlobStore;
 use crate::runtime::LocalRuntime;
 use bytes::Bytes;
 use rondine::app::percent_decode;
 use rondine::blob::BlobStore;
 use rondine::http::{ApiError, IntoResponse, RawRequest, RawResponse, StatusCode};
 use rondine::limits::{MAX_BODY_BYTES, MAX_PART_BYTES};
-use rondine::{Error, Result};
+use rondine::{Error, Result, Timestamp};
 use http_body_util::{BodyExt, Full, Limited};
 use hyper::body::Incoming;
 use hyper::server::conn::http1;
@@ -15,7 +16,7 @@ use std::convert::Infallible;
 use std::net::SocketAddr;
 use tokio::net::TcpListener;
 
-const BLOB_PREFIX: &str = "/_rondine/blobs/";
+pub(crate) const BLOB_PREFIX: &str = "/_rondine/blobs/";
 /// What one request can upload to a bucket, as on Cloudflare's Free and Pro plans. A larger file needs parts.
 const MAX_LINK_BYTES: usize = 100_000_000;
 const _: () = assert!(MAX_PART_BYTES <= MAX_LINK_BYTES as u64);
@@ -73,7 +74,7 @@ impl LocalRuntime {
                     let cors = self.cors(&raw.headers);
                     match cors.preflight(&raw, &[rondine::http::Method::GET, rondine::http::Method::PUT]) {
                         Some(res) => res,
-                        None => cors.apply(self.handle_presigned(raw).await),
+                        None => cors.apply(presigned(&self.platform().blobs, self.now(), raw).await),
                     }
                 } else if raw.path.starts_with(REPLICATE_PREFIX) {
                     self.handle_replicate(raw).await
@@ -140,77 +141,77 @@ impl LocalRuntime {
             _ => ApiError::not_found("unknown replication endpoint").into_response(),
         }
     }
+}
 
-    async fn handle_presigned(&self, req: RawRequest) -> RawResponse {
-        let forbidden = || ApiError::forbidden("invalid or expired presigned URL").into_response();
-        let rest = &req.path[BLOB_PREFIX.len()..];
-        let Some((bucket, enc_key)) = rest.split_once('/') else { return forbidden() };
-        let Some(key) = percent_decode(enc_key) else { return forbidden() };
-        let q: HashMap<String, String> = serde_urlencoded::from_str(req.query.as_deref().unwrap_or("")).unwrap_or_default();
-        let (Some(method), Some(exp), Some(sig)) = (q.get("method"), q.get("exp").and_then(|e| e.parse().ok()), q.get("sig")) else {
+/// Answers a presigned request to a bucket.
+pub(crate) async fn presigned(blobs: &SqliteBlobStore, now: Timestamp, req: RawRequest) -> RawResponse {
+    let forbidden = || ApiError::forbidden("invalid or expired presigned URL").into_response();
+    let rest = &req.path[BLOB_PREFIX.len()..];
+    let Some((bucket, enc_key)) = rest.split_once('/') else { return forbidden() };
+    let Some(key) = percent_decode(enc_key) else { return forbidden() };
+    let q: HashMap<String, String> = serde_urlencoded::from_str(req.query.as_deref().unwrap_or("")).unwrap_or_default();
+    let (Some(method), Some(exp), Some(sig)) = (q.get("method"), q.get("exp").and_then(|e| e.parse().ok()), q.get("sig")) else {
+        return forbidden();
+    };
+    if method != req.method.as_str() {
+        return forbidden();
+    }
+    if let Some(id) = q.get("upload") {
+        let Some(number) = q.get("part").and_then(|n| n.parse().ok()) else { return forbidden() };
+        if method != "PUT" || !blobs.presigner.verify(&crate::blobs::part_scope(id, number), bucket, &key, exp, sig, now) {
             return forbidden();
+        }
+        return match blobs.put_part(rondine::upload::UploadAt { bucket, key: &key, id }, number, req.body).await {
+            Ok(()) => RawResponse::new(StatusCode::OK),
+            Err(e) => e.into_response(),
         };
-        if method != req.method.as_str() {
-            return forbidden();
-        }
-        let blobs = &self.platform().blobs;
-        if let Some(id) = q.get("upload") {
-            let Some(number) = q.get("part").and_then(|n| n.parse().ok()) else { return forbidden() };
-            if method != "PUT" || !blobs.presigner.verify(&crate::blobs::part_scope(id, number), bucket, &key, exp, sig, self.now()) {
-                return forbidden();
-            }
-            return match blobs.put_part(rondine::upload::UploadAt { bucket, key: &key, id }, number, req.body).await {
-                Ok(()) => RawResponse::new(StatusCode::OK),
-                Err(e) => e.into_response(),
+    }
+    if !blobs.presigner.verify(method, bucket, &key, exp, sig, now) {
+        return forbidden();
+    }
+    match method.as_str() {
+        "GET" if req.headers.contains_key("range") => {
+            let Some(range) = req.header_str("range").and_then(parse_range) else {
+                return ApiError::new(StatusCode::RANGE_NOT_SATISFIABLE, "unsupported Range header").into_response();
             };
-        }
-        if !blobs.presigner.verify(method, bucket, &key, exp, sig, self.now()) {
-            return forbidden();
-        }
-        match method.as_str() {
-            "GET" if req.headers.contains_key("range") => {
-                let Some(range) = req.header_str("range").and_then(parse_range) else {
-                    return ApiError::new(StatusCode::RANGE_NOT_SATISFIABLE, "unsupported Range header").into_response();
-                };
-                match blobs.get_range(bucket, &key, range).await {
-                    Ok(Some(r)) => {
-                        let end = r.start + r.bytes.len() as u64;
-                        let mut res = RawResponse::new(StatusCode::PARTIAL_CONTENT)
-                            .with_header("content-range", &format!("bytes {}-{}/{}", r.start, end.saturating_sub(1), r.total_size))
-                            .with_header("etag", &r.etag)
-                            .with_body(r.bytes);
-                        if let Some(ct) = &r.content_type {
-                            res = res.with_header("content-type", ct);
-                        }
-                        res
-                    }
-                    Ok(None) => ApiError::not_found("blob not found").into_response(),
-                    Err(e) if e.kind() == rondine::ErrorKind::Invalid => {
-                        ApiError::new(StatusCode::RANGE_NOT_SATISFIABLE, e.message()).into_response()
-                    }
-                    Err(e) => e.into_response(),
-                }
-            }
-            "GET" => match blobs.get(bucket, &key).await {
-                Ok(Some(b)) => {
-                    let mut res = RawResponse::new(StatusCode::OK).with_body(b.bytes).with_header("etag", &b.etag);
-                    if let Some(ct) = &b.content_type {
+            match blobs.get_range(bucket, &key, range).await {
+                Ok(Some(r)) => {
+                    let end = r.start + r.bytes.len() as u64;
+                    let mut res = RawResponse::new(StatusCode::PARTIAL_CONTENT)
+                        .with_header("content-range", &format!("bytes {}-{}/{}", r.start, end.saturating_sub(1), r.total_size))
+                        .with_header("etag", &r.etag)
+                        .with_body(r.bytes);
+                    if let Some(ct) = &r.content_type {
                         res = res.with_header("content-type", ct);
                     }
                     res
                 }
                 Ok(None) => ApiError::not_found("blob not found").into_response(),
-                Err(e) => e.into_response(),
-            },
-            "PUT" => {
-                let ct = req.header_str("content-type").map(str::to_owned);
-                match blobs.put(bucket, &key, req.body, ct).await {
-                    Ok(info) => RawResponse::new(StatusCode::OK).with_header("etag", &info.etag),
-                    Err(e) => e.into_response(),
+                Err(e) if e.kind() == rondine::ErrorKind::Invalid => {
+                    ApiError::new(StatusCode::RANGE_NOT_SATISFIABLE, e.message()).into_response()
                 }
+                Err(e) => e.into_response(),
             }
-            _ => forbidden(),
         }
+        "GET" => match blobs.get(bucket, &key).await {
+            Ok(Some(b)) => {
+                let mut res = RawResponse::new(StatusCode::OK).with_body(b.bytes).with_header("etag", &b.etag);
+                if let Some(ct) = &b.content_type {
+                    res = res.with_header("content-type", ct);
+                }
+                res
+            }
+            Ok(None) => ApiError::not_found("blob not found").into_response(),
+            Err(e) => e.into_response(),
+        },
+        "PUT" => {
+            let ct = req.header_str("content-type").map(str::to_owned);
+            match blobs.put(bucket, &key, req.body, ct).await {
+                Ok(info) => RawResponse::new(StatusCode::OK).with_header("etag", &info.etag),
+                Err(e) => e.into_response(),
+            }
+        }
+        _ => forbidden(),
     }
 }
 

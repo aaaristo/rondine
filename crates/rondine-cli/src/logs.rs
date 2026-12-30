@@ -9,6 +9,7 @@ pub struct Options {
     pub since: String,
     pub level: Option<String>,
     pub trace: Option<String>,
+    pub run: Option<String>,
     pub follow: bool,
 }
 
@@ -45,9 +46,17 @@ pub fn parse_trace(s: &str) -> Result<String, String> {
     ok.then(|| s.to_ascii_lowercase()).ok_or_else(|| format!("`{s}` is not a trace ID (32 hexadecimal digits)"))
 }
 
+/// Which lines to show.
+#[derive(Default, Clone, Copy)]
+pub struct Wanted<'a> {
+    /// The lowest one.
+    pub level: Option<Level>,
+    pub run: Option<&'a str>,
+}
+
 /// Lines without a level come from the cloud or from a crash, so a level doesn't hide them.
-fn wanted(line: &Stored, level: Option<Level>) -> bool {
-    level.is_none_or(|want| line.level.is_none_or(|l| l >= want))
+fn wanted(line: &Stored, w: Wanted<'_>) -> bool {
+    w.level.is_none_or(|want| line.level.is_none_or(|l| l >= want)) && w.run.is_none_or(|run| line.fields.get("run").is_some_and(|r| r == run))
 }
 
 fn format(target: &str, width: usize, line: &Stored) -> String {
@@ -63,11 +72,11 @@ pub struct Printer {
 
 impl Printer {
     /// The new lines of all targets, in order of time.
-    pub fn next(&mut self, mut lines: Vec<(String, Stored)>, level: Option<Level>, width: usize) -> Vec<String> {
+    pub fn next(&mut self, mut lines: Vec<(String, Stored)>, want: Wanted<'_>, width: usize) -> Vec<String> {
         lines.sort_by_key(|(_, l)| l.time);
         lines
             .into_iter()
-            .filter(|(target, l)| wanted(l, level) && (l.id.is_empty() || self.seen.insert((target.clone(), l.id.clone()))))
+            .filter(|(target, l)| wanted(l, want) && (l.id.is_empty() || self.seen.insert((target.clone(), l.id.clone()))))
             .map(|(target, l)| format(&target, width, &l))
             .collect()
     }
@@ -104,11 +113,15 @@ mod tests {
         let mut p = Printer::default();
         let all = || vec![("aws".to_owned(), line(2000, "b", "error")), ("gcp-eu".to_owned(), line(1000, "a", "info")), ("gcp-eu".to_owned(), line(3000, "b", "info"))];
         assert_eq!(
-            p.next(all(), None, 6),
+            p.next(all(), Wanted::default(), 6),
             ["1970-01-01 00:00:01.000  gcp-eu  INFO  a trace=t", "1970-01-01 00:00:02.000  aws     ERROR b trace=t", "1970-01-01 00:00:03.000  gcp-eu  INFO  b trace=t"]
         );
-        assert!(p.next(all(), None, 6).is_empty());
+        assert!(p.next(all(), Wanted::default(), 6).is_empty());
         let crash = Stored::new(Timestamp::from_millis(0), "c", json!("panicked"));
-        assert_eq!(Printer::default().next([all(), vec![("aws".into(), crash)]].concat(), Some(Level::Error), 3).len(), 2);
+        let errors = Wanted { level: Some(Level::Error), run: None };
+        assert_eq!(Printer::default().next([all(), vec![("aws".into(), crash)]].concat(), errors, 3).len(), 2);
+        let of_run = Stored::new(Timestamp::from_millis(0), "d", json!({ "level": "info", "message": "m", "run": "a-1" }));
+        let run = |id| Printer::default().next([all(), vec![("aws".into(), of_run.clone())]].concat(), Wanted { level: None, run: Some(id) }, 3).len();
+        assert_eq!((run("a-1"), run("a-2")), (1, 0));
     }
 }

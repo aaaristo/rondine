@@ -106,6 +106,10 @@ impl GcpPlatform {
 }
 
 impl Platform for GcpPlatform {
+    fn jobs(&self) -> Option<Arc<dyn rondine::jobs::JobRunner>> {
+        let base = self.bindings.jobs.clone()?;
+        Some(Arc::new(crate::jobs::CloudRunJobs { rest: self.rest.clone(), base }))
+    }
     fn fetch(&self, req: rondine::fetch::FetchRequest) -> rondine::BoxFuture<'static, rondine::Result<rondine::fetch::FetchResponse>> {
         rondine_fetch::fetch(req)
     }

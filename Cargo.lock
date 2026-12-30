@@ -2967,6 +2967,7 @@ dependencies = [
  "rondine-azure",
  "rondine-cloudflare",
  "rondine-gcp",
+ "rondine-jobs",
  "rondine-workflows",
  "serde",
  "serde_json",
@@ -2989,6 +2990,7 @@ dependencies = [
  "rondine",
  "rondine-cloudflare",
  "rondine-conformance",
+ "rondine-fetch",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -3005,6 +3007,7 @@ dependencies = [
  "async-trait",
  "futures",
  "rondine",
+ "rondine-jobs",
  "rondine-workflows",
  "serde",
  "serde_json",
@@ -3023,9 +3026,12 @@ dependencies = [
 name = "rondine-fetch"
 version = "0.0.11"
 dependencies = [
+ "flate2",
  "futures",
  "reqwest 0.12.28",
  "rondine",
+ "serde_json",
+ "sha2 0.10.9",
  "tokio",
 ]
 
@@ -3036,7 +3042,6 @@ dependencies = [
  "async-trait",
  "base64 0.22.1",
  "bytes",
- "flate2",
  "futures",
  "getrandom 0.2.17",
  "http-body-util",
@@ -3053,6 +3058,23 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.10.9",
+ "tokio",
+]
+
+[[package]]
+name = "rondine-jobs"
+version = "0.0.11"
+dependencies = [
+ "async-trait",
+ "bytes",
+ "futures",
+ "rondine",
+ "rondine-fetch",
+ "rondine-local",
+ "rondine-macros",
+ "rondine-workflows",
+ "serde",
+ "serde_json",
  "tokio",
 ]
 

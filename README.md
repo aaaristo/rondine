@@ -53,6 +53,7 @@ pub fn app() -> App {
 | Queues | SQS | Storage Queues | Pub/Sub, Cloud Tasks | Queues | SQLite |
 | Cron | EventBridge Scheduler | timer triggers | Cloud Scheduler | Cron Triggers | built in |
 | Secrets | Secrets Manager | Key Vault | Secret Manager | Workers secrets | JSON file |
+| Long jobs | ECS on Fargate | Container Apps jobs | Cloud Run jobs | Containers | in the same process |
 
 ## Get started
 
@@ -107,7 +108,8 @@ enforced locally, and tests need no cloud account.
 | `rondine up <env> [--artifact <id>]` | Shows the changes, asks, then applies them |
 | `rondine status <env>` | Shows what is deployed |
 | `rondine metrics <env> [--since 2h]` | Shows runs, failures, durations and queues, as each cloud measures them |
-| `rondine logs <env> [--since 2h] [--level error] [--trace <id>] [--follow]` | Shows the log lines of every target, in order of time |
+| `rondine logs <env> [--since 2h] [--level error] [--trace <id>] [--run <id>] [--follow]` | Shows the log lines of every target, in order of time |
+| `rondine jobs list <env>` | Shows the runs of long jobs; `show`, `again`, `cancel` and `clean` work on one |
 | `rondine workflows list <env>` | Shows the runs of durable workflows; `show`, `pause`, `resume`, `retry` and `cancel` work on one |
 | `rondine restore <env> --to "2026-12-28 14:00"` | Restores the tables, as they were then (UTC), into a new copy |
 | `rondine repoint <env> --data <copy>` | Makes the app use a restored copy; `--data original` goes back |
@@ -137,7 +139,7 @@ Deploying reads the target account and applies only the differences. There is no
 file: deterministic names and `rondine:*` tags on every resource are the state. The
 binaries are compiled for Linux in a container (arm64 for Lambda, amd64 for Azure
 Functions and Cloud Run), so Docker is needed for `preview` and `up`; Cloudflare Workers
-are built natively to WASM with tools installed under `.rondine/tools`. Sign-in uses
+are built natively to WASM with tools installed under `.rondine/tools`, and need Docker only for long jobs. Sign-in uses
 each provider's own tool (`aws login` or `aws sso login`, `az login`, `gcloud auth login`, `cf auth login`).
 
 For Cloudflare, `rondine login` installs its CLI `cf` under `.rondine/tools`. Each command then has `cf` create an
@@ -652,6 +654,75 @@ your tests.
 Inputs and results can have 128 KB, results of steps 350 KB, events 64 KB; a step can take 9 minutes. Finished
 runs are kept for 30 days. A run stays in the region that started it.
 
+## Long jobs
+
+A function has minutes and little memory. For work that needs hours, or 8 GB of it, add the crate
+`rondine-jobs`. A job runs in a container of its own until it is finished, and nothing runs in between:
+
+```rust
+use rondine_jobs::prelude::*;
+
+#[job(size = "large")]
+async fn clean(job: Job, options: Options) -> Result<Summary> {
+    let mut rows = job.open("export.csv").await?;
+    let mut out = job.create("rows.jsonl").await?;
+    let mut count = 0;
+    while let Some(line) = rows.line().await? {
+        out.write(convert(&line, &options)?).await?;
+        count += 1;
+    }
+    out.finish().await?;
+    Ok(Summary { count })
+}
+
+async fn cleaned(ctx: Ctx, run: Info<Summary>) -> Result<()> { .. }   // in the app, when a run has ended
+
+App::new("shop").jobs(jobs![clean.on_end(cleaned)])
+
+// in any handler
+ctx.job(clean).start_plan("import-2026-12", clean.input(&options).file_in("export.csv", &upload)).await?;
+```
+
+**Files in, files out.** A job has no access to tables, queues or buckets. The app names the files it reads,
+and uses what it writes. So half-finished work never reaches the tables, and a second try does the same work.
+
+- Sizes: `small` (1 processor, 2 GB, the default), `medium` (2 and 4 GB) and `large` (4 and 8 GB).
+- An output file appears when it is finished: in the place given with `.file_out(name, &file)`, or else in the
+  bucket `jobs` until `ctx.job(clean).clean_up(id)` deletes it.
+- Input, result and checkpoints are JSON of up to 350 KB. Everything larger is a file.
+- A run ends as `Completed`, `Failed`, `Interrupted`, `TimedOut` or `Cancelled`. `Interrupted` means that the
+  container disappeared, which can happen on every cloud and says nothing about the job.
+- `clean.input(&options).attempts(3)` starts again after an interruption or a temporary error, and
+  `ctx.job(clean).again(id)` whenever you want. The next attempt gets the last `job.save_checkpoint(&position)`
+  and the files that are finished.
+- There is no time limit unless you set one with `.timeout(d)`. Only Google Cloud has one of its own, 7 days.
+- `ctx.job(clean)` also has `start`, `get` and `cancel`. `job.stopping().await` lets a job tidy up in its last seconds.
+
+`rondine up` creates what the jobs need, the image included, and `rondine down` deletes it. `rondine logs` shows the
+lines of the containers too, with `--run <id>` only those of one run. Some things to know:
+
+- **AWS**: the containers run in the default VPC of the region, with a public address for requests to the internet
+  and no open ports.
+- **Azure**: the registry for the image costs a few dollars a month, also while no job runs. The first deployment
+  with jobs takes some minutes longer.
+- **Google Cloud**: for some minutes after the first deployment, jobs can start late, because new permissions take
+  time to work everywhere.
+- **Cloudflare**: needs the Workers Paid plan. The first deployment with jobs can take some minutes longer. An API
+  token of your own needs the permission "Workers Containers Write".
+
+In a workflow, one line runs a job and waits for it, for hours if needed, while the workflow itself doesn't run:
+
+```rust
+let done = wf.job("clean", clean.input(&options).file_in("export.csv", &upload).attempts(3)).await?;
+let rows = done.file("rows.jsonl")?.clone();
+wf.step("save", move |s| save_rows(s, rows.clone())).await?;
+wf.step("clean up", move |s| { let id = done.id.clone(); async move { s.job(clean).clean_up(&id).await } }).await?;
+```
+
+A workflow that ends or is cancelled cancels its jobs, and `retry` lets a failed job go on from its checkpoint.
+
+In tests, `rt.drain_jobs().await?` waits for the jobs, and `rt.kill_jobs()` ends them like a broken machine.
+
 ## Language models
 
 Add the crate `rondine-models` to ask a language model, or to turn texts into vectors:
@@ -792,6 +863,7 @@ Schedules use 5-field cron in UTC, and idle SSE streams get a keep-alive every 1
 | `crates/rondine` | Core types, traits and limits. The only rondine dependency of app code. No provider SDKs, no web framework, no async runtime. |
 | `crates/rondine-macros` | `#[derive(Entity, KeyPart, Bucket, Message)]`, `#[endpoint]`, `#[on_change]`, `#[on_message]`, `#[on_upload]`, `#[schedule]` |
 | `crates/rondine-workflows` | Durable workflows, built only on what `crates/rondine` offers |
+| `crates/rondine-jobs` | Long jobs in containers of their own, with files in and files out |
 | `crates/rondine-models` | Language and embedding models, with the provider chosen per environment |
 | `crates/rondine-local` | Local adapter: one process per region, SQLite and the filesystem, replication between local regions, chaos mode. In-memory mode for tests. |
 | `crates/rondine-conformance` | Behaviour every adapter must show. A feature joins the core only when every adapter passes. |

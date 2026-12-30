@@ -264,17 +264,22 @@ pub fn build_worker(crate_dir: &Path, target_dir: &Path, tools: &Tools) -> Resul
     Ok(crate_dir.join("build"))
 }
 
+/// The file name of the containers' program next to the modules.
+pub const PROGRAM: &str = "job";
+
 /// The modules of a script upload.
 #[derive(Debug, Clone)]
 pub struct Bundle {
     pub main_module: String,
     pub modules: Vec<Part>,
-    /// SHA-256 over every module; stored in the script's deployment marker.
+    /// The program of the containers, for apps with jobs: a static executable for amd64.
+    pub program: Option<Vec<u8>>,
+    /// SHA-256 over every module and the program; stored in the script's deployment marker.
     pub hash: String,
 }
 
 impl Bundle {
-    /// Reads a directory written by `wrangler deploy --dry-run --outdir`.
+    /// Reads a directory written by `wrangler deploy --dry-run --outdir`, and [`PROGRAM`] if it is there too.
     pub fn from_dir(dir: &Path) -> Result<Self> {
         let mut modules = Vec::new();
         let entries = std::fs::read_dir(dir).map_err(|e| Error::internal(format!("{}: {e}", dir.display())))?;
@@ -298,8 +303,15 @@ impl Bundle {
             h.update([0]);
             h.update(&m.bytes);
         }
+        let at = dir.join(PROGRAM);
+        let program = if at.exists() { Some(std::fs::read(&at).map_err(|e| Error::internal(format!("{}: {e}", at.display())))?) } else { None };
+        if let Some(p) = &program {
+            h.update(PROGRAM);
+            h.update([0]);
+            h.update(p);
+        }
         let hash = h.finalize().iter().take(16).map(|b| format!("{b:02x}")).collect();
-        Ok(Bundle { main_module: "index.js".into(), modules, hash })
+        Ok(Bundle { main_module: "index.js".into(), modules, program, hash })
     }
 }
 
@@ -366,7 +378,11 @@ mod tests {
         std::fs::write(dir.join("abc-index_bg.wasm"), [0, 97, 115, 109]).unwrap();
         std::fs::write(dir.join("index.js.map"), "{}").unwrap();
         let b = Bundle::from_dir(&dir).unwrap();
+        std::fs::write(dir.join(PROGRAM), "ELF").unwrap();
+        let with = Bundle::from_dir(&dir).unwrap();
         std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!((b.program, with.program.as_deref()), (None, Some(&b"ELF"[..])));
+        assert!(with.modules.len() == 2 && with.hash != b.hash);
         assert_eq!(b.modules.len(), 2);
         assert_eq!(b.modules[0].content_type, "application/wasm");
         assert_eq!(b.hash.len(), 32);

@@ -12,6 +12,7 @@ rust-version.workspace = true
 
 [dependencies]
 rondine.workspace = true
+rondine-jobs.workspace = true
 rondine-workflows.workspace = true
 async-trait.workspace = true
 futures.workspace = true

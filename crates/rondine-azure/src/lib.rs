@@ -57,6 +57,7 @@ pub mod provision;
 pub mod pump;
 pub mod queues;
 pub mod storage;
+mod jobs;
 mod util;
 
 pub use bindings::{env_key, Bindings, CONTRACT};
@@ -69,6 +70,10 @@ use std::sync::Arc;
 /// Custom handler entry point: serves the Functions host on `127.0.0.1:$FUNCTIONS_CUSTOMHANDLER_PORT`.
 /// Configuration comes from the app settings the provisioner sets.
 pub fn run(app: App) {
+    // the same program is also the container of a job
+    if std::env::var_os(rondine::jobs::JOB_VAR).is_some() {
+        return rondine_fetch::job::run(app);
+    }
     let rt = match tokio::runtime::Builder::new_multi_thread().enable_all().build() {
         Ok(rt) => rt,
         Err(e) => {

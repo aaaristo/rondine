@@ -38,13 +38,17 @@ pub async fn ensure_retention(logs: &aws_sdk_cloudwatchlogs::Client, group: &str
     }
     if have.is_none() {
         // Lambda would create it with the first line, to be kept forever
-        match logs.create_log_group().log_group_name(group).send().await {
-            Err(e) if !e.as_service_error().is_some_and(|e| e.is_resource_already_exists_exception()) => return Err(err("CreateLogGroup")(e)),
-            _ => {}
-        }
+        ensure_group(logs, group).await?;
     }
     logs.put_retention_policy().log_group_name(group).retention_in_days(days as i32).send().await.map_err(err("PutRetentionPolicy"))?;
     Ok(true)
+}
+
+pub(super) async fn ensure_group(logs: &aws_sdk_cloudwatchlogs::Client, group: &str) -> Result<()> {
+    match logs.create_log_group().log_group_name(group).send().await {
+        Err(e) if !e.as_service_error().is_some_and(|e| e.is_resource_already_exists_exception()) => Err(err("CreateLogGroup")(e)),
+        _ => Ok(()),
+    }
 }
 
 /// Returns whether there was a log group.

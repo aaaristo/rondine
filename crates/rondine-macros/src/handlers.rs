@@ -351,9 +351,9 @@ pub fn schedule(attr: TokenStream, item: TokenStream) -> Result<TokenStream> {
 }
 
 /// `Result<T>` or `Result<T, E>` → `T`.
-fn ok_type(func: &ItemFn) -> Result<Type> {
-    let wrong = "a workflow returns `Result<T>`";
-    let syn::ReturnType::Type(_, ty) = &func.sig.output else { return Err(Error::new_spanned(&func.sig, wrong)) };
+fn ok_type(func: &ItemFn, what: &str) -> Result<Type> {
+    let wrong = format!("a {what} returns `Result<T>`");
+    let syn::ReturnType::Type(_, ty) = &func.sig.output else { return Err(Error::new_spanned(&func.sig, &wrong)) };
     generic_of(ty, "Result").cloned().ok_or_else(|| Error::new_spanned(ty, wrong))
 }
 
@@ -374,7 +374,7 @@ pub fn workflow(attr: TokenStream, item: TokenStream) -> Result<TokenStream> {
     if !(1..=40).contains(&stored.value().len()) || !stored.value().bytes().all(valid) {
         return Err(Error::new_spanned(&stored, "a workflow name has 1 to 40 characters of [a-z0-9-]"));
     }
-    let (wf, input, output) = (&tys[0], &tys[1], ok_type(&func)?);
+    let (wf, input, output) = (&tys[0], &tys[1], ok_type(&func, "workflow")?);
     let def = struct_and_call(&func);
     Ok(quote! {
         #def
@@ -385,6 +385,53 @@ pub fn workflow(attr: TokenStream, item: TokenStream) -> Result<TokenStream> {
             type Output = #output;
             fn run(wf: #wf, input: Self::Input) -> ::rondine::BoxFuture<'static, ::rondine::Result<Self::Output>> {
                 ::std::boxed::Box::pin(async move { #name::call(wf, input).await.map_err(::std::convert::Into::into) })
+            }
+        }
+    })
+}
+
+pub fn job(attr: TokenStream, item: TokenStream) -> Result<TokenStream> {
+    let func: ItemFn = syn::parse2(item)?;
+    let tys = handler_args(&func, "job")?;
+    if tys.len() != 2 {
+        return Err(Error::new_spanned(&func.sig.inputs, "job functions take exactly two arguments: `(job: Job, input: YourInput)`"));
+    }
+    let name = &func.sig.ident;
+    let mut stored = LitStr::new(&name.to_string().replace('_', "-"), name.span());
+    let mut size = quote!(Small);
+    for nv in Punctuated::<syn::MetaNameValue, Token![,]>::parse_terminated.parse2(attr)? {
+        let Expr::Lit(syn::ExprLit { lit: syn::Lit::Str(s), .. }) = &nv.value else {
+            return Err(Error::new_spanned(&nv.value, "expected a string"));
+        };
+        if nv.path.is_ident("name") {
+            stored = s.clone();
+        } else if nv.path.is_ident("size") {
+            size = match s.value().as_str() {
+                "small" => quote!(Small),
+                "medium" => quote!(Medium),
+                "large" => quote!(Large),
+                _ => return Err(Error::new_spanned(s, "a job is \"small\", \"medium\" or \"large\"")),
+            };
+        } else {
+            return Err(Error::new_spanned(&nv.path, "expected `name = \"...\"` or `size = \"...\"`"));
+        }
+    }
+    let valid = |b: u8| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-';
+    if !(1..=40).contains(&stored.value().len()) || !stored.value().bytes().all(valid) {
+        return Err(Error::new_spanned(&stored, "a job name has 1 to 40 characters of [a-z0-9-]"));
+    }
+    let (job, input, output) = (&tys[0], &tys[1], ok_type(&func, "job")?);
+    let def = struct_and_call(&func);
+    Ok(quote! {
+        #def
+
+        impl ::rondine_jobs::JobFn for #name {
+            const NAME: &'static str = #stored;
+            const SIZE: ::rondine_jobs::Size = ::rondine_jobs::Size::#size;
+            type Input = #input;
+            type Output = #output;
+            fn run(job: #job, input: Self::Input) -> ::rondine::BoxFuture<'static, ::rondine::Result<Self::Output>> {
+                ::std::boxed::Box::pin(async move { #name::call(job, input).await.map_err(::std::convert::Into::into) })
             }
         }
     })

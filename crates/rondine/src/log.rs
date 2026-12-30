@@ -140,6 +140,7 @@ pub struct Line {
     pub time: Timestamp,
     pub level: Level,
     pub message: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
     pub trace: String,
     #[serde(flatten)]
     pub fields: Map<String, Value>,

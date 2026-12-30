@@ -6,7 +6,7 @@ the last section too.
 
 ## Rules
 
-1. The app crate depends on `rondine` and `serde`, `rondine-workflows` if it has workflows, plus pure-logic
+1. The app crate depends on `rondine` and `serde`, `rondine-workflows` or `rondine-jobs` if it has those, plus pure-logic
    crates if needed. Never add a
    cloud SDK, a web framework, an HTTP client or `tokio` to it. `tokio` and `rondine-local` are
    dev-dependencies, for tests.
@@ -335,6 +335,22 @@ crate `rondine-workflows` (`use rondine_workflows::prelude::*;`) instead of stat
   data. `pause`, `resume`, `retry` and `cancel` change a live run: only do it if the user asked;
 - a loop without end finishes each round with `return wf.restart(&state)`.
 In tests: `rt.advance(d)`, `rt.tick(rondine_workflows::SCHEDULE).await?`, `rt.drain().await?`.
+
+**Long jobs:** for work that can't be split into pieces of 9 minutes, or needs up to 8 GB of memory, use the crate
+`rondine-jobs` (`use rondine_jobs::prelude::*;`). `#[job(size = "large")] async fn clean(job: Job, input: Options) ->
+Result<Summary>`, registered with `.jobs(jobs![clean.on_end(cleaned)])`, all in one call; `cleaned` is
+`async fn(Ctx, Info<Summary>) -> Result<()>`, runs in the app at the end of every run and must be idempotent.
+Start it with `ctx.job(clean).start_plan(id, clean.input(&options).file_in("in.csv", &blob_ref)).await?`.
+- A job has no `ctx`: prepare its files before, and write to tables in `on_end`. In the job: `job.open(name)` with
+  `line()`, `chunk()`, `read_at(start, len)`; `job.create(name)` with `write(..)` and `finish()`.
+- Save progress with `job.save_checkpoint(&x)` after a file is finished, and begin with `job.checkpoint::<T>()?`. Only
+  finished files survive an interruption, so write several if the work is long.
+- `Interrupted` is normal: use `clean.input(&options).attempts(3)`. A job without it is tried once.
+- In a workflow use `let done = wf.job("clean", clean.input(&options).attempts(3)).await?` instead of `on_end`, then steps
+  that use `done.output` and `done.file("rows.jsonl")?`, and a last step with `s.job(clean).clean_up(&id)`.
+- Delete working files with `clean_up(id)` when they are no longer needed; nothing else does.
+- Wait with `job.sleep(d).await`: the crate must also compile for WebAssembly, so don't use an async runtime directly.
+In tests: `rt.drain_jobs().await?`, `rt.kill_jobs()`, and `rt.tick(rondine_jobs::SCHEDULE).await?`.
 
 **Browsers (CORS):** if a website on another address calls the API, list it per environment in the
 deploy crate: `Env::new().allow_origins(["https://app.acme.com"])` (scheme, host and port only, no

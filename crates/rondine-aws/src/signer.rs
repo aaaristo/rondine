@@ -1,4 +1,5 @@
-//! Requests to Amazon Bedrock, signed with the function's own role.
+//! Requests signed with the function's own role, to services the adapter has no SDK for: an SDK would make every
+//! app larger.
 
 use aws_credential_types::provider::{ProvideCredentials, SharedCredentialsProvider};
 use aws_sigv4::http_request::{sign, SignableBody, SignableRequest, SigningSettings};
@@ -11,6 +12,8 @@ use std::time::SystemTime;
 pub(crate) struct Signer {
     region: Option<String>,
     credentials: Option<SharedCredentialsProvider>,
+    /// An emulator.
+    endpoint: Option<String>,
 }
 
 fn internal(what: &str, e: impl std::fmt::Display) -> Error {
@@ -19,28 +22,39 @@ fn internal(what: &str, e: impl std::fmt::Display) -> Error {
 
 impl Signer {
     pub fn new(sdk: &aws_config::SdkConfig) -> Self {
-        Signer { region: sdk.region().map(|r| r.to_string()), credentials: sdk.credentials_provider() }
+        Signer { region: sdk.region().map(|r| r.to_string()), credentials: sdk.credentials_provider(), endpoint: sdk.endpoint_url().map(str::to_owned) }
     }
 
-    /// `req.url` is the path. The signature is valid for five minutes, so every attempt needs a new one.
+    /// For Amazon Bedrock. `req.url` is the path. The signature is valid for five minutes, so every attempt needs a
+    /// new one.
     pub async fn sign(&self, req: FetchRequest) -> Result<FetchRequest> {
+        self.sign_at("bedrock", None, "bedrock-runtime", req).await
+    }
+
+    /// For any `service`, as signatures call it, whose address starts with `host`.
+    pub async fn sign_for(&self, service: &str, host: &str, req: FetchRequest) -> Result<FetchRequest> {
+        self.sign_at(service, self.endpoint.as_deref(), host, req).await
+    }
+
+    async fn sign_at(&self, service: &str, endpoint: Option<&str>, host: &str, req: FetchRequest) -> Result<FetchRequest> {
         let (Some(region), Some(credentials)) = (&self.region, &self.credentials) else {
-            return Err(Error::internal("Bedrock needs a Region and credentials"));
+            return Err(Error::internal("requests to AWS need a Region and credentials"));
         };
         let credentials = credentials.provide_credentials().await.map_err(|e| Error::unavailable(format!("AWS credentials: {e}")))?;
-        signed(req, region, credentials, SystemTime::now())
+        let base = endpoint.map_or_else(|| format!("https://{host}.{region}.amazonaws.com"), |e| e.trim_end_matches('/').to_owned());
+        signed(req, (service, &base), region, credentials, SystemTime::now())
     }
 }
 
-fn signed(mut req: FetchRequest, region: &str, credentials: aws_credential_types::Credentials, now: SystemTime) -> Result<FetchRequest> {
-    req.url = format!("https://bedrock-runtime.{region}.amazonaws.com{}", req.url);
+fn signed(mut req: FetchRequest, (service, base): (&str, &str), region: &str, credentials: aws_credential_types::Credentials, now: SystemTime) -> Result<FetchRequest> {
+    req.url = format!("{base}{}", req.url);
     // a signature is only good for this address
     req.follow_redirects = false;
     let identity = credentials.into();
     let params = SigningParams::builder()
         .identity(&identity)
         .region(region)
-        .name("bedrock")
+        .name(service)
         .time(now)
         .settings(SigningSettings::default())
         .build()
@@ -68,7 +82,7 @@ mod tests {
         let headers = HeaderMap::from_iter([(rondine::http::header::CONTENT_TYPE, HeaderValue::from_static("application/json"))]);
         let req = FetchRequest { method: Method::POST, url: "/openai/v1/chat/completions".into(), headers, body: "{}".into(), timeout: Duration::from_secs(1), follow_redirects: true, service: None };
         let credentials = aws_credential_types::Credentials::new("AKID", "secret", Some("session".into()), None, "test");
-        let at = |s| signed(req.clone(), "eu-north-1", credentials.clone(), SystemTime::UNIX_EPOCH + Duration::from_secs(s)).unwrap();
+        let at = |s| signed(req.clone(), ("bedrock", "https://bedrock-runtime.eu-north-1.amazonaws.com"), "eu-north-1", credentials.clone(), SystemTime::UNIX_EPOCH + Duration::from_secs(s)).unwrap();
         let first = at(1_800_000_000);
         assert_eq!(first.url, "https://bedrock-runtime.eu-north-1.amazonaws.com/openai/v1/chat/completions");
         let auth = first.headers["authorization"].to_str().unwrap();

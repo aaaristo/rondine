@@ -28,6 +28,12 @@ impl Presigner {
         *self.base_url.write().unwrap_or_else(|p| p.into_inner()) = url;
     }
 
+    /// The path and query of a URL that this process serves itself.
+    pub fn own_path(&self, url: &str) -> Option<String> {
+        let base = self.base_url.read().unwrap_or_else(|p| p.into_inner());
+        url.strip_prefix(base.as_str()).filter(|p| p.starts_with(crate::serve::BLOB_PREFIX)).map(str::to_owned)
+    }
+
     fn mac(&self, method: &str, bucket: &str, key: &str, exp: i64) -> Hmac<Sha256> {
         let mut mac = Hmac::<Sha256>::new_from_slice(&self.secret).expect("HMAC accepts any key length");
         mac.update(format!("{method}\n{bucket}\n{key}\n{exp}").as_bytes());

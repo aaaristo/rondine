@@ -18,6 +18,7 @@ pub struct LocalPlatform {
     pub(crate) docs: Arc<SqliteDocStore>,
     pub(crate) blobs: Arc<SqliteBlobStore>,
     pub(crate) queues: Arc<SqliteQueue>,
+    pub(crate) jobs: Arc<crate::jobs::LocalJobs>,
     pub(crate) region: String,
     pub(crate) clock: Clock,
     /// Defaults the app declared with `.var_or(..)`.
@@ -51,6 +52,9 @@ impl Platform for LocalPlatform {
     }
     fn queues(&self) -> Arc<dyn QueueStore> {
         self.queues.clone()
+    }
+    fn jobs(&self) -> Option<Arc<dyn rondine::jobs::JobRunner>> {
+        Some(self.jobs.clone())
     }
     fn region(&self) -> &str {
         &self.region

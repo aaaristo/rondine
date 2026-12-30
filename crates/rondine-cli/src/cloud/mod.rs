@@ -32,7 +32,8 @@ pub enum Command {
     Status,
     Logs(logs::Options),
     Metrics { since: String },
-    Workflows(crate::workflows::Asked),
+    /// `rondine workflows` and `rondine jobs`.
+    Operate(Box<dyn Asks>),
     Down { yes: bool, delete_data: bool },
     Login,
     SecretSet { name: String },
@@ -63,6 +64,15 @@ fn s<E: std::fmt::Display>(e: E) -> String {
     e.to_string()
 }
 
+/// A question to a deployed app, and how its answer is shown.
+pub trait Asks {
+    fn is_list(&self) -> bool;
+    /// What to ask the user before doing it.
+    fn question(&self) -> Option<String>;
+    fn operation(&self) -> Result<rondine::operate::Operation, String>;
+    fn print(&self, answer: serde_json::Value, now: rondine::Timestamp) -> Result<Vec<String>, String>;
+}
+
 // ---------------------------------------------------------------------- run
 
 pub fn run(p: &Project, cmd: Command, sel: Selection) -> Result<(), String> {
@@ -87,7 +97,7 @@ pub fn run(p: &Project, cmd: Command, sel: Selection) -> Result<(), String> {
         Command::Rollback { to, yes } => restore::rollback(&rt, &app, &env, to, yes),
         Command::Restore { to, yes } => restore::restore(&rt, manifest, &app, &env, to, yes),
         Command::Status => observe::status(&rt, &app, &env),
-        Command::Workflows(asked) => observe::workflows(&rt, &app, &env, asked),
+        Command::Operate(asked) => observe::operate(&rt, &app, &env, &*asked),
         Command::Metrics { since } => observe::metrics(&rt, manifest, &app, &env, since),
         Command::Logs(o) => observe::logs(&rt, &app, &env, o),
         Command::Down { yes, delete_data } => deploy::down(&rt, p, manifest, &app, &env, yes, delete_data),

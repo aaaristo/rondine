@@ -6,6 +6,7 @@ use super::events::{apply_trigger, delete_trigger, plan_trigger};
 use super::function::{apply_service, code_label, delete_repository, delete_service, ensure_repository, plan_repository, plan_service, run_service};
 use super::image::{self, ContainerImage};
 use super::permissions::{apply_permissions, delete_permissions, ensure_service_account, plan_access, plan_models_role, plan_service_accounts, uses_vertex};
+use super::jobs;
 use super::uploads::{apply_uploads, plan_uploads};
 use super::queues::{apply_push_subscriptions, apply_queues, delete_push_subscriptions, delete_queues, plan_orphan_topics, plan_queues};
 use super::restore;
@@ -362,6 +363,7 @@ pub async fn plan(c: &Clients, t: &TargetSpec, m: &ManifestSpec, artifact_hash: 
     plan_secrets(c, &x, m, &mut steps).await?;
     plan_repository(c, &x, &mut steps).await?;
     plan_service(c, &x, m, artifact_hash, &mut steps).await?;
+    jobs::plan(c, &x, m, artifact_hash, &mut steps).await?;
     plan_trigger(c, &x, m, &mut steps).await?;
     plan_schedules(c, &x, m, &mut steps).await?;
     plan_orphan_topics(c, &x, m, &enabled, &mut steps).await?;
@@ -464,6 +466,7 @@ pub async fn apply(c: &Clients, t: &TargetSpec, m: &ManifestSpec, artifact: &Art
     // before the app switches: if this stops halfway, the next `up` finishes it
     restore::set_in_use(c, &x, log).await?;
 
+    jobs::apply(c, &x, m, &image_ref, &artifact.hash, log).await?;
     // the service (before the grants and event sources that point at it)
     apply_service(c, &x, m, &image_ref, artifact, log).await?;
 
@@ -472,6 +475,8 @@ pub async fn apply(c: &Clients, t: &TargetSpec, m: &ManifestSpec, artifact: &Art
     apply_permissions(c, &x, m, log).await?;
     apply_trigger(c, &x, m, log).await?;
     apply_schedules(c, &x, m, log).await?;
+    // now that nothing starts them any more
+    jobs::delete(c, &x, &jobs::sizes(m), log).await?;
     Ok(Outputs { url: Some(x.service_url()), image: Some(image_ref) })
 }
 
@@ -522,6 +527,7 @@ pub async fn down(c: &Clients, t: &TargetSpec, m: &ManifestSpec, delete_data: bo
     delete_push_subscriptions(c, &x, m, log).await?;
     // the service
     delete_service(c, &x, log).await?;
+    jobs::delete(c, &x, &[], log).await?;
     // project-level grants of our accounts and those on the apps it calls, then the accounts
     delete_permissions(c, &x, m, log).await?;
     if !delete_data {
@@ -550,6 +556,7 @@ pub(super) mod tests {
         ManifestSpec {
             calls: vec![],
             models: vec![],
+            jobs: vec![],
             app: "orders".into(),
             tables: vec![
                 TableSpec { name: "orders".into(), indexes: vec![IndexSpec { name: "by_status".into() }] },

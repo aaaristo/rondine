@@ -36,6 +36,7 @@ pub struct App {
     schedules: Vec<ScheduleDef>,
     vars: Vec<VarDescriptor>,
     secrets: Vec<SecretDescriptor>,
+    jobs: Vec<crate::jobs::JobDef>,
     calls: Vec<&'static str>,
     models: Vec<crate::hosted::ModelInfo>,
     assets: crate::assets::Assets,
@@ -58,6 +59,7 @@ impl App {
             schedules: Vec::new(),
             vars: Vec::new(),
             secrets: Vec::new(),
+            jobs: Vec::new(),
             calls: Vec::new(),
             models: Vec::new(),
             assets: Default::default(),
@@ -189,6 +191,17 @@ impl App {
 
     pub fn bucket_descriptors(&self) -> &[BucketDescriptor] {
         &self.buckets
+    }
+
+    /// Registers a job. `rondine-jobs` does this for apps.
+    #[doc(hidden)]
+    pub fn job(mut self, job: crate::jobs::JobDef) -> Self {
+        self.jobs.push(job);
+        self
+    }
+
+    pub fn job_defs(&self) -> &[crate::jobs::JobDef] {
+        &self.jobs
     }
 
     /// Notes that a declared variable chooses a model. `rondine-models` does this for apps.

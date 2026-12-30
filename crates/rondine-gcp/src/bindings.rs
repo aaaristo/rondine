@@ -75,6 +75,7 @@ impl Endpoints {
 /// | `RONDINE_OPERATE` | collection id of the tickets that let the `rondine` command operate the app |
 /// | `RONDINE_CHANGE_TABLES` | comma-separated logical tables that feed the outbox (unset: all) |
 /// | `RONDINE_TASKS_QUEUE` | Cloud Tasks queue for delayed messages (`projects/p/locations/r/queues/q`) |
+/// | `RONDINE_JOBS` | the start of the addresses of the Cloud Run jobs, one per size (`https://run.googleapis.com/v2/projects/p/locations/r/jobs/app-`) |
 /// | `RONDINE_SERVICE_URL` | the service's own URL (target of delayed messages) |
 /// | `RONDINE_SERVICE_ACCOUNT` | the service's own service account (signs URLs via IAM `signBlob`) |
 /// | `RONDINE_EVENTS_INVOKER` | service account whose OIDC tokens internal deliveries must carry |
@@ -104,6 +105,7 @@ pub struct Bindings {
     pub service_account: Option<String>,
     pub events_invoker: Option<String>,
     pub events_audience: Vec<String>,
+    pub jobs: Option<String>,
     pub endpoints: Endpoints,
 }
 
@@ -141,6 +143,7 @@ impl Bindings {
             change_tables: get("RONDINE_CHANGE_TABLES")
                 .map(|v| v.split(',').map(|s| s.trim().to_owned()).filter(|s| !s.is_empty()).collect()),
             tasks_queue: get("RONDINE_TASKS_QUEUE"),
+            jobs: get(crate::jobs::JOBS_VAR),
             operate: get("RONDINE_OPERATE"),
             service_url: get("RONDINE_SERVICE_URL"),
             service_account: get("RONDINE_SERVICE_ACCOUNT"),

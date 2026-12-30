@@ -27,6 +27,7 @@ pub mod fetch;
 pub mod hosted;
 pub mod http;
 pub mod id;
+pub mod jobs;
 pub mod key;
 pub mod limits;
 pub mod log;

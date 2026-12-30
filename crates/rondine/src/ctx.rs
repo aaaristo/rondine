@@ -22,6 +22,10 @@ pub trait Platform: Send + Sync + 'static {
     fn docs(&self) -> Arc<dyn DocStore>;
     fn blobs(&self) -> Arc<dyn BlobStore>;
     fn queues(&self) -> Arc<dyn QueueStore>;
+    /// What runs the containers of jobs, if this target can.
+    fn jobs(&self) -> Option<Arc<dyn crate::jobs::JobRunner>> {
+        None
+    }
     /// Region name, used as the origin of writes for replication.
     fn region(&self) -> &str;
     /// Target name from the topology (`aws-eu`, `local`, ...).

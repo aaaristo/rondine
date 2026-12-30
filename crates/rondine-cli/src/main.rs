@@ -9,6 +9,7 @@ mod cloud;
 mod describe;
 mod extension;
 mod init;
+mod jobs;
 mod logs;
 mod metrics;
 mod project;
@@ -177,6 +178,9 @@ enum Cmd {
         /// Only this trace: the `rondine-trace-id` header of an answer.
         #[arg(long)]
         trace: Option<String>,
+        /// Only the lines of this run of a long job or a workflow, by its ID.
+        #[arg(long)]
+        run: Option<String>,
         /// Keep showing new lines until Ctrl+C.
         #[arg(long, short)]
         follow: bool,
@@ -185,6 +189,11 @@ enum Cmd {
     Workflows {
         #[command(subcommand)]
         cmd: workflows::Cmd,
+    },
+    /// List, inspect, cancel and restart the long jobs of a deployed app, and delete their files.
+    Jobs {
+        #[command(subcommand)]
+        cmd: jobs::Cmd,
     },
     /// Remove an environment's function and triggers; data is kept unless --delete-data.
     Down {
@@ -263,12 +272,16 @@ fn main() -> ExitCode {
         }
         Cmd::Status { env, target } => cloud_cmd(cli.deploy, cloud::Command::Status, env, target),
         Cmd::Metrics { env, target, since } => cloud_cmd(cli.deploy, cloud::Command::Metrics { since }, env, target),
-        Cmd::Logs { env, target, since, level, trace, follow } => {
-            cloud_cmd(cli.deploy, cloud::Command::Logs(logs::Options { since, level, trace, follow }), env, target)
+        Cmd::Logs { env, target, since, level, trace, run, follow } => {
+            cloud_cmd(cli.deploy, cloud::Command::Logs(logs::Options { since, level, trace, run, follow }), env, target)
         }
         Cmd::Workflows { cmd } => {
             let (env, target, ask) = cmd.split();
-            cloud_cmd(cli.deploy, cloud::Command::Workflows(ask), env, target)
+            cloud_cmd(cli.deploy, cloud::Command::Operate(Box::new(ask)), env, target)
+        }
+        Cmd::Jobs { cmd } => {
+            let (env, target, ask) = cmd.split();
+            cloud_cmd(cli.deploy, cloud::Command::Operate(Box::new(ask)), env, target)
         }
         Cmd::Down { env, target, delete_data, yes } => {
             cloud_cmd(cli.deploy, cloud::Command::Down { yes, delete_data }, Some(env), target)

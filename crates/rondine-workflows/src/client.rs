@@ -456,8 +456,12 @@ pub(crate) async fn tell_parent(ctx: &Ctx, run: &Run) -> Result<()> {
         (None, Some(e)) => Outcome::Err(e.clone()),
         (None, None) => Outcome::Ok(Value::Null),
     };
+    answer(ctx, p, out).await
+}
+
+pub(crate) async fn answer(ctx: &Ctx, p: &Parent, out: Outcome) -> Result<()> {
     let event = Event { name: p.key.clone(), value: serde_json::to_value(out)?, round: Some(p.round) };
-    tell(ctx, &p.workflow, &p.id, event, Some(format!("event/child/{:012}/{}", p.round, p.key))).await
+    tell(ctx, &p.workflow, &p.id, event, Some(answer_part(p))).await
 }
 
 /// Puts an event into a run. With `part`, the result of a child, it is only put there once, and it is

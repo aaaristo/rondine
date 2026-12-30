@@ -60,6 +60,11 @@ pub struct ModelSpec {
     pub var: String,
 }
 
+#[derive(Debug, Clone, Deserialize)]
+pub struct JobSpec {
+    pub name: String,
+}
+
 /// A handler for new files in a bucket.
 #[derive(Debug, Clone, Deserialize)]
 pub struct UploadHandlerSpec {
@@ -90,6 +95,8 @@ pub struct ManifestSpec {
     pub calls: Vec<String>,
     #[serde(default)]
     pub models: Vec<ModelSpec>,
+    #[serde(default)]
+    pub jobs: Vec<JobSpec>,
 }
 
 impl ManifestSpec {
@@ -212,6 +219,13 @@ impl Names {
     }
     pub fn scheduler_role(&self) -> String {
         fit(&format!("{}-sched", self.base), 64)
+    }
+    /// The cluster, the registry and the task definition of the jobs.
+    pub fn jobs(&self) -> String {
+        fit(&self.base, 200)
+    }
+    pub fn jobs_role(&self) -> String {
+        fit(&format!("{}-jobs", self.base), 64)
     }
     pub fn schedule_group(&self) -> String {
         fit(&self.base, 64)

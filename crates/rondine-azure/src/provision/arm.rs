@@ -145,7 +145,9 @@ impl Arm {
 
     async fn wait(&self, what: &str, r: &Response) -> Result<()> {
         let started = Instant::now();
-        let poll = r.async_operation.clone().or_else(|| r.location.clone());
+        // with 201 it is only the address of the new resource
+        let location = r.location.clone().filter(|_| r.status == 202);
+        let poll = r.async_operation.clone().or(location);
         let Some(url) = poll else { return Ok(()) };
         let by_status = r.async_operation.is_some();
         let mut delay = r.retry_after.unwrap_or(2).clamp(1, 15);
@@ -165,7 +167,7 @@ impl Arm {
             }
             delay = p.retry_after.unwrap_or(delay + 1).clamp(1, 15);
         }
-        Err(Error::unavailable(format!("{what} did not finish within {} minutes", self.timeout.as_secs() / 60)))
+        Err(Error::unavailable(format!("{what} did not finish within {} minutes; Azure goes on with it", self.timeout.as_secs() / 60)))
     }
 
     /// Waits until the resource's `provisioningState` is final.
@@ -279,5 +281,27 @@ mod tests {
         let failed = arm(&base).send(Method::POST, "/secret-part", "1", None).await.unwrap_err();
         assert!(!failed.message().contains("secret-part"), "{failed}");
         assert_eq!(*seen.lock().unwrap(), ["POST"]);
+    }
+
+    #[tokio::test]
+    async fn the_address_of_a_new_resource_is_not_polled() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let plain = format!("{base}/identity");
+        std::thread::spawn(move || {
+            for s in listener.incoming() {
+                let mut s = s.unwrap();
+                let head: Vec<String> =
+                    BufReader::new(s.try_clone().unwrap()).lines().map_while(std::result::Result::ok).take_while(|l| !l.is_empty()).collect();
+                let (status, body) = match (head[0].contains("api-version="), head[0].starts_with("PUT")) {
+                    (false, _) => ("400 Bad Request", "{}"),
+                    (_, true) => ("201 Created", "{}"),
+                    _ => ("200 OK", r#"{"id":"x"}"#),
+                };
+                let _ = write!(s, "HTTP/1.1 {status}\r\nlocation: {plain}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len());
+            }
+        });
+        let arm = Arm::new(reqwest::Client::new(), Arc::new(StaticToken("t".into()))).with_endpoint(&base);
+        assert_eq!(arm.put("/identity", "2023-01-31", &serde_json::json!({})).await.unwrap()["id"], "x");
     }
 }

@@ -23,6 +23,7 @@ pub struct Manifest {
     pub schedules: Vec<ScheduleInfo>,
     pub vars: Vec<VarDescriptor>,
     pub secrets: Vec<SecretDescriptor>,
+    pub jobs: Vec<crate::jobs::JobDescriptor>,
     /// Other apps this one calls.
     pub calls: Vec<&'static str>,
     pub models: Vec<crate::hosted::ModelInfo>,
@@ -113,6 +114,7 @@ impl App {
                 .collect(),
             vars: self.vars.clone(),
             secrets: self.secrets.clone(),
+            jobs: self.jobs.iter().map(|j| j.info.clone()).collect(),
             calls: self.calls.clone(),
             models: self.models.clone(),
         }

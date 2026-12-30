@@ -38,6 +38,7 @@
 //! saved, they are paused with the reason and nothing is guessed; fix it and call [`Client::resume`]. Use
 //! [`Wf::since`] for changes in the middle, and [`testing::replay`] to notice problems before deploying.
 
+mod caller;
 mod client;
 mod engine;
 mod model;
@@ -45,6 +46,9 @@ mod operate;
 pub mod testing;
 mod wf;
 
+#[doc(hidden)]
+pub use caller::Caller;
+#[doc(hidden)]
 pub use operate::{Ask, Details, Done, Summary};
 
 pub use client::{Client, History, Info, WorkflowCtx};

@@ -62,6 +62,7 @@ pub mod provision;
 #[cfg(target_arch = "wasm32")]
 pub use runtime::{
     changes::delivered_changes,
+    jobs::JobObject,
     no_hook,
     partition::Partition,
     platform::CloudflarePlatform,
@@ -74,7 +75,7 @@ pub use bindings::Bindings;
 /// Defines a Worker for an app: `rondine_cloudflare::entry!(orders::app);`
 ///
 /// Expands to the `fetch`, `queue` and `scheduled` event handlers and the
-/// `RondinePartition` Durable Object class. The calling crate must be a `cdylib`
+/// `RondinePartition` and `RondineJob` Durable Object classes. The calling crate must be a `cdylib`
 /// depending on `worker` (same version as this crate's).
 ///
 /// `entry!(app, fetch_hook = my_hook)` runs `my_hook(&Rc<Runtime>, Request, Env)` before
@@ -137,6 +138,24 @@ macro_rules! entry {
             impl ::worker::DurableObject for RondinePartition {
                 fn new(state: ::worker::State, env: ::worker::Env) -> Self {
                     RondinePartition { inner: $crate::Partition::new(state, env) }
+                }
+                async fn fetch(&self, req: ::worker::Request) -> ::worker::Result<::worker::Response> {
+                    self.inner.fetch(req).await
+                }
+                async fn alarm(&self) -> ::worker::Result<::worker::Response> {
+                    self.inner.alarm().await
+                }
+            }
+
+            /// The Durable Object of a job's container.
+            #[::worker::durable_object(alarm)]
+            pub struct RondineJob {
+                inner: $crate::JobObject,
+            }
+
+            impl ::worker::DurableObject for RondineJob {
+                fn new(state: ::worker::State, env: ::worker::Env) -> Self {
+                    RondineJob { inner: $crate::JobObject::new(state, env) }
                 }
                 async fn fetch(&self, req: ::worker::Request) -> ::worker::Result<::worker::Response> {
                     self.inner.fetch(req).await

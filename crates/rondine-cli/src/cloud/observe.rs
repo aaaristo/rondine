@@ -27,9 +27,8 @@ pub(super) fn status(rt: &tokio::runtime::Runtime, app: &str, env: &Env<'_>) -> 
     })
 }
 
-pub(super) fn workflows(rt: &tokio::runtime::Runtime, app: &str, env: &Env<'_>, asked: crate::workflows::Asked) -> Result<(), String> {
+pub(super) fn operate(rt: &tokio::runtime::Runtime, app: &str, env: &Env<'_>, asked: &dyn super::Asks) -> Result<(), String> {
     rt.block_on(async {
-        use crate::workflows;
         if !asked.is_list() && env.targets.len() > 1 {
             return Err(format!("`{}` has {} targets, and a run belongs to one of them; choose it with `--target`", env.name, env.targets.len()));
         }
@@ -50,7 +49,7 @@ pub(super) fn workflows(rt: &tokio::runtime::Runtime, app: &str, env: &Env<'_>, 
                 println!("{}:", t.target());
             }
             match answer {
-                Ok(v) => workflows::print(&asked, v, now())?.iter().for_each(|l| println!("{l}")),
+                Ok(v) => asked.print(v, now())?.iter().for_each(|l| println!("{l}")),
                 // one cloud's trouble doesn't hide the others
                 Err(e) if targets.len() > 1 => {
                     println!("  {e}");
@@ -149,7 +148,7 @@ pub(super) fn logs(rt: &tokio::runtime::Runtime, app: &str, env: &Env<'_>, o: lo
                         }
                     }
                 }
-                for line in printer.next(lines, level, width) {
+                for line in printer.next(lines, logs::Wanted { level, run: o.run.as_deref() }, width) {
                     println!("{line}");
                 }
                 if failed > 0 && (!o.follow || (first && failed == targets.len())) {

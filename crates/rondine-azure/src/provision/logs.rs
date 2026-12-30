@@ -42,6 +42,15 @@ pub(super) fn component(t: &TargetSpec, ids: &Ids, n: &Names) -> Option<String> 
     }
 }
 
+/// The workspace that the lines are in.
+pub(super) async fn workspace(c: &Clients, t: &TargetSpec, ids: &Ids, n: &Names) -> Result<Option<String>> {
+    match &t.logs {
+        Logs::Managed => Ok(Some(ids.workspace(n))),
+        Logs::Existing(id) => Ok(c.arm.get(id, API_INSIGHTS).await?.and_then(|v| v["properties"]["WorkspaceResourceId"].as_str().map(str::to_owned))),
+        Logs::Off => Ok(None),
+    }
+}
+
 /// The connection string of the component, if there is one already.
 pub(super) async fn existing_connection(c: &Clients, t: &TargetSpec, ids: &Ids, n: &Names) -> Result<Option<String>> {
     let Some(id) = component(t, ids, n) else { return Ok(None) };
@@ -104,10 +113,12 @@ const LINE_START: &str = "{\"time\":";
 
 /// The app's own lines, the rest of what it prints (a crash), and errors of the Functions host;
 /// not the host's many other messages. `only`: the function app, where others write too.
-fn query(q: &Query, only: Option<&str>) -> String {
-    let which = match &q.trace {
-        // hexadecimal digits only, see `Query::trace`; anything else must not become part of the query
-        Some(id) => format!("Message has \"{}\"", id.chars().filter(char::is_ascii_alphanumeric).collect::<String>()),
+/// `jobs`: how the names of its Container Apps jobs start, whose lines are in a table of their own.
+fn query(q: &Query, only: Option<&str>, jobs: &str) -> String {
+    // hexadecimal digits only, see `Query::trace`; anything else must not become part of the query
+    let trace = q.trace.as_ref().map(|id| format!("Message has \"{}\"", id.chars().filter(char::is_ascii_alphanumeric).collect::<String>()));
+    let which = match &trace {
+        Some(t) => t.clone(),
         None => format!(
             "SeverityLevel >= 3 or Message contains {} or tostring(Properties.Category) == \"Host.Function.Console\"",
             json!(LINE_START)
@@ -115,8 +126,12 @@ fn query(q: &Query, only: Option<&str>) -> String {
     };
     let app = only.map(|a| format!(" | where AppRoleName =~ {}", json!(a))).unwrap_or_default();
     format!(
-        "AppTraces | where TimeGenerated >= datetime({}){app} | where {which} | top {MAX_STORED} by TimeGenerated desc | project TimeGenerated, Message",
-        q.since
+        "union isfuzzy=true (AppTraces | where TimeGenerated >= datetime({since}){app} | where {which} | project TimeGenerated, Message), \
+         (ContainerAppConsoleLogs | where TimeGenerated >= datetime({since}) | where JobName startswith {} | project TimeGenerated, Message = Log | where {}) \
+         | top {MAX_STORED} by TimeGenerated desc",
+        json!(jobs),
+        trace.as_deref().unwrap_or("true"),
+        since = q.since,
     )
 }
 
@@ -156,7 +171,7 @@ pub async fn logs(c: &Clients, t: &TargetSpec, q: &Query) -> Result<Vec<Stored>>
     let account = identity(c, t).await?;
     let n = Names::new(t);
     let ids = Ids::new(&account, &n);
-    stored(&ask(c, t, &ids, &n, |only| query(q, only)).await?)
+    stored(&ask(c, t, &ids, &n, |only| query(q, only, &n.job_prefix())).await?)
 }
 
 /// The answer to a query of the workspace. `kql` gets the function app if others write there too.
@@ -220,11 +235,11 @@ mod tests {
     #[test]
     fn queries() {
         let mut q = Query { since: Timestamp::from_millis(0), trace: None };
-        let all = query(&q, None);
+        let all = query(&q, None, "orders-");
         assert!(all.contains("datetime(1970-01-01T00:00:00.000Z)") && all.contains(r#"Message contains "{\"time\":""#), "{all}");
         q.trace = Some("4bf9\" or true".into());
-        assert!(query(&q, None).contains("where Message has \"4bf9ortrue\" |"), "{}", query(&q, None));
-        assert!(!all.contains("AppRoleName") && query(&q, Some("orders-1")).contains(" | where AppRoleName =~ \"orders-1\" | where Message"));
+        assert!(query(&q, None, "orders-").matches("where Message has \"4bf9ortrue\"").count() == 2, "{}", query(&q, None, "orders-"));
+        assert!(!all.contains("AppRoleName") && query(&q, Some("orders-1"), "orders-").contains(" | where AppRoleName =~ \"orders-1\" | where Message"));
     }
 
     #[test]

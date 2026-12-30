@@ -4,7 +4,7 @@
 
 use super::spec::{ManifestSpec, Names, TargetSpec};
 use crate::bindings::{
-    bucket_binding, queue_binding, Bindings, QueueBinding, CHANGES_BINDING, DOCS_BINDING, INDEX_BINDING, PARTITION_CLASS,
+    bucket_binding, queue_binding, Bindings, QueueBinding, CHANGES_BINDING, DOCS_BINDING, INDEX_BINDING, JOBS_BINDING, JOB_CLASS, PARTITION_CLASS,
 };
 use crate::cron::to_cloudflare_cron;
 use rondine::{Error, Result};
@@ -15,6 +15,8 @@ use std::collections::BTreeSet;
 
 /// The Durable Object migration that creates the partition class with SQLite storage.
 pub const MIGRATION_TAG: &str = "rondine-v1";
+/// The one after it, for apps with jobs: it adds the class of their containers. An app keeps it from then on.
+pub const JOBS_TAG: &str = "rondine-v2-jobs";
 /// The migration `down --delete-data` applies before deleting the script: it deletes the
 /// class and with it every partition's data.
 pub const DELETED_TAG: &str = "rondine-deleted";
@@ -163,6 +165,9 @@ pub fn config_bindings(t: &TargetSpec, m: &ManifestSpec, index_db: Option<&str>,
         ScriptBinding::PlainText { name: crate::bindings::BINDINGS_VAR.into(), text: rb.to_json() },
         ScriptBinding::DurableObjectNamespace { name: DOCS_BINDING.into(), class_name: PARTITION_CLASS.into() },
     ];
+    if !m.jobs.is_empty() {
+        out.push(ScriptBinding::DurableObjectNamespace { name: JOBS_BINDING.into(), class_name: JOB_CLASS.into() });
+    }
     if let Some(index) = &rb.index {
         let id = index_db.ok_or_else(|| Error::internal("the D1 index database has no id yet"))?;
         out.push(ScriptBinding::D1 { name: index.clone(), database_id: id.to_owned() });
@@ -228,20 +233,30 @@ pub fn marker(t: &TargetSpec, code: &str, config: &str, locked: bool) -> ScriptB
     ScriptBinding::PlainText { name: DEPLOYMENT_VAR.into(), text: serde_json::to_string(&d).expect("marker serializes") }
 }
 
-/// The migration to send with an upload, given the script's current migration tag.
-pub fn migrations_for(current: Option<&str>) -> Result<Option<Value>> {
+/// The migration to send with an upload, given the script's current migration tag and whether the app has jobs.
+pub fn migrations_for(current: Option<&str>, jobs: bool) -> Result<Option<Value>> {
     match current {
+        None | Some("") if jobs => Ok(Some(json!({ "new_tag": JOBS_TAG, "steps": [{ "new_sqlite_classes": [PARTITION_CLASS, JOB_CLASS] }] }))),
         None | Some("") => Ok(Some(json!({ "new_tag": MIGRATION_TAG, "steps": [{ "new_sqlite_classes": [PARTITION_CLASS] }] }))),
-        Some(MIGRATION_TAG) => Ok(None),
+        Some(MIGRATION_TAG) if jobs => {
+            Ok(Some(json!({ "old_tag": MIGRATION_TAG, "new_tag": JOBS_TAG, "steps": [{ "new_sqlite_classes": [JOB_CLASS] }] })))
+        }
+        Some(MIGRATION_TAG | JOBS_TAG) => Ok(None),
         Some(other) => Err(Error::conflict(format!(
             "the Worker has Durable Object migration `{other}`, which rondine did not write; refusing to continue"
         ))),
     }
 }
 
-/// The migration that deletes the partition class (and every partition's data).
-pub fn delete_migration() -> Value {
-    json!({ "old_tag": MIGRATION_TAG, "new_tag": DELETED_TAG, "steps": [{ "deleted_classes": [PARTITION_CLASS] }] })
+/// The migration that deletes the classes of a script with the tag `current` (and every partition's data).
+/// `None` if there is nothing of Rondine's to delete.
+pub fn delete_migration(current: Option<&str>) -> Option<Value> {
+    let classes = match current {
+        Some(MIGRATION_TAG) => vec![PARTITION_CLASS],
+        Some(JOBS_TAG) => vec![PARTITION_CLASS, JOB_CLASS],
+        _ => return None,
+    };
+    Some(json!({ "old_tag": current, "new_tag": DELETED_TAG, "steps": [{ "deleted_classes": classes }] }))
 }
 
 /// Upload metadata. Secrets set with the secrets API survive uploads (`keep_bindings`).
@@ -320,10 +335,15 @@ pub fn queue_names(t: &TargetSpec, m: &ManifestSpec) -> Vec<String> {
     out
 }
 
-/// A script that keeps the partition class (and so all documents) but runs no app code.
+/// A script that keeps the classes (and so all documents) but runs no app code.
 /// `down` without `--delete-data` uploads it.
 pub const PARKED_SCRIPT: &str = "// uploaded by `rondine down`: the app is stopped, its data is kept\n\
 export class RondinePartition {\n\
+  constructor(state, env) {}\n\
+  async fetch() { return new Response(\"stopped by rondine down\", { status: 503 }); }\n\
+  async alarm() {}\n\
+}\n\
+export class RondineJob {\n\
   constructor(state, env) {}\n\
   async fetch() { return new Response(\"stopped by rondine down\", { status: 503 }); }\n\
   async alarm() {}\n\
@@ -377,7 +397,7 @@ pub fn wrangler_toml(t: &TargetSpec, m: &ManifestSpec, main: &str, public_url: O
                 "\n[[durable_objects.bindings]]\nname = {}\nclass_name = {}\n\n[[migrations]]\ntag = {}\nnew_sqlite_classes = [{}]\n",
                 toml_str(name),
                 toml_str(class_name),
-                toml_str(MIGRATION_TAG),
+                toml_str(if class_name == JOB_CLASS { JOBS_TAG } else { MIGRATION_TAG }),
                 toml_str(class_name)
             )),
             ScriptBinding::D1 { name, database_id } => s.push_str(&format!(
@@ -516,7 +536,7 @@ mod tests {
         assert!(rb.feeds_changes("orders") && !rb.feeds_changes("customers"));
         assert!(rb.runs_schedule("nightly") && rb.public_url.is_some());
 
-        let meta = metadata("index.js", &b, migrations_for(None).unwrap());
+        let meta = metadata("index.js", &b, migrations_for(None, false).unwrap());
         assert_eq!(meta["main_module"], "index.js");
         assert_eq!(meta["bindings"][1], json!({ "type": "durable_object_namespace", "name": "RONDINE_DOCS", "class_name": "RondinePartition" }));
         assert_eq!(meta["bindings"][2], json!({ "type": "d1", "name": "RONDINE_INDEX", "database_id": "db-uuid" }));
@@ -528,11 +548,19 @@ mod tests {
 
     #[test]
     fn migrations() {
-        assert!(migrations_for(None).unwrap().is_some());
-        assert!(migrations_for(Some(MIGRATION_TAG)).unwrap().is_none());
-        assert_eq!(migrations_for(Some("v1")).unwrap_err().kind(), rondine::ErrorKind::Conflict);
-        assert_eq!(delete_migration()["old_tag"], MIGRATION_TAG);
-        assert_eq!(delete_migration()["steps"][0]["deleted_classes"][0], PARTITION_CLASS);
+        let classes = |current, jobs| migrations_for(current, jobs).unwrap().map(|m| m["steps"][0]["new_sqlite_classes"].clone());
+        assert_eq!(classes(None, false), Some(json!([PARTITION_CLASS])));
+        assert_eq!(classes(None, true), Some(json!([PARTITION_CLASS, JOB_CLASS])));
+        assert_eq!(classes(Some(MIGRATION_TAG), false), None);
+        assert_eq!(classes(Some(MIGRATION_TAG), true), Some(json!([JOB_CLASS])), "an app that gets its first job");
+        assert_eq!(classes(Some(JOBS_TAG), true), None);
+        assert_eq!(classes(Some(JOBS_TAG), false), None, "an app without jobs again");
+        assert_eq!(migrations_for(Some("v1"), false).unwrap_err().kind(), rondine::ErrorKind::Conflict);
+        let gone = |tag| delete_migration(Some(tag)).map(|m| (m["old_tag"].clone(), m["steps"][0]["deleted_classes"].clone()));
+        assert_eq!(gone(MIGRATION_TAG), Some((json!(MIGRATION_TAG), json!([PARTITION_CLASS]))));
+        assert_eq!(gone(JOBS_TAG), Some((json!(JOBS_TAG), json!([PARTITION_CLASS, JOB_CLASS]))));
+        assert!(delete_migration(Some(DELETED_TAG)).is_none() && delete_migration(None).is_none());
+        assert!([PARTITION_CLASS, JOB_CLASS].iter().all(|c| PARKED_SCRIPT.contains(&format!("export class {c} "))));
     }
 
     #[test]

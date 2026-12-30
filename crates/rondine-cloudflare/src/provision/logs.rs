@@ -1,5 +1,6 @@
 //! Reading the Worker's log lines back from Workers Logs, for `rondine logs`.
 
+use super::jobs::application_id;
 use super::spec::{Names, TargetSpec};
 use super::target::{identity, Clients};
 use rondine::log::{Query, Stored, MAX_STORED};
@@ -9,7 +10,10 @@ use serde_json::{json, Value};
 /// The most events one request may ask for.
 const PAGE: usize = 2000;
 
-fn body(script: &str, q: &Query, now: Timestamp, after: Option<&str>) -> Value {
+/// `services`: the script, and the container application of its jobs.
+fn body(services: &[String], q: &Query, now: Timestamp, after: Option<&str>) -> Value {
+    let filters: Vec<Value> =
+        services.iter().map(|s| json!({ "key": "$metadata.service", "operation": "eq", "type": "string", "value": s })).collect();
     let mut b = json!({
         "queryId": "rondine-logs",
         "view": "events",
@@ -17,8 +21,8 @@ fn body(script: &str, q: &Query, now: Timestamp, after: Option<&str>) -> Value {
         "timeframe": { "from": q.since.as_millis(), "to": now.as_millis() },
         "parameters": {
             "datasets": [],
-            "filterCombination": "and",
-            "filters": [{ "key": "$workers.scriptName", "operation": "eq", "type": "string", "value": script }],
+            "filterCombination": "or",
+            "filters": filters,
         },
     });
     if let Some(id) = &q.trace {
@@ -34,6 +38,11 @@ fn stored(e: &Value) -> Stored {
     // a line that isn't JSON may only be in the metadata
     let raw = match &e["source"] {
         Value::Null => e["$metadata"]["message"].clone(),
+        Value::Object(line) => {
+            let mut line = line.clone();
+            line.remove("$cf"); // where the container is; Cloudflare adds it to every line
+            Value::Object(line)
+        }
         v => v.clone(),
     };
     Stored::new(Timestamp::from_millis(e["timestamp"].as_i64().unwrap_or_default()), e["$metadata"]["id"].as_str().unwrap_or_default(), raw)
@@ -42,10 +51,16 @@ fn stored(e: &Value) -> Stored {
 /// The lines since `q.since`, oldest first, at most [`MAX_STORED`].
 pub async fn logs(c: &Clients, t: &TargetSpec, q: &Query, now: Timestamp) -> Result<Vec<Stored>> {
     let account = identity(c, t).await?;
-    let (script, path) = (Names::new(t).script(), format!("/accounts/{account}/workers/observability/telemetry/query"));
+    let (n, path) = (Names::new(t), format!("/accounts/{account}/workers/observability/telemetry/query"));
+    let mut services = vec![n.script()];
+    match application_id(c, &account, &n).await {
+        Ok(id) => services.extend(id),
+        Err(e) if e.kind() == rondine::ErrorKind::Unavailable => return Err(e),
+        Err(_) => {} // the sign-in lacks the permission for containers, as it may without jobs
+    }
     let (mut out, mut after) = (Vec::<Stored>::new(), None);
     while out.len() < MAX_STORED {
-        let page = c.api.post(&path, &body(&script, q, now, after.as_deref())).await?;
+        let page = c.api.post(&path, &body(&services, q, now, after.as_deref())).await?;
         let events = page["events"]["events"].as_array().cloned().unwrap_or_default();
         out.extend(events.iter().map(stored));
         let last = events.last().and_then(|e| e["$metadata"]["id"].as_str()).map(str::to_owned);
@@ -67,8 +82,12 @@ mod tests {
     #[test]
     fn events() {
         let q = Query { since: Timestamp::from_millis(5), trace: Some("abc".into()) };
-        let b = body("orders", &q, Timestamp::from_millis(9), Some("e1"));
+        let b = body(&["orders".into(), "id".into()], &q, Timestamp::from_millis(9), Some("e1"));
         assert_eq!((&b["timeframe"]["from"], &b["offset"], &b["parameters"]["needle"]["value"]), (&5.into(), &"e1".into(), &"abc".into()));
+        assert_eq!((&b["parameters"]["filterCombination"], &b["parameters"]["filters"][1]["value"]), (&"or".into(), &"id".into()));
+        // from a container, as Cloudflare answered on 2026-12-30
+        let s = stored(&json!({ "timestamp": 7, "source": { "message": "m", "$cf": { "colo": "FRA" } }, "$metadata": { "id": "x" } }));
+        assert!(s.message == "m" && !s.fields.contains_key("$cf"));
         let line = r#"{"level":"warn","message":"slow","ms":3}"#;
         // the documentation leaves open whether a JSON line arrives as an object, as text, or as a message
         for source in [serde_json::from_str(line).unwrap(), json!(line), json!({ "message": line })] {

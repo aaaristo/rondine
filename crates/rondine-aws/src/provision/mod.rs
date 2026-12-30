@@ -13,6 +13,7 @@ mod cron;
 mod backup;
 mod buckets;
 mod function;
+mod jobs;
 mod lock;
 mod logs;
 mod metrics;

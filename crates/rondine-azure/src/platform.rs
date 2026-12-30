@@ -72,6 +72,7 @@ pub struct AzurePlatform {
     vars: Option<HashMap<String, String>>,
     secret_cache: SecretCache,
     credential: Credential,
+    http: reqwest::Client,
 }
 
 /// The HTTP client every service client shares (rustls, no OpenSSL).
@@ -95,7 +96,7 @@ impl AzurePlatform {
 
     /// Full control over the HTTP client, credential and secret source (tests, emulators).
     pub fn with_parts(http: reqwest::Client, bindings: Bindings, credential: Credential, secrets: SecretSource) -> Result<Self> {
-        let bindings = Arc::new(bindings);
+        let (bindings, client) = (Arc::new(bindings), http.clone());
         let cosmos_auth = match &bindings.cosmos_key {
             Some(k) => CosmosAuth::key(k)?,
             None => CosmosAuth::Token(credential.clone()),
@@ -108,6 +109,7 @@ impl AzurePlatform {
         let storage = Arc::new(Storage::new(http, &bindings.storage_account, &bindings.blob_endpoint, &bindings.queue_endpoint, storage_auth));
         let queues = Arc::new(Queues::new(storage.clone()));
         Ok(AzurePlatform {
+            http: client,
             docs: Arc::new(CosmosDocStore::new(cosmos.clone(), bindings.clone())),
             blobs: Arc::new(AzureBlobStore::new(storage, bindings.clone())),
             queue_store: Arc::new(AzureQueueStore::new(queues.clone(), bindings.clone())),
@@ -151,6 +153,10 @@ impl AzurePlatform {
 }
 
 impl Platform for AzurePlatform {
+    fn jobs(&self) -> Option<Arc<dyn rondine::jobs::JobRunner>> {
+        let base = self.bindings.jobs.clone()?;
+        Some(Arc::new(crate::jobs::ContainerJobs { http: self.http.clone(), credential: self.credential.clone(), base }))
+    }
     fn fetch(&self, req: rondine::fetch::FetchRequest) -> rondine::BoxFuture<'static, rondine::Result<rondine::fetch::FetchResponse>> {
         rondine_fetch::fetch(req)
     }

@@ -1,0 +1,208 @@
+//! # rondine-jobs
+//!
+//! Work that runs in a container of its own until it is finished: for hours instead of minutes, and with more
+//! memory and processors than a function has. While no job runs, there is no compute to pay for.
+//!
+//! ```ignore
+//! use rondine_jobs::prelude::*;
+//!
+//! #[job(size = "large")]
+//! async fn clean(job: Job, options: Options) -> Result<Summary> {
+//!     let mut rows = job.open("export.csv").await?;
+//!     let mut out = job.create("rows.jsonl").await?;
+//!     let mut count = 0;
+//!     while let Some(line) = rows.line().await? {
+//!         out.write(convert(&line, &options)?).await?;
+//!         count += 1;
+//!     }
+//!     out.finish().await?;
+//!     Ok(Summary { count })
+//! }
+//!
+//! async fn cleaned(ctx: Ctx, run: Info<Summary>) -> Result<()> { /* save the rows */ }
+//!
+//! pub fn app() -> App {
+//!     App::new("shop").endpoints(endpoints![import]).jobs(jobs![clean.on_end(cleaned)])
+//! }
+//!
+//! // in any handler
+//! ctx.job(clean).start_plan("import-2026-12", clean.input(&options).file_in("export.csv", &upload)).await?;
+//! ```
+//!
+//! **Files in, files out.** A job reads files, works, and writes files and a small result. It has no access to
+//! tables, queues or buckets; the app prepares its input and uses its output. So half-finished work never
+//! reaches the tables, and trying again gives the same work. A file appears when it is finished.
+//!
+//! **Ends.** A run ends as completed, failed, interrupted, timed out or cancelled. Rondine doesn't start it
+//! again unless you say so, with [`Plan::attempts`] or [`Client::again`]. The next attempt gets the last checkpoint
+//! ([`Job::save_checkpoint`]) and the files that the earlier ones have finished.
+//!
+//! **In a workflow** `wf.job("clean", clean.input(&options)).await?` runs a job and waits for it, see [`JobWf::job`].
+//!
+//! **Two containers for one attempt** can exist for a moment, if the app was interrupted while it started
+//! one. Only one of them can write files, checkpoints and the result; the other one stops. Requests of the job to
+//! other services can happen twice.
+
+mod client;
+mod follow;
+mod inside;
+mod model;
+mod operate;
+
+pub use client::{Client, Info, JobCtx, JobWf, Plan};
+pub use inside::{Job, JobFile, JobWriter};
+#[doc(hidden)]
+pub use operate::{Ask, Details, File, Summary};
+pub use model::{Files, SavedError, State};
+pub use rondine::jobs::Size;
+pub use rondine_macros::job;
+
+use model::{Row, Run, REPORTS};
+use rondine::app::{MessageHandlerDef, ScheduleDef, UploadHandlerDef};
+use rondine::jobs::{JobDef, JobDescriptor};
+use rondine::schedule::RunPolicy;
+use rondine::{App, BoxFuture, Ctx, Message, Result};
+use serde::{de::DeserializeOwned, Deserialize, Serialize};
+use std::future::Future;
+use std::sync::Arc;
+use std::time::Duration;
+
+/// How long ended runs are kept.
+pub const KEEP_ENDED: Duration = Duration::from_secs(30 * 86_400);
+/// Input, result and checkpoint are JSON of up to this size.
+pub(crate) const MAX_DATA: usize = 350 * 1024;
+/// How long the links of a container are valid. They are renewed much earlier.
+pub(crate) const LINKS: Duration = Duration::from_secs(6 * 3600);
+/// Links for so many parts of a file are given in advance.
+pub(crate) const PARTS_AHEAD: u32 = 32;
+
+/// The name of the schedule that finds runs whose message was lost. In tests with a manual clock:
+/// `rt.tick(rondine_jobs::SCHEDULE)`.
+pub const SCHEDULE: &str = "job-timers";
+
+/// A job function. Made by `#[job]`.
+pub trait JobFn: Copy + Send + Sync + 'static {
+    /// Part of what is saved, so it must not change.
+    const NAME: &'static str;
+    const SIZE: Size;
+    type Input: Serialize + DeserializeOwned + Send + Sync + 'static;
+    type Output: Serialize + DeserializeOwned + Send + 'static;
+    fn run(job: Job, input: Self::Input) -> BoxFuture<'static, Result<Self::Output>>;
+
+    /// What a run works on, for [`Client::start_plan`].
+    fn input(self, input: &Self::Input) -> Plan<Self> {
+        Plan::new(input)
+    }
+
+    /// Runs `f` in the app when a run has ended, however it ended: `jobs![clean.on_end(cleaned)]`. At least once,
+    /// and again if it fails, up to 10 times.
+    fn on_end<F, Fut>(self, f: F) -> Def
+    where
+        F: Fn(Ctx, Info<Self::Output>) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<()>> + Send + 'static,
+    {
+        let f = Arc::new(f);
+        let on_end: OnEnd = Arc::new(move |ctx, run| {
+            let f = f.clone();
+            Box::pin(async move {
+                let info = client::info(&ctx, run).await?;
+                f(ctx, info).await
+            })
+        });
+        Def { on_end: Some(on_end), ..self.into_job() }
+    }
+}
+
+type OnEnd = Arc<dyn Fn(Ctx, Run) -> BoxFuture<'static, Result<()>> + Send + Sync>;
+
+/// A job as an app registers it.
+#[derive(Clone)]
+pub struct Def {
+    pub(crate) job: JobDef,
+    pub(crate) on_end: Option<OnEnd>,
+}
+
+impl Def {
+    /// Runs the job another way, for testing what surrounds it.
+    #[doc(hidden)]
+    pub fn run_by(mut self, run: impl Fn(Arc<dyn rondine::jobs::JobHost>) -> BoxFuture<'static, ()> + Send + Sync + 'static) -> Self {
+        self.job.run = Arc::new(run);
+        self
+    }
+}
+
+pub trait IntoJob {
+    fn into_job(self) -> Def;
+}
+impl<J: JobFn> IntoJob for J {
+    fn into_job(self) -> Def {
+        let info = JobDescriptor { name: J::NAME, size: J::SIZE };
+        Def { job: JobDef { info, run: Arc::new(|host| Box::pin(inside::main::<J>(host))) }, on_end: None }
+    }
+}
+impl IntoJob for Def {
+    fn into_job(self) -> Def {
+        self
+    }
+}
+
+/// Lists jobs for [`AppJobs::jobs`]: `jobs![clean, convert.on_end(converted)]`.
+#[macro_export]
+macro_rules! jobs {
+    ($($job:expr),* $(,)?) => {
+        ::std::vec![$($crate::IntoJob::into_job($job)),*]
+    };
+}
+
+/// Says that there may be something to do for a run.
+#[derive(Debug, Serialize, Deserialize)]
+pub(crate) struct Wake {
+    pub job: String,
+    pub id: String,
+    /// The time this message was sent for, if it is the one that looks after the run.
+    pub poll: Option<i64>,
+}
+impl Message for Wake {
+    const QUEUE: &'static str = "job-wake";
+    const MAX_ATTEMPTS: u32 = 10;
+}
+
+/// `App::new("shop").jobs(jobs![clean])`.
+pub trait AppJobs {
+    /// Registers all jobs of the app, in one call. Adds the table `job-runs`, the bucket `jobs`, the queue
+    /// `job-wake` and the schedule `job-timers`.
+    fn jobs(self, jobs: Vec<Def>) -> Self;
+}
+impl AppJobs for App {
+    fn jobs(self, jobs: Vec<Def>) -> Self {
+        for (i, d) in jobs.iter().enumerate() {
+            let name = d.job.info.name;
+            assert!(!jobs[..i].iter().any(|o| o.job.info.name == name), "two jobs are named `{name}`");
+        }
+        let app = jobs.iter().fold(self, |app, d| app.job(d.job.clone()));
+        let defs: Arc<Vec<Def>> = Arc::new(jobs);
+        let (reports, sweep, operate) = (defs.clone(), defs.clone(), defs.clone());
+        app.on_operation("jobs", move |ctx, input| operate::run(operate.clone(), ctx, input))
+            .table::<Row>()
+            .bucket::<Files>()
+            .on_message(MessageHandlerDef::new::<Wake, _>("job-wake", move |ctx, m| {
+                let defs = defs.clone();
+                Box::pin(async move { follow::follow(&defs, &ctx, &m.job, &m.id, m.poll).await })
+            }))
+            .on_upload(UploadHandlerDef::new::<Files, _>("job-reports", REPORTS, move |ctx, file| {
+                let defs = reports.clone();
+                Box::pin(async move { follow::reported(&defs, &ctx, &file.key).await })
+            }))
+            // a run stays in the region that started it, so every region looks after its own
+            .schedule(ScheduleDef::new(SCHEDULE, "*/10 * * * *", RunPolicy::EveryRegion, move |ctx, tick| {
+                let defs = sweep.clone();
+                Box::pin(async move { follow::sweep(&defs, &ctx, tick.deadline).await })
+            }))
+    }
+}
+
+/// What an app with jobs needs besides `rondine::prelude`.
+pub mod prelude {
+    pub use crate::{job, jobs, AppJobs, Info, Job, JobCtx, JobFn, JobWf};
+    pub use rondine::prelude::*;
+}

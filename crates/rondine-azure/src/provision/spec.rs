@@ -91,6 +91,14 @@ pub struct ManifestSpec {
     pub calls: Vec<String>,
     #[serde(default)]
     pub models: Vec<ModelSpec>,
+    #[serde(default)]
+    pub jobs: Vec<JobSpec>,
+}
+
+/// A job, for the size of its container.
+#[derive(Debug, Clone, Deserialize)]
+pub struct JobSpec {
+    pub size: rondine::jobs::Size,
 }
 
 impl ManifestSpec {
@@ -279,6 +287,23 @@ impl Names {
     pub fn logs(&self) -> String {
         format!("{}-logs", fit(&dns(&self.base), 63 - 5))
     }
+    /// The registry for the image of the jobs: 5-50 lowercase letters and digits, globally unique.
+    pub fn registry(&self) -> String {
+        let mut stem = alnum(&self.base);
+        stem.truncate(14);
+        format!("rn{stem}{}", self.global_hash("registry", 8))
+    }
+    /// The Container Apps environment, and the identity that loads the image.
+    pub fn jobs(&self) -> String {
+        format!("{}-jobs", fit(&dns(&self.base), 32 - 5))
+    }
+    /// The Container Apps job for one size (at most 32 characters).
+    pub fn job(&self, size: rondine::jobs::Size) -> String {
+        format!("{}{}", self.job_prefix(), size.name())
+    }
+    pub fn job_prefix(&self) -> String {
+        format!("{}-", fit(&dns(&self.base), 32 - 7))
+    }
     /// The Event Grid topic of the storage account (3-50 characters).
     pub fn upload_topic(&self) -> String {
         format!("{}-uploads", fit(&dns(&self.base), 50 - 8))
@@ -355,6 +380,8 @@ pub(crate) mod tests {
                 assert!(valid_dns(&kv, 3, 24, true) && kv.starts_with(|c: char| c.is_ascii_lowercase()), "{kv}");
                 assert!(valid_dns(&n.function_app(), 2, 60, true), "{}", n.function_app());
                 assert!(n.plan().len() <= 40);
+                assert!(valid_dns(&n.registry(), 5, 50, false) && valid_dns(&n.jobs(), 2, 32, true));
+                assert!(rondine::jobs::Size::ALL.iter().all(|s| valid_dns(&n.job(*s), 2, 32, true)), "{}", n.job_prefix());
                 assert!(valid_dns(&n.logs(), 4, 63, true), "{}", n.logs());
             }
         }

@@ -184,12 +184,9 @@ impl Shared {
         }
     }
 
-    pub async fn start_child(&self, workflow: &str, id: &str, input: Value, key: &str) -> Result<()> {
-        let parent = {
-            let c = self.core();
-            Parent { workflow: c.run.workflow.clone(), id: c.run.id.clone(), round: c.run.round, key: key.to_owned() }
-        };
-        crate::client::start(&self.ctx, workflow, id, input, Some(parent)).await
+    pub fn parent(&self, key: &str) -> Parent {
+        let c = self.core();
+        Parent { workflow: c.run.workflow.clone(), id: c.run.id.clone(), round: c.run.round, key: key.to_owned() }
     }
 
     /// Saves the first waiting result, or just what is open. One at a time: the code may drop the others

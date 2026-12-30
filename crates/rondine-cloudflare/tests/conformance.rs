@@ -175,8 +175,9 @@ async fn conformance_in_local_workerd() {
             ("docs_ttl".to_owned(), "adapter cannot move time".to_owned()),
             ("queue_retry".to_owned(), "adapter cannot move time".to_owned()),
             ("http_streaming".to_owned(), "the harness has no HTTP client".to_owned()),
+            ("jobs".to_owned(), "no containers".to_owned()),
         ],
-        "only the checks that need a controllable clock, or HTTP from outside (run below), may be skipped"
+        "only the checks that need a controllable clock, HTTP from outside (run below), or containers may be skipped"
     );
     let passed: Vec<String> = serde_json::from_value(report["passed"].clone()).unwrap();
     for check in ["change_trace", "docs_patch", "docs_patch_concurrent", "docs_get_many", "blobs_range", "fetch_outbound", "docs_versions_monotonic"] {

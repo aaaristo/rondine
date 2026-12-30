@@ -36,6 +36,10 @@ pub fn app_settings(t: &TargetSpec, n: &Names, m: &ManifestSpec, access: &BTreeM
     set("RONDINE_COSMOS_DATABASE", n.database(&m.app));
     set("RONDINE_STORAGE_ACCOUNT", n.storage_account());
     set("RONDINE_KEYVAULT_URI", vault_uri(n));
+    if !m.jobs.is_empty() {
+        let ids = Ids::new(t.account.as_deref().unwrap_or_default(), n);
+        set(crate::jobs::JOBS_VAR, format!("{}{}", super::arm::ARM_ENDPOINT, ids.resource("Microsoft.App/jobs", &n.job_prefix())));
+    }
     for tb in &m.tables {
         set(&format!("RONDINE_TABLE_{}", env_key(&tb.name)), n.container(&tb.name));
     }

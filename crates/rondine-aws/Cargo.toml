@@ -13,13 +13,13 @@ rust-version.workspace = true
 [features]
 default = []
 # Idempotent "ensure" functions for tables, buckets and queues (used by the CLI and tests).
-provision = ["dep:aws-sdk-cloudwatch", "dep:aws-sdk-cloudwatchlogs", "dep:aws-sdk-iam", "dep:aws-sdk-scheduler", "dep:aws-sdk-sts", "dep:sha2"]
+provision = ["dep:aws-sdk-cloudwatch", "dep:aws-sdk-cloudwatchlogs", "dep:aws-sdk-iam", "dep:aws-sdk-scheduler", "dep:aws-sdk-sts", "dep:sha2", "rondine-fetch/images"]
 # Polls DynamoDB Streams and SQS and feeds Lambda-shaped events to the app (tests, emulation).
 pump = ["dep:aws-sdk-dynamodbstreams"]
 
 [dependencies]
 rondine.workspace = true
-rondine-fetch.workspace = true
+rondine-fetch = { workspace = true, features = ["jobs"] }
 async-trait.workspace = true
 bytes.workspace = true
 futures.workspace = true
