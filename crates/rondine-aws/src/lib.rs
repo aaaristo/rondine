@@ -10,6 +10,7 @@
 //! | blobs | one S3 bucket per logical bucket, presigned URLs |
 //! | queues | one SQS queue per logical queue, a dead-letter queue, → the same Lambda |
 //! | cron | EventBridge Scheduler → the same Lambda |
+//! | jobs | one ECS task on Fargate per attempt, with the same program |
 //!
 //! A generated wrapper is just `fn main() { rondine_aws::run(orders::app()) }`.
 //! The function learns its physical resource names from environment variables set by the
@@ -21,13 +22,14 @@ mod blobs;
 mod bindings;
 mod docs;
 pub mod lambda;
-mod bedrock;
+mod jobs;
 mod platform;
 #[cfg(feature = "provision")]
 pub mod provision;
 #[cfg(feature = "pump")]
 pub mod pump;
 mod queue;
+mod signer;
 
 pub use bindings::Bindings;
 pub use platform::AwsPlatform;

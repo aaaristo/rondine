@@ -9,7 +9,7 @@ use super::permissions::{delete_role, ensure_role, function_policy, LAMBDA_TRUST
 use super::scaling::{compute_of, instances_fit};
 use super::schedules::apply_schedules;
 use super::spec::{ManifestSpec, Names, TargetSpec};
-use super::{buckets, function, lock, logs, permissions, queues, restore, schedules, secrets, tables, uploads, ensure_bucket, ensure_bucket_cors, ensure_queue, ensure_table, err, Tags};
+use super::{buckets, function, jobs, lock, logs, permissions, queues, restore, schedules, secrets, tables, uploads, ensure_bucket, ensure_bucket_cors, ensure_queue, ensure_table, err, Tags};
 use aws_sdk_lambda::types::Environment;
 use rondine::{Error, Result};
 use std::collections::{BTreeMap, HashMap};
@@ -30,6 +30,8 @@ pub struct Clients {
     pub secrets: aws_sdk_secretsmanager::Client,
     pub logs: aws_sdk_cloudwatchlogs::Client,
     pub cloudwatch: aws_sdk_cloudwatch::Client,
+    /// For services without an SDK here.
+    pub(crate) signer: crate::signer::Signer,
 }
 
 impl Clients {
@@ -46,6 +48,7 @@ impl Clients {
             secrets: aws_sdk_secretsmanager::Client::new(sdk),
             logs: aws_sdk_cloudwatchlogs::Client::new(sdk),
             cloudwatch: aws_sdk_cloudwatch::Client::new(sdk),
+            signer: crate::signer::Signer::new(sdk),
         }
     }
 }
@@ -55,6 +58,8 @@ pub struct Artifact {
     pub zip: Vec<u8>,
     /// SHA-256 of the executable; stored as the `rondine:code` tag.
     pub hash: String,
+    /// The executable itself, for the container of the jobs.
+    pub binary: Vec<u8>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -184,12 +189,14 @@ pub async fn plan(c: &Clients, t: &TargetSpec, m: &ManifestSpec, artifact_hash: 
     // compute
     let function = n.function();
     let func = function_info(c, &function).await?;
+    let place = jobs::plan(c, t, m, &n, artifact_hash, &mut steps).await?;
     instances_fit(c, &t.compute, &func.as_ref().map(compute_of).unwrap_or_default()).await?;
     match &func {
         None => steps.push(step("function", "app", &function, Change::Create)),
         Some(f) => {
             check_owner("function", &function, &f.tags.clone().unwrap_or_default(), t)?;
-            steps.push(step("function", "app", &function, function_change(f, t, &n, m, &account, artifact_hash, &queue_urls)));
+            let env = function_env(t, &n, m, &account, &queue_urls, place.as_deref());
+            steps.push(step("function", "app", &function, function_change(f, t, &env, artifact_hash, queue_urls.len() == m.queues.len())));
         }
     }
     if let Some(days) = t.log_days {
@@ -283,9 +290,11 @@ pub async fn apply(c: &Clients, t: &TargetSpec, m: &ManifestSpec, artifact: &Art
         }
     }
 
+    let place = jobs::apply(c, t, m, &n, &account, artifact, &tags, log).await?;
+
     // function
     let function = n.function();
-    let env = Environment::builder().set_variables(Some(function_env(t, &n, m, &account, &queue_urls))).build();
+    let env = Environment::builder().set_variables(Some(function_env(t, &n, m, &account, &queue_urls, place.as_deref()))).build();
     let mut fn_tags: HashMap<String, String> = tags.pairs("function").into_iter().collect();
     fn_tags.insert("rondine:code".into(), artifact.hash.clone());
     let function_arn = function::ensure_function(c, t, &function, artifact, &role, env, fn_tags, log).await?;
@@ -297,6 +306,10 @@ pub async fn apply(c: &Clients, t: &TargetSpec, m: &ManifestSpec, artifact: &Art
 
     // schedules
     apply_schedules(c, t, &n, m, &tags, &function_arn, log).await?;
+    if m.jobs.is_empty() {
+        // now that nothing starts them any more
+        jobs::delete(c, t, &n, true, log).await?;
+    }
     Ok(Outputs { url })
 }
 
@@ -371,6 +384,7 @@ pub async fn down(c: &Clients, t: &TargetSpec, m: &ManifestSpec, delete_data: bo
     if delete_role(c, &n.role(), t).await? {
         log(format!("role {}", n.role()));
     }
+    jobs::delete(c, t, &n, m.jobs.is_empty(), log).await?;
     if !delete_data {
         return Ok(());
     }

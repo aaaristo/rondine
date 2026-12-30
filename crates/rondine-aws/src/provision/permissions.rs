@@ -10,7 +10,7 @@ use rondine::{Error, Result};
 use serde_json::json;
 use std::collections::HashMap;
 
-async fn role_arn(c: &Clients, name: &str) -> Result<Option<(String, HashMap<String, String>)>> {
+pub(super) async fn role_arn(c: &Clients, name: &str) -> Result<Option<(String, HashMap<String, String>)>> {
     match c.iam.get_role().role_name(name).send().await {
         Ok(o) => {
             let role = o.role.ok_or_else(|| Error::internal("GetRole returned no role"))?;
@@ -90,6 +90,9 @@ pub(super) fn function_policy(t: &TargetSpec, n: &Names, m: &ManifestSpec, accou
     let callees = t.deployed_callees(&m.calls);
     add(&["lambda:InvokeFunction"], callees.iter().map(|(_, c)| format!("arn:aws:lambda:{r}:{account}:function:{}", Names::new(c).function())).collect());
     add(&["bedrock:InvokeModel", "bedrock:InvokeModelWithResponseStream"], model_arns(t, m, account));
+    if !m.jobs.is_empty() {
+        statements.extend(super::jobs::statements(r, account, n));
+    }
     json!({ "Version": "2012-10-17", "Statement": statements }).to_string()
 }
 
@@ -159,7 +162,7 @@ mod tests {
         let invoke = policy["Statement"].as_array().unwrap().iter().find(|s| s["Action"][0] == "lambda:InvokeFunction").unwrap();
         let arn = |f: &str| format!("arn:aws:lambda:{}:111:function:{f}", t.region);
         assert_eq!(invoke["Resource"], json!([arn("billing-prod-aws-eu"), arn("email-shared-main")]));
-        let calls: Value = serde_json::from_str(&function_env(&t, &n, &m, "111", &BTreeMap::new())[rondine::calls::CALLS_VAR]).unwrap();
+        let calls: Value = serde_json::from_str(&function_env(&t, &n, &m, "111", &BTreeMap::new(), None)[rondine::calls::CALLS_VAR]).unwrap();
         assert_eq!(calls, json!({ "billing": "lambda:billing-prod-aws-eu", "email": "lambda:email-shared-main", "rates": "https://rates.example.com" }));
     }
 

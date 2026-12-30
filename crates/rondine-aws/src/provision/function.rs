@@ -20,8 +20,12 @@ pub(super) fn function_env(
     m: &ManifestSpec,
     account: &str,
     queue_urls: &BTreeMap<String, String>,
+    jobs: Option<&str>,
 ) -> HashMap<String, String> {
     let mut env = HashMap::new();
+    if let Some(place) = jobs {
+        env.insert(crate::jobs::JOBS_VAR.to_owned(), place.to_owned());
+    }
     env.insert("RONDINE_REGION".to_owned(), t.target.clone());
     env.insert("RONDINE_TARGET".to_owned(), t.target.clone());
     for tb in &m.tables {
@@ -216,11 +220,9 @@ async fn remove_public_url(c: &Clients, function: &str, alias: Option<&str>, log
 pub(super) fn function_change(
     f: &aws_sdk_lambda::operation::get_function::GetFunctionOutput,
     t: &TargetSpec,
-    n: &Names,
-    m: &ManifestSpec,
-    account: &str,
+    env_want: &HashMap<String, String>,
     artifact_hash: Option<&str>,
-    queue_urls: &BTreeMap<String, String>,
+    all_queues: bool,
 ) -> Change {
     let deployed_code = f.tags.as_ref().and_then(|t| t.get("rondine:code")).cloned();
     let env_now = f
@@ -229,7 +231,6 @@ pub(super) fn function_change(
         .and_then(|e| e.variables())
         .cloned()
         .unwrap_or_default();
-    let env_want = function_env(t, n, m, account, queue_urls);
     let failed = f.configuration().and_then(|c| c.state()) == Some(&aws_sdk_lambda::types::State::Failed);
     if failed {
         Change::Update("the function is in a failed state; it will be redeployed".into())
@@ -237,8 +238,8 @@ pub(super) fn function_change(
         Change::Update(t.compute.new_code(&compute_of(f)))
     } else if let Some(changes) = t.compute.changes_from(&compute_of(f)) {
         Change::Update(changes)
-    } else if queue_urls.len() != m.queues.len()
-        || env_now != env_want
+    } else if !all_queues
+        || env_now != *env_want
         || f.configuration().and_then(|c| c.timeout()) != Some(FUNCTION_TIMEOUT_SECS)
     {
         Change::Update("configuration".into())
@@ -504,10 +505,11 @@ mod tests {
             ],
             secrets: vec![SecretSpec { name: "WEBHOOK_TOKEN".into() }, SecretSpec { name: "STRIPE_KEY".into() }],
             calls: vec![],
+            jobs: vec![],
             models: vec![],
         };
         let n = Names::new(&t);
-        let env = function_env(&t, &n, &m, "111", &BTreeMap::new());
+        let env = function_env(&t, &n, &m, "111", &BTreeMap::new(), None);
         assert_eq!(env["SUPPORT_EMAIL"], "help@acme.com");
         assert_eq!(env["FOOTER"], "thanks");
         assert_eq!(env["RONDINE_SECRET_WEBHOOK_TOKEN"], "rondine/orders-prod-aws-eu/WEBHOOK_TOKEN");

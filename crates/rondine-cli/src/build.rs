@@ -139,7 +139,7 @@ pub fn binary(p: &Project, provider: &str) -> Result<Vec<u8>, String> {
 /// The Lambda package: `bootstrap` in a zip, plus the code hash.
 pub fn aws_artifact(binary: &[u8]) -> rondine_aws::provision::Artifact {
     let hash: String = Sha256::digest(binary).iter().map(|b| format!("{b:02x}")).collect();
-    rondine_aws::provision::Artifact { zip: zip_single("bootstrap", binary, 0o755), hash }
+    rondine_aws::provision::Artifact { zip: zip_single("bootstrap", binary, 0o755), hash, binary: binary.to_vec() }
 }
 
 fn crc32(data: &[u8]) -> u32 {

@@ -22,7 +22,8 @@ pub struct AwsPlatform {
     secrets: aws_sdk_secretsmanager::Client,
     /// Calls to other apps; never repeats a request by itself.
     lambda: aws_sdk_lambda::Client,
-    bedrock: Arc<crate::bedrock::Signer>,
+    signer: Arc<crate::signer::Signer>,
+    jobs: Option<Arc<crate::jobs::FargateJobs>>,
     secret_cache: Mutex<HashMap<String, (String, Instant)>>,
     var_defaults: HashMap<String, String>,
 }
@@ -38,7 +39,9 @@ impl AwsPlatform {
     pub fn with_options(sdk: &aws_config::SdkConfig, bindings: Bindings, s3_path_style: bool) -> Self {
         let bindings = Arc::new(bindings);
         let s3 = aws_sdk_s3::config::Builder::from(sdk).force_path_style(s3_path_style).build();
+        let signer = Arc::new(crate::signer::Signer::new(sdk));
         AwsPlatform {
+            jobs: crate::jobs::FargateJobs::from_env(&signer).map(Arc::new),
             docs: Arc::new(DynamoDocStore::new(aws_sdk_dynamodb::Client::new(sdk), bindings.clone())),
             blobs: Arc::new(S3BlobStore::new(aws_sdk_s3::Client::from_conf(s3), bindings.clone())),
             queues: Arc::new(SqsQueue::new(aws_sdk_sqs::Client::new(sdk), bindings.clone())),
@@ -46,7 +49,7 @@ impl AwsPlatform {
             lambda: aws_sdk_lambda::Client::from_conf(
                 aws_sdk_lambda::config::Builder::from(sdk).retry_config(aws_sdk_lambda::config::retry::RetryConfig::disabled()).build(),
             ),
-            bedrock: Arc::new(crate::bedrock::Signer::new(sdk)),
+            signer,
             secret_cache: Mutex::new(HashMap::new()),
             var_defaults: HashMap::new(),
             bindings,
@@ -76,7 +79,7 @@ impl Platform for AwsPlatform {
         rondine_fetch::fetch_stream(req)
     }
     fn authorize(&self, service: &str, req: rondine::fetch::FetchRequest) -> rondine::BoxFuture<'static, rondine::Result<rondine::fetch::FetchRequest>> {
-        let (signer, service) = (self.bedrock.clone(), service.to_owned());
+        let (signer, service) = (self.signer.clone(), service.to_owned());
         Box::pin(async move {
             match service.as_str() {
                 "bedrock" => signer.sign(req).await,
@@ -95,6 +98,9 @@ impl Platform for AwsPlatform {
     }
     fn queues(&self) -> Arc<dyn QueueStore> {
         self.queues.clone()
+    }
+    fn jobs(&self) -> Option<Arc<dyn rondine::jobs::JobRunner>> {
+        self.jobs.clone().map(|j| j as _)
     }
     fn region(&self) -> &str {
         &self.bindings.region
