@@ -145,7 +145,9 @@ impl Cosmos {
             let headers = res.headers().clone();
             let text = res.bytes().await.map_err(transport("Cosmos DB"))?;
             let body = if text.is_empty() { Value::Null } else { serde_json::from_slice(&text).unwrap_or(Value::Null) };
-            if (status == 429 || status == 449) && attempt < 9 {
+            // the emulator's word for 449: PostgreSQL rolled the transaction back
+            let rolled_back = status == 500 && String::from_utf8_lossy(&text).contains("SqlState(E25P02)");
+            if (status == 429 || status == 449 || rolled_back) && attempt < 9 {
                 let wait = headers
                     .get("x-ms-retry-after-ms")
                     .and_then(|v| v.to_str().ok())
