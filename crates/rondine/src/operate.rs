@@ -41,22 +41,16 @@ impl From<Result<Value>> for Answer {
     fn from(r: Result<Value>) -> Self {
         match r {
             Ok(v) => Answer::Ok(v),
-            Err(e) => Answer::Error { kind: format!("{:?}", e.kind()), message: e.message().to_owned() },
+            Err(e) => Answer::Error { kind: e.kind().name(), message: e.message().to_owned() },
         }
     }
 }
 
 impl Answer {
     pub fn into_result(self) -> Result<Value> {
-        const KINDS: [ErrorKind; 7] = [
-            ErrorKind::NotFound, ErrorKind::Conflict, ErrorKind::PreconditionFailed, ErrorKind::Invalid, ErrorKind::LimitExceeded,
-            ErrorKind::Unavailable, ErrorKind::Internal,
-        ];
         match self {
             Answer::Ok(v) => Ok(v),
-            Answer::Error { kind, message } => {
-                Err(Error::new(KINDS.into_iter().find(|k| format!("{k:?}") == kind).unwrap_or(ErrorKind::Internal), message))
-            }
+            Answer::Error { kind, message } => Err(Error::new(ErrorKind::parse(&kind), message)),
         }
     }
 

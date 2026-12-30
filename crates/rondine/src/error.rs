@@ -15,8 +15,30 @@ pub enum ErrorKind {
     LimitExceeded,
     /// The backing service is temporarily unavailable; retrying may help.
     Unavailable,
+    /// A piece of a fan-out never ran, because the cloud was busy or the time was up (see
+    /// [`crate::fan_out`]). Doing it again can't do anything twice.
+    NotStarted,
     /// Anything else.
     Internal,
+}
+
+impl ErrorKind {
+    pub(crate) const ALL: [ErrorKind; 8] = [
+        ErrorKind::NotFound, ErrorKind::Conflict, ErrorKind::PreconditionFailed, ErrorKind::Invalid, ErrorKind::LimitExceeded,
+        ErrorKind::Unavailable, ErrorKind::NotStarted, ErrorKind::Internal,
+    ];
+    /// `NotFound`, `Conflict`, ...
+    pub fn name(self) -> String {
+        format!("{self:?}")
+    }
+    /// The kind with this name; `Internal` if there is none.
+    pub fn parse(name: &str) -> Self {
+        Self::ALL.into_iter().find(|k| k.name() == name).unwrap_or(ErrorKind::Internal)
+    }
+    /// Whether trying again later may help.
+    pub fn is_temporary(self) -> bool {
+        matches!(self, ErrorKind::Unavailable | ErrorKind::NotStarted | ErrorKind::Internal)
+    }
 }
 
 /// The error type of the rondine API.

@@ -75,20 +75,14 @@ pub struct SavedError {
     pub message: String,
 }
 
-const KINDS: [ErrorKind; 7] = [
-    ErrorKind::NotFound, ErrorKind::Conflict, ErrorKind::PreconditionFailed, ErrorKind::Invalid, ErrorKind::LimitExceeded, ErrorKind::Unavailable,
-    ErrorKind::Internal,
-];
-
 impl From<&Error> for SavedError {
     fn from(e: &Error) -> Self {
-        SavedError { kind: format!("{:?}", e.kind()), message: e.message().chars().take(1000).collect()}
+        SavedError { kind: e.kind().name(), message: e.message().chars().take(1000).collect()}
     }
 }
 impl From<&SavedError> for Error {
     fn from(e: &SavedError) -> Self {
-        let kind = KINDS.into_iter().find(|k| format!("{k:?}") == e.kind).unwrap_or(ErrorKind::Internal);
-        Error::new(kind, e.message.clone())
+        Error::new(ErrorKind::parse(&e.kind), e.message.clone())
     }
 }
 

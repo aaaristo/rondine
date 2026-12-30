@@ -14,7 +14,8 @@ impl App {
     /// asks for it.
     pub(crate) async fn work(&self, ctx: &Ctx, trace: Option<Trace>) -> Ctx {
         let otel = self.otel.config(&**ctx.platform()).map(|_| self.otel.clone());
-        let ctx = ctx.for_work(trace, otel);
+        let mut ctx = ctx.for_work(trace, otel);
+        ctx.pieces = Some(self.pieces.clone());
         let lines = ctx.logs(Level::Debug);
         if !lines && ctx.otel.is_none() {
             return ctx;
@@ -71,7 +72,7 @@ pub(super) fn finished(ctx: &Ctx, kind: &str, name: &str, started: Timestamp, do
     if let Some(o) = &ctx.otel {
         let about = match kind {
             "message" => vec![("messaging.destination.name", name.to_owned()), ("messaging.operation.name", "process".to_owned())],
-            "change" | "upload" => vec![("rondine.handler", name.to_owned())],
+            "change" | "upload" | "piece" => vec![("rondine.handler", name.to_owned())],
             _ => vec![("rondine.schedule", name.to_owned())],
         };
         let error = done.as_ref().err().map(|e| (format!("{:?}", e.kind()), e.message().to_owned()));

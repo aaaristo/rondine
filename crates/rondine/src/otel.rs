@@ -311,6 +311,7 @@ impl Otel {
             "message" => ("messaging.process.duration", 5),
             "change" => ("rondine.change.duration", 5),
             "upload" => ("rondine.upload.duration", 5),
+            "piece" => ("rondine.piece.duration", 1),
             _ => ("rondine.schedule.duration", 1),
         };
         let mut about: Vec<(String, String)> = w.about.into_iter().map(|(k, v)| (k.to_owned(), v)).collect();
@@ -353,6 +354,7 @@ impl Otel {
                 "table" => "db.collection.name",
                 "queue" => "messaging.destination.name",
                 "bucket" => "rondine.bucket",
+                "fan_out" => "rondine.handler",
                 _ => "server.address",
             }
             .to_owned(),

@@ -4,7 +4,7 @@ use crate::engine::{Core, Fatal, Shared};
 use crate::model::{Event, Kind, Open, Outcome, Record, SavedError};
 use crate::{Caller, Workflow, MAX_STEP, SLICE};
 use futures::future::{select, Either};
-use rondine::{BoxFuture, Ctx, Error, ErrorKind, Result, Timestamp, Ulid};
+use rondine::{BoxFuture, Ctx, Error, Result, Timestamp, Ulid};
 use serde::de::DeserializeOwned;
 use serde::Serialize;
 use serde_json::Value;
@@ -182,7 +182,7 @@ impl Wf {
             let caller = Caller(wf.shared.parent(&key));
             let started = wf.running(&key, start(wf.shared.ctx.clone(), caller)).await;
             let out = match started {
-                Err(e) if matches!(e.kind(), ErrorKind::Unavailable | ErrorKind::Internal) => {
+                Err(e) if e.kind().is_temporary() => {
                     wf.shared.stop(Fatal::Engine(e));
                     return forever().await;
                 }
@@ -591,7 +591,7 @@ impl<T: Serialize + DeserializeOwned + Send + 'static> Step<T> {
                 Ok(value)
             });
             let again = match &done {
-                Err(e) => matches!(e.kind(), ErrorKind::Unavailable | ErrorKind::Internal) && failed + 1 < self.attempts && !self.once,
+                Err(e) => e.kind().is_temporary() && failed + 1 < self.attempts && !self.once,
                 Ok(_) => false,
             };
             s.log_step(&key, failed + 1, started, done.as_ref().err(), again);

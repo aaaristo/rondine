@@ -4,11 +4,13 @@ use super::work::finished;
 use super::App;
 use crate::change::{ChangeOrigin, RawChange};
 use crate::ctx::Ctx;
-use crate::error::{Error, Result};
+use crate::error::{Error, ErrorKind, Result};
+use crate::fan_out;
 use crate::log::Trace;
 use crate::queue::RawMessage;
 use crate::schedule::Tick;
 use crate::time::Timestamp;
+use std::time::Duration;
 
 impl App {
     /// Delivers a change to the matching change handlers. Writes made in other regions
@@ -86,9 +88,41 @@ impl App {
         first_err.map_or(Ok(()), Err)
     }
 
+    /// Runs one piece of a fan-out: `body` is that of the [`PieceCall`](crate::fan_out::PieceCall), and so is the
+    /// answer for its caller. Adapters call this only for calls that certainly come from the app itself.
+    pub async fn handle_piece(&self, ctx: &Ctx, body: &[u8]) -> Vec<u8> {
+        let answer: fan_out::Answer = match serde_json::from_slice(body) {
+            Ok(request) => self.run_piece(ctx, request).await.into(),
+            Err(e) => Err(Error::internal(format!("not a piece of a fan-out: {e}"))).into(),
+        };
+        serde_json::to_vec(&answer).unwrap_or_default()
+    }
+
+    async fn run_piece(&self, ctx: &Ctx, request: fan_out::Request) -> Result<String> {
+        let mut ctx = self.work(ctx, request.trace()).await;
+        ctx.in_piece = true;
+        let ctx = &ctx;
+        let started = ctx.now();
+        // the app was deployed again between the two
+        let def = self.pieces.iter().find(|p| p.name == request.piece);
+        let def = def.ok_or_else(|| Error::unavailable(format!("this version of the app has no piece `{}`", request.piece)))?;
+        let left = Duration::from_millis((request.until - started.as_millis()).max(0) as u64).min(def.timeout);
+        if left.is_zero() {
+            return Err(Error::new(ErrorKind::NotStarted, "the piece came after the time of its caller was up"));
+        }
+        ctx.ends_in(left);
+        if let Some(w) = &ctx.watch {
+            w.delivered("piece", def.name, || serde_json::from_str(&request.input).unwrap_or_default());
+        }
+        let done = def.run(ctx, request.input, left).await;
+        finished(ctx, "piece", def.name, started, &done.as_ref().map(|_| ()).map_err(Clone::clone), &[]);
+        done
+    }
+
     /// Runs a schedule by name.
     pub async fn handle_tick(&self, ctx: &Ctx, mut tick: Tick) -> Result<()> {
         let ctx = &self.work(ctx, None).await;
+        ctx.ends_in(crate::limits::MAX_TICK_DURATION);
         tick.deadline = Timestamp::from_millis(ctx.now().as_millis() + crate::limits::MAX_TICK_DURATION.as_millis() as i64);
         let s = self
             .schedules
