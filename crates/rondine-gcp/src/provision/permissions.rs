@@ -208,7 +208,7 @@ async fn revoke_models(c: &Clients, x: &Target<'_>) -> Result<bool> {
     revoke(&c.rest, &project, &models_role(x), &Member::ServiceAccount(x.runtime_email()), "remove access to models").await
 }
 
-async fn grant_all(c: &Clients, grants: &[Grant], log: &(dyn Fn(String) + Sync)) -> Result<()> {
+pub(super) async fn grant_all(c: &Clients, grants: &[Grant], log: &(dyn Fn(String) + Sync)) -> Result<()> {
     for g in grants {
         let mut attempt = 0;
         loop {

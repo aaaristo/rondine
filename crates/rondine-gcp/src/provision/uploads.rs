@@ -1,6 +1,7 @@
 //! `#[on_upload]`: Cloud Storage sends a message about every new file to the app's topic for them.
 
-use super::iam::{grant, Member, PolicyApi};
+use super::iam::{Member, PolicyApi};
+use super::permissions::{grant_all, Grant};
 use super::spec::{ManifestSpec, UploadHandlerSpec};
 use super::target::{create, get_opt, step, Change, Clients, Step, Target};
 use super::{api_err, delete};
@@ -61,12 +62,14 @@ pub(super) async fn plan_uploads(c: &Clients, x: &Target<'_>, m: &ManifestSpec, 
 pub(super) async fn apply_uploads(c: &Clients, x: &Target<'_>, m: &ManifestSpec, log: &(dyn Fn(String) + Sync)) -> Result<()> {
     let topic = x.topic(QUEUE);
     if !m.upload_handlers.is_empty() {
-        // Cloud Storage has an account of its own in every project
+        // Cloud Storage has an account of its own in every project. The first request for it creates it, and
+        // IAM knows it a moment later
         let url = format!("{}/storage/v1/projects/{}/serviceAccount", c.apis.storage, x.project);
         let agent = c.rest.get(&url).await.map_err(api_err("get the account of Cloud Storage"))?;
         let email = agent["email_address"].as_str().ok_or_else(|| Error::unavailable("Cloud Storage has no account in this project"))?;
         let api = PolicyApi::ReadWithGet { resource_url: format!("{}/v1/{topic}", c.apis.pubsub) };
-        grant(&c.rest, &api, "roles/pubsub.publisher", &Member::ServiceAccount(email.to_owned()), "messages about new files").await?;
+        let member = Member::ServiceAccount(email.to_owned());
+        grant_all(c, &[Grant { api, role: "roles/pubsub.publisher".into(), member, what: "messages about new files".into() }], log).await?;
     }
     for b in m.buckets.iter().filter(|b| b.name != rondine::assets::BUCKET) {
         let physical = x.bucket(&b.name);

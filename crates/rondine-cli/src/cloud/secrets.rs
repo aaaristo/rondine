@@ -273,6 +273,9 @@ mod tests {
         let steps = vec![step(&two[0], " ", "no change"), step(&two[1], "!", "attention: no value yet: x"), step("OTHER", "!", "attention: no value yet: x")];
         let mut plan = PlanView { account: String::new(), steps, changes: false };
         assert_eq!(missing_keys(&mut plan, &two), [two[1].clone()]);
+        // Google Cloud: the secret itself doesn't exist yet either
+        let mut fresh = PlanView { account: String::new(), steps: vec![step(&two[0], "+", "create"), step("OTHER", "+", "create")], changes: true };
+        assert_eq!(missing_keys(&mut fresh, &two), [two[0].clone()]);
         assert_eq!(plan.steps.iter().map(|s| s.marker).collect::<Vec<_>>(), [" ", "+", "!"]);
         // a referenced secret that doesn't exist is somebody else's to create
         plan.steps = vec![step(&two[0], "!", "attention: the referenced secret does not exist")];

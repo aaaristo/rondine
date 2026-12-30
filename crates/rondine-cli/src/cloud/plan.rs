@@ -97,7 +97,9 @@ pub(super) fn add_extension_steps(plan: &mut PlanView, steps: &[Value]) -> bool 
 /// Shows in the plan that `up` creates the keys that a target doesn't have yet, and returns them.
 pub(super) fn missing_keys(plan: &mut PlanView, keys: &[String]) -> Vec<String> {
     let mut missing = Vec::new();
-    for step in plan.steps.iter_mut().filter(|x| x.kind == "secret" && x.marker == "!" && x.text.contains("no value yet") && keys.contains(&x.logical)) {
+    // Google Cloud has a place for the value that `up` creates first, so there it is "create"
+    let no_value = |x: &StepView| x.marker == "+" || (x.marker == "!" && x.text.contains("no value yet"));
+    for step in plan.steps.iter_mut().filter(|x| x.kind == "secret" && no_value(x) && keys.contains(&x.logical)) {
         step.marker = "+";
         step.text = "create (encrypted fields can't be read without it)".to_owned();
         missing.push(step.logical.clone());
