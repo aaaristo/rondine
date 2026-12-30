@@ -151,7 +151,7 @@ async fn conformance_in_local_workerd() {
     std::fs::write(worker_dir.join("wrangler.toml"), toml).unwrap();
     std::fs::write(
         worker_dir.join(".dev.vars"),
-        format!("{}={}\nRONDINE_SIGNING_KEY=local-test-key\n", rondine_conformance::SECRET_NAME, rondine_conformance::SECRET_VALUE),
+        rondine_conformance::SECRETS.iter().map(|(name, value)| format!("{name}={value}\n")).collect::<String>() + "RONDINE_SIGNING_KEY=local-test-key\n",
     )
     .unwrap();
 
@@ -182,7 +182,7 @@ async fn conformance_in_local_workerd() {
     for check in ["change_trace", "docs_patch", "docs_patch_concurrent", "docs_get_many", "blobs_range", "fetch_outbound", "docs_versions_monotonic"] {
         assert!(passed.iter().any(|p| p == check), "{check} did not pass inside the Worker");
     }
-    assert_eq!(passed.len(), 22);
+    assert_eq!(passed.len(), 26);
 
     // the app's router answers through the core
     let res = http.get(format!("{base}/nope")).send().await.unwrap();

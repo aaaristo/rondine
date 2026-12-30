@@ -156,18 +156,23 @@ async fn platform(env: &Env, app: &App) -> AzurePlatform {
         queues.ensure(&poison_queue(&physical)).await.expect("create poison queue");
         vars.push((format!("RONDINE_QUEUE_{}", env_key(q.name)), physical));
     }
-    let secret_name = format!("{prefix}-rn-token");
-    vars.push((format!("RONDINE_SECRET_{}", rondine_conformance::SECRET_NAME), secret_name.clone()));
+    // a Key Vault name has no underscores
+    let stored = rondine_conformance::SECRETS.map(|(name, value)| (format!("{prefix}-{}", name.to_lowercase().replace('_', "-")), value));
+    for ((name, _), (secret, _)) in rondine_conformance::SECRETS.iter().zip(&stored) {
+        vars.push((format!("RONDINE_SECRET_{name}"), secret.clone()));
+    }
 
     let secrets = match &env.vault {
         Some((uri, token_endpoint)) => {
             vars.push(("RONDINE_KEYVAULT_URI".into(), uri.clone()));
             let credential: Credential = Arc::new(ManagedIdentity::new(http.clone(), token_endpoint, Some("test"), None));
             let kv = KeyVault::new(http.clone(), credential.clone());
-            kv.set(&secret_url(uri, &secret_name), rondine_conformance::SECRET_VALUE, &[]).await.expect("set secret");
+            for (secret, value) in &stored {
+                kv.set(&secret_url(uri, secret), value, &[]).await.expect("set secret");
+            }
             SecretSource::Vault(kv)
         }
-        None => SecretSource::Fixed(HashMap::from([(secret_name, rondine_conformance::SECRET_VALUE.to_owned())])),
+        None => SecretSource::Fixed(stored.iter().map(|(secret, value)| (secret.clone(), (*value).to_owned())).collect::<HashMap<_, _>>()),
     };
     let credential: Credential = Arc::new(rondine_azure::auth::StaticToken("unused".into()));
     // what the provisioner writes as app settings: every declared variable, defaults included

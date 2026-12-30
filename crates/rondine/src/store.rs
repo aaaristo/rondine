@@ -3,7 +3,8 @@
 
 use crate::entity::{IndexKey, Meta};
 use serde::{Deserialize, Serialize};
-use crate::error::Result;
+use crate::error::{Error, Result};
+use crate::limits::MAX_DOC_BYTES;
 pub use crate::patch::{FieldCondition, FieldTest, PatchOp};
 use crate::key::SortKey;
 use crate::time::Timestamp;
@@ -36,6 +37,17 @@ pub enum Condition {
 pub enum WriteKind {
     Put(Value),
     Delete,
+    /// Only in a batch. Without a live document, the patch applies to `or_insert`, which the op's `indexes` and
+    /// `expires_at` belong to, or fails with `NotFound`. See [`WriteOp::resolve`].
+    Patch { patch: PatchOp, or_insert: Option<Value> },
+}
+
+/// A live document as an adapter has read it, for [`WriteOp::resolve`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct Live {
+    pub body: Value,
+    pub indexes: Vec<IndexKey>,
+    pub expires_at: Option<Timestamp>,
 }
 
 /// One write. A `Put` replaces the whole document and its index entries.
@@ -51,6 +63,23 @@ pub struct WriteOp {
     pub expires_at: Option<Timestamp>,
     /// Goes into the new version's [`Meta::trace`].
     pub trace: Option<String>,
+}
+
+impl WriteOp {
+    /// The put that a [`WriteKind::Patch`] amounts to over the `live` document. The adapter has to make sure that
+    /// the document is still the one it has read when it stores the result, and start again otherwise.
+    pub fn resolve(&self, live: Option<Live>) -> Result<WriteOp> {
+        let WriteKind::Patch { patch, or_insert } = &self.kind else { return Ok(self.clone()) };
+        let inserted = || or_insert.clone().map(|body| Live { body, indexes: self.indexes.clone(), expires_at: self.expires_at });
+        let base = live.or_else(inserted).ok_or_else(|| Error::not_found(format!("{} {}/{} not found", self.table, self.pk, self.sk)))?;
+        let body = patch.apply(&base.body)?;
+        let size = serde_json::to_vec(&body)?.len() + self.pk.len() + self.sk.len();
+        if size > MAX_DOC_BYTES {
+            return Err(Error::limit_exceeded(format!("{}: patched document is {size} bytes, the portable limit is {MAX_DOC_BYTES}", self.table)));
+        }
+        // patched fields never feed indexes or the expiry, so both carry over unchanged
+        Ok(WriteOp { kind: WriteKind::Put(body), condition: Condition::None, indexes: base.indexes, expires_at: base.expires_at, ..self.clone() })
+    }
 }
 
 /// A write replicated from another region, applied with last-writer-wins.
@@ -92,7 +121,7 @@ pub struct QueryPage {
 ///   every changed document (deletes included). Intermediate versions of the same document may
 ///   be skipped when it changes quickly (Cosmos DB's change feed works this way).
 /// - A change carries the [`Meta::trace`] of the write that made that version.
-/// - `batch` is atomic and only touches one partition.
+/// - `batch` is atomic, only touches one partition and writes each document once.
 /// - `apply_replicated` applies a write only if its `(version, origin)` is newer than the
 ///   stored one, keeps the write's origin (so it is never relayed again) and appends a change.
 ///   It also advances the local clock past the remote version.

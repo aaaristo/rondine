@@ -1519,6 +1519,13 @@ pub async fn secret_status(c: &Clients, t: &TargetSpec, name: &str) -> Result<Se
     Ok(if secret_has_version(c, &secret).await? { SecretStatus::Set } else { SecretStatus::Missing })
 }
 
+/// The value of a secret, for copying an encryption key to another target of the same environment.
+pub async fn secret_value(c: &Clients, t: &TargetSpec, name: &str) -> Result<Option<String>> {
+    use crate::secrets::{SecretManager, SecretSource};
+    let x = identity(c, t).await?;
+    SecretManager::new(c.rest.clone(), &c.apis.secretmanager).access(&x.secret(name).1).await
+}
+
 /// Stores a secret's value as a new version of the target's managed secret (created and
 /// labeled if needed). Secrets that a target references (`secret_refs`) are managed outside
 /// rondine. Returns the secret's resource name.

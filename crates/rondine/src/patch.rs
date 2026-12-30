@@ -24,6 +24,8 @@ use std::marker::PhantomData;
 /// `field!(Order::status)`; `#[derive(Entity)]` generates them.
 pub struct Field<T, V, K = Patchable> {
     name: &'static str,
+    /// The start of the sort key of documents that have the field, in a table with several kinds.
+    kind: Option<&'static str>,
     _t: PhantomData<FieldMarker<T, V, K>>,
 }
 
@@ -42,6 +44,18 @@ pub struct Patchable;
 /// Marks key, index and TTL fields: usable in conditions, never changed by a patch.
 pub struct KeyField;
 
+/// Marks encrypted fields: a patch can set them, and check whether they exist.
+pub struct EncryptedField;
+
+/// Implemented for fields that a condition can compare.
+#[diagnostic::on_unimplemented(
+    message = "an encrypted field can't be compared",
+    note = "the table only has its ciphertext, which is different every time"
+)]
+pub trait Comparable {}
+impl Comparable for Patchable {}
+impl Comparable for KeyField {}
+
 /// Implemented for fields a patch may change.
 #[diagnostic::on_unimplemented(
     message = "`{Self}` is a key, index or TTL field, which a patch can't change",
@@ -50,11 +64,20 @@ pub struct KeyField;
 )]
 pub trait CanPatch {}
 impl<T, V> CanPatch for Field<T, V, Patchable> {}
+impl<T, V> CanPatch for Field<T, V, EncryptedField> {}
 
 impl<T, V, K> Field<T, V, K> {
     #[doc(hidden)]
     pub const fn new(name: &'static str) -> Self {
-        Field { name, _t: PhantomData }
+        Field { name, kind: None, _t: PhantomData }
+    }
+    #[doc(hidden)]
+    pub const fn of_kind(name: &'static str, kind: &'static str) -> Self {
+        Field { name, kind: Some(kind), _t: PhantomData }
+    }
+
+    pub(crate) fn kind(&self) -> Option<&'static str> {
+        self.kind
     }
 
     /// The serialized (JSON) field name.
@@ -63,7 +86,7 @@ impl<T, V, K> Field<T, V, K> {
     }
 
     fn test(self, test: FieldTest) -> Cond<T> {
-        Cond { cond: FieldCondition { field: self.name.to_owned(), test }, _t: PhantomData }
+        Cond { cond: FieldCondition { field: self.name.to_owned(), test }, kind: self.kind, _t: PhantomData }
     }
 
     /// The field exists (and may be `null`).
@@ -76,7 +99,7 @@ impl<T, V, K> Field<T, V, K> {
     }
 }
 
-impl<T, V: Serialize, K> Field<T, V, K> {
+impl<T, V: Serialize, K: Comparable> Field<T, V, K> {
     fn cmp(self, value: &V, make: fn(Value) -> FieldTest) -> Cond<T> {
         match serde_json::to_value(value) {
             Ok(v) => self.test(make(v)),
@@ -106,12 +129,13 @@ impl<T, V: Serialize, K> Field<T, V, K> {
 /// A condition on a document of type `T`, for [`crate::table::Patch::when`].
 pub struct Cond<T> {
     cond: FieldCondition,
+    pub(crate) kind: Option<&'static str>,
     _t: PhantomData<fn() -> T>,
 }
 
 impl<T> Cond<T> {
     fn invalid(msg: String) -> Self {
-        Cond { cond: FieldCondition { field: String::new(), test: FieldTest::Invalid(msg) }, _t: PhantomData }
+        Cond { cond: FieldCondition { field: String::new(), test: FieldTest::Invalid(msg) }, kind: None, _t: PhantomData }
     }
     #[doc(hidden)]
     pub fn into_inner(self) -> FieldCondition {

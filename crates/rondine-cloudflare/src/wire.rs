@@ -192,6 +192,14 @@ impl WirePatch {
     }
 }
 
+/// One write of a batch that also has patches.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WireChange {
+    Write(WireOp),
+    Patch { patch: WirePatch, or_insert: Option<WireOp> },
+}
+
 /// A request from the Worker to a partition object.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
@@ -203,6 +211,9 @@ pub enum PartitionRequest {
     Patch { id: PartitionId, feeds: bool, patch: WirePatch },
     /// One write or an atomic batch.
     Write { id: PartitionId, feeds: bool, ops: Vec<WireOp> },
+    /// An atomic batch with patches. Not part of `Write`: while a new version of the app rolls out, an object
+    /// that still runs the old one has to refuse a patch, and not take it for something else.
+    Change { id: PartitionId, feeds: bool, ops: Vec<WireChange> },
     Query { id: PartitionId, sort: Option<WireSort>, desc: bool, limit: usize, cursor: Option<String> },
     Replicate { id: PartitionId, feeds: bool, write: ReplicatedWrite },
     /// Takes the change-feed lease and returns the oldest pending changes.
@@ -221,6 +232,7 @@ impl PartitionRequest {
             | PartitionRequest::GetMany { id, .. }
             | PartitionRequest::Patch { id, .. }
             | PartitionRequest::Write { id, .. }
+            | PartitionRequest::Change { id, .. }
             | PartitionRequest::Query { id, .. }
             | PartitionRequest::Replicate { id, .. }
             | PartitionRequest::Lease { id, .. }

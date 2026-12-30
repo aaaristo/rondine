@@ -486,10 +486,17 @@ fn body_of(d: &StoredDoc) -> Value {
     d.body.clone().unwrap_or_default()
 }
 
+fn changes(op: &PatchOp) -> Value {
+    let mut all: Map<String, Value> = op.set.iter().cloned().collect();
+    all.extend(op.add.iter().map(|(k, n)| (k.clone(), json!({ "add": n }))));
+    Value::Object(all)
+}
+
 fn written(op: &WriteOp) -> Value {
     match &op.kind {
         WriteKind::Put(v) => v.clone(),
         WriteKind::Delete => Value::Null,
+        WriteKind::Patch { patch, .. } => changes(patch),
     }
 }
 
@@ -555,9 +562,7 @@ impl DocStore for Docs {
         let done = self.inner.patch(op).await;
         let mut line = self.line("patch", &copy.table, started).field("key", &key(&copy.pk, &copy.sk));
         line = self.w.contents(line, "changes", |h| {
-            let mut all: Map<String, Value> = copy.set.iter().cloned().collect();
-            all.extend(copy.add.iter().map(|(k, n)| (k.clone(), json!({ "add": n }))));
-            fit(h.value(Value::Object(all)))
+            fit(h.value(changes(&copy)))
         });
         if let Ok(d) = &done {
             line = self.w.contents(line, "document", |h| fit(h.value(body_of(d))));

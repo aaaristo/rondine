@@ -250,6 +250,16 @@ pub async fn secret_status(c: &Clients, t: &TargetSpec, name: &str) -> Result<Se
     }
 }
 
+/// The value of a secret, for copying an encryption key to another target of the same environment.
+pub async fn secret_value(c: &Clients, t: &TargetSpec, name: &str) -> Result<Option<String>> {
+    let id = secret_id(t, &Names::new(t), name);
+    match c.secrets.get_secret_value().secret_id(&id).send().await {
+        Ok(v) => Ok(v.secret_string),
+        Err(e) if e.as_service_error().is_some_and(|s| s.is_resource_not_found_exception()) => Ok(None),
+        Err(e) => Err(err("GetSecretValue")(e)),
+    }
+}
+
 /// Stores a secret's value in the target's managed secret (created and tagged if needed).
 /// Secrets that a target references (`secret_ref`) are managed outside rondine.
 pub async fn secret_set(c: &Clients, t: &TargetSpec, name: &str, value: &str) -> Result<String> {

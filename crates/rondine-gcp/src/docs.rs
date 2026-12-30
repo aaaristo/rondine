@@ -34,7 +34,7 @@ use base64::Engine;
 use rondine::entity::{Hlc, IndexKey, Meta};
 use rondine::limits::{MAX_BATCH_OPS, MAX_DOC_BYTES, TOMBSTONE_TTL};
 use rondine::store::{
-    Condition, DocStore, PatchOp, QueryPage, QueryRequest, ReplicatedWrite, StoredDoc, WriteKind, WriteOp,
+    Condition, DocStore, Live, PatchOp, QueryPage, QueryRequest, ReplicatedWrite, StoredDoc, WriteKind, WriteOp,
 };
 use rondine::{Error, Result, SortKey, Timestamp};
 use serde_json::{json, Value};
@@ -329,8 +329,15 @@ impl FirestoreDocs {
             }
             return Err(condition_error(&condition, &op.table, &op.pk, &op.sk));
         }
+        let live = current.filter(|d| matches!(op.kind, WriteKind::Patch { .. }) && is_live(&d.fields, now));
+        let live = live.map(|d| {
+            let body = doc_from_fields(&d.fields)?.body.ok_or_else(|| missing(BODY))?;
+            Ok::<_, Error>(Live { body, indexes: index_keys(&d.fields), expires_at: get_int(&d.fields, EXP_MS).map(Timestamp::from_millis) })
+        });
+        let op = &op.resolve(live.transpose()?)?;
         let meta = self.next_meta(now, deleting, &op.trace);
         let fields = match &op.kind {
+            WriteKind::Patch { .. } => return Err(Error::internal("a patch has to be resolved first")),
             WriteKind::Put(body) => build_fields(&op.pk, &op.sk, Some(body), &meta, &op.indexes, op.expires_at)?,
             WriteKind::Delete => build_fields(&op.pk, &op.sk, None, &meta, &[], Some(now + TOMBSTONE_TTL))?,
         };

@@ -103,6 +103,8 @@ impl ChangeHandlerDef {
         let handler: ChangeFn = Arc::new(move |ctx, raw| {
             let f = f.clone();
             Box::pin(async move {
+                let mut raw = raw;
+                crate::encrypted::Seal::new(ctx.platform().clone(), T::ENCRYPTED).open(T::TABLE, [&mut raw.doc]).await?;
                 let change = Change::<T>::from_raw(&raw)?;
                 f(ctx, change).await
             })
@@ -564,7 +566,12 @@ impl App {
             return ctx.watched(lines, None);
         }
         match crate::watch::secrets(&**ctx.platform(), self.secrets.iter().map(|s| s.name)).await {
-            Ok(secrets) => ctx.watched(true, Some(crate::watch::Hide::new(&self.sensitive, secrets))),
+            Ok(secrets) => {
+                // an encrypted field also comes in requests, by the same name
+                let encrypted = self.tables.iter().flat_map(|t| t.encrypted);
+                let fields: Vec<&'static str> = self.sensitive.iter().chain(encrypted).copied().collect();
+                ctx.watched(true, Some(crate::watch::Hide::new(&fields, secrets)))
+            }
             Err(e) => {
                 crate::warn!(ctx, "contents are not logged: a secret could not be read, so it could not be hidden", error = e.message());
                 ctx.watched(true, None)

@@ -40,6 +40,7 @@ pub struct EnvDescribe {
     pub log_payloads_until: Option<String>,
     pub telemetry: Option<rondine::otel::Config>,
     pub private: bool,
+    pub encryption_keys: u32,
     pub callees: BTreeMap<String, rondine::calls::Callee>,
     /// Target → variables of its own: those it sets, and those its extensions provide. They win over `vars`.
     pub extension_vars: BTreeMap<String, BTreeMap<String, String>>,
@@ -55,7 +56,7 @@ impl EnvDescribe {
                 (t.name().to_owned(), provided.chain(t.vars().clone()).collect())
             })
             .collect();
-        EnvDescribe { name: name.to_owned(), production: e.production, targets: e.targets.clone(), leader: e.leader.clone(), replication: e.replication.clone(), vars: e.vars.clone(), secrets: e.wanted_secrets(), allowed_origins: e.allowed_origins.clone(), allow_data_deletion: e.allow_data_deletion, backup_days: e.wanted_backup_days(), log_level: e.log_level, log_payloads_until: e.log_payloads_until.clone(), telemetry: e.telemetry.clone().map(|t| rondine::otel::Config { environment: name.to_owned(), ..t }), private: e.private, callees: e.callees.clone(), extension_vars }
+        EnvDescribe { name: name.to_owned(), production: e.production, targets: e.targets.clone(), leader: e.leader.clone(), replication: e.replication.clone(), vars: e.vars.clone(), secrets: e.wanted_secrets(), allowed_origins: e.allowed_origins.clone(), allow_data_deletion: e.allow_data_deletion, backup_days: e.wanted_backup_days(), log_level: e.log_level, log_payloads_until: e.log_payloads_until.clone(), telemetry: e.telemetry.clone().map(|t| rondine::otel::Config { environment: name.to_owned(), ..t }), private: e.private, encryption_keys: e.encryption_keys.unwrap_or(1), callees: e.callees.clone(), extension_vars }
     }
 }
 

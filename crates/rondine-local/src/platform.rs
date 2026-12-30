@@ -95,6 +95,11 @@ impl Platform for LocalPlatform {
                     }
                 }
             }
+            // the same for everyone, so that local data stays readable in every region and after a restart
+            if rondine::encrypted::is_key_name(name) {
+                use sha2::Digest;
+                return Ok(rondine::encrypted::key_text(sha2::Sha256::digest(format!("only for development: {name}")).into()));
+            }
             Err(Error::internal(format!("secret `{name}` is not set; run `rondine secret set <env> {name}`")))
         })
     }

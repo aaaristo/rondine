@@ -1,4 +1,5 @@
 use crate::blob::{BlobStore, Bucket, BucketHandle};
+use crate::encrypted::Seal;
 use crate::entity::Entity;
 use crate::fetch::{Fetch, FetchRequest, FetchResponse, FetchStream};
 use crate::http::Method;
@@ -112,7 +113,7 @@ impl Ctx {
 
     /// Typed access to the table of `T`.
     pub fn table<T: Entity>(&self) -> Table<T> {
-        Table::new(self.platform.docs(), Some(self.trace.traceparent()))
+        Table::new(Seal::new(self.platform.clone(), T::ENCRYPTED).over(self.platform.docs()), Some(self.trace.traceparent()))
     }
 
     /// Typed access to bucket `B`.

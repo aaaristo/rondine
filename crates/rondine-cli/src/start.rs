@@ -78,6 +78,9 @@ fn make_plan(d: &Value, opts: &Options) -> Result<Plan, String> {
     if !origins.is_empty() {
         vars.push(("RONDINE_ALLOWED_ORIGINS".to_owned(), origins.join(" ")));
     }
+    if let Some(n) = e["encryption_keys"].as_u64().filter(|n| *n > 1) {
+        vars.push((rondine::encrypted::KEYS_VAR.to_owned(), n.to_string()));
+    }
     Ok(Plan { env, regions, vars })
 }
 

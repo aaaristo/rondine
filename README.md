@@ -292,6 +292,64 @@ let doc = ctx.table::<Account>()
 `.or_insert(&value)` creates the document first if it's missing. Fields that are part of a key,
 an index or the TTL can't be patched (use `update` for those).
 
+## Several changes at once
+
+A batch changes up to 25 documents of one partition. All of its operations happen, or none.
+An enum puts several kinds of documents in one table, so one batch can change them together:
+
+```rust
+#[derive(Entity, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+#[entity(table = "bank", partition_key = bank, sort_key = id)]
+pub enum Bank {
+    Account { bank: BankId, id: AccountId, balance: i64 },
+    Transfer { bank: BankId, id: TransferId, from: AccountId, to: AccountId, amount: i64 },
+}
+
+ctx.table::<Bank>().batch(Bank::partition(&bank))
+    .patch(&Bank::account_key(&bank, &from), |p| {
+        p.when(field!(Bank::Account.balance).ge(&50)).add(field!(Bank::Account.balance), -50)
+    })
+    .patch(&Bank::account_key(&bank, &to), |p| p.add(field!(Bank::Account.balance), 50))
+    .insert(&transfer)
+    .commit()
+    .await?;                    // PreconditionFailed, and nothing changed, below 50
+```
+
+A batch also has `put`, `replace`, `delete`, and `delete_unchanged(&doc)`, which fails if someone
+changed the document since it was read. Each document can be in a batch once. To list one kind,
+query the partition with `.sort_key(Bank::account_keys())`. The sort key in the table starts with
+the kind's serialized name, so renaming a kind changes its keys.
+
+## Encrypted fields
+
+For values that only the app may read, such as a customer's access token:
+
+```rust
+#[derive(Entity, Serialize, Deserialize)]
+#[entity(table = "connections", partition_key = customer)]
+pub struct Connection {
+    pub customer: CustomerId,
+    pub token: Encrypted<String>,       // any type; Option<Encrypted<..>> works too
+}
+
+let c = Connection { customer, token: token.into() };
+ctx.table::<Connection>().put(&c).await?;
+let c = ctx.table::<Connection>().get(&key).await?.or_not_found()?;
+call_them(c.token.expose()).await?;
+```
+
+Tables, backups and logs only have the ciphertext, and a copy of it works nowhere else. An encrypted
+field can't be part of a key or an index, a condition can't compare it, and it can't be part of a
+response: that is an error instead of a leak. An existing field can become encrypted: what is stored
+already stays readable, and is encrypted the next time its document is written.
+
+`rondine up` creates the key in the cloud's secret store, and gives the same one to all targets of an
+environment. **Without the key the values are lost, also those in backups.** `rondine down` keeps it, and
+`down --delete-data` deletes it with the data, which `.production()` locks. For a new key, add
+`.encryption_keys(2)` to the environment: values written from then on use it, and the old one stays
+for those from before. `rondine start` uses a fixed key that is not secret.
+
 ## More building blocks
 
 - `table.get_many(&keys)`: up to 100 documents in one call, in order.

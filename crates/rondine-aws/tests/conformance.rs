@@ -136,15 +136,11 @@ async fn harness(endpoint: String, app: App) -> Aws {
     let tables: Vec<&str> = app.table_descriptors().iter().map(|t| t.name).collect();
     let buckets: Vec<&str> = app.bucket_descriptors().iter().map(|b| b.name).collect();
     let mut bindings = Bindings::prefixed("localstack", &prefix, &tables, &buckets, &queue_urls);
-    let secret_id = format!("{prefix}{}", rondine_conformance::SECRET_NAME);
-    aws_sdk_secretsmanager::Client::new(&sdk)
-        .create_secret()
-        .name(&secret_id)
-        .secret_string(rondine_conformance::SECRET_VALUE)
-        .send()
-        .await
-        .expect("create secret");
-    bindings.secrets.insert(rondine_conformance::SECRET_NAME.to_owned(), secret_id);
+    for (name, value) in rondine_conformance::SECRETS {
+        let secret_id = format!("{prefix}{name}");
+        aws_sdk_secretsmanager::Client::new(&sdk).create_secret().name(&secret_id).secret_string(value).send().await.expect("create secret");
+        bindings.secrets.insert(name.to_owned(), secret_id);
+    }
     let platform = Arc::new(AwsPlatform::with_options(&sdk, bindings, true).with_var_defaults(&app));
     let bindings = platform.bindings().clone();
     let ctx = Ctx::new(platform);

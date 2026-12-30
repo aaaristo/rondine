@@ -27,7 +27,7 @@ use async_trait::async_trait;
 use rondine::entity::{Hlc, IndexKey, Meta};
 use rondine::limits::{MAX_BATCH_OPS, MAX_DOC_BYTES, TOMBSTONE_TTL};
 use rondine::store::{
-    Condition, DocStore, FieldTest, PatchOp, QueryPage, QueryRequest, ReplicatedWrite, StoredDoc, WriteKind, WriteOp,
+    Condition, DocStore, FieldTest, Live, PatchOp, QueryPage, QueryRequest, ReplicatedWrite, StoredDoc, WriteKind, WriteOp,
 };
 use rondine::{Error, Result, SortKey, Timestamp};
 use serde_json::{json, Map, Value};
@@ -389,6 +389,7 @@ impl CosmosDocStore {
         match &op.kind {
             WriteKind::Put(body) => build_item(&op.pk, &op.sk, Some(body), meta, &op.indexes, op.expires_at, now),
             WriteKind::Delete => build_item(&op.pk, &op.sk, None, meta, &[], Some(now + TOMBSTONE_TTL), now),
+            WriteKind::Patch { .. } => Err(Error::internal("a patch has to be resolved first")),
         }
     }
 
@@ -619,7 +620,9 @@ impl DocStore for CosmosDocStore {
                     metas.push(meta); // nothing to delete
                     continue;
                 }
-                let item = self.item_for(op, &meta, now)?;
+                let live = live.filter(|_| matches!(op.kind, WriteKind::Patch { .. }));
+                let live = live.map(|e| Live { body: e.get("body").cloned().unwrap_or_else(|| json!({})), indexes: index_keys(e), expires_at: expires_at(e) });
+                let item = self.item_for(&op.resolve(live)?, &meta, now)?;
                 requests.push(match current.and_then(|c| c["_etag"].as_str()) {
                     Some(etag) => json!({ "operationType": "Replace", "id": ids[i], "ifMatch": etag, "resourceBody": item }),
                     None => json!({ "operationType": "Create", "resourceBody": item }),

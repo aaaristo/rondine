@@ -72,7 +72,8 @@ jobs:
       - name: Start LocalStack
         if: matrix.cloud == 'aws'
         run: |
-          docker run -d -p 4566:4566 localstack/localstack:3.8
+          # every table has a stream, and each check creates its own tables; the default limit is 100
+          docker run -d -p 4566:4566 -e KINESIS_SHARD_LIMIT=1000 localstack/localstack:3.8
           echo "RONDINE_TEST_LOCALSTACK=http://localhost:4566" >> "$GITHUB_ENV"
           echo "WAIT_FOR=http://localhost:4566/_localstack/health" >> "$GITHUB_ENV"
 
