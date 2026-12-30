@@ -175,6 +175,10 @@ impl Job {
     pub fn now(&self) -> Timestamp {
         self.shared.host.now()
     }
+    /// Waits, for example between two questions to another service.
+    pub async fn sleep(&self, d: Duration) {
+        self.shared.host.sleep(d).await
+    }
 
     /// Writes a line to the logs of the app.
     pub fn log(&self, level: Level, message: impl std::fmt::Display) {

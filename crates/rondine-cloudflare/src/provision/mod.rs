@@ -51,7 +51,8 @@
 //! with the WASM, every binding, and the `new_sqlite_classes` migration for
 //! `RondinePartition`); the presigning-key secret; queue consumers (`max_retries =
 //! max_attempts - 1`, DLQ); Cron Triggers (only `every_region` schedules unless the target is
-//! a leader); and the workers.dev route. Declared app secrets are reported until set.
+//! a leader); and the workers.dev route. For apps with jobs also a container image in Cloudflare's
+//! registry and a container application for the class `RondineJob`. Declared app secrets are reported until set.
 
 pub mod api;
 mod buckets;

@@ -53,6 +53,7 @@ pub fn app() -> App {
 | Queues | SQS | Storage Queues | Pub/Sub, Cloud Tasks | Queues | SQLite |
 | Cron | EventBridge Scheduler | timer triggers | Cloud Scheduler | Cron Triggers | built in |
 | Secrets | Secrets Manager | Key Vault | Secret Manager | Workers secrets | JSON file |
+| Long jobs | ECS on Fargate | Container Apps jobs | Cloud Run jobs | Containers | in the same process |
 
 ## Get started
 
@@ -138,7 +139,7 @@ Deploying reads the target account and applies only the differences. There is no
 file: deterministic names and `rondine:*` tags on every resource are the state. The
 binaries are compiled for Linux in a container (arm64 for Lambda, amd64 for Azure
 Functions and Cloud Run), so Docker is needed for `preview` and `up`; Cloudflare Workers
-are built natively to WASM with tools installed under `.rondine/tools`. Sign-in uses
+are built natively to WASM with tools installed under `.rondine/tools`, and need Docker only for long jobs. Sign-in uses
 each provider's own tool (`aws login` or `aws sso login`, `az login`, `gcloud auth login`, `cf auth login`).
 
 For Cloudflare, `rondine login` installs its CLI `cf` under `.rondine/tools`. Each command then has `cf` create an
@@ -655,8 +656,6 @@ runs are kept for 30 days. A run stays in the region that started it.
 
 ## Long jobs
 
-> New and not finished: jobs run in `rondine start` and in tests. Deploying them to the clouds comes next.
-
 A function has minutes and little memory. For work that needs hours, or 8 GB of it, add the crate
 `rondine-jobs`. A job runs in a container of its own until it is finished, and nothing runs in between:
 
@@ -696,8 +695,20 @@ and uses what it writes. So half-finished work never reaches the tables, and a s
 - `clean.input(&options).attempts(3)` starts again after an interruption or a temporary error, and
   `ctx.job(clean).again(id)` whenever you want. The next attempt gets the last `job.save_checkpoint(&position)`
   and the files that are finished.
-- There is no time limit unless you set one with `.timeout(d)`.
+- There is no time limit unless you set one with `.timeout(d)`. Only Google Cloud has one of its own, 7 days.
 - `ctx.job(clean)` also has `start`, `get` and `cancel`. `job.stopping().await` lets a job tidy up in its last seconds.
+
+Sizes are `small` (1 processor, 2 GB of memory; the default), `medium` (2 and 4 GB) and `large` (4 and 8 GB).
+
+`rondine up` creates what the jobs need, the image included, and `rondine down` deletes it. `rondine logs` shows the
+lines of the containers too. Some things to know:
+
+- **AWS**: the containers run in the default VPC of the region, with a public address for requests to the internet
+  and no open ports.
+- **Azure**: the registry for the image costs a few dollars a month, also while no job runs. The first deployment
+  with jobs takes some minutes longer.
+- **Cloudflare**: needs the Workers Paid plan. The first deployment with jobs can take some minutes longer. An API
+  token of your own needs the permission "Workers Containers Write".
 
 In a workflow, one line runs a job and waits for it, for hours if needed, while the workflow itself doesn't run:
 
