@@ -23,9 +23,13 @@ use std::time::Instant;
 
 const M: Model = Model::new("live", "anthropic:claude-opus-5-6").key("KEY");
 
-fn runtime(key: &str) -> Option<LocalRuntime> {
-    let setting = std::env::var("RONDINE_TEST_MODEL").ok()?;
-    Some(LocalRuntime::builder(App::new("live").models([M])).var("MODEL_LIVE", setting).secret("KEY", key).build().unwrap())
+fn runtime(setting: &str, key: &str) -> LocalRuntime {
+    LocalRuntime::builder(App::new("live").models([M])).var("MODEL_LIVE", setting).secret("KEY", key).build().unwrap()
+}
+
+fn with_key(setting: &str) -> LocalRuntime {
+    let file = std::env::var("RONDINE_TEST_MODEL_KEY_FILE").expect("RONDINE_TEST_MODEL_KEY_FILE");
+    runtime(setting, &std::fs::read_to_string(file).unwrap())
 }
 
 #[derive(Debug, Deserialize)]
@@ -70,6 +74,30 @@ async fn real_vectors() {
     assert!(near > far);
 }
 
+/// Set `RONDINE_TEST_FILES` to a model that can read files; each request says what came back, so that a model
+/// that takes only images is no failure of the others.
+#[tokio::test]
+async fn real_files() {
+    let Ok(setting) = std::env::var("RONDINE_TEST_FILES") else { return eprintln!("skipped: set RONDINE_TEST_FILES") };
+    let ctx = match hosted(&setting).await {
+        Some(ctx) => ctx,
+        None => with_key(&setting).ctx().clone(),
+    };
+    let image = File::new("image/png", include_bytes!("files/red-circle.png"));
+    let pdf = File::new("application/pdf", include_bytes!("files/invoice.pdf")).named("invoice.pdf");
+    let csv = File::new("text/csv", "item,euros\nbooks,86\n").named("invoice.csv");
+    let mut failed = Vec::new();
+    for (file, question, expected) in [(image, "Which color and shape is this? Two words.", "red"), (pdf, "What is the total of the invoice?", "86"), (csv, "How much are the books?", "86")] {
+        let kind = file.media_type().to_owned();
+        let said = ctx.model(M).effort(Effort::Low).max_tokens(2000).user(question).attach(file).await.and_then(|a| Ok((a.text()?, a.usage)));
+        println!("{kind}: {said:?}");
+        if !said.is_ok_and(|(text, _)| text.to_lowercase().contains(expected)) {
+            failed.push(kind);
+        }
+    }
+    assert!(failed.is_empty(), "{failed:?}");
+}
+
 #[tokio::test]
 async fn a_real_model() {
     let Ok(setting) = std::env::var("RONDINE_TEST_MODEL") else { return eprintln!("skipped: set RONDINE_TEST_MODEL") };
@@ -77,11 +105,10 @@ async fn a_real_model() {
         ctx
     } else {
         // a wrong key first: it costs nothing, and must not be repeated
-        let e = runtime("wrong").unwrap().ctx().model(M).user("Hi").await.unwrap_err();
+        let e = runtime(&setting, "wrong").ctx().model(M).user("Hi").await.unwrap_err();
         println!("wrong key: {e}");
         assert_eq!(e.kind(), ErrorKind::Internal);
-        let file = std::env::var("RONDINE_TEST_MODEL_KEY_FILE").expect("RONDINE_TEST_MODEL_KEY_FILE");
-        runtime(&std::fs::read_to_string(file).unwrap()).unwrap().ctx().clone()
+        with_key(&setting).ctx().clone()
     };
     let ask = || ctx.model(M).effort(Effort::Low).max_tokens(4000);
 

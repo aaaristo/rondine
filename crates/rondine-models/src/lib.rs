@@ -56,6 +56,11 @@
 //! [`Model::new`] has the default. An environment replaces it with the variable `MODEL_<NAME>`, here
 //! `.var("MODEL_ASSISTANT", "openai:..")`, and has its own value of the secret.
 //!
+//! **Images and files.** `.user("What does it cost?").attach(File::new("application/pdf", bytes))`. The model has to
+//! be able to read them: see [`File`]. They are part of the request, and of every later one in the same
+//! conversation, so they cost time and tokens again each time, and providers limit their size: some clouds take
+//! 5 MB for an image. To save a conversation, keep the files in a bucket rather than with the turns in a table.
+//!
 //! **What is the same everywhere** is the code. The answers are not: models differ in what they can do, so
 //! try your prompts with each one you use.
 //!
@@ -67,19 +72,21 @@
 //! every answer, and in a log line at the level `debug`.
 
 mod ask;
+mod file;
 mod provider;
 mod sse;
 pub mod testing;
 mod turn;
 
 pub use ask::{Answer, Answers, Ask, Effort, Piece, Stop, Tool, Usage};
+pub use file::File;
 pub use turn::{Part, Role, ToolCall, Turn};
 
 use rondine::hosted::ModelInfo;
 use rondine::{App, Ctx, Result};
 
 pub mod prelude {
-    pub use crate::{Answer, AppModels, Effort, Model, ModelCtx, Piece, Stop, Tool, ToolCall, Turn};
+    pub use crate::{Answer, AppModels, Effort, File, Model, ModelCtx, Piece, Stop, Tool, ToolCall, Turn};
 }
 
 /// Something the app uses a model for. Make it a constant, and register it with [`AppModels::models`].

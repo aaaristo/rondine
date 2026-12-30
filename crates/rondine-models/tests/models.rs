@@ -523,3 +523,60 @@ async fn mistakes_in_the_app() {
     assert!(std::panic::catch_unwind(|| App::new("x").models([Model::new("a", "gpt")])).is_err());
     assert!(std::panic::catch_unwind(|| App::new("x").models([CLAUDE, CLAUDE])).is_err());
 }
+
+#[tokio::test]
+async fn images_and_files() {
+    const GEMINI: &str = "openai:gemini@https://generativelanguage.googleapis.com/v1beta/openai";
+    let hi = |media_type: &str| File::new(media_type, "hi");
+    let ask = |ctx: &Ctx, m| ctx.model(m).user("What is it?").attach(hi("image/jpg; q=1")).attach(hi("application/pdf").named("a.pdf")).attach(hi("text/csv").named("a.csv"));
+    let csv = json!({"type": "text", "text": "File `a.csv`:\n\nhi\n\nEnd of file `a.csv`."});
+    let text = json!({"type": "text", "text": "What is it?"});
+    let (jpeg, pdf) = ("data:image/jpeg;base64,aGk=", "data:application/pdf;base64,aGk=");
+
+    let (rt, seen) = with(vec![claude_says("A cat."), claude_says("A cat.")]);
+    ask(rt.ctx(), CLAUDE).await.unwrap();
+    assert_eq!(
+        body(&seen, 0)["messages"],
+        json!([{"role": "user", "content": [
+            {"type": "image", "source": {"type": "base64", "media_type": "image/jpeg", "data": "aGk="}},
+            {"type": "document", "source": {"type": "base64", "media_type": "application/pdf", "data": "aGk="}},
+            csv, text,
+        ]}])
+    );
+    // a tool shows something: the results stay in front
+    let shown = Turn::results([Part::ToolResult { id: "t1".into(), content: "see the image".into(), failed: false }]).attach(hi("image/png"));
+    let saved: Turn = serde_json::from_value(serde_json::to_value(&shown).unwrap()).unwrap();
+    assert_eq!(saved, shown);
+    rt.ctx().model(CLAUDE).turn(saved).await.unwrap();
+    let content = body(&seen, 1)["messages"][0]["content"].clone();
+    assert_eq!((&content[0]["type"], &content[1]["type"]), (&json!("tool_result"), &json!("image")));
+
+    for (setting, pdf) in [
+        ("openai:gpt", json!({"type": "file", "file": {"filename": "a.pdf", "file_data": pdf}})),
+        (GEMINI, json!({"type": "image_url", "image_url": {"url": pdf}})),
+    ] {
+        let seen = Seen::default();
+        let requests = seen.clone();
+        let reply = answers([Say::text("A cat."), Say::text("A cat.")]);
+        let rt = LocalRuntime::builder(app()).var("MODEL_OTHER", setting).secret("ANTHROPIC_API_KEY", "k").secret("OPENAI_API_KEY", "k");
+        let rt = rt.fetch_handler(move |req| { requests.lock().unwrap().push(req.clone()); reply(req) }).build().unwrap();
+        ask(rt.ctx(), GPT).await.unwrap();
+        assert_eq!(body(&seen, 0)["messages"], json!([{"role": "user", "content": [{"type": "image_url", "image_url": {"url": jpeg}}, pdf, csv, text]}]));
+        rt.ctx().model(GPT).turn(shown.clone()).await.unwrap();
+        let messages = body(&seen, 1)["messages"].clone();
+        assert_eq!((&messages[0]["role"], &messages[1]["role"], &messages[1]["content"][0]["type"]), (&json!("tool"), &json!("user"), &json!("image_url")));
+    }
+
+    // refused before anything is sent
+    for wrong in [File::new("application/zip", "x"), File::new("text/plain", [0xff])] {
+        assert_eq!(rt.ctx().model(GPT).user("?").attach(wrong).await.unwrap_err().kind(), ErrorKind::Invalid);
+    }
+    for setting in ["bedrock:some.model", "workers-ai:@cf/some/model"] {
+        let rt = LocalRuntime::builder(app()).var("MODEL_OTHER", setting).secret("ANTHROPIC_API_KEY", "k").secret("OPENAI_API_KEY", "k").build().unwrap();
+        let e = rt.ctx().model(GPT).user("?").attach(hi("application/pdf")).await.unwrap_err();
+        assert_eq!((e.kind(), e.message()), (ErrorKind::Invalid, "this model can't read PDFs"), "{setting}");
+    }
+    let e = rt.ctx().model(CLAUDE).turn(Turn::assistant("x").attach(hi("image/png"))).user("?").await.unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::Invalid);
+    assert!(!format!("{:?}", hi("image/png")).contains("aGk"), "no file contents in logs");
+}

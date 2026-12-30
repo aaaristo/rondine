@@ -139,12 +139,15 @@ pub(crate) async fn stream(ask: Ask) -> Result<Answers> {
     if !ask.turns.last().is_some_and(|t| t.role == Role::User) {
         return Err(Error::invalid("a question to a model has to end with something the user says"));
     }
+    if ask.turns.iter().any(|t| t.role == Role::Assistant && t.parts.iter().any(|p| matches!(p, Part::File(_)))) {
+        return Err(Error::invalid("only the user's turns can have files"));
+    }
     let (path, mut body, assemble): (_, _, Box<dyn Assemble>) = match setting.kind {
         // the model's whole address
-        Kind::Anthropic if setting.service == Some("vertex") => ("", anthropic::on_vertex(&ask, &setting), Box::<anthropic::Reply>::default()),
-        Kind::Anthropic => ("/messages", anthropic::request(&ask, &setting), Box::<anthropic::Reply>::default()),
-        Kind::OpenAi if setting.service == Some("workers-ai") => ("", openai::request(&ask, &setting), Box::new(openai::Reply::new(&setting))),
-        Kind::OpenAi => ("/chat/completions", openai::request(&ask, &setting), Box::new(openai::Reply::new(&setting))),
+        Kind::Anthropic if setting.service == Some("vertex") => ("", anthropic::on_vertex(&ask, &setting)?, Box::<anthropic::Reply>::default()),
+        Kind::Anthropic => ("/messages", anthropic::request(&ask, &setting)?, Box::<anthropic::Reply>::default()),
+        Kind::OpenAi if setting.service == Some("workers-ai") => ("", openai::request(&ask, &setting)?, Box::new(openai::Reply::new(&setting))),
+        Kind::OpenAi => ("/chat/completions", openai::request(&ask, &setting)?, Box::new(openai::Reply::new(&setting))),
     };
     for (_, name, value) in ask.options.iter().filter(|(p, ..)| p == setting.provider()) {
         body[name] = value.clone();

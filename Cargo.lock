@@ -3022,6 +3022,8 @@ dependencies = [
 name = "rondine-models"
 version = "0.0.10"
 dependencies = [
+ "aws-config",
+ "base64 0.22.1",
  "futures",
  "rondine",
  "rondine-aws",
