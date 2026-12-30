@@ -1,0 +1,174 @@
+//! What `#[endpoint]`, `#[on_change]`, `#[on_message]` and `#[schedule]` create.
+
+use crate::change::{Change, ChangeOrigin, RawChange};
+use crate::ctx::Ctx;
+use crate::entity::Entity;
+use crate::error::{Error, Result};
+use crate::http::{Method, RawRequest, RawResponse};
+use crate::queue::{Message, QueueDescriptor, RawMessage};
+use crate::schedule::{Cron, RunPolicy, Tick};
+use crate::BoxFuture;
+use std::sync::Arc;
+use std::time::Duration;
+
+type HttpHandler = Arc<dyn Fn(Ctx, RawRequest) -> BoxFuture<'static, RawResponse> + Send + Sync>;
+type ChangeFn = Arc<dyn Fn(Ctx, RawChange) -> BoxFuture<'static, Result<()>> + Send + Sync>;
+type MessageFn = Arc<dyn Fn(Ctx, RawMessage) -> BoxFuture<'static, Result<()>> + Send + Sync>;
+type TickFn = Arc<dyn Fn(Ctx, Tick) -> BoxFuture<'static, Result<()>> + Send + Sync>;
+
+/// Return type of change, message and schedule handlers: `Result<(), E>` or `()`.
+pub trait HandlerResult {
+    fn into_result(self) -> Result<()>;
+}
+impl HandlerResult for () {
+    fn into_result(self) -> Result<()> {
+        Ok(())
+    }
+}
+impl<E: Into<Error>> HandlerResult for std::result::Result<(), E> {
+    fn into_result(self) -> Result<()> {
+        self.map_err(Into::into)
+    }
+}
+
+/// An HTTP endpoint. Created by `#[endpoint]`.
+#[derive(Clone)]
+pub struct EndpointDef {
+    pub method: Method,
+    pub path: &'static str,
+    pub name: &'static str,
+    /// How long it may take until the response starts.
+    pub timeout: Duration,
+    pub(super) handler: HttpHandler,
+}
+
+impl EndpointDef {
+    #[doc(hidden)]
+    pub fn new<F>(method: Method, path: &'static str, name: &'static str, handler: F) -> Self
+    where
+        F: Fn(Ctx, RawRequest) -> BoxFuture<'static, RawResponse> + Send + Sync + 'static,
+    {
+        EndpointDef { method, path, name, timeout: crate::limits::RESPONSE_DEADLINE, handler: Arc::new(handler) }
+    }
+
+    /// At most [`MAX_RESPONSE_DEADLINE`](crate::limits::MAX_RESPONSE_DEADLINE).
+    #[doc(hidden)]
+    pub fn timeout(mut self, d: Duration) -> Self {
+        self.timeout = d;
+        self
+    }
+}
+
+/// Implemented by the unit struct that `#[endpoint]` generates.
+pub trait IntoEndpoint {
+    fn into_endpoint(self) -> EndpointDef;
+}
+impl IntoEndpoint for EndpointDef {
+    fn into_endpoint(self) -> EndpointDef {
+        self
+    }
+}
+
+/// A change feed handler. Created by `#[on_change]`.
+#[derive(Clone)]
+pub struct ChangeHandlerDef {
+    pub name: &'static str,
+    pub table: &'static str,
+    pub origin: ChangeOrigin,
+    pub(super) handler: ChangeFn,
+}
+
+impl ChangeHandlerDef {
+    #[doc(hidden)]
+    pub fn new<T, F>(name: &'static str, origin: ChangeOrigin, f: F) -> Self
+    where
+        T: Entity,
+        F: Fn(Ctx, Change<T>) -> BoxFuture<'static, Result<()>> + Send + Sync + 'static,
+    {
+        let f = Arc::new(f);
+        let handler: ChangeFn = Arc::new(move |ctx, raw| {
+            let f = f.clone();
+            Box::pin(async move {
+                let mut raw = raw;
+                crate::encrypted::Seal::new(ctx.platform().clone(), T::ENCRYPTED).open(T::TABLE, [&mut raw.doc]).await?;
+                let change = Change::<T>::from_raw(&raw)?;
+                f(ctx, change).await
+            })
+        });
+        ChangeHandlerDef { name, table: T::TABLE, origin, handler }
+    }
+}
+
+pub trait IntoChangeHandler {
+    fn into_change_handler(self) -> ChangeHandlerDef;
+}
+impl IntoChangeHandler for ChangeHandlerDef {
+    fn into_change_handler(self) -> ChangeHandlerDef {
+        self
+    }
+}
+
+/// A queue consumer. Created by `#[on_message]`.
+#[derive(Clone)]
+pub struct MessageHandlerDef {
+    pub name: &'static str,
+    pub queue: QueueDescriptor,
+    pub(super) handler: MessageFn,
+}
+
+impl MessageHandlerDef {
+    #[doc(hidden)]
+    pub fn new<M, F>(name: &'static str, f: F) -> Self
+    where
+        M: Message,
+        F: Fn(Ctx, M) -> BoxFuture<'static, Result<()>> + Send + Sync + 'static,
+    {
+        let f = Arc::new(f);
+        let handler: MessageFn = Arc::new(move |ctx, raw| {
+            let f = f.clone();
+            Box::pin(async move {
+                let msg: M = serde_json::from_slice(&raw.body)
+                    .map_err(|e| Error::invalid(format!("{}: message does not match the type: {e}", M::QUEUE)))?;
+                f(ctx, msg).await
+            })
+        });
+        MessageHandlerDef { name, queue: M::descriptor(), handler }
+    }
+}
+
+pub trait IntoMessageHandler {
+    fn into_message_handler(self) -> MessageHandlerDef;
+}
+impl IntoMessageHandler for MessageHandlerDef {
+    fn into_message_handler(self) -> MessageHandlerDef {
+        self
+    }
+}
+
+/// A cron job. Created by `#[schedule]`.
+#[derive(Clone)]
+pub struct ScheduleDef {
+    pub name: &'static str,
+    pub cron: std::result::Result<Cron, String>,
+    pub run: RunPolicy,
+    pub(super) handler: TickFn,
+}
+
+impl ScheduleDef {
+    #[doc(hidden)]
+    pub fn new<F>(name: &'static str, cron: &'static str, run: RunPolicy, f: F) -> Self
+    where
+        F: Fn(Ctx, Tick) -> BoxFuture<'static, Result<()>> + Send + Sync + 'static,
+    {
+        ScheduleDef { name, cron: cron.parse(), run, handler: Arc::new(f) }
+    }
+}
+
+pub trait IntoSchedule {
+    fn into_schedule(self) -> ScheduleDef;
+}
+impl IntoSchedule for ScheduleDef {
+    fn into_schedule(self) -> ScheduleDef {
+        self
+    }
+}

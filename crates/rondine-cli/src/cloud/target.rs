@@ -1,0 +1,392 @@
+//! One target of an environment: its settings, its clients, and each request in terms of its provider.
+
+use super::env::{strings, Env, Provider};
+use super::plan::{aws_view, azure_view, cf_view, gcp_view, PlanView, StatusView};
+use super::release::{Built, Manifests};
+use super::s;
+use rondine::assets::AssetSet;
+use serde_json::Value;
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+// ------------------------------------------------------------- per-provider glue
+
+/// One target, in its provider's terms, with clients.
+#[allow(clippy::large_enum_variant)] // there are only a few, never many
+pub(super) enum TargetCtx {
+    Aws(rondine_aws::provision::TargetSpec, rondine_aws::provision::Clients),
+    Azure(rondine_azure::provision::TargetSpec, rondine_azure::provision::Clients),
+    Gcp(rondine_gcp::provision::TargetSpec, rondine_gcp::provision::Clients),
+    Cloudflare(rondine_cloudflare::provision::TargetSpec, rondine_cloudflare::provision::Clients),
+}
+
+/// A deploy crate built with an older version doesn't say.
+pub fn compute_of(t: &Value) -> rondine::compute::Compute {
+    serde_json::from_value(t["compute"].clone()).unwrap_or_default()
+}
+
+/// The SSO profile `rondine login` manages when an AWS target declares `.sso(..)` and no `.profile(..)`.
+pub(super) fn aws_profile(app: &str, t: &Value) -> Option<String> {
+    if let Some(p) = t["profile"].as_str() {
+        return Some(p.to_owned());
+    }
+    t["sso"].is_object().then(|| format!("rondine-{app}-{}", t["name"].as_str().unwrap_or("target")))
+}
+
+async fn aws_sdk(app: &str, t: &Value) -> aws_config::SdkConfig {
+    use aws_config::{BehaviorVersion, Region};
+    let mut loader =
+        aws_config::defaults(BehaviorVersion::latest()).region(Region::new(t["region"].as_str().unwrap_or("us-east-1").to_owned()));
+    if let Some(profile) = aws_profile(app, t) {
+        // an explicit profile wins over any credentials in the environment
+        loader = loader
+            .profile_name(&profile)
+            .credentials_provider(aws_config::profile::ProfileFileCredentialsProvider::builder().profile_name(&profile).build());
+    }
+    if let Ok(endpoint) = std::env::var("RONDINE_AWS_ENDPOINT") {
+        loader = loader.endpoint_url(endpoint);
+    }
+    loader.load().await
+}
+
+fn gcp_token() -> std::sync::Arc<dyn rondine_gcp::rest::TokenSource> {
+    // CI uses a credentials file; people use their gcloud sign-in
+    if std::env::var("GOOGLE_APPLICATION_CREDENTIALS").is_ok() {
+        if let Ok(t) = rondine_gcp::provision::adc_token() {
+            return t;
+        }
+    }
+    rondine_gcp::provision::gcloud_token()
+}
+
+fn string_list(v: &Value) -> Vec<String> {
+    v.as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_owned).collect()
+}
+
+pub(super) async fn target_ctx(app: &str, env: &Env<'_>, t: &Value, assets: Option<Arc<AssetSet>>) -> Result<TargetCtx, String> {
+    let name = t["name"].as_str().unwrap_or_default().to_owned();
+    let leader = env.leader.as_deref() == Some(name.as_str());
+    let region = t["region"].as_str().unwrap_or_default().to_owned();
+    let mut vars = strings(&env.json["vars"]);
+    vars.extend(strings(&env.json["extension_vars"][&name]));
+    if let Some(level) = env.json["log_level"].as_str() {
+        vars.insert(rondine::log::LEVEL_VAR.to_owned(), level.to_owned());
+    }
+    if let Some(until) = env.json["log_payloads_until"].as_str() {
+        vars.insert(rondine::watch::PAYLOADS_VAR.to_owned(), until.to_owned());
+    }
+    if env.json["telemetry"].is_object() {
+        vars.insert(rondine::otel::OTLP_VAR.to_owned(), env.json["telemetry"].to_string());
+    }
+    if let Some(n) = env.json["encryption_keys"].as_u64().filter(|n| *n > 1) {
+        vars.insert(rondine::encrypted::KEYS_VAR.to_owned(), n.to_string());
+    }
+    let secret_refs = strings(&t["secret_refs"]);
+    let allowed_origins: Vec<String> = string_list(&env.json["allowed_origins"]);
+    let suffix = t["suffix"].as_str().map(str::to_owned);
+    let lock_data = env.lock_data();
+    let backup_days = env.json["backup_days"].as_u64().map(|d| d as u32);
+    let log_days = t["log_days"].as_u64().map(|d| d as u32);
+    let private = env.json["private"] == true;
+    let compute = compute_of(t);
+    let callees: BTreeMap<String, rondine::calls::Callee> = serde_json::from_value(env.json["callees"].clone()).unwrap_or_default();
+    Ok(match Provider::of(t)? {
+        Provider::Aws => {
+            let spec = rondine_aws::provision::TargetSpec {
+                app: app.to_owned(),
+                env: env.name.clone(),
+                target: name,
+                region: if region.is_empty() { "us-east-1".to_owned() } else { region },
+                account: t["account"].as_str().map(str::to_owned),
+                suffix,
+                leader,
+                vars,
+                secret_refs,
+                allowed_origins,
+                data: None,
+                lock_data,
+                log_days,
+                backup_days,
+                assets,
+                private,
+                compute: compute.clone(),
+                callees,
+            };
+            let sdk = aws_sdk(app, t).await;
+            TargetCtx::Aws(spec, rondine_aws::provision::Clients::new(&sdk, std::env::var("RONDINE_AWS_ENDPOINT").is_ok()))
+        }
+        Provider::Azure => {
+            let tenant = t["tenant"].as_str().map(str::to_owned);
+            let spec = rondine_azure::provision::TargetSpec {
+                app: app.to_owned(),
+                env: env.name.clone(),
+                target: name,
+                region,
+                account: t["subscription"].as_str().map(str::to_owned),
+                tenant: tenant.clone(),
+                suffix,
+                leader,
+                vars,
+                secret_refs,
+                allowed_origins,
+                data: None,
+                data_since: None,
+                lock_data,
+                log_days,
+                backup_days,
+                assets,
+                private,
+                compute: compute.clone(),
+                app_registration: t["app_registration"].as_str().map(str::to_owned),
+                // a deploy crate built with an older version doesn't say
+                logs: serde_json::from_value(t["logs"].clone()).unwrap_or_default(),
+                callees,
+            };
+            TargetCtx::Azure(spec, rondine_azure::provision::Clients::developer(tenant.as_deref()))
+        }
+        Provider::Gcp => {
+            let spec = rondine_gcp::provision::TargetSpec {
+                app: app.to_owned(),
+                env: env.name.clone(),
+                target: name,
+                region,
+                account: t["project"].as_str().map(str::to_owned),
+                suffix,
+                leader,
+                vars,
+                secret_refs,
+                allowed_origins,
+                data: None,
+                lock_data,
+                backup_days,
+                assets,
+                private,
+                compute: compute.clone(),
+                callees,
+            };
+            TargetCtx::Gcp(spec, rondine_gcp::provision::Clients::new(gcp_token()))
+        }
+        Provider::Cloudflare => {
+            let spec = rondine_cloudflare::provision::TargetSpec {
+                app: app.to_owned(),
+                env: env.name.clone(),
+                target: name,
+                account: t["account"].as_str().map(str::to_owned),
+                suffix,
+                leader,
+                vars,
+                secret_refs,
+                allowed_origins,
+                lock_data,
+                backup_days,
+                assets,
+                private,
+                callees,
+                public_url: None,
+            };
+            let clients = rondine_cloudflare::provision::Clients::developer(&rondine_cloudflare::provision::Tools::for_project(&env.root), &spec).map_err(s)?;
+            TargetCtx::Cloudflare(spec, clients)
+        }
+    })
+}
+
+const NO_COPIES: &str = "Cloudflare can't restore tables into a copy; `rondine rollback` takes the live ones back in place";
+
+impl TargetCtx {
+    pub(super) fn target(&self) -> &str {
+        match self {
+            TargetCtx::Aws(t, _) => &t.target,
+            TargetCtx::Azure(t, _) => &t.target,
+            TargetCtx::Gcp(t, _) => &t.target,
+            TargetCtx::Cloudflare(t, _) => &t.target,
+        }
+    }
+
+    /// Azure packages differ per target (timer functions for `once_globally` schedules only on the leader).
+    pub(super) fn azure_artifact(&self, m: &Manifests, built: &Built) -> Result<Option<rondine_azure::provision::Artifact>, String> {
+        match (self, &built.azure_binary) {
+            (TargetCtx::Azure(t, _), Some(bin)) => Ok(Some(rondine_azure::provision::package(&m.azure, t, bin).map_err(s)?)),
+            _ => Ok(None),
+        }
+    }
+
+    /// Uses the copy of the tables that the cloud says is in use, or `want` (`original` or a copy).
+    pub(super) async fn use_data(&mut self, m: &Manifests, want: Option<&str>) -> Result<(), String> {
+        let copy = match want {
+            None => None,
+            Some("original") => Some(None),
+            Some(v) if rondine::restore::is_copy_name(v) => Some(Some(v.to_owned())),
+            Some(v) => return Err(format!("`{v}` is not a copy of the tables; use a name that `rondine restore` printed, or `original`")),
+        };
+        macro_rules! use_data {
+            ($t:expr, $c:expr, $adapter:ident, $manifest:expr) => {{
+                $t.data = match copy {
+                    Some(c) => c,
+                    None => $adapter::provision::data_in_use($c, $t).await.map_err(s)?,
+                };
+                // never point an app at tables that aren't there: `up` would create empty ones
+                if want.is_some() || $t.data.is_some() {
+                    $adapter::provision::check_data($c, $t, $manifest).await.map_err(s)?;
+                }
+            }};
+        }
+        match self {
+            TargetCtx::Aws(t, c) => use_data!(t, c, rondine_aws, &m.aws),
+            TargetCtx::Azure(t, c) => {
+                use_data!(t, c, rondine_azure, &m.azure);
+                t.data_since = rondine_azure::provision::data_since(c, t).await.map_err(s)?;
+            }
+            TargetCtx::Gcp(t, c) => use_data!(t, c, rondine_gcp, &m.gcp),
+            TargetCtx::Cloudflare(..) if want.is_some() => return Err(NO_COPIES.to_owned()),
+            TargetCtx::Cloudflare(..) => {}
+        }
+        Ok(())
+    }
+
+    pub(super) async fn restore(&self, m: &Manifests, to: rondine::Timestamp, log: &(dyn Fn(String) + Sync)) -> Result<(), String> {
+        match self {
+            TargetCtx::Aws(t, c) => rondine_aws::provision::restore(c, t, &m.aws, to, log).await.map_err(s),
+            TargetCtx::Azure(t, c) => rondine_azure::provision::restore(c, t, &m.azure, to, log).await.map_err(s),
+            TargetCtx::Gcp(t, c) => rondine_gcp::provision::restore(c, t, &m.gcp, to, log).await.map_err(s),
+            TargetCtx::Cloudflare(..) => Err(NO_COPIES.to_owned()),
+        }
+    }
+
+    pub(super) async fn plan(&self, m: &Manifests, built: &Built) -> Result<PlanView, String> {
+        Ok(match self {
+            TargetCtx::Aws(t, c) => {
+                let hash = built.aws.as_ref().map(|a| a.hash.as_str());
+                aws_view::plan(&rondine_aws::provision::plan(c, t, &m.aws, hash).await.map_err(s)?)
+            }
+            TargetCtx::Azure(t, c) => {
+                let artifact = self.azure_artifact(m, built)?;
+                let hash = artifact.as_ref().map(|a| a.hash.as_str());
+                azure_view::plan(&rondine_azure::provision::plan(c, t, &m.azure, hash).await.map_err(s)?)
+            }
+            TargetCtx::Gcp(t, c) => {
+                let hash = built.gcp.as_ref().map(|a| a.hash.as_str());
+                gcp_view::plan(&rondine_gcp::provision::plan(c, t, &m.gcp, hash).await.map_err(s)?)
+            }
+            TargetCtx::Cloudflare(t, c) => {
+                let hash = built.cloudflare.as_ref().map(|a| a.hash.as_str());
+                cf_view::plan(&rondine_cloudflare::provision::plan(c, t, &m.cloudflare, hash).await.map_err(s)?)
+            }
+        })
+    }
+
+    pub(super) async fn apply(&self, m: &Manifests, built: &Built, log: &(dyn Fn(String) + Sync)) -> Result<Option<String>, String> {
+        Ok(match self {
+            TargetCtx::Aws(t, c) => {
+                let a = built.aws.as_ref().ok_or("no AWS build")?;
+                rondine_aws::provision::apply(c, t, &m.aws, a, log).await.map_err(s)?.url
+            }
+            TargetCtx::Azure(t, c) => {
+                let a = self.azure_artifact(m, built)?.ok_or("no Azure build")?;
+                rondine_azure::provision::apply(c, t, &m.azure, &a, log).await.map_err(s)?.url
+            }
+            TargetCtx::Gcp(t, c) => {
+                let a = built.gcp.as_ref().ok_or("no GCP build")?;
+                rondine_gcp::provision::apply(c, t, &m.gcp, a, log).await.map_err(s)?.url
+            }
+            TargetCtx::Cloudflare(t, c) => {
+                let a = built.cloudflare.as_ref().ok_or("no Cloudflare build")?;
+                rondine_cloudflare::provision::apply(c, t, &m.cloudflare, a, log).await.map_err(s)?.url
+            }
+        })
+    }
+
+    pub(super) async fn status(&self) -> Result<StatusView, String> {
+        Ok(match self {
+            TargetCtx::Aws(t, c) => aws_view::status(rondine_aws::provision::status(c, t).await.map_err(s)?),
+            TargetCtx::Azure(t, c) => azure_view::status(rondine_azure::provision::status(c, t).await.map_err(s)?),
+            TargetCtx::Gcp(t, c) => gcp_view::status(rondine_gcp::provision::status(c, t).await.map_err(s)?),
+            TargetCtx::Cloudflare(t, c) => cf_view::status(rondine_cloudflare::provision::status(c, t).await.map_err(s)?),
+        })
+    }
+
+    pub(super) fn keeps_logs(&self) -> bool {
+        !matches!(self, TargetCtx::Azure(t, _) if t.logs == rondine_azure::provision::Logs::Off)
+    }
+
+    pub(super) async fn logs(&self, q: &rondine::log::Query, now: rondine::Timestamp) -> Result<Vec<rondine::log::Stored>, String> {
+        match self {
+            TargetCtx::Aws(t, c) => rondine_aws::provision::logs(c, t, q).await.map_err(s),
+            TargetCtx::Gcp(t, c) => rondine_gcp::provision::logs(c, t, q).await.map_err(s),
+            TargetCtx::Cloudflare(t, c) => rondine_cloudflare::provision::logs(c, t, q, now).await.map_err(s),
+            TargetCtx::Azure(t, c) => rondine_azure::provision::logs(c, t, q).await.map_err(s),
+        }
+    }
+
+    pub(super) async fn metrics(&self, m: &Manifests, w: rondine::metrics::Window) -> Result<rondine::metrics::Metrics, String> {
+        match self {
+            TargetCtx::Aws(t, c) => rondine_aws::provision::metrics(c, t, &m.aws, w).await.map_err(s),
+            TargetCtx::Azure(t, c) => rondine_azure::provision::metrics(c, t, &m.azure, w).await.map_err(s),
+            TargetCtx::Gcp(t, c) => rondine_gcp::provision::metrics(c, t, &m.gcp, w).await.map_err(s),
+            TargetCtx::Cloudflare(t, c) => rondine_cloudflare::provision::metrics(c, t, &m.cloudflare, w).await.map_err(s),
+        }
+    }
+
+    /// Asks the deployed app itself (see [`rondine::operate`]).
+    pub(super) async fn operate(&self, op: &rondine::operate::Operation) -> Result<Value, String> {
+        match self {
+            TargetCtx::Aws(t, c) => rondine_aws::provision::operate(c, t, op).await,
+            TargetCtx::Azure(t, c) => rondine_azure::provision::operate(c, t, op).await,
+            TargetCtx::Gcp(t, c) => rondine_gcp::provision::operate(c, t, op).await,
+            TargetCtx::Cloudflare(t, c) => rondine_cloudflare::provision::operate(c, t, op).await,
+        }
+        .map_err(|e| e.message().to_owned())
+    }
+
+    pub(super) async fn down(&self, m: &Manifests, delete_data: bool, log: &(dyn Fn(String) + Sync)) -> Result<(), String> {
+        match self {
+            TargetCtx::Aws(t, c) => rondine_aws::provision::down(c, t, &m.aws, delete_data, log).await.map_err(s),
+            TargetCtx::Azure(t, c) => rondine_azure::provision::down(c, t, &m.azure, delete_data, log).await.map_err(s),
+            TargetCtx::Gcp(t, c) => rondine_gcp::provision::down(c, t, &m.gcp, delete_data, log).await.map_err(s),
+            TargetCtx::Cloudflare(t, c) => rondine_cloudflare::provision::down(c, t, &m.cloudflare, delete_data, log).await.map_err(s),
+        }
+    }
+
+    pub(super) async fn data_locked(&self, m: &Manifests) -> Result<bool, String> {
+        match self {
+            TargetCtx::Aws(t, c) => rondine_aws::provision::data_locked(c, t, &m.aws).await.map_err(s),
+            TargetCtx::Azure(t, c) => rondine_azure::provision::data_locked(c, t, &m.azure).await.map_err(s),
+            TargetCtx::Gcp(t, c) => rondine_gcp::provision::data_locked(c, t, &m.gcp).await.map_err(s),
+            TargetCtx::Cloudflare(t, c) => rondine_cloudflare::provision::data_locked(c, t, &m.cloudflare).await.map_err(s),
+        }
+    }
+
+    pub(super) async fn secret_set(&self, name: &str, value: &str) -> Result<String, String> {
+        match self {
+            TargetCtx::Aws(t, c) => rondine_aws::provision::secret_set(c, t, name, value).await.map_err(s),
+            TargetCtx::Azure(t, c) => rondine_azure::provision::secret_set(c, t, name, value).await.map_err(s),
+            TargetCtx::Gcp(t, c) => rondine_gcp::provision::secret_set(c, t, name, value).await.map_err(s),
+            TargetCtx::Cloudflare(t, c) => rondine_cloudflare::provision::secret_set(c, t, name, value).await.map_err(s),
+        }
+    }
+
+    /// The value of an encryption key, to copy it to another target; `None` where it can't be read.
+    pub(super) async fn key_value(&self, name: &str) -> Result<Option<String>, String> {
+        match self {
+            TargetCtx::Aws(t, c) => rondine_aws::provision::secret_value(c, t, name).await.map_err(s),
+            TargetCtx::Azure(t, c) => rondine_azure::provision::secret_value(c, t, name).await.map_err(s),
+            TargetCtx::Gcp(t, c) => rondine_gcp::provision::secret_value(c, t, name).await.map_err(s),
+            TargetCtx::Cloudflare(..) => Ok(None), // Workers secrets are write-only
+        }
+    }
+
+    /// Whether the secret has a value, without reading it.
+    pub(super) async fn secret_is_set(&self, name: &str) -> Result<bool, String> {
+        use rondine_aws::provision::SecretStatus as AwsS;
+        use rondine_azure::provision::SecretStatus as AzS;
+        use rondine_cloudflare::provision::SecretStatus as CfS;
+        use rondine_gcp::provision::SecretStatus as GcpS;
+        Ok(match self {
+            TargetCtx::Aws(t, c) => matches!(rondine_aws::provision::secret_status(c, t, name).await.map_err(s)?, AwsS::Set),
+            TargetCtx::Azure(t, c) => matches!(rondine_azure::provision::secret_status(c, t, name).await.map_err(s)?, AzS::Set),
+            TargetCtx::Gcp(t, c) => matches!(rondine_gcp::provision::secret_status(c, t, name).await.map_err(s)?, GcpS::Set),
+            TargetCtx::Cloudflare(t, c) => {
+                matches!(rondine_cloudflare::provision::secret_status(c, t, name).await.map_err(s)?, CfS::Set)
+            }
+        })
+    }
+}

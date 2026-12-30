@@ -3,17 +3,21 @@
 //! marker) are the only state.
 
 use super::api::{Api, Part};
+use super::buckets::{delete_buckets, ensure_buckets, plan_buckets};
 use super::build::Bundle;
+use super::function::{account_subdomain, public_url, reported_config, schedules, script, upload, workers_dev_enabled};
+use super::queues::{delete_consumers, ensure_consumers, plan_consumers, queue_id, queues};
 use super::script::{
-    check_owner, config_bindings, config_hash, consumers, crons, delete_migration, marker, metadata, migrations_for, queue_names,
-    workers_dev_url, ConsumerSpec, Deployment, ScriptBinding, DEPLOYMENT_VAR, EMPTY_SCRIPT, MIGRATION_TAG, PARKED_SCRIPT,
+    check_owner, config_bindings, config_hash, crons, delete_migration, marker, metadata, migrations_for, queue_names,
+    workers_dev_url, Deployment, ScriptBinding, EMPTY_SCRIPT, MIGRATION_TAG, PARKED_SCRIPT,
 };
+use super::secrets::{check_refs, ensure_signing_key, plan_secrets, random_hex, secrets};
 use super::spec::{ManifestSpec, Names, TargetSpec};
-use crate::bindings::{DOCS_BINDING, PARTITION_CLASS, SIGNING_KEY_BINDING};
-use crate::wire::INDEX_SCHEMA;
+use super::tables::{delete_d1, ensure_d1, find_d1, plan_d1};
+use crate::bindings::{DOCS_BINDING, PARTITION_CLASS};
 use rondine::{Error, Result};
 use serde_json::{json, Value};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::fmt;
 
 /// API access for one target.
@@ -101,13 +105,6 @@ pub struct Status {
     pub url: Option<String>,
 }
 
-/// Whether a secret has a value; never reads it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SecretStatus {
-    Set,
-    Missing,
-}
-
 /// The preview line of the data lock, if it matters.
 fn lock_change(want: Option<bool>, have: bool) -> Option<Change> {
     match (want, have) {
@@ -130,7 +127,7 @@ fn check_unlocked(t: &TargetSpec, locked: bool) -> Result<()> {
     Ok(())
 }
 
-fn step(kind: &'static str, logical: &str, physical: &str, change: Change) -> Step {
+pub(super) fn step(kind: &'static str, logical: &str, physical: &str, change: Change) -> Step {
     Step { kind, logical: logical.to_owned(), physical: physical.to_owned(), change }
 }
 
@@ -153,114 +150,6 @@ pub(super) async fn identity(c: &Clients, t: &TargetSpec) -> Result<String> {
     }
 }
 
-async fn find_d1(c: &Clients, account: &str, name: &str) -> Result<Option<String>> {
-    let dbs = c.api.list(&format!("/accounts/{account}/d1/database?name={name}")).await?;
-    Ok(dbs.into_iter().find(|d| d["name"] == name).and_then(|d| d["uuid"].as_str().map(str::to_owned)))
-}
-
-async fn bucket_exists(c: &Clients, account: &str, name: &str) -> Result<bool> {
-    Ok(c.api.get(&format!("/accounts/{account}/r2/buckets/{name}")).await?.is_some())
-}
-
-/// Queue name → queue object (with `queue_id` and `consumers`).
-pub(super) async fn queues(c: &Clients, account: &str) -> Result<BTreeMap<String, Value>> {
-    Ok(c.api
-        .list(&format!("/accounts/{account}/queues"))
-        .await?
-        .into_iter()
-        .filter_map(|q| Some((q["queue_name"].as_str()?.to_owned(), q)))
-        .collect())
-}
-
-pub(super) fn queue_id(q: &Value) -> Result<&str> {
-    q["queue_id"].as_str().ok_or_else(|| Error::internal("queue without queue_id"))
-}
-
-/// The consumers of `script` on a queue.
-fn script_consumers<'a>(q: &'a Value, script: &str) -> Vec<&'a Value> {
-    q["consumers"]
-        .as_array()
-        .map(|cs| cs.iter().filter(|c| c["script"] == script || c["service"] == script || c["script_name"] == script).collect())
-        .unwrap_or_default()
-}
-
-fn consumer_matches(have: &Value, want: &ConsumerSpec) -> bool {
-    have["settings"]["max_retries"].as_u64() == Some(u64::from(want.max_retries))
-        && have["settings"]["batch_size"].as_u64() == Some(u64::from(super::script::CONSUMER_BATCH_SIZE))
-        && have["dead_letter_queue"].as_str().filter(|s| !s.is_empty()) == want.dead_letter_queue.as_deref()
-}
-
-/// What the account says about the script.
-#[derive(Debug, Clone, Default)]
-pub(super) struct ScriptState {
-    migration_tag: Option<String>,
-    modified_on: Option<String>,
-    pub(super) deployment: Option<String>,
-    bindings: Vec<Value>,
-}
-
-pub(super) async fn script(c: &Clients, account: &str, name: &str) -> Result<Option<ScriptState>> {
-    let scripts = c.api.get(&format!("/accounts/{account}/workers/scripts")).await?.unwrap_or(Value::Null);
-    let Some(s) = scripts.as_array().and_then(|a| a.iter().find(|s| s["id"] == name)).cloned() else { return Ok(None) };
-    let settings = c.api.get(&format!("/accounts/{account}/workers/scripts/{name}/settings")).await?.unwrap_or(Value::Null);
-    let bindings = settings["bindings"].as_array().cloned().unwrap_or_default();
-    let deployment = bindings.iter().find(|b| b["name"] == DEPLOYMENT_VAR).and_then(|b| b["text"].as_str()).map(str::to_owned);
-    Ok(Some(ScriptState {
-        migration_tag: s["migration_tag"].as_str().filter(|t| !t.is_empty()).map(str::to_owned),
-        modified_on: s["modified_on"].as_str().map(str::to_owned),
-        deployment,
-        bindings,
-    }))
-}
-
-pub(super) async fn secrets(c: &Clients, account: &str, script: &str) -> Result<BTreeSet<String>> {
-    let v = c.api.get(&format!("/accounts/{account}/workers/scripts/{script}/secrets")).await?.unwrap_or(Value::Null);
-    Ok(v.as_array().map(|a| a.iter().filter_map(|s| s["name"].as_str().map(str::to_owned)).collect()).unwrap_or_default())
-}
-
-async fn schedules(c: &Clients, account: &str, script: &str) -> Result<Vec<String>> {
-    let v = c.api.get(&format!("/accounts/{account}/workers/scripts/{script}/schedules")).await?.unwrap_or(Value::Null);
-    let mut out: Vec<String> =
-        v["schedules"].as_array().map(|a| a.iter().filter_map(|s| s["cron"].as_str().map(str::to_owned)).collect()).unwrap_or_default();
-    out.sort();
-    Ok(out)
-}
-
-pub(super) async fn account_subdomain(c: &Clients, account: &str) -> Result<Option<String>> {
-    Ok(c.api
-        .get(&format!("/accounts/{account}/workers/subdomain"))
-        .await?
-        .and_then(|v| v["subdomain"].as_str().filter(|s| !s.is_empty()).map(str::to_owned)))
-}
-
-async fn workers_dev_enabled(c: &Clients, account: &str, script: &str) -> Result<bool> {
-    Ok(c.api.get(&format!("/accounts/{account}/workers/scripts/{script}/subdomain")).await?.is_some_and(|v| v["enabled"] == true))
-}
-
-/// The public URL presigned blob URLs use.
-pub(super) fn public_url(t: &TargetSpec, script: &str, subdomain: Option<&str>) -> Option<String> {
-    t.public_url.clone().or_else(|| subdomain.map(|s| workers_dev_url(script, s)))
-}
-
-fn check_refs(t: &TargetSpec) -> Result<()> {
-    if let Some(name) = t.secret_refs.keys().next() {
-        return Err(Error::invalid(format!(
-            "target `{}` references an existing secret for `{name}`; Cloudflare targets keep secrets on the Worker, set it with `rondine secret set`",
-            t.target
-        )));
-    }
-    Ok(())
-}
-
-/// The bindings the account reports, in the shape rondine uploads (to compare).
-fn reported_config(bindings: &[Value]) -> Vec<ScriptBinding> {
-    bindings
-        .iter()
-        .filter(|b| b["name"] != DEPLOYMENT_VAR)
-        .filter_map(|b| serde_json::from_value::<ScriptBinding>(b.clone()).ok())
-        .collect()
-}
-
 // ------------------------------------------------------------------- plan
 
 /// Read-only: what `apply` would change. `artifact_hash` is the bundle about to be deployed.
@@ -271,22 +160,8 @@ pub async fn plan(c: &Clients, t: &TargetSpec, m: &ManifestSpec, artifact_hash: 
     let script_name = n.script();
     let mut steps = Vec::new();
 
-    let db = if m.has_indexes() {
-        let name = n.index_db();
-        let id = find_d1(c, &account, &name).await?;
-        steps.push(step("d1", "secondary indexes", &name, if id.is_some() { Change::Keep } else { Change::Create }));
-        id
-    } else {
-        None
-    };
-    for b in &m.buckets {
-        let physical = n.bucket(&b.name);
-        let change = if bucket_exists(c, &account, &physical).await? { Change::Keep } else { Change::Create };
-        steps.push(step("bucket", &b.name, &physical, change));
-        if t.backup_days.is_some_and(|d| d > 0) && b.name != rondine::assets::BUCKET {
-            steps.push(step("backups", &b.name, &physical, Change::Attention("Cloudflare keeps no backups of files; tables are covered".into())));
-        }
-    }
+    let db = plan_d1(c, &account, &n, m, &mut steps).await?;
+    plan_buckets(c, t, &account, &n, m, &mut steps).await?;
     let have_queues = queues(c, &account).await?;
     for q in queue_names(t, m) {
         steps.push(step("queue", &q, &q, if have_queues.contains_key(&q) { Change::Keep } else { Change::Create }));
@@ -326,35 +201,9 @@ pub async fn plan(c: &Clients, t: &TargetSpec, m: &ManifestSpec, artifact_hash: 
 
     // secrets: values are never read, only whether they exist
     let have_secrets = if state.is_some() { secrets(c, &account, &script_name).await? } else { BTreeSet::new() };
-    steps.push(step(
-        "secret",
-        "presigning key",
-        SIGNING_KEY_BINDING,
-        if have_secrets.contains(SIGNING_KEY_BINDING) { Change::Keep } else { Change::Create },
-    ));
-    for sec in &m.secrets {
-        let change = if have_secrets.contains(&sec.name) {
-            Change::Keep
-        } else {
-            Change::Attention(format!("no value yet: rondine secret set {} {}", t.env, sec.name))
-        };
-        steps.push(step("secret", &sec.name, &format!("{script_name}/{}", sec.name), change));
-    }
+    plan_secrets(t, m, &script_name, &have_secrets, &mut steps);
 
-    let wanted = consumers(t, m);
-    for cs in &wanted {
-        let change = match have_queues.get(&cs.queue).map(|q| script_consumers(q, &script_name)) {
-            Some(have) if have.iter().any(|h| consumer_matches(h, cs)) => Change::Keep,
-            Some(have) if !have.is_empty() => Change::Update("consumer settings".into()),
-            _ => Change::Create,
-        };
-        steps.push(step("consumer", &cs.queue, &script_name, change));
-    }
-    for q in queue_names(t, m) {
-        if !wanted.iter().any(|w| w.queue == q) && have_queues.get(&q).is_some_and(|v| !script_consumers(v, &script_name).is_empty()) {
-            steps.push(step("consumer", "no longer consumed", &q, Change::Delete));
-        }
-    }
+    plan_consumers(t, m, &script_name, &have_queues, &mut steps);
 
     let want_crons = crons(t, m)?;
     let have_crons = if state.is_some() { schedules(c, &account, &script_name).await? } else { Vec::new() };
@@ -382,45 +231,6 @@ pub async fn plan(c: &Clients, t: &TargetSpec, m: &ManifestSpec, artifact_hash: 
 
 // ------------------------------------------------------------------ apply
 
-pub(super) fn random_hex(bytes: usize) -> String {
-    let mut b = vec![0u8; bytes];
-    getrandom::getrandom(&mut b).expect("OS randomness");
-    b.iter().map(|x| format!("{x:02x}")).collect()
-}
-
-async fn ensure_d1(c: &Clients, account: &str, name: &str, log: &(dyn Fn(String) + Sync)) -> Result<String> {
-    let id = match find_d1(c, account, name).await? {
-        Some(id) => id,
-        None => {
-            let created = c.api.post(&format!("/accounts/{account}/d1/database"), &json!({ "name": name })).await?;
-            log(format!("d1 {name}"));
-            created["uuid"].as_str().ok_or_else(|| Error::internal("D1 create returned no uuid"))?.to_owned()
-        }
-    };
-    for sql in INDEX_SCHEMA {
-        c.api.post(&format!("/accounts/{account}/d1/database/{id}/query"), &json!({ "sql": sql })).await?;
-    }
-    Ok(id)
-}
-
-async fn upload(c: &Clients, account: &str, script: &str, meta: &Value, parts: &[Part]) -> Result<()> {
-    c.api.put_multipart(&format!("/accounts/{account}/workers/scripts/{script}"), meta, parts).await.map(|_| ())
-}
-
-async fn delete_consumers(c: &Clients, account: &str, script: &str, queues_: &BTreeMap<String, Value>, names: &[String], log: &(dyn Fn(String) + Sync)) -> Result<()> {
-    for name in names {
-        let Some(q) = queues_.get(name) else { continue };
-        let qid = queue_id(q)?;
-        for cons in script_consumers(q, script) {
-            if let Some(cid) = cons["consumer_id"].as_str() {
-                c.api.delete(&format!("/accounts/{account}/queues/{qid}/consumers/{cid}")).await?;
-                log(format!("consumer of {name}"));
-            }
-        }
-    }
-    Ok(())
-}
-
 /// Creates or updates everything the app needs, then deploys `artifact`. Idempotent.
 pub async fn apply(c: &Clients, t: &TargetSpec, m: &ManifestSpec, artifact: &Artifact, log: &(dyn Fn(String) + Sync)) -> Result<Outputs> {
     check_refs(t)?;
@@ -442,13 +252,7 @@ pub async fn apply(c: &Clients, t: &TargetSpec, m: &ManifestSpec, artifact: &Art
     let migrations = migrations_for(state.as_ref().and_then(|s| s.migration_tag.as_deref()))?;
 
     let db = if m.has_indexes() { Some(ensure_d1(c, &account, &n.index_db(), log).await?) } else { None };
-    for b in &m.buckets {
-        let physical = n.bucket(&b.name);
-        if !bucket_exists(c, &account, &physical).await? {
-            c.api.post(&format!("/accounts/{account}/r2/buckets"), &json!({ "name": physical })).await?;
-            log(format!("bucket {physical}"));
-        }
-    }
+    ensure_buckets(c, &account, &n, m, log).await?;
     if let Some(a) = &t.assets {
         let store = super::api::R2Rest { api: &c.api, account: &account, bucket: n.bucket(rondine::assets::BUCKET) };
         let new = a.publish(&store).await?;
@@ -470,37 +274,10 @@ pub async fn apply(c: &Clients, t: &TargetSpec, m: &ManifestSpec, artifact: &Art
     upload(c, &account, &script_name, &metadata(&artifact.main_module, &bindings, migrations), &artifact.modules).await?;
     log(format!("worker {script_name} (code {})", artifact.hash));
 
-    if !secrets(c, &account, &script_name).await?.contains(SIGNING_KEY_BINDING) {
-        c.api
-            .put(
-                &format!("/accounts/{account}/workers/scripts/{script_name}/secrets"),
-                &json!({ "name": SIGNING_KEY_BINDING, "text": random_hex(32), "type": "secret_text" }),
-            )
-            .await?;
-        log("secret presigning key".into());
-    }
+    ensure_signing_key(c, &account, &script_name, log).await?;
 
     have_queues = queues(c, &account).await?;
-    let wanted = consumers(t, m);
-    for cs in &wanted {
-        let q = have_queues.get(&cs.queue).ok_or_else(|| Error::unavailable(format!("queue {} is not visible yet; run again", cs.queue)))?;
-        let qid = queue_id(q)?;
-        let have = script_consumers(q, &script_name);
-        if have.iter().any(|h| consumer_matches(h, cs)) {
-            continue;
-        }
-        match have.first().and_then(|h| h["consumer_id"].as_str()) {
-            Some(cid) => {
-                c.api.put(&format!("/accounts/{account}/queues/{qid}/consumers/{cid}"), &cs.api_body(&script_name)).await?;
-            }
-            None => {
-                c.api.post(&format!("/accounts/{account}/queues/{qid}/consumers"), &cs.api_body(&script_name)).await?;
-            }
-        }
-        log(format!("consumer of {}", cs.queue));
-    }
-    let unconsumed: Vec<String> = queue_names(t, m).into_iter().filter(|q| !wanted.iter().any(|w| &w.queue == q)).collect();
-    delete_consumers(c, &account, &script_name, &have_queues, &unconsumed, log).await?;
+    ensure_consumers(c, t, &account, &script_name, m, &have_queues, log).await?;
 
     let body: Vec<Value> = crons(t, m)?.into_iter().map(|cron| json!({ "cron": cron })).collect();
     c.api.put(&format!("/accounts/{account}/workers/scripts/{script_name}/schedules"), &Value::Array(body)).await?;
@@ -559,55 +336,7 @@ pub async fn operate(c: &Clients, t: &TargetSpec, op: &rondine::operate::Operati
     rondine::operate::Answer::from_http(status, text.as_bytes())
 }
 
-// ----------------------------------------------------------------- secrets
-
-pub async fn secret_status(c: &Clients, t: &TargetSpec, name: &str) -> Result<SecretStatus> {
-    let account = identity(c, t).await?;
-    let script_name = Names::new(t).script();
-    if script(c, &account, &script_name).await?.is_none() {
-        return Ok(SecretStatus::Missing);
-    }
-    Ok(if secrets(c, &account, &script_name).await?.contains(name) { SecretStatus::Set } else { SecretStatus::Missing })
-}
-
-/// Stores a secret on the target's Worker. Workers secrets belong to a script, so the
-/// target must be deployed first (`rondine up`); the value survives later deploys.
-pub async fn secret_set(c: &Clients, t: &TargetSpec, name: &str, value: &str) -> Result<String> {
-    check_refs(t)?;
-    let account = identity(c, t).await?;
-    if name.starts_with("RONDINE_") && !rondine::encrypted::is_key_name(name) {
-        return Err(Error::invalid(format!("`{name}` is reserved for rondine")));
-    }
-    let script_name = Names::new(t).script();
-    let state = script(c, &account, &script_name)
-        .await?
-        .ok_or_else(|| Error::invalid(format!("Worker `{script_name}` does not exist yet; run `rondine up {}` first", t.env)))?;
-    check_owner(t, &script_name, state.deployment.as_deref())?;
-    c.api
-        .put(
-            &format!("/accounts/{account}/workers/scripts/{script_name}/secrets"),
-            &json!({ "name": name, "text": value, "type": "secret_text" }),
-        )
-        .await?;
-    Ok(format!("{script_name}/{name}"))
-}
-
 // -------------------------------------------------------------------- down
-
-async fn empty_bucket(c: &Clients, account: &str, bucket: &str) -> Result<()> {
-    loop {
-        let objects = c.api.get(&format!("/accounts/{account}/r2/buckets/{bucket}/objects?per_page=1000")).await?.unwrap_or(Value::Null);
-        let keys: Vec<String> =
-            objects.as_array().map(|a| a.iter().filter_map(|o| o["key"].as_str().map(str::to_owned)).collect()).unwrap_or_default();
-        if keys.is_empty() {
-            return Ok(());
-        }
-        for k in keys {
-            let key = crate::presign::encode_path(&k).replace('/', "%2F");
-            c.api.delete(&format!("/accounts/{account}/r2/buckets/{bucket}/objects/{key}")).await?;
-        }
-    }
-}
 
 /// Whether the data lock is on in the cloud, whatever the deploy crate says now.
 pub async fn data_locked(c: &Clients, t: &TargetSpec, _: &ManifestSpec) -> Result<bool> {
@@ -664,18 +393,8 @@ pub async fn down(c: &Clients, t: &TargetSpec, m: &ManifestSpec, delete_data: bo
     if !delete_data {
         return Ok(());
     }
-    if let Some(id) = find_d1(c, &account, &n.index_db()).await? {
-        c.api.delete(&format!("/accounts/{account}/d1/database/{id}")).await?;
-        log(format!("d1 {} (data deleted)", n.index_db()));
-    }
-    for b in &m.buckets {
-        let physical = n.bucket(&b.name);
-        if bucket_exists(c, &account, &physical).await? {
-            empty_bucket(c, &account, &physical).await?;
-            c.api.delete(&format!("/accounts/{account}/r2/buckets/{physical}")).await?;
-            log(format!("bucket {physical} (data deleted)"));
-        }
-    }
+    delete_d1(c, &account, &n, log).await?;
+    delete_buckets(c, &account, &n, m, log).await?;
     for q in &all_queues {
         if let Some(v) = have_queues.get(q) {
             c.api.delete(&format!("/accounts/{account}/queues/{}", queue_id(v)?)).await?;
@@ -683,42 +402,4 @@ pub async fn down(c: &Clients, t: &TargetSpec, m: &ManifestSpec, delete_data: bo
         }
     }
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::super::script::sample_manifest;
-    use super::super::spec::sample_target;
-    use super::*;
-
-    #[test]
-    fn consumers_compare() {
-        let t = sample_target();
-        let want = &consumers(&t, &sample_manifest())[0];
-        let have = json!({
-            "consumer_id": "c1",
-            "script": "orders-prod-edge",
-            "settings": { "batch_size": 10, "max_retries": 4, "max_wait_time_ms": 1000 },
-            "dead_letter_queue": "orders-prod-edge-render-invoice-dlq"
-        });
-        assert!(consumer_matches(&have, want));
-        let mut other = have.clone();
-        other["settings"]["max_retries"] = json!(2);
-        assert!(!consumer_matches(&other, want));
-        let q = json!({ "queue_id": "q1", "consumers": [have, { "script": "someone-else" }] });
-        assert_eq!(script_consumers(&q, "orders-prod-edge").len(), 1);
-    }
-
-    #[test]
-    fn reported_bindings_compare_with_uploaded() {
-        let t = sample_target();
-        let mut b = config_bindings(&t, &sample_manifest(), Some("db"), None).unwrap();
-        b.push(marker(&t, "code", "cfg", false));
-        let reported: Vec<Value> = serde_json::to_value(&b).unwrap().as_array().unwrap().clone();
-        assert_eq!(reported_config(&reported).len(), b.len() - 1, "marker excluded");
-        assert!(public_url(&t, "s", Some("acme")).unwrap().ends_with("s.acme.workers.dev"));
-        let mut refs = t.clone();
-        refs.secret_refs.insert("X".into(), "y".into());
-        assert!(check_refs(&refs).is_err());
-    }
 }
