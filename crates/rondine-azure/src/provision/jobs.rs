@@ -215,6 +215,9 @@ pub(super) async fn delete(c: &Clients, t: &TargetSpec, ids: &Ids, n: &Names, ke
             IDENTITIES => API_IDENTITY,
             _ => API,
         };
+        if arm_type == ENVIRONMENTS {
+            log(format!("waiting for Azure to delete the {kind} {name} (can take 15 minutes)"));
+        }
         c.arm.delete(&ids.resource(arm_type, &name), api).await?;
         log(format!("{kind} {name}"));
     }
