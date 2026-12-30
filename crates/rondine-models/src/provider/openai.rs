@@ -14,8 +14,8 @@ const SIGNED: &str = "google";
 fn shown(f: &File, setting: &Setting) -> Result<Value> {
     Ok(match f.content()? {
         Content::Text(text) => json!({ "type": "text", "text": text }),
-        // Bedrock leaves the file out without an error, and the model answers as if there were none. Workers AI has
-        // not been seen to read one.
+        // Bedrock leaves the file out without an error, and the model answers as if there were none. The models of
+        // Workers AI refuse it, with a long list of errors.
         Content::Pdf if matches!(setting.service, Some("bedrock" | "workers-ai")) => return Err(Error::invalid("this model can't read PDFs")),
         // Google takes every kind of file as an `image_url`, and has no `file`
         Content::Pdf if !setting.signs_calls() => json!({ "type": "file", "file": { "filename": f.name().unwrap_or("file.pdf"), "file_data": f.data_url() } }),

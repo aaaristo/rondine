@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 /// An image or a file for the model to look at: add it with [`Ask::attach`](crate::Ask::attach).
 ///
 /// Every provider takes JPEG, PNG, GIF and WebP images, for models that can see. PDFs work with Claude, Gemini and
-/// OpenAI's API; on Bedrock only with Claude, and not on Workers AI, where Rondine refuses them. Other servers may
+/// OpenAI's models, also on Azure; on Bedrock only with Claude, and not on Workers AI, where Rondine refuses them. Other servers may
 /// ignore a PDF without an error, so try it. Text, such as `text/csv` or `application/json`, works with every model, because it is sent as text.
 /// Convert other formats, such as Word documents, to one of these first.
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
