@@ -698,8 +698,6 @@ and uses what it writes. So half-finished work never reaches the tables, and a s
 - There is no time limit unless you set one with `.timeout(d)`. Only Google Cloud has one of its own, 7 days.
 - `ctx.job(clean)` also has `start`, `get` and `cancel`. `job.stopping().await` lets a job tidy up in its last seconds.
 
-Sizes are `small` (1 processor, 2 GB of memory; the default), `medium` (2 and 4 GB) and `large` (4 and 8 GB).
-
 `rondine up` creates what the jobs need, the image included, and `rondine down` deletes it. `rondine logs` shows the
 lines of the containers too, with `--run <id>` only those of one run. Some things to know:
 
@@ -707,6 +705,8 @@ lines of the containers too, with `--run <id>` only those of one run. Some thing
   and no open ports.
 - **Azure**: the registry for the image costs a few dollars a month, also while no job runs. The first deployment
   with jobs takes some minutes longer.
+- **Google Cloud**: for some minutes after the first deployment, jobs can start late, because new permissions take
+  time to work everywhere.
 - **Cloudflare**: needs the Workers Paid plan. The first deployment with jobs can take some minutes longer. An API
   token of your own needs the permission "Workers Containers Write".
 
