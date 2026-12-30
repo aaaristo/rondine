@@ -110,6 +110,21 @@ on top, but not every cluster enforces them.
 
 This covers apps on the same machine or in the same cluster.
 
+### Schedules
+
+There is no scheduler from the provider here, so the app's own processes start the runs. The rules are the same on
+both targets:
+
+- **One run per due time.** Whoever inserts the row `(schedule, time)` first runs the handler.
+- **A run isn't lost when its process dies.** The row holds a state and a lease that expires. Another worker, or
+  the same process after a restart, then takes the run over. So a handler can run twice for one due time, as everywhere
+  in Rondine. A run that fails is tried again, up to a limit.
+- **Missed times become one run.** If nothing was running when a schedule was due, only the latest missed time runs, as
+  soon as a worker is back. `rondine-local` already does this.
+
+A Kubernetes CronJob isn't used: it starts a new pod for every run, can occasionally start twice, and doesn't exist on
+`server`.
+
 ### Long jobs
 
 [`rondine-jobs`](../../crates/rondine-jobs/src/lib.rs) was merged after the first version of this design. A job only
@@ -118,6 +133,8 @@ reads and writes files through links, so it needs no access to the database.
 - **`k8s`**: a Kubernetes Job per attempt, with `backoffLimit: 0` and `restartPolicy: Never`, because Rondine decides
   whether to try again. The app's service account may create and delete Jobs. Whoever can create a Job can also use the
   other service accounts and Secrets of that namespace, so each app needs a namespace of its own.
+  Kubernetes keeps finished Jobs forever by default. Rondine deletes a Job once its end is recorded, and sets
+  `ttlSecondsAfterFinished` to a day in case that didn't happen.
 - **`server`**: a job written in Rust runs as a process of its own in a systemd unit, with limits for memory and
   processors, so it can't take the app down. A custom image needs a container runtime such as Podman, installed only if
   an app has such a job. Jobs share the machine, so `preview` refuses a size that doesn't fit.
@@ -151,6 +168,8 @@ side, so a failed check goes back to the last one.
 | `rondine start` uses a fixed encryption key that isn't secret | `rondine up` generates one. Tell the owner to keep a copy off the machine |
 | Rows are never deleted from `changes`, so the database grows forever | Delete delivered rows once every reader has passed them |
 | An attempt is counted only after a handler fails, so a message that crashes the process is retried forever | Count the attempt before running the handler |
+| A scheduled run is recorded as done before its handler starts, so a crash or an error loses it | [A state and a lease](#schedules) |
+| Changes wait while a scheduled run is working, for up to 14 minutes | Run schedules on their own |
 | `purge_expired` scans the whole index table every 200 ms | Delete index rows with their document, and purge every minute |
 | A failing change holds back the changes of all partitions, for up to 5 attempts | Hold back only its own partition |
 | All database work shares one locked connection | Fine for small apps. Add read connections when measurements ask for it |
@@ -211,7 +230,7 @@ k8s::target("ik").context("infomaniak-prod").region("dc4-a")
 | Documents and indexes | Postgres tables |
 | Change feed | An outbox table, written in the document's transaction |
 | Queues, delays, dead letters | Postgres tables, read with `FOR UPDATE SKIP LOCKED` |
-| Schedules | Workers insert `(schedule, time)` under a unique key; one wins |
+| Schedules | Workers insert `(schedule, time)` under a unique key; one wins. [Rules](#schedules) |
 | Files | [S3 or Azure Blob](#file-storage) |
 | Calls between apps | [A Service per app](#calls-between-apps) |
 | Long jobs | [Kubernetes Jobs](#long-jobs) |
@@ -324,7 +343,7 @@ files, first from `server` to `k8s`. Encrypted fields only stay readable if the 
 
 | Step | Done when |
 |---|---|
-| 1. Fix the local runtime: attempts, growth, purging, partitions | Conformance passes, and each fix has a test |
+| 1. Fix the local runtime: attempts, schedules, growth, purging, partitions | Conformance passes, and each fix has a test |
 | 2. Graceful shutdown | A deploy under load fails no request within the time limit |
 | 3. `rondine-s3` | The conformance checks for files pass on AWS and two other providers |
 | 4. `server` target | `up`, `preview`, `down` work, and a lost machine is recovered from S3 |
