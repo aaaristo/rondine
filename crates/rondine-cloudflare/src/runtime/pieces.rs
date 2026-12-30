@@ -13,15 +13,17 @@ use std::cell::RefCell;
 use std::sync::Arc;
 use worker::{Env, Method, Request, RequestInit, Response, State};
 
-/// How many objects a continent has.
-const OBJECTS: usize = 128;
+/// How many objects a continent has. Measured with fan-outs of 32 pieces on a real account: with 32 objects, ten
+/// fan-outs at once took up to twice as long; with 128 and more, many pieces met an object that wasn't warm yet.
+const OBJECTS: usize = 64;
 /// Says in which namespace the caller works (see [`crate::Bindings::namespace`]).
 const NAMESPACE: &str = "x-rondine-namespace";
 const ORIGIN: &str = "x-rondine-origin";
 
 /// The objects this isolate uses at the moment.
 struct InUse {
-    /// Where it starts to look, so that isolates don't all use the same ones.
+    /// Where it starts to look: at one half or the other, so that isolates don't all use the same ones, and a
+    /// fan-out in another isolate still finds warm ones.
     first: usize,
     pieces: Vec<u16>,
 }
@@ -47,7 +49,7 @@ impl Taken {
     fn new(random: u128) -> Self {
         IN_USE.with(|u| {
             let mut u = u.borrow_mut();
-            Taken(u.get_or_insert_with(|| InUse { first: (random % OBJECTS as u128) as usize, pieces: vec![0; OBJECTS] }).take())
+            Taken(u.get_or_insert_with(|| InUse { first: (random % 2) as usize * (OBJECTS / 2), pieces: vec![0; OBJECTS] }).take())
         })
     }
     /// It has too much to do, perhaps for other isolates: look elsewhere from now on.

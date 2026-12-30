@@ -533,9 +533,12 @@ So use memory only as a cache, and keep in mind that the answers of all pieces a
 pieces that compute a lot on Google Cloud or Azure, a small `requests_per_instance` gives each one more of a processor.
 
 - **AWS**: a new account runs only 10 functions at once, callers included. More pieces than that work, but take
-  turns. Pieces the caller no longer waits for still finish or stop on their own time.
+  turns, and meanwhile AWS can refuse other requests to your apps with status 429. Ask for more "Concurrent
+  executions" of Lambda in Service Quotas before you use fan-outs in production. Pieces the caller no longer waits for still finish or stop on their own time.
 - **Cloudflare**: the objects have names from a fixed set, so they stay warm. They store nothing. Each stays in the
   region where it was first used; requests from different continents use different ones.
+  Measured on 2026-12-30: 32 pieces that each read 12 files of 256 KB took 0.3 to 0.4 s with warm objects, and 1.7 s
+  right after the first deployment. 16 of them without a fan-out took 2.3 s.
 - **Azure, Google Cloud**: in the first minutes after the first deployment, pieces can wait until new permissions work.
 
 In tests, `LocalRuntime::builder(app).on_piece(|_| Fate::Refuse)` lets a piece be refused, fail or be slow, and
