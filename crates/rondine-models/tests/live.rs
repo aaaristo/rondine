@@ -7,6 +7,8 @@
 //!     cargo test -p rondine-models --test live -- --nocapture
 //! RONDINE_GCP_PROJECT=mine RONDINE_GCP_LOCATION=europe-west1 RONDINE_TEST_MODEL=vertex:gemini-3.8-flash \
 //!     cargo test -p rondine-models --test live -- --nocapture   # with gcloud's login
+//! RONDINE_TEST_MODEL=foundry:my-resource/my-deployment \
+//!     cargo test -p rondine-models --test live -- --nocapture   # with az's login
 //! ```
 
 use rondine::prelude::*;
@@ -43,6 +45,12 @@ async fn a_real_model() {
         let b = Bindings::from_env();
         let services = Services { auth: rondine_gcp::provision::gcloud_token(), ..Services::production(&b) };
         Ctx::new(Arc::new(GcpPlatform::new(b, services)))
+    } else if setting.starts_with("foundry:") {
+        use rondine_azure::{auth::DefaultCredential, http_client, AzurePlatform, SecretSource};
+        let http = http_client();
+        let credential = Arc::new(DefaultCredential::developer(http.clone(), None));
+        let vars = [(M.var(), setting.clone())].into_iter().collect();
+        Ctx::new(Arc::new(AzurePlatform::with_parts(http, Default::default(), credential, SecretSource::Fixed(Default::default())).unwrap().with_vars(vars)))
     } else {
         // a wrong key first: it costs nothing, and must not be repeated
         let e = runtime("wrong").unwrap().ctx().model(M).user("Hi").await.unwrap_err();

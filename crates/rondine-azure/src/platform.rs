@@ -192,6 +192,15 @@ impl Platform for AzurePlatform {
             }
         })
     }
+    fn authorize(&self, service: &str, req: rondine::fetch::FetchRequest) -> BoxFuture<'static, Result<rondine::fetch::FetchRequest>> {
+        let (credential, service) = (self.credential.clone(), service.to_owned());
+        Box::pin(async move {
+            match service.as_str() {
+                "foundry" => crate::foundry::authorized(req, &credential.token(crate::foundry::SCOPE).await?.token),
+                _ => Err(Error::internal(format!("Azure has no `{service}`"))),
+            }
+        })
+    }
     fn docs(&self) -> Arc<dyn DocStore> {
         self.docs.clone()
     }

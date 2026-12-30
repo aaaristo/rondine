@@ -47,6 +47,7 @@ mod blobs;
 pub mod cosmos;
 pub mod docs;
 pub mod handler;
+mod foundry;
 pub mod keyvault;
 mod platform;
 #[cfg(feature = "provision")]

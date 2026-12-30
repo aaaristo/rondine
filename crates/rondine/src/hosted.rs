@@ -6,7 +6,7 @@
 use serde::Serialize;
 
 /// The setting's prefix → the provider of the targets that have this service.
-const SERVICES: [(&str, &str); 2] = [("bedrock", "aws"), ("vertex", "gcp")];
+const SERVICES: [(&str, &str); 3] = [("bedrock", "aws"), ("vertex", "gcp"), ("foundry", "azure")];
 
 /// A setting such as `bedrock:openai.gpt-oss-20b-1:0`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

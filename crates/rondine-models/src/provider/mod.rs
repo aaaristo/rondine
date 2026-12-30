@@ -48,6 +48,13 @@ impl Setting {
             }
             let (kind, model, base) = match h.service {
                 "vertex" => vertex(h.model).ok_or_else(|| wrong("after the location there has to be a model".into()))?,
+                "foundry" => match h.model.split_once('/') {
+                    Some((resource, model)) if !resource.is_empty() && !model.is_empty() => {
+                        let (kind, api) = if model.contains("claude") { (Kind::Anthropic, "anthropic") } else { (Kind::OpenAi, "openai") };
+                        (kind, model.to_owned(), format!("/{resource}/{api}/v1"))
+                    }
+                    _ => return Err(wrong("it has to be `foundry:<resource>/<deployment>`".into())),
+                },
                 _ if h.model.contains("anthropic.") => (Kind::Anthropic, h.model.to_owned(), "/anthropic/v1".to_owned()),
                 _ => (Kind::OpenAi, h.model.to_owned(), "/openai/v1".to_owned()),
             };
@@ -57,7 +64,7 @@ impl Setting {
         let (kind, own) = match provider {
             "anthropic" => (Kind::Anthropic, "https://api.anthropic.com/v1"),
             "openai" => (Kind::OpenAi, "https://api.openai.com/v1"),
-            _ => return Err(wrong(format!("the provider `{provider}` is not `anthropic`, `openai`, `bedrock` or `vertex`"))),
+            _ => return Err(wrong(format!("the provider `{provider}` is not `anthropic`, `openai`, `bedrock`, `vertex` or `foundry`"))),
         };
         // some model names contain `@`, for example for a date
         let at = rest.find("@https://").or_else(|| rest.find("@http://"));
@@ -294,7 +301,7 @@ pub(crate) async fn embed(ctx: &Ctx, model: Model, texts: Vec<String>) -> Result
     if texts.is_empty() {
         return Ok(Vec::new());
     }
-    if setting.service.is_some() {
+    if setting.service.is_some_and(|s| s != "foundry") {
         return Err(Error::internal(format!("{}: Rondine can't use embedding models of `{}` yet", model.var(), setting.name())));
     }
     if setting.kind == Kind::Anthropic {
@@ -321,7 +328,9 @@ mod tests {
         assert_eq!(v("vertex:europe-west1/openai/gpt-oss-120b-maas"), pair("vertex:openai/gpt-oss-120b-maas", "/locations/europe-west1/endpoints/openapi"));
         assert_eq!(v("vertex:openai/gpt-oss-120b-maas").1, "/endpoints/openapi");
         assert_eq!(v("vertex:eu/claude-opus-5-6"), pair("vertex:claude-opus-5-6", "/locations/eu/publishers/anthropic/models/claude-opus-5-6:streamRawPredict"));
-        for wrong in ["vertex:", "vertex:eu/", "claude-opus-5-6", "mistral:x", "anthropic:", "openai:@https://example.com", "openai:a b"] {
+        assert_eq!(v("foundry:acme/gpt-next"), pair("foundry:gpt-next", "/acme/openai/v1"));
+        assert_eq!(v("foundry:acme/claude-opus-5-6"), pair("foundry:claude-opus-5-6", "/acme/anthropic/v1"));
+        for wrong in ["foundry:gpt", "foundry:/gpt", "vertex:", "vertex:eu/", "claude-opus-5-6", "mistral:x", "anthropic:", "openai:@https://example.com", "openai:a b"] {
             assert_eq!(s(wrong).unwrap_err().kind(), ErrorKind::Invalid, "{wrong}");
         }
     }

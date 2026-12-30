@@ -27,6 +27,7 @@
 //! | `openai:<model>@https://example.com/v1` | any service with the same API, such as a model on your own computer |
 //! | `bedrock:<model>` | a model on Amazon Bedrock, on AWS targets; needs no key |
 //! | `vertex:<model>`, `vertex:<location>/<model>` | a model on Google's Vertex AI, on Google Cloud targets; needs no key |
+//! | `foundry:<resource>/<deployment>` | a model you deployed in Microsoft Foundry or Azure OpenAI, on Azure targets; needs no key |
 //!
 //! **Models of the cloud itself** need no key: `rondine up` allows the app to use the ones its environment
 //! chose. They only work on that cloud, so other environments, such as the local one, choose another model.
@@ -38,6 +39,10 @@
 //! a location the request goes to the target's region, which doesn't have every model: the newer Claude
 //! models need `eu`, `us` or `global`. `global` may process a request anywhere. Google can't limit an app to
 //! single models, so there `rondine up` allows it to use all that the project has.
+//!
+//! On Azure you deploy the model yourself, because a deployment has its own capacity and price. The setting has
+//! the subdomain of the Azure AI resource and the name of the deployment. The name of a Claude deployment has
+//! to contain `claude`. The app can use the whole resource; Azure has no access control for single deployments.
 //!
 //! [`Model::new`] has the default. An environment replaces it with the variable `MODEL_<NAME>`, here
 //! `.var("MODEL_ASSISTANT", "openai:..")`, and has its own value of the secret.

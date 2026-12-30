@@ -569,6 +569,10 @@ The request goes to the target's region. `vertex:eu/claude-opus-5-6` chooses ano
 models are only in `eu`, `us` and `global`. Enable Claude models in Google's Model Garden first. Google has no
 access control for single models, so `rondine up` allows the app to use all that the project has.
 
+On Azure, `foundry:<resource>/<deployment>` is a model you deployed in Microsoft Foundry or Azure OpenAI, again
+without a key. `rondine up` doesn't create the deployment, because that has its own capacity and price; it only
+allows the app to use the resource. The name of a Claude deployment has to contain `claude`.
+
 These models only work on their own cloud, so give your local environment another one. In an environment with
 several clouds, a target can have its own: `aws::target("aws-eu").var("MODEL_ASSISTANT", "bedrock:<model>")`.
 

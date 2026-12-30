@@ -12,7 +12,7 @@
 
 use super::access::{self, Access};
 use super::arm::Arm;
-use super::logs;
+use super::{logs, models};
 use super::restore;
 use super::package::{functions, Artifact, COSMOS_CONNECTION, STORAGE_CONNECTION};
 use super::spec::{hash, Logs, ManifestSpec, Names, TargetSpec, DEPLOYMENT_CONTAINER, LEASE_CONTAINER};
@@ -36,7 +36,7 @@ pub(super) const API_STORAGE: &str = "2023-05-01";
 pub(super) const API_COSMOS: &str = "2024-11-15";
 const API_VAULT: &str = "2023-07-01";
 pub(super) const API_WEB: &str = "2024-04-01";
-const API_AUTH: &str = "2022-04-01";
+pub(super) const API_AUTH: &str = "2022-04-01";
 
 /// Built-in role definition ids.
 pub mod roles {
@@ -46,6 +46,10 @@ pub mod roles {
     pub const KEY_VAULT_SECRETS_USER: &str = "4633458b-17de-408a-b874-0445c86b69e6";
     pub const KEY_VAULT_SECRETS_OFFICER: &str = "b86a8fe4-44ce-4948-aee5-eccb2c155cd7";
     pub const MONITORING_METRICS_PUBLISHER: &str = "3913510d-42f4-4e42-8a64-420c390055eb";
+    /// Asks OpenAI's models in one Azure AI resource, and can't read its keys.
+    pub const OPENAI_USER: &str = "5e0bd9bd-7b93-4f28-af87-19fc36ad61bd";
+    /// All other models; Azure has no narrower role for them.
+    pub const COGNITIVE_SERVICES_USER: &str = "a97b65f3-24c7-4388-baec-2e87135dc908";
     /// Cosmos DB Built-in Data Contributor (a Cosmos DB SQL role, not an Azure RBAC role).
     pub const COSMOS_DATA_CONTRIBUTOR: &str = "00000000-0000-0000-0000-000000000002";
 }
@@ -558,6 +562,7 @@ pub async fn plan(c: &Clients, t: &TargetSpec, m: &ManifestSpec, artifact_hash: 
     let n = Names::new(t);
     let ids = Ids::new(&account, &n);
     let mut steps = Vec::new();
+    let models = models::needed(c, &account, t, m).await?;
 
     let group = c.arm.get(&ids.group(), API_RG).await?;
     if let Some(g) = &group {
@@ -763,7 +768,7 @@ pub async fn plan(c: &Clients, t: &TargetSpec, m: &ManifestSpec, artifact_hash: 
 
             let principal = s["identity"]["principalId"].as_str().unwrap_or_default();
             let mut missing = 0;
-            for (scope, role) in function_roles(t, &ids, &n) {
+            for (scope, role) in function_roles(t, &ids, &n).into_iter().chain(models) {
                 let path = format!("{scope}/providers/Microsoft.Authorization/roleAssignments/{}", assignment_name(&scope, role, principal));
                 if c.arm.get(&path, API_AUTH).await?.is_none() {
                     missing += 1;
@@ -1271,7 +1276,8 @@ pub async fn apply(c: &Clients, t: &TargetSpec, m: &ManifestSpec, artifact: &Art
     let principal = site["identity"]["principalId"].as_str().ok_or_else(|| Error::unavailable("the function app has no managed identity"))?.to_owned();
 
     // permissions: data-plane roles on exactly this target's resources
-    for (scope, role) in function_roles(t, &ids, &n) {
+    let models = models::needed(c, &account, t, m).await?;
+    for (scope, role) in function_roles(t, &ids, &n).into_iter().chain(models.iter().cloned()) {
         assign_role(c, &ids, &scope, role, &principal, "ServicePrincipal").await?;
     }
     c.arm.put(&cosmos_assignment_path(&ids, &n, &principal, &db), API_COSMOS, &cosmos_assignment_body(&ids, &n, &principal, &db)).await?;
@@ -1312,6 +1318,10 @@ pub async fn apply(c: &Clients, t: &TargetSpec, m: &ManifestSpec, artifact: &Art
     }
     if registration.is_none() && access::protect(c, &ids.site(&n), &principal, &tenant, None).await? {
         log("app registration no longer used".to_owned());
+    }
+    // the app no longer asks these
+    if models::revoke_others(c, &account, &principal, &models).await? > 0 {
+        log("access to models it no longer uses removed".to_owned());
     }
     let host = site["properties"]["defaultHostName"].as_str().map(|h| format!("https://{h}/"));
     if let Some(u) = &host {
@@ -1390,6 +1400,7 @@ async fn remove_compute(c: &Clients, t: &TargetSpec, m: &ManifestSpec, account: 
                 let path = format!("{scope}/providers/Microsoft.Authorization/roleAssignments/{}", assignment_name(&scope, role, principal));
                 c.arm.delete(&path, API_AUTH).await?;
             }
+            models::revoke_others(c, account, principal, &[]).await?;
             if c.arm.get(&ids.cosmos(n), API_COSMOS).await?.is_some() {
                 c.arm.delete(&cosmos_assignment_path(ids, n, principal, &n.database(&m.app)), API_COSMOS).await?;
             }
@@ -1554,6 +1565,7 @@ mod tests {
     fn manifest() -> ManifestSpec {
         ManifestSpec {
             calls: vec![],
+            models: vec![],
             app: "orders".into(),
             tables: vec![TableSpec { name: "orders".into(), indexes: vec![] }],
             buckets: vec![BucketSpec { name: "invoices".into() }],
