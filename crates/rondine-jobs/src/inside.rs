@@ -9,7 +9,7 @@ use futures::FutureExt;
 use rondine::blob::PresignedRequest;
 use rondine::fetch::{FetchRequest, FetchResponse};
 use rondine::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
-use rondine::jobs::{JobHost, LINK_VAR};
+use rondine::jobs::{JobHost, LINK_VAR, MARK_VAR};
 use rondine::limits::{MAX_PARTS, MAX_PART_BYTES, MIN_PART_BYTES};
 use rondine::log::{Level, Line};
 use rondine::{Error, ErrorKind, Result, Timestamp};
@@ -71,9 +71,13 @@ fn signed(r: &PresignedRequest, body: Bytes) -> Result<FetchRequest> {
 
 /// Sends a request to storage, again if that may help. Gives up after about a minute.
 async fn send(host: &dyn JobHost, req: FetchRequest) -> Result<FetchResponse> {
+    let mark = host.env(MARK_VAR);
     let mut wait = Duration::from_millis(250);
     loop {
         let failed = match host.send(req.clone()).await {
+            Ok(r) if mark.as_ref().is_some_and(|m| !r.headers.contains_key(m.as_str())) => {
+                Error::unavailable(format!("the app cannot be reached: status {}", r.status))
+            }
             Ok(r) if r.status.is_server_error() || r.status == StatusCode::TOO_MANY_REQUESTS || r.status == StatusCode::REQUEST_TIMEOUT => {
                 Error::unavailable(format!("storage answered {}", r.status))
             }
@@ -499,10 +503,12 @@ pub(crate) async fn main<J: JobFn>(host: Arc<dyn JobHost>) {
     };
     let (sheet, start) = match begin.await {
         Ok(Some(b)) => b,
-        Ok(None) => return,
-        Err(e) => {
-            let line = Line { time: host.now(), level: Level::Error, message: format!("the job could not begin: {e}"), trace: String::new(), fields: Default::default() };
-            return host.log(&line);
+        other => {
+            let (level, message) = match other {
+                Err(e) => (Level::Error, format!("the job could not begin: {e}")),
+                _ => (Level::Info, "the app no longer waits for this container; it stops".to_owned()),
+            };
+            return host.log(&Line { time: host.now(), level, message, trace: String::new(), fields: Default::default() });
         }
     };
     let input = start.input.clone();
@@ -540,4 +546,51 @@ pub(crate) async fn main<J: JobFn>(host: Arc<dyn JobHost>) {
         }
     }
     job.log(Level::Error, "the end of the job could not be reported");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rondine::BoxFuture;
+    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+
+    /// A network that says "not found" twice before it knows the app. The app doesn't have the file either.
+    struct NewApp {
+        mark: Option<&'static str>,
+        asked: AtomicUsize,
+    }
+
+    impl JobHost for NewApp {
+        fn env(&self, name: &str) -> Option<String> {
+            (name == MARK_VAR).then(|| self.mark.map(str::to_owned)).flatten()
+        }
+        fn send(&self, _: FetchRequest) -> BoxFuture<'static, Result<FetchResponse>> {
+            let mut headers = HeaderMap::new();
+            if self.asked.fetch_add(1, SeqCst) >= 2 {
+                headers.insert("x-ours", HeaderValue::from_static("1"));
+            }
+            Box::pin(async { Ok(FetchResponse { status: StatusCode::NOT_FOUND, headers, body: Bytes::new() }) })
+        }
+        fn sleep(&self, _: Duration) -> BoxFuture<'static, ()> {
+            Box::pin(async {})
+        }
+        fn now(&self) -> rondine::Timestamp {
+            rondine::Timestamp::from_millis(0)
+        }
+        fn stopping(&self) -> BoxFuture<'static, ()> {
+            Box::pin(std::future::pending())
+        }
+        fn log(&self, _: &Line) {}
+    }
+
+    #[tokio::test]
+    async fn only_the_storage_itself_says_that_a_file_is_gone() {
+        for (mark, requests) in [(Some("x-ours"), 3), (None, 1)] {
+            let host = NewApp { mark, asked: AtomicUsize::new(0) };
+            assert!(load::<Sheet>(&host, "https://app/file").await.unwrap().is_none());
+            assert_eq!(host.asked.load(SeqCst), requests);
+        }
+        let never = NewApp { mark: Some("x-other"), asked: AtomicUsize::new(0) };
+        assert_eq!(load::<Sheet>(&never, "https://app/file").await.err().unwrap().kind(), ErrorKind::Unavailable);
+    }
 }

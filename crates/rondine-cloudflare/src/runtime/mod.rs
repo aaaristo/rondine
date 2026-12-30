@@ -14,7 +14,7 @@ pub mod send;
 
 use crate::bindings::Bindings;
 use crate::cron::{same_cron, to_cloudflare_cron};
-use crate::presign::BLOB_ROUTE;
+use crate::presign::{BLOB_ROUTE, MARK};
 use rondine::cors::Cors;
 use rondine::http::{HeaderName, HeaderValue, Method as HttpMethod, RawRequest, StatusCode};
 use rondine::limits::MAX_BODY_BYTES;
@@ -202,7 +202,10 @@ impl Runtime {
             }
             return Ok(Response::empty()?.with_status(res.status.as_u16()).with_headers(headers));
         }
-        with_cors(&cors, blobs::serve(platform.r2(), req).await?)
+        let res = with_cors(&cors, blobs::serve(platform.r2(), req).await?)?;
+        let headers = res.headers().clone();
+        headers.set(MARK, "1")?;
+        Ok(res.with_headers(headers))
     }
 
     /// The `queue` event: app queues and the internal change-feed queue.

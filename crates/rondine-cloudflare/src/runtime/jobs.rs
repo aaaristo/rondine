@@ -10,7 +10,8 @@ use super::send::send;
 use super::worker_err;
 use crate::bindings::JOBS_BINDING;
 use async_trait::async_trait;
-use rondine::jobs::{ContainerState, JobRunner, JobStart, Size};
+use crate::presign::MARK;
+use rondine::jobs::{ContainerState, JobRunner, JobStart, Size, MARK_VAR};
 use rondine::{Error, ErrorKind, Result};
 use serde::{Deserialize, Serialize};
 use std::cell::Cell;
@@ -288,7 +289,9 @@ impl Containers {
 
 #[async_trait]
 impl JobRunner for Containers {
-    async fn start(&self, start: JobStart) -> Result<String> {
+    async fn start(&self, mut start: JobStart) -> Result<String> {
+        // for some seconds, parts of Cloudflare answer "not found" for a new Worker
+        start.env.insert(MARK_VAR.to_owned(), MARK.to_owned());
         match self.ask(&start.token, Ask::Start { job: start.job, size: start.size, env: start.env }).await? {
             Answer::Refused { later, why } => {
                 let kind = if later { ErrorKind::Unavailable } else { ErrorKind::Invalid };

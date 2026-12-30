@@ -21,6 +21,8 @@ use sha2::Sha256;
 
 /// Reserved path prefix of presigned blob requests.
 pub const BLOB_ROUTE: &str = "/_rondine/blobs/";
+/// A header on every answer of that route. Without it, the answer comes from Cloudflare and not from the Worker.
+pub const MARK: &str = "rondine-storage";
 
 fn mac(key: &[u8], method: &str, bucket: &str, blob_key: &str, expires: i64) -> Hmac<Sha256> {
     let mut m = Hmac::<Sha256>::new_from_slice(key).expect("HMAC takes any key length");

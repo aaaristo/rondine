@@ -18,6 +18,9 @@ use std::time::Duration;
 pub const JOB_VAR: &str = "RONDINE_JOB";
 /// The environment variable with the link a container starts from.
 pub const LINK_VAR: &str = "RONDINE_JOB_LINK";
+/// The name of a header that every answer of the storage has, if the adapter sets this variable. An answer without
+/// it comes from something in between, like a network that doesn't know a new app yet, so it says nothing about a file.
+pub const MARK_VAR: &str = "RONDINE_JOB_MARK";
 
 /// How large the container of a job is. All clouds offer these.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
