@@ -200,7 +200,7 @@ impl App {
         self
     }
 
-    pub fn jobs(&self) -> &[crate::jobs::JobDef] {
+    pub fn job_defs(&self) -> &[crate::jobs::JobDef] {
         &self.jobs
     }
 

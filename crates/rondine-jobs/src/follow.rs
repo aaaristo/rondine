@@ -123,6 +123,17 @@ pub(crate) async fn follow(defs: &[Def], ctx: &Ctx, job: &str, id: &str, poll_at
     Err(busy(job, id))
 }
 
+/// Handles a report that has arrived.
+pub(crate) async fn reported(defs: &[Def], ctx: &Ctx, report: &str) -> Result<()> {
+    let Some((job, id)) = run_of(report) else { return Ok(()) };
+    let run = read(ctx, job, id).await?.map(|(r, _)| r);
+    if run.is_some_and(|r| report_key(&r) == report && (r.closing || !r.state.is_ended())) {
+        return follow(defs, ctx, job, id, None).await;
+    }
+    // from a container that doesn't count any more
+    ctx.bucket::<Files>().delete(report).await
+}
+
 enum Next {
     Done,
     /// Somebody else changed the run.
@@ -180,6 +191,8 @@ async fn begin(ctx: &Ctx, mut run: Run, doc: Doc<Row>) -> Result<Next> {
         Ok(h) => h,
         Err(e) => {
             rondine::warn!(ctx, "a job could not be started", job = run.job, run = run.id, error = e.to_string());
+            // it may have worked all the same; without its sheet that container ends by itself
+            forget(ctx, &run).await?;
             let token = run.token.clone();
             let error = SavedError::from(&e);
             // a wrong request stays wrong

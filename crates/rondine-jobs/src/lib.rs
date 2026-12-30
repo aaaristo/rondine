@@ -176,12 +176,7 @@ impl AppJobs for App {
             }))
             .on_upload(UploadHandlerDef::new::<Files, _>("job-reports", REPORTS, move |ctx, file| {
                 let defs = reports.clone();
-                Box::pin(async move {
-                    match model::run_of(&file.key) {
-                        Some((job, id)) => follow::follow(&defs, &ctx, job, id, None).await,
-                        None => Ok(()),
-                    }
-                })
+                Box::pin(async move { follow::reported(&defs, &ctx, &file.key).await })
             }))
             // a run stays in the region that started it, so every region looks after its own
             .schedule(ScheduleDef::new(SCHEDULE, "*/10 * * * *", RunPolicy::EveryRegion, move |ctx, tick| {

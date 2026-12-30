@@ -13,7 +13,6 @@ rust-version.workspace = true
 [dependencies]
 rondine.workspace = true
 rondine-macros.workspace = true
-async-trait.workspace = true
 bytes.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -23,3 +22,4 @@ futures.workspace = true
 # without a version, so that publishing doesn't need it: its own tests use this crate
 rondine-local = { path = "../rondine-local" }
 tokio.workspace = true
+async-trait.workspace = true

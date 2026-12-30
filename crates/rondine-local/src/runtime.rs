@@ -161,7 +161,7 @@ impl LocalBuilder {
             .filter_map(|v| v.default.map(|d| (v.name.to_owned(), d.to_owned())))
             .collect();
         let jobs = Arc::new(crate::jobs::LocalJobs {
-            defs: self.app.jobs().to_vec(),
+            defs: self.app.job_defs().to_vec(),
             blobs: blobs.clone(),
             clock: self.clock.clone(),
             fetch_handler: self.fetch_handler.clone(),
@@ -353,6 +353,11 @@ impl LocalRuntime {
             }
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
+    }
+
+    /// How many containers of jobs are running (tests).
+    pub fn running_jobs(&self) -> usize {
+        self.inner.platform.jobs.running()
     }
 
     /// Ends the containers of all running jobs without a warning, as when a machine fails (tests). Returns how
