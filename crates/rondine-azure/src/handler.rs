@@ -197,7 +197,9 @@ impl Handler {
         let attempt = number(&meta["DequeueCount"]).unwrap_or(1) as u32;
         let id = meta["Id"].as_str().unwrap_or_default().trim_matches('"').to_owned();
         let max = self.app.max_attempts(queue);
-        let res = self.app.handle_message(&self.ctx, RawMessage { queue: queue.to_owned(), id: id.clone(), body: body.clone(), attempt }).await;
+        // dead letters keep the message as it came
+        let read = if queue == rondine::arrivals::QUEUE { crate::arrivals::from_event_grid(&body, self.platform.bindings()) } else { body.clone() };
+        let res = self.app.handle_message(&self.ctx, RawMessage { queue: queue.to_owned(), id: id.clone(), body: read, attempt }).await;
         match res {
             Ok(()) => Invocation::ok(vec![]),
             Err(e) if attempt >= max => match self.dead_letter(queue, &body).await {

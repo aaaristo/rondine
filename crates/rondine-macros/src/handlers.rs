@@ -254,6 +254,47 @@ pub fn on_message(attr: TokenStream, item: TokenStream) -> Result<TokenStream> {
     })
 }
 
+pub fn on_upload(attr: TokenStream, item: TokenStream) -> Result<TokenStream> {
+    let metas = Punctuated::<Meta, Token![,]>::parse_terminated.parse2(attr)?;
+    let func: ItemFn = syn::parse2(item)?;
+    let tys = handler_args(&func, "on_upload")?;
+    two_args(&func, &tys, "on_upload", "file: BlobRef")?;
+
+    let mut bucket = None;
+    let mut prefix = LitStr::new("", Span::call_site());
+    for m in metas {
+        match m {
+            Meta::Path(p) if bucket.is_none() => bucket = Some(p),
+            Meta::NameValue(nv) if nv.path.is_ident("prefix") => match nv.value {
+                Expr::Lit(syn::ExprLit { lit: syn::Lit::Str(s), .. }) => prefix = s,
+                other => return Err(Error::new_spanned(other, "expected `prefix = \"raw/\"`")),
+            },
+            other => return Err(Error::new_spanned(other, "expected one bucket and optionally `prefix = \"raw/\"`")),
+        }
+    }
+    let bucket = bucket.ok_or_else(|| Error::new(Span::call_site(), "name the bucket: `#[on_upload(Photos)]`"))?;
+    let name = &func.sig.ident;
+    let name_str = name.to_string();
+    let def = struct_and_call(&func);
+    Ok(quote! {
+        #def
+
+        impl ::rondine::app::IntoUploadHandler for #name {
+            fn into_upload_handler(self) -> ::rondine::app::UploadHandlerDef {
+                ::rondine::app::UploadHandlerDef::new::<#bucket, _>(
+                    #name_str,
+                    #prefix,
+                    |__ctx, __file| -> ::rondine::BoxFuture<'static, ::rondine::Result<()>> {
+                        ::std::boxed::Box::pin(async move {
+                            ::rondine::app::HandlerResult::into_result(#name::call(__ctx, __file).await)
+                        })
+                    },
+                )
+            }
+        }
+    })
+}
+
 pub fn schedule(attr: TokenStream, item: TokenStream) -> Result<TokenStream> {
     let metas = Punctuated::<Meta, Token![,]>::parse_terminated.parse2(attr)?;
     let func: ItemFn = syn::parse2(item)?;

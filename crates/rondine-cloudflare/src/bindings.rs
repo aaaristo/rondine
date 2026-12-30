@@ -85,6 +85,9 @@ pub struct Bindings {
     /// Logical bucket → R2 binding.
     #[serde(default)]
     pub buckets: BTreeMap<String, String>,
+    /// Physical bucket → logical bucket, of those with `#[on_upload]`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub upload_buckets: BTreeMap<String, String>,
     /// Logical queue → producer binding and physical name.
     #[serde(default)]
     pub queues: BTreeMap<String, QueueBinding>,
@@ -116,6 +119,7 @@ impl Bindings {
             docs: default_docs(),
             index: None,
             buckets: BTreeMap::new(),
+            upload_buckets: BTreeMap::new(),
             queues: BTreeMap::new(),
             changes: None,
             change_tables: None,

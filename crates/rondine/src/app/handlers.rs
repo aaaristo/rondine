@@ -1,5 +1,6 @@
-//! What `#[endpoint]`, `#[on_change]`, `#[on_message]` and `#[schedule]` create.
+//! What `#[endpoint]`, `#[on_change]`, `#[on_message]`, `#[on_upload]` and `#[schedule]` create.
 
+use crate::blob::{BlobRef, Bucket};
 use crate::change::{Change, ChangeOrigin, RawChange};
 use crate::ctx::Ctx;
 use crate::entity::Entity;
@@ -14,9 +15,10 @@ use std::time::Duration;
 type HttpHandler = Arc<dyn Fn(Ctx, RawRequest) -> BoxFuture<'static, RawResponse> + Send + Sync>;
 type ChangeFn = Arc<dyn Fn(Ctx, RawChange) -> BoxFuture<'static, Result<()>> + Send + Sync>;
 type MessageFn = Arc<dyn Fn(Ctx, RawMessage) -> BoxFuture<'static, Result<()>> + Send + Sync>;
+type UploadFn = Arc<dyn Fn(Ctx, BlobRef) -> BoxFuture<'static, Result<()>> + Send + Sync>;
 type TickFn = Arc<dyn Fn(Ctx, Tick) -> BoxFuture<'static, Result<()>> + Send + Sync>;
 
-/// Return type of change, message and schedule handlers: `Result<(), E>` or `()`.
+/// Return type of change, message, upload and schedule handlers: `Result<(), E>` or `()`.
 pub trait HandlerResult {
     fn into_result(self) -> Result<()>;
 }
@@ -141,6 +143,40 @@ pub trait IntoMessageHandler {
 }
 impl IntoMessageHandler for MessageHandlerDef {
     fn into_message_handler(self) -> MessageHandlerDef {
+        self
+    }
+}
+
+/// Runs for new files in a bucket. Created by `#[on_upload]`.
+#[derive(Clone)]
+pub struct UploadHandlerDef {
+    pub name: &'static str,
+    pub bucket: &'static str,
+    /// Only files whose key starts with this; empty for all.
+    pub prefix: &'static str,
+    pub(super) handler: UploadFn,
+}
+
+impl UploadHandlerDef {
+    #[doc(hidden)]
+    pub fn new<B, F>(name: &'static str, prefix: &'static str, f: F) -> Self
+    where
+        B: Bucket,
+        F: Fn(Ctx, BlobRef) -> BoxFuture<'static, Result<()>> + Send + Sync + 'static,
+    {
+        UploadHandlerDef { name, bucket: B::NAME, prefix, handler: Arc::new(f) }
+    }
+
+    pub fn wants(&self, bucket: &str, key: &str) -> bool {
+        self.bucket == bucket && key.starts_with(self.prefix)
+    }
+}
+
+pub trait IntoUploadHandler {
+    fn into_upload_handler(self) -> UploadHandlerDef;
+}
+impl IntoUploadHandler for UploadHandlerDef {
+    fn into_upload_handler(self) -> UploadHandlerDef {
         self
     }
 }

@@ -15,6 +15,7 @@
 //! The function learns its physical resource names from environment variables set by the
 //! provisioner (see [`Bindings::from_env`]); it never needs a state file.
 
+mod arrivals;
 mod attr;
 mod blobs;
 mod bindings;

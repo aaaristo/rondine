@@ -383,6 +383,32 @@ out.write(&line).await?;                // as often as needed
 let file: BlobRef = out.finish().await?;
 ```
 
+## When a file arrives
+
+A handler can run for every new file in a bucket, however it got there: written by the app, through a
+presigned link, in parts, or with the cloud's own tools:
+
+```rust
+#[on_upload(Photos, prefix = "raw/")]
+async fn shrink(ctx: Ctx, file: BlobRef) -> Result<()> {
+    let photo = ctx.bucket::<Photos>().get(&file).await?;
+    ctx.bucket::<Photos>().put(file.key.replace("raw/", "small/"), smaller(photo.bytes)?).await?;
+    Ok(())
+}
+
+App::new("album").bucket::<Photos>().on_upload(shrink)
+```
+
+`rondine up` makes the bucket report its new files to a queue of the app, so they are handled like messages:
+at least once and in any order. A file whose handler fails is tried 5 times, and then its message goes to the
+dead-letter queue. A few things to know:
+
+- A file uploaded in parts arrives once, when it is complete.
+- A handler that writes into the prefix it watches starts itself again, for ever. Write somewhere else.
+- By the time the handler runs, the file may have been replaced or deleted. It gets what is there now.
+- Files that were there before the handler was deployed don't count as new.
+- Two handlers can't watch the same files: their prefixes in a bucket must not overlap.
+
 ## More building blocks
 
 - `table.get_many(&keys)`: up to 100 documents in one call, in order.
@@ -764,7 +790,7 @@ Schedules use 5-field cron in UTC, and idle SSE streams get a keep-alive every 1
 | Crate | What it is |
 |---|---|
 | `crates/rondine` | Core types, traits and limits. The only rondine dependency of app code. No provider SDKs, no web framework, no async runtime. |
-| `crates/rondine-macros` | `#[derive(Entity, KeyPart, Bucket, Message)]`, `#[endpoint]`, `#[on_change]`, `#[on_message]`, `#[schedule]` |
+| `crates/rondine-macros` | `#[derive(Entity, KeyPart, Bucket, Message)]`, `#[endpoint]`, `#[on_change]`, `#[on_message]`, `#[on_upload]`, `#[schedule]` |
 | `crates/rondine-workflows` | Durable workflows, built only on what `crates/rondine` offers |
 | `crates/rondine-models` | Language and embedding models, with the provider chosen per environment |
 | `crates/rondine-local` | Local adapter: one process per region, SQLite and the filesystem, replication between local regions, chaos mode. In-memory mode for tests. |

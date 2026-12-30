@@ -55,6 +55,13 @@ pub fn on_message(attr: TokenStream, item: TokenStream) -> TokenStream {
     emit(handlers::on_message(attr.into(), item.into()))
 }
 
+/// Turns an async function into a handler for new files in a bucket: `#[on_upload(Photos)]`,
+/// optionally only for some of them: `#[on_upload(Photos, prefix = "raw/")]`.
+#[proc_macro_attribute]
+pub fn on_upload(attr: TokenStream, item: TokenStream) -> TokenStream {
+    emit(handlers::on_upload(attr.into(), item.into()))
+}
+
 /// Turns an async function into a cron job: `#[schedule(cron = "0 3 * * *", run = once_globally)]`.
 #[proc_macro_attribute]
 pub fn schedule(attr: TokenStream, item: TokenStream) -> TokenStream {

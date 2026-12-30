@@ -12,6 +12,7 @@
 //! by the core on every target, so portability problems show up locally.
 
 pub mod app;
+pub mod arrivals;
 pub mod assets;
 pub mod blob;
 pub mod calls;
@@ -61,7 +62,7 @@ pub use schedule::Tick;
 pub use table::{Page, PageParams};
 pub use time::{DurationExt, Timestamp};
 
-pub use rondine_macros::{endpoint, on_change, on_message, schedule, Bucket, Entity, KeyPart, Message};
+pub use rondine_macros::{endpoint, on_change, on_message, on_upload, schedule, Bucket, Entity, KeyPart, Message};
 
 /// A boxed, `Send` future. Handlers and adapters exchange these.
 pub type BoxFuture<'a, T> = futures::future::BoxFuture<'a, T>;
@@ -89,7 +90,7 @@ pub mod prelude {
     pub use crate::table::{Page, PageParams};
     pub use crate::time::{DurationExt, Timestamp};
     pub use crate::{debug, error, info, warn};
-    pub use crate::{endpoint, endpoints, field, on_change, on_message, schedule, tables};
+    pub use crate::{endpoint, endpoints, field, on_change, on_message, on_upload, schedule, tables};
     pub use futures::{Stream, StreamExt, TryStreamExt};
     pub use serde::{Deserialize, Serialize};
 }

@@ -9,7 +9,7 @@ use super::permissions::{delete_role, ensure_role, function_policy, LAMBDA_TRUST
 use super::scaling::{compute_of, instances_fit};
 use super::schedules::apply_schedules;
 use super::spec::{ManifestSpec, Names, TargetSpec};
-use super::{buckets, function, lock, logs, permissions, queues, restore, schedules, secrets, tables, ensure_bucket, ensure_bucket_cors, ensure_queue, ensure_table, err, Tags};
+use super::{buckets, function, lock, logs, permissions, queues, restore, schedules, secrets, tables, uploads, ensure_bucket, ensure_bucket_cors, ensure_queue, ensure_table, err, Tags};
 use aws_sdk_lambda::types::Environment;
 use rondine::{Error, Result};
 use std::collections::{BTreeMap, HashMap};
@@ -176,6 +176,7 @@ pub async fn plan(c: &Clients, t: &TargetSpec, m: &ManifestSpec, artifact_hash: 
     tables::plan(c, t, m, &n, &mut steps).await?;
     buckets::plan(c, t, m, &n, &account, &mut steps).await?;
     let queue_urls = queues::plan(c, t, m, &n, &mut steps).await?;
+    uploads::plan(c, t, m, &n, &account, &mut steps).await?;
 
     // secrets: values are never read, only whether they exist
     secrets::plan(c, t, m, &n, &mut steps).await?;
@@ -255,6 +256,7 @@ pub async fn apply(c: &Clients, t: &TargetSpec, m: &ManifestSpec, artifact: &Art
         log(format!("queue {}", n.queue(&q.name)));
         queue_urls.insert(q.name.clone(), url);
     }
+    uploads::apply(c, t, m, &n, &account, queue_urls.get(rondine::arrivals::QUEUE), log).await?;
     if let Some(on) = t.lock_data {
         set_data_lock(c, t, m, &account, on, log).await?;
     }

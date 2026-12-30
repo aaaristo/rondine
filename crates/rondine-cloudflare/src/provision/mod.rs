@@ -67,6 +67,7 @@ mod secrets;
 mod spec;
 mod tables;
 mod target;
+mod uploads;
 
 pub use api::{Api, Part};
 pub use logs::logs;

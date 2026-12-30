@@ -71,6 +71,7 @@ mod secrets;
 mod spec;
 mod tables;
 mod target;
+mod uploads;
 mod token;
 
 pub use iam::Member;

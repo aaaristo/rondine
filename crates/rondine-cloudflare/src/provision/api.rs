@@ -292,6 +292,11 @@ impl Api {
         self.send(&format!("DELETE {path}"), self.http.delete(self.url(path))).await.map(|_| ())
     }
 
+    /// DELETE of what `body` names.
+    pub async fn delete_with(&self, path: &str, body: &Value) -> Result<()> {
+        self.send(&format!("DELETE {path}"), self.http.delete(self.url(path)).json(body)).await.map(|_| ())
+    }
+
     /// A multipart PUT (Worker script uploads): a `metadata` JSON part plus file parts.
     pub async fn put_multipart(&self, path: &str, metadata: &Value, parts: &[Part]) -> Result<Value> {
         if let Some(renew) = &self.renew {

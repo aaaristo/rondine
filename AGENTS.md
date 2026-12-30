@@ -14,7 +14,7 @@ the last section too.
 3. Get everything from `Ctx`: `ctx.now()`, `ctx.ulid()`, `ctx.sleep()`, `ctx.fetch()`, `ctx.var()`,
    `ctx.secret()`. Don't use the system clock, random numbers, threads, environment variables, the
    filesystem or global state: they break tests or some targets.
-4. Message, change and schedule handlers can run more than once. Make them idempotent.
+4. Message, change, upload and schedule handlers can run more than once. Make them idempotent.
 5. Where the app runs belongs in the deploy crate. Provider names never appear in the app crate.
 6. Never put a secret value in code. Declare its name with `.secret("NAME")`.
 7. Don't run `rondine up`, `rondine down` or `rondine secret set` unless the user asks: they change
@@ -259,9 +259,16 @@ Key parts: `String`, `Ulid`, `Timestamp`, `bool`, `u32`, `u64`, `i32`, `i64`, an
 | `patch(&key)` | `.when(..)`, `.set(field, &v)`, `.add(field, n)`, `.or_insert(&v)`; up to 8 changes |
 | `delete(&key)` | |
 | `query(partition or index)` | `.sort_key(..)`, `.desc()`, `.limit(n)`, `.cursor(c)`, `.page(p)`; `.await` for one page, `.stream()` for all |
-| `batch(T::partition(&pk))` | `.insert`, `.put`, `.replace`, `.delete`, then `.commit()`; atomic, one partition, up to 25 |
+| `batch(T::partition(&pk))` | `.insert`, `.put`, `.replace`, `.patch(&key, \|p\| p.add(..))`, `.delete`, `.delete_unchanged(&doc)`, then `.commit()`; atomic, one partition, up to 25 |
 
 Sort key conditions: `SortKey::{eq, lt, le, gt, ge, between, begins_with}`.
+
+**Several kinds in one table:** derive `Entity` on an enum with `#[serde(tag = "kind")]`, so that one batch can
+change them together. Every kind has a key function, `Bank::account_key(&bank, &id)`, and
+`.sort_key(Bank::account_keys())` lists one kind. Fields are `field!(Bank::Account.balance)`.
+
+**Encrypted fields:** `token: Encrypted<String>` for values that only the app may read; `.into()` encrypts,
+`.expose()` reads. Not in keys, indexes, conditions or responses.
 
 **Buckets:** `put(key, bytes)`, `get`, `try_get`, `head`, `get_range`, `get_last`, `list`, `delete`,
 `presign_get(key, 5.minutes())` (a URL) and `presign_put(key, ..)` (method, URL and headers: send
@@ -345,6 +352,13 @@ app and return it from `vars`. Remove an extension's resources with `down` befor
 afterwards Rondine no longer knows about them. On AWS, remove extra policies you put on the app's role
 in `down`, or the role can't be deleted.
 
+**Files:** `#[on_upload(Photos, prefix = "raw/")] async fn shrink(ctx: Ctx, file: BlobRef) -> Result<()>`,
+registered with `.on_upload(shrink)`, runs for every new file in a bucket, however it got there. The prefix is
+optional, and the prefixes of two handlers must not overlap. Large files are uploaded in parts:
+`ctx.bucket::<Videos>().upload(key).size(n).start().await?`, then `presign_part(n, 1.hours())` for the client and
+`complete()`; keep `upload.reference()` in a document and go on with `resume_upload(&reference)`. A handler
+writes a large file with `ctx.bucket::<Exports>().writer(key)`, `write(..)` and `finish()`.
+
 **Configuration:** `.var("NAME")`, `.var_or("NAME", "default")` and `.secret("NAME")` on `App`; read
 them with `ctx.var("NAME")` and `ctx.secret("NAME").await?`. Every environment in the deploy crate
 must provide them: `Env::new().var("NAME", "value").secret("NAME")`. In tests, use `.var(..)` and
@@ -382,6 +396,7 @@ of message delay, 14 minutes for a schedule or stream. All of them:
 - `patch` can't change fields used by a key, an index or the TTL. Use `update`.
 - A new field on a stored entity needs `#[serde(default)]` or `Option`, or old documents won't load.
 - A change handler that writes to its own table triggers itself. Guard it with a condition.
+- An upload handler that writes under the prefix it watches triggers itself. Write under another one.
 
 ## Changing Rondine itself
 

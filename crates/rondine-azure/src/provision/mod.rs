@@ -57,6 +57,7 @@ mod secrets;
 mod spec;
 mod tables;
 mod target;
+mod uploads;
 
 pub use access::Access;
 pub use arm::{Arm, ARM_ENDPOINT};

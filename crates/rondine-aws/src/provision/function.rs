@@ -496,6 +496,7 @@ mod tests {
             queues: vec![],
             change_handlers: vec![],
             message_handlers: vec![],
+            upload_handlers: vec![],
             schedules: vec![],
             vars: vec![
                 VarSpec { name: "SUPPORT_EMAIL".into(), default: None },

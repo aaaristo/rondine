@@ -6,7 +6,7 @@ use async_trait::async_trait;
 use aws_config::{BehaviorVersion, Region};
 use rondine::schedule::Tick;
 use rondine::{App, Ctx, Result};
-use rondine_aws::provision::{ensure_retention, retention, bucket_cors, ensure_bucket, ensure_bucket_cors, ensure_queue, ensure_table, ManifestSpec, Tags};
+use rondine_aws::provision::{ensure_retention, retention, bucket_cors, ensure_bucket, ensure_bucket_cors, ensure_queue, ensure_table, ensure_upload_queue, ensure_upload_rules, ManifestSpec, Tags};
 use rondine_aws::pump::Pump;
 use rondine_aws::{AwsPlatform, Bindings};
 use rondine::http::RawRequest;
@@ -133,6 +133,17 @@ async fn harness(endpoint: String, app: App) -> Aws {
         let url = ensure_queue(&sqs, &format!("{prefix}{}", q.name), q.name, q.max_attempts, &tags).await.expect("create queue");
         queue_urls.push((q.name, url));
     }
+    // LocalStack reports new files itself; every call has the same outcome when repeated
+    let (_, uploads) = queue_urls.iter().find(|(n, _)| *n == rondine::arrivals::QUEUE).expect("the queue for new files");
+    let files = format!("{prefix}rn-files");
+    let queue = format!("arn:aws:sqs:us-east-1:000000000000:{prefix}{}", rondine::arrivals::QUEUE);
+    let handlers: Vec<_> = spec.upload_handlers.iter().collect();
+    for _ in 0..2 {
+        ensure_upload_queue(&sqs, uploads, &queue, std::slice::from_ref(&files), "000000000000").await.expect("queue policy");
+    }
+    assert!(ensure_upload_rules(&s3, &files, &handlers, &queue, true).await.expect("compare rules"));
+    assert!(ensure_upload_rules(&s3, &files, &handlers, &queue, false).await.expect("set rules"));
+    assert!(!ensure_upload_rules(&s3, &files, &handlers, &queue, false).await.expect("compare rules"), "set already");
     let tables: Vec<&str> = app.table_descriptors().iter().map(|t| t.name).collect();
     let buckets: Vec<&str> = app.bucket_descriptors().iter().map(|b| b.name).collect();
     let mut bindings = Bindings::prefixed("localstack", &prefix, &tables, &buckets, &queue_urls);

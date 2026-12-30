@@ -151,6 +151,7 @@ impl LocalBuilder {
             self.data_dir.as_ref().map(|d| d.join("blobs")),
             self.clock.clone(),
             Presigner::new(secret, "http://127.0.0.1:8700".to_owned()),
+            self.app.upload_handlers().to_vec(),
         ));
         let queues = Arc::new(SqliteQueue::new(db.clone(), self.clock.clone()));
         let var_defaults = self

@@ -310,6 +310,7 @@ impl Otel {
             "http" => ("http.server.request.duration", 2),
             "message" => ("messaging.process.duration", 5),
             "change" => ("rondine.change.duration", 5),
+            "upload" => ("rondine.upload.duration", 5),
             _ => ("rondine.schedule.duration", 1),
         };
         let mut about: Vec<(String, String)> = w.about.into_iter().map(|(k, v)| (k.to_owned(), v)).collect();

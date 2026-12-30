@@ -25,6 +25,7 @@ mod secrets;
 mod spec;
 mod tables;
 mod target;
+mod uploads;
 
 pub use backup::uploads as ensure_uploads_expire;
 pub use buckets::{bucket_cors, ensure_bucket, ensure_bucket_cors};
@@ -35,8 +36,9 @@ pub use metrics::metrics;
 pub use queues::ensure_queue;
 pub use restore::{check_data, data_in_use, restore};
 pub use secrets::{secret_set, secret_status, secret_value, SecretStatus};
-pub use spec::{ManifestSpec, Names, TableSpec, TargetSpec};
+pub use spec::{ManifestSpec, Names, TableSpec, TargetSpec, UploadHandlerSpec};
 pub use tables::ensure_table;
+pub use uploads::{ensure_upload_queue, ensure_upload_rules};
 pub use target::{apply, down, operate, plan, status, Artifact, Change, Clients, Outputs, Plan, Status, Step};
 
 use tables::wait_active;

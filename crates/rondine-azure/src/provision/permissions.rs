@@ -15,6 +15,7 @@ pub mod roles {
     pub const STORAGE_BLOB_DATA_OWNER: &str = "b7e6dc6d-f1e8-4753-8033-0f276bb0955b";
     pub const STORAGE_BLOB_DATA_CONTRIBUTOR: &str = "ba92f5b4-2d11-453d-a403-e96b0029c9fe";
     pub const STORAGE_QUEUE_DATA_CONTRIBUTOR: &str = "974c5e8b-45b9-4653-ba55-5f855dd0fb88";
+    pub const STORAGE_QUEUE_DATA_MESSAGE_SENDER: &str = "c6a89b2d-59bc-44d0-9896-0f6e12d7b80a";
     pub const KEY_VAULT_SECRETS_USER: &str = "4633458b-17de-408a-b874-0445c86b69e6";
     pub const KEY_VAULT_SECRETS_OFFICER: &str = "b86a8fe4-44ce-4948-aee5-eccb2c155cd7";
     pub const MONITORING_METRICS_PUBLISHER: &str = "3913510d-42f4-4e42-8a64-420c390055eb";
@@ -147,7 +148,7 @@ mod tests {
         assert!(ids.role_definition(&scope, role).starts_with("/subscriptions/sub-2/"));
         shared.logs = Logs::Off;
         assert!(!function_roles(&shared, &ids, &n).iter().any(|(_, r)| *r == roles::MONITORING_METRICS_PUBLISHER));
-        assert!(providers(&shared).len() == 4 && providers(&t).len() == 6);
+        assert!(providers(&shared, false).len() == 4 && providers(&t, false).len() == 6 && providers(&t, true).len() == 7);
         let roles: Vec<&str> = function_roles(&t, &ids, &n).iter().map(|(_, r)| *r).collect();
         assert!(roles.contains(&roles::KEY_VAULT_SECRETS_USER) && !roles.contains(&roles::KEY_VAULT_SECRETS_OFFICER), "read-only secrets");
         let cosmos = cosmos_assignment_body(&ids, &n, "p", "orders");

@@ -85,6 +85,11 @@ impl Bindings {
         self.tables.iter().find(|(_, p)| p.as_str() == physical).map(|(k, _)| k.to_lowercase().replace('_', "-"))
     }
 
+    /// Physical bucket name → logical name (for S3's messages about new files).
+    pub fn logical_bucket(&self, physical: &str) -> Option<String> {
+        self.buckets.iter().find(|(_, p)| p.as_str() == physical).map(|(k, _)| k.to_lowercase().replace('_', "-"))
+    }
+
     /// Physical queue name (last segment of the URL or ARN) → logical name (for SQS events).
     pub fn logical_queue(&self, physical_name: &str) -> Option<String> {
         self.queues

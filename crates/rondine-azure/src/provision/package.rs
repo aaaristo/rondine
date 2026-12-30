@@ -261,6 +261,7 @@ mod tests {
             queues: vec![QueueSpec { name: "render-invoice".into(), max_attempts: 5 }, QueueSpec { name: "mail".into(), max_attempts: 8 }],
             change_handlers: vec![ChangeHandlerSpec { table: "orders".into() }, ChangeHandlerSpec { table: "orders".into() }],
             message_handlers: vec![MessageHandlerSpec { queue: "render-invoice".into() }],
+            upload_handlers: vec![],
             schedules: vec![
                 ScheduleSpec { name: "expire".into(), cron: "0 3 * * *".into(), run: "once_globally".into() },
                 ScheduleSpec { name: "sweep".into(), cron: "*/5 * * * *".into(), run: "every_region".into() },

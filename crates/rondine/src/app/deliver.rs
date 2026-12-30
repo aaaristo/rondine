@@ -39,7 +39,7 @@ impl App {
 
     /// Whether some handler consumes this queue.
     pub fn has_consumer(&self, queue: &str) -> bool {
-        self.message_handlers.iter().any(|h| h.queue.name == queue)
+        self.message_handlers.iter().any(|h| h.queue.name == queue) || (queue == crate::arrivals::QUEUE && !self.upload_handlers.is_empty())
     }
 
     pub fn max_attempts(&self, queue: &str) -> u32 {
@@ -48,6 +48,9 @@ impl App {
 
     /// Delivers a queue message to its consumer.
     pub async fn handle_message(&self, ctx: &Ctx, mut message: RawMessage) -> Result<()> {
+        if message.queue == crate::arrivals::QUEUE {
+            return self.handle_uploads(ctx, message).await;
+        }
         let (trace, body) = crate::log::out_of_message(message.body);
         message.body = body;
         let ctx = &self.work(ctx, trace).await;
@@ -63,6 +66,24 @@ impl App {
         let done = (h.handler)(ctx.clone(), message).await;
         finished(ctx, "message", h.queue.name, started, &done, &about);
         done
+    }
+
+    /// Tells the handlers about new files. A cloud sends one file per message.
+    async fn handle_uploads(&self, ctx: &Ctx, message: RawMessage) -> Result<()> {
+        let mut first_err = None;
+        for file in crate::arrivals::files(&message.body)? {
+            // none: the handler was removed or its prefix changed, and this file came before that
+            let Some(h) = self.upload_handlers.iter().find(|h| h.wants(&file.bucket, &file.key)) else { continue };
+            let ctx = &self.work(ctx, None).await;
+            let about = [("bucket", file.bucket.as_str().into()), ("key", file.key.as_str().into()), ("attempt", message.attempt.into())];
+            let started = ctx.now();
+            let done = (h.handler)(ctx.clone(), file).await;
+            finished(ctx, "upload", h.name, started, &done, &about);
+            if let Err(e) = done {
+                first_err.get_or_insert(e);
+            }
+        }
+        first_err.map_or(Ok(()), Err)
     }
 
     /// Runs a schedule by name.
