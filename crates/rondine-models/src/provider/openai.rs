@@ -121,7 +121,9 @@ impl Assemble for Reply {
         if let Some(read) = data["usage"]["prompt_tokens"].as_u64() {
             out.usage.input = read;
             out.usage.cached = data["usage"]["prompt_tokens_details"]["cached_tokens"].as_u64().unwrap_or(0);
-            out.usage.output = data["usage"]["completion_tokens"].as_u64().unwrap_or(0);
+            // Gemini counts its thinking, which has a price too, only in the total
+            let all = data["usage"]["total_tokens"].as_u64().unwrap_or(0).saturating_sub(read);
+            out.usage.output = data["usage"]["completion_tokens"].as_u64().unwrap_or(0).max(all);
         }
         let choice = &data["choices"][0];
         let delta = &choice["delta"];

@@ -332,7 +332,8 @@ async fn vertex() {
         json!({ "choices": [{ "index": 0, "delta": { "tool_calls": [first, call(1, "c2", "Oslo")] } }] }),
         json!({ "choices": [{ "index": 0, "delta": {}, "finish_reason": "tool_calls" }] }),
     ]);
-    let says = events(&[json!({ "choices": [{ "index": 0, "delta": { "content": "Rome" }, "finish_reason": "stop" }] })]);
+    let used = json!({ "prompt_tokens": 12, "completion_tokens": 1, "total_tokens": 43 });
+    let says = events(&[json!({ "choices": [{ "index": 0, "delta": { "content": "Rome" }, "finish_reason": "stop" }], "usage": used })]);
     let run = |setting: &'static str, replies: Vec<(u16, String)>| {
         let seen = Seen::default();
         let (requests, replies) = (seen.clone(), Arc::new(Mutex::new(replies.into_iter())));
@@ -352,6 +353,7 @@ async fn vertex() {
     let tool = Tool::new("weather", "The weather", json!({ "type": "object" }));
     let (answer, turns) = rt.ctx().model(HOSTED).user("Where is it warmer?").tool(tool).run(3, |_| async { Ok("28".to_owned()) }).await.unwrap();
     assert_eq!((answer.text().unwrap().as_str(), answer.model.as_str()), ("Rome", "vertex:google/gemini-3.8-flash"));
+    assert_eq!((answer.usage.input, answer.usage.output), (12, 31), "with its thinking");
     assert_eq!(seen.lock().unwrap()[0].url, "https://vertex.test/locations/eu/endpoints/openapi/chat/completions");
     assert_eq!(body(&seen, 0)["model"], "google/gemini-3.8-flash");
     let calls = &body(&seen, 1)["messages"][1]["tool_calls"];
