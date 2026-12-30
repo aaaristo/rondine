@@ -67,6 +67,7 @@ Two new targets for almost any provider, with the same app code. First a single 
 continuous backup. Then a Kubernetes cluster that keeps running when one availability zone fails.
 
 Unlike the other targets, these aren't serverless: the machines cost money while idle, and you look after them.
+The [design](docs/design/server-and-kubernetes.md) has the details.
 
 ## 8. Easier to start with
 

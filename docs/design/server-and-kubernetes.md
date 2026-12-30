@@ -1,7 +1,7 @@
 # Design: `server` and `k8s` targets
 
 **Status:** proposal, 2026-12-30. Nothing here is built. The `server::`, `k8s::` and storage APIs are
-sketches. Statements about the code refer to commit `96c259c`.
+sketches. Statements about the code refer to commit `96c259c`, except those about long jobs.
 
 ## Summary
 
@@ -92,6 +92,36 @@ Neither HTTP server stops cleanly today: the accept loops in `rondine-local/src/
 Requests may take 225 s and scheduled runs 14 minutes. Work cut off by the limit runs again if it came from a queue,
 a change or a schedule. A plain request is lost, so the limit should cover the app's longest endpoint.
 
+### Calls between apps
+
+Each app is deployed on its own, as on the clouds, and `ctx.call` reaches the other one directly:
+
+| | `k8s` | `server` |
+|---|---|---|
+| An app is | Its own Deployment, with a Service in front | Its own process and SQLite file |
+| Address | The Service's name inside the cluster | A local port |
+| Private app | No route from the gateway | No entry in Caddy |
+| Who is calling | A service account token, issued for the called app only | A secret per pair of apps, created by `rondine up` |
+
+Being able to reach an app is not permission to call it: every pod in a cluster can normally reach every other one.
+On the clouds, the cloud checks the caller. Here Rondine's runtime in the called app has to do it: `rondine up` for the
+caller adds it to the called app's list, and the runtime compares the token with that list. A NetworkPolicy can come
+on top, but not every cluster enforces them.
+
+This covers apps on the same machine or in the same cluster.
+
+### Long jobs
+
+[`rondine-jobs`](../../crates/rondine-jobs/src/lib.rs) was merged after the first version of this design. A job only
+reads and writes files through links, so it needs no access to the database.
+
+- **`k8s`**: a Kubernetes Job per attempt, with `backoffLimit: 0` and `restartPolicy: Never`, because Rondine decides
+  whether to try again. The app's service account may create and delete Jobs. Whoever can create a Job can also use the
+  other service accounts and Secrets of that namespace, so each app needs a namespace of its own.
+- **`server`**: a job written in Rust runs as a process of its own in a systemd unit, with limits for memory and
+  processors, so it can't take the app down. A custom image needs a container runtime such as Podman, installed only if
+  an app has such a job. Jobs share the machine, so `preview` refuses a size that doesn't fit.
+
 ## The `server` target
 
 ```mermaid
@@ -108,8 +138,8 @@ server::target("vps").ssh("deploy@example.com").domain("app.example.com")
 ```
 
 `rondine up` copies the binary over SSH, installs the systemd units and the Caddy configuration, and checks that
-the app answers. The server needs no Docker. Releases are kept side by side, so a failed check goes back to the
-last one.
+the app answers. The server needs no container runtime, except for jobs with a custom image. Releases are kept side by
+side, so a failed check goes back to the last one.
 
 ### What has to change in the local runtime
 
@@ -183,6 +213,8 @@ k8s::target("ik").context("infomaniak-prod").region("dc4-a")
 | Queues, delays, dead letters | Postgres tables, read with `FOR UPDATE SKIP LOCKED` |
 | Schedules | Workers insert `(schedule, time)` under a unique key; one wins |
 | Files | [S3 or Azure Blob](#file-storage) |
+| Calls between apps | [A Service per app](#calls-between-apps) |
+| Long jobs | [Kubernetes Jobs](#long-jobs) |
 | Secrets | Kubernetes Secrets. Keep a copy of the encryption key elsewhere |
 | `always_on`, `max_instances` | Minimum and maximum replicas |
 | `rondine logs` | Pod logs, which end with the pod. Longer needs a log store |
@@ -298,7 +330,8 @@ files, first from `server` to `k8s`. Encrypted fields only stay readable if the 
 | 4. `server` target | `up`, `preview`, `down` work, and a lost machine is recovered from S3 |
 | 5. Postgres documents, changes, queues | Conformance passes, and concurrent writers see changes in order |
 | 6. `k8s` target | `up`, `preview`, `down` work on a real cluster |
-| 7. Loss of an AZ | One AZ is cut off under load: no acknowledged write lost, no change out of order |
+| 7. Calls and long jobs, on both targets | One app calls another private one, others are refused, and a job survives a deploy of its app |
+| 8. Loss of an AZ | One AZ is cut off under load: no acknowledged write lost, no change out of order |
 
 Steps 1 and 2 are useful on their own. Step 5 carries the most risk, and needs only a plain Postgres.
 
@@ -309,5 +342,5 @@ Steps 1 and 2 are useful on their own. Step 5 carries the most risk, and needs o
 - Should `k8s` create the Postgres cluster, or also accept an existing Postgres? Managed databases would remove the
   hardest part to operate, where a provider has them.
 - Should apps be able to scale to zero on `k8s`? It saves little while Postgres and the nodes keep running.
-- How do apps call each other on these targets? `ctx.call` relies on the cloud's identity elsewhere. A shared secret or
-  Kubernetes service account tokens could replace it.
+- How are service account tokens checked: by asking the cluster each time, or with its public keys? The keys are faster, but
+  not every provider publishes them where pods can read them.
