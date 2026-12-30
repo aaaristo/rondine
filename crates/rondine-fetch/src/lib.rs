@@ -78,3 +78,31 @@ pub fn fetch(req: FetchRequest) -> BoxFuture<'static, Result<FetchResponse>> {
         Ok(FetchResponse { status, headers, body: body.into() })
     })
 }
+
+/// Sends a piece of a fan-out to the app's own address (`https://...`), with `headers` that prove who calls.
+pub async fn run_piece(service: &str, headers: rondine::http::HeaderMap, call: rondine::fan_out::PieceCall) -> rondine::fan_out::Outcome {
+    use rondine::fan_out::{Outcome, ROUTE};
+    let url = format!("{}{ROUTE}", service.trim_end_matches('/'));
+    let sent = client(false).post(url).headers(headers).header("content-type", "application/json").body(call.body).send().await;
+    // the address is of no use to whoever reads the error
+    let failed = |e: reqwest::Error| {
+        // without a connection, nothing was sent
+        let refused = e.is_connect();
+        let why = format!("no connection to the app itself: {}", e.without_url());
+        if refused { Outcome::Refused(why) } else { Outcome::Failed(Error::unavailable(why)) }
+    };
+    let res = match sent {
+        Ok(res) => res,
+        Err(e) => return failed(e),
+    };
+    match res.status().as_u16() {
+        200 => match res.bytes().await {
+            Ok(body) => Outcome::Answer(body),
+            Err(e) => Outcome::Failed(Error::unavailable(format!("the answer broke off: {}", e.without_url()))),
+        },
+        429 => Outcome::Refused("too many requests are running (HTTP 429)".into()),
+        // permissions take some minutes to work after the first deployment
+        status @ (401 | 403) => Outcome::Refused(format!("the app may not call itself yet (HTTP {status})")),
+        status => Outcome::Failed(Error::unavailable(format!("the call of the app to itself failed (HTTP {status})"))),
+    }
+}

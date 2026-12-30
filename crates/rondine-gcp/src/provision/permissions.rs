@@ -101,6 +101,9 @@ pub(crate) fn desired_grants(c: &Clients, x: &Target<'_>, m: &ManifestSpec) -> V
     if !x.t.private {
         add(service.clone(), "roles/run.invoker", &Member::AllUsers, "public endpoint".into());
     }
+    if x.t.private && !m.pieces.is_empty() {
+        add(service.clone(), "roles/run.invoker", &runtime, "pieces of fan-outs".into());
+    }
     for (app, at) in x.t.deployed_callees(&m.calls) {
         let api = PolicyApi::ReadWithGet { resource_url: format!("{}/v2/{}", a.run, x.beside(&at).service_name()) };
         add(api, "roles/run.invoker", &runtime, format!("calls to {app}"));

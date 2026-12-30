@@ -141,7 +141,7 @@ fn auth_body(tenant: &str, client_id: &str, uri: Option<&str>, identities: &[Str
         "platform": { "enabled": true },
         "globalValidation": { "requireAuthentication": true, "unauthenticatedClientAction": "Return401",
             // the app itself checks these requests
-            "excludedPaths": [rondine::operate::ROUTE] },
+            "excludedPaths": [rondine::operate::ROUTE, rondine::fan_out::ROUTE] },
         "httpSettings": { "requireHttps": true },
         "login": { "tokenStore": { "enabled": false } },
         "identityProviders": { "azureActiveDirectory": {

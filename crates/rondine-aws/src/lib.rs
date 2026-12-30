@@ -62,6 +62,8 @@ pub fn run(app: App) {
         let app = Arc::new(app);
         lambda_runtime::run(lambda_runtime::service_fn(move |event: lambda_runtime::LambdaEvent<serde_json::Value>| {
             let (app, ctx, bindings, sqs) = (app.clone(), ctx.clone(), bindings.clone(), sqs.clone());
+            // when Lambda stops this function
+            let ctx = ctx.until(rondine::Timestamp::from_millis(event.context.deadline as i64));
             async move { lambda::invoke(&app, &ctx, &bindings, Some(&sqs), event.payload).await }
         }))
         .await

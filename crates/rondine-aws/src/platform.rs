@@ -26,6 +26,8 @@ pub struct AwsPlatform {
     jobs: Option<Arc<crate::jobs::FargateJobs>>,
     secret_cache: Mutex<HashMap<String, (String, Instant)>>,
     var_defaults: HashMap<String, String>,
+    /// This function, for the pieces of fan-outs.
+    function: Option<(String, Option<&'static str>)>,
 }
 
 impl AwsPlatform {
@@ -47,13 +49,25 @@ impl AwsPlatform {
             queues: Arc::new(SqsQueue::new(aws_sdk_sqs::Client::new(sdk), bindings.clone())),
             secrets: aws_sdk_secretsmanager::Client::new(sdk),
             lambda: aws_sdk_lambda::Client::from_conf(
-                aws_sdk_lambda::config::Builder::from(sdk).retry_config(aws_sdk_lambda::config::retry::RetryConfig::disabled()).build(),
+                aws_sdk_lambda::config::Builder::from(sdk)
+                    .retry_config(aws_sdk_lambda::config::retry::RetryConfig::disabled())
+                    // an answer takes as long as the function
+                    .stalled_stream_protection(aws_sdk_lambda::config::StalledStreamProtectionConfig::disabled())
+                    .build(),
             ),
             signer,
             secret_cache: Mutex::new(HashMap::new()),
             var_defaults: HashMap::new(),
+            function: crate::lambda::own_function(),
             bindings,
         }
+    }
+
+    /// Another function than the one this program runs in, for tests of fan-outs.
+    #[doc(hidden)]
+    pub fn with_function(mut self, lambda: aws_sdk_lambda::Client, name: &str) -> Self {
+        (self.lambda, self.function) = (lambda, Some((name.to_owned(), None)));
+        self
     }
 
     /// Defaults the app declared with `.var_or(..)`, used when the environment does not set a variable.
@@ -89,6 +103,9 @@ impl Platform for AwsPlatform {
     }
     fn call(&self, address: &str, req: rondine::fetch::FetchRequest) -> rondine::BoxFuture<'static, rondine::Result<rondine::fetch::FetchResponse>> {
         Box::pin(crate::lambda::call(self.lambda.clone(), address.to_owned(), req))
+    }
+    fn run_piece(&self, call: rondine::fan_out::PieceCall) -> BoxFuture<'static, rondine::fan_out::Outcome> {
+        Box::pin(crate::lambda::run_piece(self.lambda.clone(), self.function.clone(), call))
     }
     fn docs(&self) -> Arc<dyn DocStore> {
         self.docs.clone()

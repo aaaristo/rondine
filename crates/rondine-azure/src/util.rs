@@ -66,6 +66,13 @@ pub fn hmac_sha256(key: &[u8], msg: &[u8]) -> Vec<u8> {
     mac.finalize().into_bytes().to_vec()
 }
 
+/// Whether `tag` (hex) is the [`hmac_sha256`] of `msg`, in constant time.
+pub fn hmac_matches(key: &[u8], msg: &[u8], tag: &str) -> bool {
+    let mut mac = Hmac::<Sha256>::new_from_slice(key).expect("HMAC takes any key length");
+    mac.update(msg);
+    unhex(tag).is_some_and(|tag| mac.verify_slice(&tag).is_ok())
+}
+
 pub fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }

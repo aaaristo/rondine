@@ -215,6 +215,7 @@ mod tests {
             secrets: vec![],
             calls: vec![],
             jobs: vec![],
+            pieces: vec![],
             models: vec![],
         };
         let mut t = spec("prod");

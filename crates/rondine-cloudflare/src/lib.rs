@@ -65,6 +65,7 @@ pub use runtime::{
     jobs::JobObject,
     no_hook,
     partition::Partition,
+    pieces::PieceObject,
     platform::CloudflarePlatform,
     queues::{delivery_stats, DeliveryStats},
     Hooked, Runtime,
@@ -75,7 +76,7 @@ pub use bindings::Bindings;
 /// Defines a Worker for an app: `rondine_cloudflare::entry!(orders::app);`
 ///
 /// Expands to the `fetch`, `queue` and `scheduled` event handlers and the
-/// `RondinePartition` and `RondineJob` Durable Object classes. The calling crate must be a `cdylib`
+/// `RondinePartition`, `RondineJob` and `RondinePiece` Durable Object classes. The calling crate must be a `cdylib`
 /// depending on `worker` (same version as this crate's).
 ///
 /// `entry!(app, fetch_hook = my_hook)` runs `my_hook(&Rc<Runtime>, Request, Env)` before
@@ -144,6 +145,21 @@ macro_rules! entry {
                 }
                 async fn alarm(&self) -> ::worker::Result<::worker::Response> {
                     self.inner.alarm().await
+                }
+            }
+
+            /// Runs pieces of fan-outs. Stores nothing.
+            #[::worker::durable_object(fetch)]
+            pub struct RondinePiece {
+                inner: $crate::PieceObject,
+            }
+
+            impl ::worker::DurableObject for RondinePiece {
+                fn new(state: ::worker::State, env: ::worker::Env) -> Self {
+                    RondinePiece { inner: $crate::PieceObject::new(state, env) }
+                }
+                async fn fetch(&self, req: ::worker::Request) -> ::worker::Result<::worker::Response> {
+                    self.inner.fetch($app, req).await
                 }
             }
 

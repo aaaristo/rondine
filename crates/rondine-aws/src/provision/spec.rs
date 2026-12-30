@@ -97,6 +97,15 @@ pub struct ManifestSpec {
     pub models: Vec<ModelSpec>,
     #[serde(default)]
     pub jobs: Vec<JobSpec>,
+    /// The pieces of its fan-outs.
+    #[serde(default)]
+    pub pieces: Vec<PieceSpec>,
+}
+
+/// A piece of a fan-out.
+#[derive(Debug, Clone, Deserialize)]
+pub struct PieceSpec {
+    pub name: String,
 }
 
 impl ManifestSpec {

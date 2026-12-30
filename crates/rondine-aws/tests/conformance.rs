@@ -2,6 +2,8 @@
 //! `RONDINE_TEST_LOCALSTACK=http://localhost:4566 cargo test -p rondine-aws`.
 //! Without that variable the test is skipped. It never uses real AWS credentials.
 
+mod common;
+
 use async_trait::async_trait;
 use aws_config::{BehaviorVersion, Region};
 use rondine::schedule::Tick;
@@ -152,10 +154,13 @@ async fn harness(endpoint: String, app: App) -> Aws {
         aws_sdk_secretsmanager::Client::new(&sdk).create_secret().name(&secret_id).secret_string(value).send().await.expect("create secret");
         bindings.secrets.insert(name.to_owned(), secret_id);
     }
-    let platform = Arc::new(AwsPlatform::with_options(&sdk, bindings, true).with_var_defaults(&app));
+    // LocalStack doesn't have the function
+    let (lambda, client) = common::Lambda::start(1000).await;
+    let platform = Arc::new(AwsPlatform::with_options(&sdk, bindings, true).with_var_defaults(&app).with_function(client, common::FUNCTION));
     let bindings = platform.bindings().clone();
     let ctx = Ctx::new(platform);
     let app = Arc::new(app);
+    let _ = lambda.app.set((app.clone(), ctx.clone()));
     let pump = Pump::new(&sdk, app.clone(), ctx.clone(), bindings);
     pump.wait_ready().await.expect("streams ready");
     Aws { app, ctx, pump, hello_url: hello_server().await }

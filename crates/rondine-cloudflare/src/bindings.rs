@@ -12,6 +12,7 @@
 //! | `RONDINE_Q_<NAME>` | Queue producer | a logical queue (the script is also its consumer) |
 //! | `RONDINE_CHANGES` | Queue producer | internal: change-feed wake-ups (the script is also its consumer) |
 //! | `RONDINE_JOBS` | Durable Object namespace, class `RondineJob` (SQLite) with a container image `job` | one object per container of a job |
+//! | `RONDINE_PIECES` | Durable Object namespace, class `RondinePiece` (SQLite) | the pieces of fan-outs; the objects store nothing |
 //! | `RONDINE_SIGNING_KEY` | secret | HMAC key of presigned blob URLs |
 //! | `<SECRET>` | secret | every secret the app declares, under its own name |
 //! | `<VAR>` | plain text | every variable the app declares (defaults apply when unset) |
@@ -45,6 +46,11 @@ pub const JOBS_BINDING: &str = "RONDINE_JOBS";
 pub const JOB_CLASS: &str = "RondineJob";
 /// What the class calls its container image.
 pub const JOB_IMAGE: &str = "job";
+
+/// Durable Object namespace of the pieces of fan-outs, for apps that have any.
+pub const PIECES_BINDING: &str = "RONDINE_PIECES";
+/// The exported class of those objects.
+pub const PIECE_CLASS: &str = "RondinePiece";
 
 /// `render-invoice` → `RENDER_INVOICE`.
 pub fn env_key(logical: &str) -> String {

@@ -125,6 +125,61 @@ pub(super) async fn ping(ctx: Ctx, msg: Ping) -> Result<()> {
         return Err(Error::unavailable(format!("planned failure {attempt}")));
     }
     record(&ctx, "message", &msg.id).await?;
+    if msg.id.starts_with("fan-out") {
+        doubles(&ctx, &msg.id).await?;
+    }
+    Ok(())
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub(super) enum Work {
+    Double,
+    Fail,
+    /// Writes to a table.
+    Record(String),
+    /// Tries to start another fan-out.
+    Nested,
+    /// Answers with the length of this.
+    Input(String),
+    /// Answers with this many bytes.
+    Answer(usize),
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub(super) struct Part {
+    pub n: u32,
+    pub work: Work,
+}
+
+/// A number, and the trace it ran in (or a filler).
+#[piece]
+pub(super) async fn rn_piece(ctx: Ctx, part: Part) -> Result<(u32, String)> {
+    let n = match part.work {
+        Work::Double => part.n * 2,
+        Work::Fail => return Err(Error::conflict("planned failure")),
+        Work::Record(id) => {
+            record(&ctx, "piece", &id).await?;
+            part.n
+        }
+        Work::Nested => {
+            for a in ctx.fan_out(rn_piece, [Part { n: 1, work: Work::Double }]).await {
+                a?;
+            }
+            part.n
+        }
+        Work::Input(text) => text.len() as u32,
+        Work::Answer(bytes) => return Ok((part.n, "x".repeat(bytes))),
+    };
+    Ok((n, ctx.trace().id().to_string()))
+}
+
+/// Records a fan-out that worked, for handlers without an answer.
+async fn doubles(ctx: &Ctx, from: &str) -> Result<()> {
+    let answers = ctx.fan_out(rn_piece, (0..10).map(|n| Part { n, work: Work::Double })).await;
+    let sum = answers.into_iter().try_fold(0, |sum, a| Ok::<_, Error>(sum + a?.0))?;
+    if sum == 90 {
+        record(ctx, "fan-out", from).await?;
+    }
     Ok(())
 }
 
@@ -139,6 +194,7 @@ pub(super) async fn arrived(ctx: Ctx, file: BlobRef) -> Result<()> {
 #[schedule(cron = "0 0 1 1 *", run = once_globally)]
 pub(super) async fn yearly(ctx: Ctx, tick: Tick) -> Result<()> {
     record(&ctx, "tick", &tick.name).await?;
+    doubles(&ctx, &tick.name).await?;
     // the portable deadline: 14 minutes after the run started
     let left = tick.time_left(ctx.now());
     if left > Duration::from_secs(13 * 60) && left <= rondine::limits::MAX_TICK_DURATION {

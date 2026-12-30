@@ -4,6 +4,7 @@
 //! host.json                          custom handler, HTTP forwarding, queue settings
 //! handler                            the compiled app (Linux x86_64, executable)
 //! rondine-http/function.json       every HTTP request (route `{*path}`)
+//! rondine-piece/function.json      the pieces of fan-outs, if the app has any
 //! rondine-change-<table>/…         Cosmos DB change feed trigger per watched table
 //! rondine-queue-<queue>/…          queue trigger per consumed queue
 //! rondine-tick-<schedule>/…        timer trigger per schedule that runs on this target
@@ -17,7 +18,7 @@
 
 use super::cron::to_ncrontab;
 use super::spec::{ManifestSpec, Names, TargetSpec, LEASE_CONTAINER};
-use crate::handler::{function_name, Trigger, HTTP_FUNCTION};
+use crate::handler::{function_name, Trigger, HTTP_FUNCTION, PIECE_FUNCTION};
 use crate::util::sha256_hex;
 use rondine::{Error, Result};
 use serde_json::{json, Value};
@@ -91,6 +92,16 @@ pub fn functions(m: &ManifestSpec, t: &TargetSpec) -> Result<Vec<(String, Value)
             { "type": "http", "direction": "out", "name": "res" }
         ]}),
     )];
+    if !m.pieces.is_empty() {
+        out.push((
+            PIECE_FUNCTION.to_owned(),
+            json!({ "bindings": [
+                { "type": "httpTrigger", "direction": "in", "name": "req", "authLevel": "anonymous",
+                  "methods": ["post"], "route": rondine::fan_out::ROUTE.trim_start_matches('/') },
+                { "type": "http", "direction": "out", "name": "res" }
+            ]}),
+        ));
+    }
     for table in m.change_handlers.iter().map(|h| h.table.clone()).collect::<BTreeSet<_>>() {
         let mut def = json!({
                 "bindings": [{
@@ -258,6 +269,7 @@ mod tests {
             calls: vec![],
             models: vec![],
             jobs: vec![],
+            pieces: vec![],
             app: "orders".into(),
             tables: vec![],
             buckets: vec![],

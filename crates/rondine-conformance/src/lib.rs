@@ -15,6 +15,7 @@ mod blobs;
 mod changes;
 mod docs;
 mod encrypted;
+mod fan_out;
 mod fixtures;
 mod http;
 mod jobs;
@@ -28,7 +29,8 @@ use blobs::*;
 use changes::*;
 use docs::*;
 use encrypted::*;
-use fixtures::{arrived, item_changed, login_changed, ping, rn_child, rn_events, rn_flow, rn_hello, yearly};
+use fan_out::*;
+use fixtures::{arrived, item_changed, login_changed, ping, rn_child, rn_events, rn_flow, rn_hello, rn_piece, yearly};
 pub use fixtures::{Bank, Files, Item, Login, OtherFiles, Ping, Seen};
 pub use http::check_http;
 use http::http_streaming;
@@ -137,6 +139,7 @@ pub fn app() -> App {
         .on_message(ping)
         .on_upload(arrived)
         .schedule(yearly)
+        .piece(rn_piece)
         .workflows(workflows![rn_flow, rn_child])
         .jobs(rondine_jobs::jobs![rn_job])
 }
@@ -211,6 +214,7 @@ checks![
     docs_versions_monotonic,
     workflows,
     jobs,
+    fan_out,
 ];
 
 /// Results of a suite run.

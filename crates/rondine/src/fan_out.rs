@@ -33,7 +33,7 @@
 //!
 //! **How many at once.** [`FanOut::concurrency`] is for this one fan-out: ten requests that each run 32 pieces run
 //! 320 of them. The others wait, and one starts as soon as another one ends. Without it, up to
-//! [`DEFAULT_CONCURRENCY`](crate::limits::DEFAULT_CONCURRENCY) run at once.
+//! [`DEFAULT_CONCURRENCY`] run at once.
 //!
 //! **When the cloud is busy** it can refuse to start a piece. It then waits and is tried again, with growing pauses
 //! of partly random length, until the caller's time is up. That is safe, because a refused piece never ran. A piece
@@ -45,8 +45,8 @@
 //! finished pieces keep their answers, waiting ones get `NotStarted`, and running ones `Unavailable`; those stop
 //! at their next `.await` too, but what they did so far stays done.
 //!
-//! **Limits.** At most [`MAX_PIECES`](crate::limits::MAX_PIECES) inputs. An input and an answer have at most
-//! [`MAX_PIECE_BYTES`](crate::limits::MAX_PIECE_BYTES) each, as JSON; put anything larger in a bucket. All answers
+//! **Limits.** At most [`MAX_PIECES`] inputs. An input and an answer have at most
+//! [`MAX_PIECE_BYTES`] each, as JSON; put anything larger in a bucket. All answers
 //! are in the caller's memory together.
 //!
 //! **Memory.** A piece can't rely on what an earlier one left in memory, but may use it as a cache. How much each
@@ -67,6 +67,11 @@ use serde::{Deserialize, Serialize};
 use std::future::IntoFuture;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
+
+/// Where adapters that call the app over HTTP send pieces. An answer 200 is one of
+/// [`App::handle_piece`](crate::App::handle_piece); 403 means the app could not make sure that it called itself.
+#[doc(hidden)]
+pub const ROUTE: &str = "/_rondine/piece";
 
 /// The first pause after the cloud refused a piece, and the longest one.
 const FIRST_PAUSE: Duration = Duration::from_millis(100);
@@ -201,7 +206,7 @@ impl<T> State<T> {
             State::Running => Err(Error::unavailable("the piece did not end before the time of its caller was up")),
             State::Waiting(None) => Err(Error::new(ErrorKind::NotStarted, "the piece did not start before the time of its caller was up")),
             State::Waiting(Some(why)) => {
-                Err(Error::new(ErrorKind::NotStarted, format!("the piece did not start before the time of its caller was up, because the cloud was busy: {why}")))
+                Err(Error::new(ErrorKind::NotStarted, format!("the piece did not start before the time of its caller was up, because the cloud refused it: {why}")))
             }
         }
     }

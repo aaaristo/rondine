@@ -9,7 +9,7 @@ use super::build::Bundle;
 use super::function::{account_subdomain, public_url, reported_config, schedules, script, upload, workers_dev_enabled};
 use super::queues::{delete_consumers, ensure_consumers, plan_consumers, queue_id, queues};
 use super::script::{
-    check_owner, config_bindings, config_hash, crons, delete_migration, marker, metadata, migrations_for, queue_names,
+    check_owner, config_bindings, config_hash, crons, delete_migration, had_jobs, marker, metadata, migrations_for, queue_names,
     workers_dev_url, Deployment, ScriptBinding, EMPTY_SCRIPT, PARKED_SCRIPT,
 };
 use super::secrets::{check_refs, ensure_signing_key, plan_secrets, random_hex, secrets};
@@ -191,7 +191,7 @@ pub async fn plan(c: &Clients, t: &TargetSpec, m: &ManifestSpec, artifact_hash: 
         None => steps.push(step("worker", "app", &script_name, Change::Create)),
         Some(s) => {
             let deployed = check_owner(t, &script_name, s.deployment.as_deref())?;
-            migrations_for(s.migration_tag.as_deref(), !m.jobs.is_empty())?;
+            migrations_for(s.migration_tag.as_deref(), !m.jobs.is_empty(), !m.pieces.is_empty())?;
             // the D1 id is only known once it exists; compare with a placeholder otherwise
             let want = config_bindings(t, m, Some(db.as_deref().unwrap_or("<new>")), url.clone())?;
             let change = if deployed.code == "parked" {
@@ -263,7 +263,7 @@ pub async fn apply(c: &Clients, t: &TargetSpec, m: &ManifestSpec, artifact: &Art
     }
     let tag = state.as_ref().and_then(|s| s.migration_tag.as_deref());
     let has_jobs = !m.jobs.is_empty();
-    let migrations = migrations_for(tag, has_jobs)?;
+    let migrations = migrations_for(tag, has_jobs, !m.pieces.is_empty())?;
     // before anything changes, because it can take minutes or fail
     let image = if has_jobs { Some(jobs::publish(c, &account, &n, artifact, log).await?) } else { None };
 
@@ -296,7 +296,7 @@ pub async fn apply(c: &Clients, t: &TargetSpec, m: &ManifestSpec, artifact: &Art
     if has_jobs {
         jobs::ensure_application(c, &account, &n, log).await?;
         jobs::tidy(c, &account, &n, &artifact.hash, before.as_ref(), log).await;
-    } else if tag == Some(super::script::JOBS_TAG) {
+    } else if had_jobs(tag) {
         jobs::delete_application(c, &account, &n, log).await?;
         jobs::delete_images(c, &account, &n, &[]).await?;
     }
@@ -398,7 +398,7 @@ pub async fn down(c: &Clients, t: &TargetSpec, m: &ManifestSpec, delete_data: bo
         }
         delete_consumers(c, &account, &script_name, &have_queues, &all_queues, log).await?;
         c.api.put(&format!("/accounts/{account}/workers/scripts/{script_name}/schedules"), &json!([])).await?;
-        if s.migration_tag.as_deref() == Some(super::script::JOBS_TAG) {
+        if had_jobs(s.migration_tag.as_deref()) {
             jobs::delete_application(c, &account, &n, log).await?;
             jobs::delete_images(c, &account, &n, &[]).await?;
         }
@@ -418,7 +418,7 @@ pub async fn down(c: &Clients, t: &TargetSpec, m: &ManifestSpec, delete_data: bo
                 ScriptBinding::DurableObjectNamespace { name: DOCS_BINDING.into(), class_name: PARTITION_CLASS.into() },
                 marker(t, "parked", "", deployed.locked),
             ];
-            let migrations = migrations_for(s.migration_tag.as_deref(), false)?;
+            let migrations = migrations_for(s.migration_tag.as_deref(), false, false)?;
             upload(c, &account, &script_name, &metadata("index.js", &bindings, migrations), &parts).await?;
             log(format!("worker {script_name} (stopped; documents kept)"));
         }

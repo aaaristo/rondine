@@ -38,6 +38,8 @@ pub const QUEUE_PREFIX: &str = "rondine-queue-";
 pub const TICK_PREFIX: &str = "rondine-tick-";
 /// The HTTP-triggered function that receives every request.
 pub const HTTP_FUNCTION: &str = "rondine-http";
+/// The function for the pieces of fan-outs. Its caller needs no function key, because the app checks the signature.
+pub const PIECE_FUNCTION: &str = "rondine-piece";
 
 /// What a trigger function is for.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -245,6 +247,20 @@ impl Handler {
         }
         if req.body.len() > MAX_BODY_BYTES {
             return ApiError::new(StatusCode::PAYLOAD_TOO_LARGE, "request body is larger than the portable 6 MB").into_response();
+        }
+        if req.path == rondine::fan_out::ROUTE && req.method == rondine::http::Method::POST && !self.app.piece_defs().is_empty() {
+            return match self.platform.is_own(&req).await {
+                Ok(true) => {
+                    let mut res = RawResponse::new(StatusCode::OK);
+                    res.body = Bytes::from(self.app.handle_piece(&self.ctx, &req.body).await).into();
+                    res
+                }
+                Ok(false) => ApiError::forbidden("only the app itself starts pieces").into_response(),
+                Err(e) => {
+                    rondine::warn!(self.ctx, "could not check who sends a piece of a fan-out", error = e.message());
+                    ApiError::forbidden("only the app itself starts pieces").into_response()
+                }
+            };
         }
         if let Some(key) = rondine::operate::key(&req) {
             return match self.platform.may_operate(key, self.ctx.now()).await {

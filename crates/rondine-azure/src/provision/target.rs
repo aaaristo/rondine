@@ -365,6 +365,7 @@ pub async fn apply(c: &Clients, t: &TargetSpec, m: &ManifestSpec, artifact: &Art
 
     secrets::apply(c, t, &ids, &n, &tenant, log).await?;
     secrets::store_call_keys(c, t, &n, &called, log).await?;
+    secrets::ensure_piece_key(c, t, &n, m, log).await?;
 
     // compute
     let insights = logs::ensure(c, t, &ids, &n).await?;
@@ -525,6 +526,7 @@ pub(crate) mod tests {
             calls: vec![],
             models: vec![],
             jobs: vec![],
+            pieces: vec![],
             app: "orders".into(),
             tables: vec![TableSpec { name: "orders".into(), indexes: vec![] }],
             buckets: vec![BucketSpec { name: "invoices".into() }],

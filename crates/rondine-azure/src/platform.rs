@@ -21,6 +21,11 @@ const SECRET_TTL: Duration = Duration::from_secs(300);
 /// The Key Vault secret with the ticket of [`rondine::operate`]. Declared secrets have no such names.
 pub(crate) const OPERATE_SECRET: &str = "rondine-operate-ticket";
 
+/// The Key Vault secret with which the app signs its calls to itself.
+pub(crate) const PIECE_SECRET: &str = "rondine-piece-key";
+/// The header with that signature.
+const SIGNATURE: &str = "x-rondine-signature";
+
 /// Where secret values come from.
 pub enum SecretSource {
     /// Key Vault (deployed apps).
@@ -137,6 +142,14 @@ impl AzurePlatform {
         Ok(ticket.is_some_and(|t| t.allows(&crate::util::sha256_hex(key.as_bytes()), now)))
     }
 
+    /// Whether a piece of a fan-out comes from this app. The body says until when its caller waits for it, so
+    /// a request that someone recorded is worth nothing afterwards.
+    pub(crate) async fn is_own(&self, req: &rondine::http::RawRequest) -> Result<bool> {
+        let Some(signature) = req.header_str(SIGNATURE) else { return Ok(false) };
+        let key = call_key(&self.secrets, &self.secret_cache, &self.bindings.vault_uri, PIECE_SECRET, None).await?;
+        Ok(crate::util::hmac_matches(key.as_bytes(), &req.body, signature))
+    }
+
     pub fn bindings(&self) -> &Arc<Bindings> {
         &self.bindings
     }
@@ -205,6 +218,28 @@ impl Platform for AzurePlatform {
                 "foundry" => crate::foundry::authorized(req, &credential.token(crate::foundry::SCOPE).await?.token),
                 _ => Err(Error::internal(format!("Azure has no `{service}`"))),
             }
+        })
+    }
+    /// A signed request of this app to its own address.
+    fn run_piece(&self, call: rondine::fan_out::PieceCall) -> BoxFuture<'static, rondine::fan_out::Outcome> {
+        use rondine::fan_out::Outcome;
+        let (secrets, cache, vault_uri) = (self.secrets.clone(), self.secret_cache.clone(), self.bindings.vault_uri.clone());
+        let own = self.bindings.own_url.clone();
+        Box::pin(async move {
+            let Some(own) = own else {
+                return Outcome::Failed(Error::internal("fan-outs need WEBSITE_HOSTNAME, which Azure sets"));
+            };
+            let key = match call_key(&secrets, &cache, &vault_uri, PIECE_SECRET, None).await {
+                Ok(k) => k,
+                // access to the vault takes some minutes to work after the first deployment
+                Err(e) => return Outcome::Refused(format!("no key to sign it: {}", e.message())),
+            };
+            let signature = crate::util::hex(&crate::util::hmac_sha256(key.as_bytes(), &call.body));
+            let headers = match header(&signature) {
+                Ok(v) => [(rondine::http::HeaderName::from_static(SIGNATURE), v)].into_iter().collect(),
+                Err(e) => return Outcome::Failed(e),
+            };
+            rondine_fetch::run_piece(&own, headers, call).await
         })
     }
     fn docs(&self) -> Arc<dyn DocStore> {

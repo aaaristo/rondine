@@ -21,6 +21,8 @@
 //!
 //! Without `RONDINE_TEST_AZURE_EMULATORS` the tests are skipped. They never contact Azure.
 
+mod common;
+
 use async_trait::async_trait;
 use rondine::blob::{ByteRange, PresignMethod};
 use rondine::store::DocStore;
@@ -130,7 +132,7 @@ fn test_http() -> reqwest::Client {
     reqwest::Client::builder().tls_danger_accept_invalid_certs(true).build().unwrap()
 }
 
-async fn platform(env: &Env, app: &App) -> AzurePlatform {
+async fn platform(env: &Env, app: &App, own_url: &str) -> AzurePlatform {
     let http = test_http();
     let prefix = random_prefix();
     let cosmos = Cosmos::new(http.clone(), &env.cosmos, CosmosAuth::key(COSMOS_KEY).unwrap());
@@ -166,10 +168,13 @@ async fn platform(env: &Env, app: &App) -> AzurePlatform {
         vars.push((format!("RONDINE_QUEUE_{}", env_key(q.name)), physical));
     }
     // a Key Vault name has no underscores
-    let stored = rondine_conformance::SECRETS.map(|(name, value)| (format!("{prefix}-{}", name.to_lowercase().replace('_', "-")), value));
+    vars.push(("RONDINE_OWN_URL".into(), own_url.to_owned()));
+    let mut stored = rondine_conformance::SECRETS.map(|(name, value)| (format!("{prefix}-{}", name.to_lowercase().replace('_', "-")), value)).to_vec();
     for ((name, _), (secret, _)) in rondine_conformance::SECRETS.iter().zip(&stored) {
         vars.push((format!("RONDINE_SECRET_{name}"), secret.clone()));
     }
+    // what `rondine up` creates for an app with pieces of fan-outs
+    stored.push(("rondine-piece-key".into(), "key-of-this-test"));
 
     let secrets = match &env.vault {
         Some((uri, token_endpoint)) => {
@@ -195,8 +200,10 @@ async fn platform(env: &Env, app: &App) -> AzurePlatform {
 }
 
 async fn harness(env: Arc<Env>, app: App, fetch_url: String) -> Azure {
-    let platform = Arc::new(platform(&env, &app).await);
+    let (front, address) = common::Front::start(1000).await;
+    let platform = Arc::new(platform(&env, &app, &address).await);
     let handler = Arc::new(Handler::new(app, platform));
+    let _ = front.handler.set(handler.clone());
     let pump = Pump::new(handler.clone());
     Azure { handler, pump, fetch_url }
 }
@@ -261,7 +268,8 @@ async fn conformance_emulators() {
 async fn emulator_details() {
     let Some(env) = Env::from_env() else { return };
     let app = rondine_conformance::app();
-    let platform = Arc::new(platform(&env, &app).await);
+    let (front, address) = common::Front::start(1000).await;
+    let platform = Arc::new(platform(&env, &app, &address).await);
     let http = reqwest::Client::new();
 
     // presigned PUT then GET, with nothing but the presigned request
@@ -296,6 +304,7 @@ async fn emulator_details() {
 
     // a message that always fails is dead-lettered after max_attempts (3)
     let handler = Arc::new(Handler::new(app, platform.clone()));
+    let _ = front.handler.set(handler.clone());
     let ctx = handler.ctx.clone();
     ctx.send(rondine_conformance::Ping { id: "dead".into(), fail_times: 99, padding: String::new() }).await.unwrap();
     let pump = Pump::new(handler.clone());

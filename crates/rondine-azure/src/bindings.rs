@@ -33,6 +33,8 @@ pub struct Bindings {
     pub secrets: HashMap<String, String>,
     /// The start of the addresses of the Container Apps jobs; the size follows.
     pub jobs: Option<String>,
+    /// The app's own address, for the pieces of its fan-outs.
+    pub own_url: Option<String>,
 }
 
 /// `render-invoice` → `RENDER_INVOICE`.
@@ -60,6 +62,7 @@ pub const CONTRACT: &[(&str, &str)] = &[
     ("RONDINE_BUCKET_<NAME>", "blob container of a logical bucket"),
     ("RONDINE_QUEUE_<NAME>", "storage queue of a logical queue"),
     ("RONDINE_SECRET_<NAME>", "Key Vault secret name or URI"),
+    ("RONDINE_OWN_URL", "optional; the app's own address, instead of the one in WEBSITE_HOSTNAME"),
     ("RONDINE_JOBS", "start of the addresses of the Container Apps jobs, one per size"),
 ];
 
@@ -79,6 +82,7 @@ impl Bindings {
         let mut b = Bindings::default();
         let mut blob = None;
         let mut queue = None;
+        let mut own = None;
         for (k, v) in vars {
             match k.as_str() {
                 "RONDINE_REGION" => b.region = v,
@@ -92,6 +96,8 @@ impl Bindings {
                 "RONDINE_STORAGE_KEY" => b.storage_key = Some(v),
                 "RONDINE_KEYVAULT_URI" => b.vault_uri = v,
                 crate::jobs::JOBS_VAR => b.jobs = Some(v),
+                "RONDINE_OWN_URL" => own = Some(v),
+                "WEBSITE_HOSTNAME" => b.own_url = Some(format!("https://{v}")),
                 _ => {
                     if let Some(n) = k.strip_prefix("RONDINE_TABLE_") {
                         b.tables.insert(n.to_owned(), v);
@@ -108,6 +114,7 @@ impl Bindings {
         if b.region.is_empty() {
             b.region = "azure".into();
         }
+        b.own_url = own.or(b.own_url);
         if b.target.is_empty() {
             b.target = b.region.clone();
         }

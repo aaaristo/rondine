@@ -40,6 +40,10 @@ impl Services {
     }
 }
 
+/// The header with which a service proves to itself that it is the caller. Cloud Run takes the signature out of
+/// the two it checks itself.
+pub(crate) const OWN_TOKEN: &str = "x-rondine-identity";
+
 /// The GCP implementation of [`rondine::Platform`].
 pub struct GcpPlatform {
     bindings: Arc<Bindings>,
@@ -136,6 +140,29 @@ impl Platform for GcpPlatform {
             req.headers.insert("x-serverless-authorization", value);
             req.url = format!("{service}{}", req.url);
             rondine_fetch::fetch(req).await
+        })
+    }
+    /// A request of this service to its own address.
+    fn run_piece(&self, call: rondine::fan_out::PieceCall) -> BoxFuture<'static, rondine::fan_out::Outcome> {
+        use rondine::fan_out::Outcome;
+        let (metadata, service) = (self.metadata.clone(), self.bindings.service_url.clone());
+        Box::pin(async move {
+            let Some(service) = service else {
+                return Outcome::Failed(Error::internal("fan-outs need RONDINE_SERVICE_URL"));
+            };
+            let token = match metadata.identity(&service).await {
+                Ok(t) => t,
+                Err(e) => return Outcome::Refused(format!("no identity token: {}", e.message())),
+            };
+            let mut headers = rondine::http::HeaderMap::new();
+            let Ok(mut value) = rondine::http::HeaderValue::from_str(&format!("Bearer {token}")) else {
+                return Outcome::Failed(Error::internal("malformed identity token"));
+            };
+            value.set_sensitive(true);
+            // one for Cloud Run, one for the app
+            headers.insert("x-serverless-authorization", value.clone());
+            headers.insert(OWN_TOKEN, value);
+            rondine_fetch::run_piece(&service, headers, call).await
         })
     }
     fn docs(&self) -> Arc<dyn DocStore> {
