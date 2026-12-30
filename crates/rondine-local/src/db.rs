@@ -42,7 +42,10 @@ CREATE TABLE IF NOT EXISTS dead_letters (
     id TEXT PRIMARY KEY, queue TEXT NOT NULL, body BLOB NOT NULL, attempts INTEGER NOT NULL,
     error TEXT NOT NULL, failed_at INTEGER NOT NULL
 );
-CREATE TABLE IF NOT EXISTS schedule_state (name TEXT PRIMARY KEY, last_fired INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS schedule_state (
+    name TEXT PRIMARY KEY, last_fired INTEGER NOT NULL,
+    due INTEGER, attempts INTEGER NOT NULL DEFAULT 0, free_at INTEGER NOT NULL DEFAULT 0
+);
 CREATE TABLE IF NOT EXISTS blobs (
     bucket TEXT NOT NULL, key TEXT NOT NULL, size INTEGER NOT NULL, etag TEXT NOT NULL,
     content_type TEXT, updated_at INTEGER NOT NULL, data BLOB,
@@ -74,7 +77,13 @@ pub fn open(path: Option<&Path>) -> Result<Db, Error> {
     conn.busy_timeout(std::time::Duration::from_secs(5)).map_err(sql)?;
     conn.execute_batch(SCHEMA).map_err(sql)?;
     // v0 databases: add columns introduced later (fails harmlessly when they exist)
-    for stmt in ["ALTER TABLE changes ADD COLUMN indexes TEXT", "ALTER TABLE changes ADD COLUMN expires_at INTEGER"] {
+    for stmt in [
+        "ALTER TABLE changes ADD COLUMN indexes TEXT",
+        "ALTER TABLE changes ADD COLUMN expires_at INTEGER",
+        "ALTER TABLE schedule_state ADD COLUMN due INTEGER",
+        "ALTER TABLE schedule_state ADD COLUMN attempts INTEGER NOT NULL DEFAULT 0",
+        "ALTER TABLE schedule_state ADD COLUMN free_at INTEGER NOT NULL DEFAULT 0",
+    ] {
         let _ = conn.execute(stmt, []);
     }
     Ok(Arc::new(Mutex::new(conn)))
