@@ -5,7 +5,7 @@
 //!     cargo test -p rondine-models --test live -- --nocapture
 //! AWS_PROFILE=mine RONDINE_TEST_MODEL=bedrock:openai.gpt-oss-20b-1:0 \
 //!     cargo test -p rondine-models --test live -- --nocapture
-//! RONDINE_GCP_PROJECT=mine RONDINE_GCP_LOCATION=europe-west1 RONDINE_TEST_MODEL=vertex:gemini-3.8-flash \
+//! RONDINE_GCP_PROJECT=mine RONDINE_GCP_LOCATION=europe-west1 RONDINE_TEST_MODEL=vertex:eu/gemini-3.8-flash \
 //!     cargo test -p rondine-models --test live -- --nocapture   # with gcloud's login
 //! RONDINE_TEST_MODEL=foundry:my-resource/my-deployment \
 //!     cargo test -p rondine-models --test live -- --nocapture   # with az's login

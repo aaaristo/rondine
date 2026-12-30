@@ -564,9 +564,9 @@ computer.
 On AWS, `bedrock:<model>` is a model on Amazon Bedrock. It needs no key: `rondine up` allows the app's role to use
 the model that the environment chose, and no other. If AWS asks you to accept a model's terms, do that first.
 
-On Google Cloud, `vertex:<model>` is a model on Vertex AI, such as `vertex:gemini-3.8-flash`, also without a key.
-The request goes to the target's region. `vertex:eu/claude-opus-5-6` chooses another location: the newer Claude
-models are only in `eu`, `us` and `global`. Enable Claude models in Google's Model Garden first. Google has no
+On Google Cloud, `vertex:<model>` is a model on Vertex AI, such as `vertex:eu/gemini-3.8-flash`, also without a key.
+`eu` is the location; without one, the request goes to the target's region, which often doesn't have the newer
+models. The newer Claude models are only in `eu`, `us` and `global`. Enable Claude models in Google's Model Garden first. Google has no
 access control for single models, so `rondine up` allows the app to use all that the project has.
 
 On Azure, `foundry:<resource>/<deployment>` is a model you deployed in Microsoft Foundry or Azure OpenAI, again

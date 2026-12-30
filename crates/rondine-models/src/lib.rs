@@ -36,8 +36,8 @@
 //! counts with the model's maximum against your quota.
 //!
 //! On Vertex AI the model is `gemini-3.8-flash`, `claude-opus-5-6`, or `publisher/model` for others. Without
-//! a location the request goes to the target's region, which doesn't have every model: the newer Claude
-//! models need `eu`, `us` or `global`. `global` may process a request anywhere. Google can't limit an app to
+//! a location the request goes to the target's region, which doesn't have every model: `gemini-3.8-flash`
+//! isn't in `europe-west1`, for example, and the newer Claude models need `eu`, `us` or `global`. `global` may process a request anywhere. Google can't limit an app to
 //! single models, so there `rondine up` allows it to use all that the project has.
 //!
 //! On Azure you deploy the model yourself, because a deployment has its own capacity and price. The setting has
