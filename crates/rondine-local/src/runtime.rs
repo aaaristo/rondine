@@ -160,7 +160,16 @@ impl LocalBuilder {
             .iter()
             .filter_map(|v| v.default.map(|d| (v.name.to_owned(), d.to_owned())))
             .collect();
+        let jobs = Arc::new(crate::jobs::LocalJobs {
+            defs: self.app.jobs().to_vec(),
+            blobs: blobs.clone(),
+            clock: self.clock.clone(),
+            fetch_handler: self.fetch_handler.clone(),
+            on_log: self.on_log.clone(),
+            containers: Default::default(),
+        });
         let platform = Arc::new(LocalPlatform {
+            jobs,
             docs,
             blobs,
             queues,
@@ -330,6 +339,26 @@ impl LocalRuntime {
             }
         }
         Err(Error::internal("drain did not settle: handlers keep producing work"))
+    }
+
+    /// Like [`LocalRuntime::drain`], and waits for the jobs that are running (tests). A job that waits for
+    /// something keeps it waiting.
+    pub async fn drain_jobs(&self) -> Result<()> {
+        loop {
+            // before, so that the last report is delivered too
+            let running = self.inner.platform.jobs.running();
+            self.drain().await?;
+            if running == 0 && self.inner.platform.jobs.running() == 0 {
+                return Ok(());
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    /// Ends the containers of all running jobs without a warning, as when a machine fails (tests). Returns how
+    /// many there were. The app notices when it looks after its jobs next: [`LocalRuntime::advance`] the clock.
+    pub fn kill_jobs(&self) -> usize {
+        self.inner.platform.jobs.kill_all()
     }
 
     /// Runs a schedule now, regardless of its cron expression.

@@ -75,3 +75,9 @@ pub fn schedule(attr: TokenStream, item: TokenStream) -> TokenStream {
 pub fn workflow(attr: TokenStream, item: TokenStream) -> TokenStream {
     emit(handlers::workflow(attr.into(), item.into()))
 }
+
+/// A job; see the crate `rondine-jobs`.
+#[proc_macro_attribute]
+pub fn job(attr: TokenStream, item: TokenStream) -> TokenStream {
+    emit(handlers::job(attr.into(), item.into()))
+}

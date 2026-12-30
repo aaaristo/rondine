@@ -17,6 +17,7 @@ mod client;
 mod clock;
 mod db;
 mod docs;
+mod jobs;
 mod platform;
 mod queue;
 mod runtime;

@@ -448,6 +448,9 @@ impl Platform for Watch {
             done
         })
     }
+    fn jobs(&self) -> Option<Arc<dyn crate::jobs::JobRunner>> {
+        self.platform.jobs()
+    }
     fn region(&self) -> &str {
         self.platform.region()
     }
