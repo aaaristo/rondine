@@ -23,6 +23,10 @@ pub mod roles {
     pub const OPENAI_USER: &str = "5e0bd9bd-7b93-4f28-af87-19fc36ad61bd";
     /// All other models; Azure has no narrower role for them.
     pub const COGNITIVE_SERVICES_USER: &str = "a97b65f3-24c7-4388-baec-2e87135dc908";
+    /// Loads images from a registry.
+    pub const ACR_PULL: &str = "7f951dda-4ed3-4680-a7ca-43fe172d538d";
+    /// Starts, reads and stops a Container Apps job.
+    pub const JOBS_OPERATOR: &str = "b9a307c4-5aa3-4b52-ba60-2b17c136cd7b";
     /// Cosmos DB Built-in Data Contributor (a Cosmos DB SQL role, not an Azure RBAC role).
     pub const COSMOS_DATA_CONTRIBUTOR: &str = "00000000-0000-0000-0000-000000000002";
 }
@@ -148,7 +152,7 @@ mod tests {
         assert!(ids.role_definition(&scope, role).starts_with("/subscriptions/sub-2/"));
         shared.logs = Logs::Off;
         assert!(!function_roles(&shared, &ids, &n).iter().any(|(_, r)| *r == roles::MONITORING_METRICS_PUBLISHER));
-        assert!(providers(&shared, false).len() == 4 && providers(&t, false).len() == 6 && providers(&t, true).len() == 7);
+        assert!(providers(&shared, false, false).len() == 4 && providers(&t, false, false).len() == 6 && providers(&t, true, true).len() == 10);
         let roles: Vec<&str> = function_roles(&t, &ids, &n).iter().map(|(_, r)| *r).collect();
         assert!(roles.contains(&roles::KEY_VAULT_SECRETS_USER) && !roles.contains(&roles::KEY_VAULT_SECRETS_OFFICER), "read-only secrets");
         let cosmos = cosmos_assignment_body(&ids, &n, "p", "orders");

@@ -43,6 +43,7 @@ mod arm;
 mod buckets;
 mod cron;
 mod function;
+mod jobs;
 mod lock;
 mod logs;
 mod metrics;

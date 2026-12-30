@@ -31,6 +31,8 @@ pub struct Bindings {
     pub queues: HashMap<String, String>,
     /// Secret name → Key Vault secret name or secret URI. Never the value.
     pub secrets: HashMap<String, String>,
+    /// The start of the addresses of the Container Apps jobs; the size follows.
+    pub jobs: Option<String>,
 }
 
 /// `render-invoice` → `RENDER_INVOICE`.
@@ -58,6 +60,7 @@ pub const CONTRACT: &[(&str, &str)] = &[
     ("RONDINE_BUCKET_<NAME>", "blob container of a logical bucket"),
     ("RONDINE_QUEUE_<NAME>", "storage queue of a logical queue"),
     ("RONDINE_SECRET_<NAME>", "Key Vault secret name or URI"),
+    ("RONDINE_JOBS", "start of the addresses of the Container Apps jobs, one per size"),
 ];
 
 impl Bindings {
@@ -88,6 +91,7 @@ impl Bindings {
                 "RONDINE_STORAGE_QUEUE_ENDPOINT" => queue = Some(v),
                 "RONDINE_STORAGE_KEY" => b.storage_key = Some(v),
                 "RONDINE_KEYVAULT_URI" => b.vault_uri = v,
+                crate::jobs::JOBS_VAR => b.jobs = Some(v),
                 _ => {
                     if let Some(n) = k.strip_prefix("RONDINE_TABLE_") {
                         b.tables.insert(n.to_owned(), v);

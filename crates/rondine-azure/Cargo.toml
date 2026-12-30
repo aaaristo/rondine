@@ -13,7 +13,7 @@ rust-version.workspace = true
 [features]
 default = []
 # The reconciler for one Azure target (ARM REST) and the deployment package builder (used by the CLI).
-provision = ["dep:crc32fast", "dep:flate2"]
+provision = ["dep:crc32fast", "dep:flate2", "rondine-fetch/images"]
 # Reads the Cosmos DB change feed and Storage Queues and feeds Functions-shaped invocations to the
 # handler (tests, emulation).
 pump = []

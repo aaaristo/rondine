@@ -57,6 +57,7 @@ pub mod provision;
 pub mod pump;
 pub mod queues;
 pub mod storage;
+mod jobs;
 mod util;
 
 pub use bindings::{env_key, Bindings, CONTRACT};

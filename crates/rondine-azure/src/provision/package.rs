@@ -39,6 +39,8 @@ pub const QUEUE_RETRY_DELAY: &str = "00:00:30";
 /// The deployment zip and a hash of everything in it (stored as the `rondine:code` tag).
 pub struct Artifact {
     pub zip: Vec<u8>,
+    /// The program itself, which also is the container of a job.
+    pub binary: Vec<u8>,
     pub hash: String,
 }
 
@@ -243,7 +245,7 @@ pub fn package(m: &ManifestSpec, t: &TargetSpec, binary: &[u8]) -> Result<Artifa
     }
     zip.add(HANDLER_EXECUTABLE, binary, 0o755)?;
     hashed.extend_from_slice(binary);
-    Ok(Artifact { zip: zip.finish(), hash: sha256_hex(&hashed)[..16].to_owned() })
+    Ok(Artifact { zip: zip.finish(), binary: binary.to_vec(), hash: sha256_hex(&hashed)[..16].to_owned() })
 }
 
 #[cfg(test)]
@@ -255,6 +257,7 @@ mod tests {
         ManifestSpec {
             calls: vec![],
             models: vec![],
+            jobs: vec![],
             app: "orders".into(),
             tables: vec![],
             buckets: vec![],

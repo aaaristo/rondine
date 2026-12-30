@@ -12,7 +12,7 @@ use std::time::Duration;
 /// The Azure services (resource providers) a target uses, with a resource type of each that
 /// every deployed target has. A new subscription has them switched off, and creating a
 /// resource through the REST API does not switch them on.
-const PROVIDERS: [(&str, &str); 7] = [
+const PROVIDERS: [(&str, &str); 10] = [
     ("Microsoft.Storage", "Microsoft.Storage/storageAccounts"),
     ("Microsoft.DocumentDB", "Microsoft.DocumentDB/databaseAccounts"),
     ("Microsoft.KeyVault", "Microsoft.KeyVault/vaults"),
@@ -20,12 +20,17 @@ const PROVIDERS: [(&str, &str); 7] = [
     ("Microsoft.OperationalInsights", "Microsoft.OperationalInsights/workspaces"),
     ("Microsoft.Insights", "Microsoft.Insights/components"),
     ("Microsoft.EventGrid", super::uploads::TOPICS),
+    ("Microsoft.App", super::jobs::ENVIRONMENTS),
+    ("Microsoft.ContainerRegistry", super::jobs::REGISTRIES),
+    ("Microsoft.ManagedIdentity", super::jobs::IDENTITIES),
 ];
 
-/// Those of [`PROVIDERS`] that `t` uses; `uploads`: the app has `#[on_upload]`.
-pub(super) fn providers(t: &TargetSpec, uploads: bool) -> Vec<(&'static str, &'static str)> {
+/// Those of [`PROVIDERS`] that `t` uses; `uploads`: the app has `#[on_upload]`, `jobs`: it has jobs.
+pub(super) fn providers(t: &TargetSpec, uploads: bool, jobs: bool) -> Vec<(&'static str, &'static str)> {
     let logs = ["Microsoft.OperationalInsights", "Microsoft.Insights"];
-    PROVIDERS.into_iter().filter(|(p, _)| (t.logs == Logs::Managed || !logs.contains(p)) && (uploads || *p != "Microsoft.EventGrid")).collect()
+    let for_jobs = ["Microsoft.App", "Microsoft.ContainerRegistry", "Microsoft.ManagedIdentity"];
+    let used = |p: &str| (t.logs == Logs::Managed || !logs.contains(&p)) && (uploads || p != "Microsoft.EventGrid") && (jobs || !for_jobs.contains(&p));
+    PROVIDERS.into_iter().filter(|(p, _)| used(p)).collect()
 }
 
 async fn is_registered(c: &Clients, sub: &str, provider: &str) -> Result<bool> {

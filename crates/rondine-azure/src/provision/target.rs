@@ -18,7 +18,7 @@ use super::package::{functions, Artifact};
 use super::providers::{providers, register, unregistered};
 use super::resources::{names_of, tenant_of};
 use super::spec::{Logs, ManifestSpec, Names, TargetSpec, DEPLOYMENT_CONTAINER, LEASE_CONTAINER};
-use super::{buckets, lock, logs, models, permissions, queues, restore, secrets, tables, uploads};
+use super::{buckets, jobs, lock, logs, models, permissions, queues, restore, secrets, tables, uploads};
 use crate::auth::{Credential, DefaultCredential};
 use rondine::{Error, Result};
 use serde_json::{json, Value};
@@ -170,7 +170,8 @@ pub async fn plan(c: &Clients, t: &TargetSpec, m: &ManifestSpec, artifact_hash: 
     let n = Names::new(t);
     let ids = Ids::new(&account, &n);
     let mut steps = Vec::new();
-    let models = models::needed(c, &account, t, m).await?;
+    let mut access = models::needed(c, &account, t, m).await?;
+    access.extend(jobs::roles(m, &ids, &n));
 
     let group = c.arm.get(&ids.group(), API_RG).await?;
     if let Some(g) = &group {
@@ -181,7 +182,7 @@ pub async fn plan(c: &Clients, t: &TargetSpec, m: &ManifestSpec, artifact_hash: 
         steps.push(step("lock", "data", &ids.rg, change));
     }
     let inventory = if group.is_some() { c.arm.list(&format!("{}/resources", ids.group()), API_RG).await? } else { Vec::new() };
-    for provider in unregistered(c, &account, &providers(t, !m.upload_handlers.is_empty()), &inventory).await? {
+    for provider in unregistered(c, &account, &providers(t, !m.upload_handlers.is_empty(), !m.jobs.is_empty()), &inventory).await? {
         steps.push(step("service", "used by the app", provider, Change::Update("register in this subscription".into())));
     }
     let find = |kind: &str, name: &str| {
@@ -237,6 +238,8 @@ pub async fn plan(c: &Clients, t: &TargetSpec, m: &ManifestSpec, artifact_hash: 
 
     secrets::plan(c, t, m, &n, have_vault, &mut steps).await?;
 
+    jobs::plan(t, m, &n, &inventory, artifact_hash, &mut steps)?;
+
     // compute
     let site_name = n.function_app();
     let site = match find("Microsoft.Web/sites", &site_name) {
@@ -289,7 +292,7 @@ pub async fn plan(c: &Clients, t: &TargetSpec, m: &ManifestSpec, artifact_hash: 
             steps.push(step("function app", "app", &site_name, change));
 
             let principal = s["identity"]["principalId"].as_str().unwrap_or_default();
-            permissions::plan(c, t, &ids, &n, principal, models, have_cosmos, &n.database(&m.app), &mut steps).await?;
+            permissions::plan(c, t, &ids, &n, principal, access, have_cosmos, &n.database(&m.app), &mut steps).await?;
 
             plan_functions(c, &ids, &n, &want_functions, &mut steps).await?;
         }
@@ -339,7 +342,7 @@ pub async fn apply(c: &Clients, t: &TargetSpec, m: &ManifestSpec, artifact: &Art
     };
 
     let inventory = c.arm.list(&format!("{}/resources", ids.group()), API_RG).await?;
-    let missing = unregistered(c, &account, &providers(t, !m.upload_handlers.is_empty()), &inventory).await?;
+    let missing = unregistered(c, &account, &providers(t, !m.upload_handlers.is_empty(), !m.jobs.is_empty()), &inventory).await?;
     if !missing.is_empty() {
         log(format!("registering {} (can take a few minutes)", missing.join(", ")));
         register(c, &account, &missing, Duration::from_secs(10)).await?;
@@ -374,6 +377,7 @@ pub async fn apply(c: &Clients, t: &TargetSpec, m: &ManifestSpec, artifact: &Art
             log(format!("logs, kept for {days} days"));
         }
     }
+    jobs::apply(c, t, m, &ids, &n, &tenant, artifact, log).await?;
     let settings = app_settings(t, &n, m, &access::access_of(&called), insights.as_deref());
     ensure_owned(c, t, "plan", &ids.plan(&n), API_WEB, &n.plan()).await?;
     c.arm.put(&ids.plan(&n), API_WEB, &plan_body(t)).await?;
@@ -386,7 +390,9 @@ pub async fn apply(c: &Clients, t: &TargetSpec, m: &ManifestSpec, artifact: &Art
 
     // permissions: data-plane roles on exactly this target's resources
     let models = models::needed(c, &account, t, m).await?;
-    permissions::apply(c, t, &ids, &n, &principal, &models, &n.database(&m.app)).await?;
+    let mut all = models.clone();
+    all.extend(jobs::roles(m, &ids, &n));
+    permissions::apply(c, t, &ids, &n, &principal, &all, &n.database(&m.app)).await?;
     log("permissions".to_owned());
     for a in called.iter().filter(|a| a.access != Access::Key) {
         access::accept(c, a, &principal).await?;
@@ -425,6 +431,8 @@ pub async fn apply(c: &Clients, t: &TargetSpec, m: &ManifestSpec, artifact: &Art
     if registration.is_none() && access::protect(c, &ids.site(&n), &principal, &tenant, None).await? {
         log("app registration no longer used".to_owned());
     }
+    // nothing starts these any more
+    jobs::delete(c, t, &ids, &n, &jobs::sizes(m), &inventory, log).await?;
     // the app no longer asks these
     if models::revoke_others(c, &account, &principal, &models).await? > 0 {
         log("access to models it no longer uses removed".to_owned());
@@ -476,6 +484,8 @@ pub async fn down(c: &Clients, t: &TargetSpec, m: &ManifestSpec, delete_data: bo
         set_locks(c, &ids, &n, true).await?;
     }
     removed?;
+    let inventory = c.arm.list(&format!("{}/resources", ids.group()), API_RG).await?;
+    jobs::delete(c, t, &ids, &n, &[], &inventory, log).await?;
     if !delete_data {
         return Ok(());
     }
@@ -514,6 +524,7 @@ pub(crate) mod tests {
         ManifestSpec {
             calls: vec![],
             models: vec![],
+            jobs: vec![],
             app: "orders".into(),
             tables: vec![TableSpec { name: "orders".into(), indexes: vec![] }],
             buckets: vec![BucketSpec { name: "invoices".into() }],
