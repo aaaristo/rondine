@@ -571,6 +571,11 @@ async fn images_and_files() {
     for wrong in [File::new("application/zip", "x"), File::new("text/plain", [0xff])] {
         assert_eq!(rt.ctx().model(GPT).user("?").attach(wrong).await.unwrap_err().kind(), ErrorKind::Invalid);
     }
+    for setting in ["bedrock:some.model", "workers-ai:@cf/some/model"] {
+        let rt = LocalRuntime::builder(app()).var("MODEL_OTHER", setting).secret("ANTHROPIC_API_KEY", "k").secret("OPENAI_API_KEY", "k").build().unwrap();
+        let e = rt.ctx().model(GPT).user("?").attach(hi("application/pdf")).await.unwrap_err();
+        assert_eq!((e.kind(), e.message()), (ErrorKind::Invalid, "this model can't read PDFs"), "{setting}");
+    }
     let e = rt.ctx().model(CLAUDE).turn(Turn::assistant("x").attach(hi("image/png"))).user("?").await.unwrap_err();
     assert_eq!(e.kind(), ErrorKind::Invalid);
     assert!(!format!("{:?}", hi("image/png")).contains("aGk"), "no file contents in logs");

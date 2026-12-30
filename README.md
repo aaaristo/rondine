@@ -586,7 +586,7 @@ several clouds, a target can have its own: `aws::target("aws-eu").var("MODEL_ASS
 - `.tool(Tool::new(..))` and `.run(max, |call| ..)` let the model call your code until it has the answer.
 - `.turns(saved)` continues a conversation. A `Turn` can be saved in a table.
 - `.attach(File::new("image/png", bytes))` shows the model an image, a PDF or a text file. The model has to be able to
-  read it: all current Claude models read images and PDFs, others often only images, or neither.
+  read it: all current Claude models and Gemini read images and PDFs, others often only images, or neither.
 - `ctx.embed(MODEL, &texts)` gives one vector for each text. Vectors of different models can't be compared,
   so a cloud's own embedding model isn't portable: on another cloud you would have to compute all vectors again.
 - In tests, `testing::answers([Say::text("Hello!")])` answers instead of a model.

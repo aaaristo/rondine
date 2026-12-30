@@ -24,3 +24,5 @@ rondine-aws = { path = "../rondine-aws" }
 rondine-azure = { path = "../rondine-azure" }
 rondine-gcp = { path = "../rondine-gcp", features = ["provision"] }
 tokio.workspace = true
+# the live test with a profile of `aws login`
+aws-config = { workspace = true, features = ["credentials-login"] }
