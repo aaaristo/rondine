@@ -43,12 +43,20 @@ fn path(account: &str, bucket: &str) -> String {
     format!("/accounts/{account}/event_notifications/r2/{bucket}/configuration")
 }
 
+/// The rules of a bucket. Without the bucket there are none, which this API answers with 400 instead of 404.
+async fn rules(c: &Clients, path: &str) -> Result<Value> {
+    match c.api.get(path).await {
+        Err(e) if e.message().contains("(10085)") => Ok(Value::Null),
+        found => Ok(found?.unwrap_or(Value::Null)),
+    }
+}
+
 pub(super) async fn plan_uploads(c: &Clients, account: &str, n: &Names, m: &ManifestSpec, queues: &BTreeMap<String, Value>, steps: &mut Vec<Step>) -> Result<()> {
     let queue = queues.get(&n.queue(QUEUE)).map(queue_id).transpose()?;
     for b in m.buckets.iter().filter(|b| b.name != rondine::assets::BUCKET) {
         let (physical, handlers) = (n.bucket(&b.name), handlers_of(m, &b.name));
         let (missing, extra) = match queue {
-            Some(id) => differences(&c.api.get(&path(account, &physical)).await?.unwrap_or(Value::Null), id, &handlers),
+            Some(id) => differences(&rules(c, &path(account, &physical)).await?, id, &handlers),
             // without its queue there can't be a rule
             None => (handlers.iter().map(|h| rule(h)).collect(), Vec::new()),
         };
@@ -72,7 +80,7 @@ pub(super) async fn apply_uploads(c: &Clients, account: &str, n: &Names, m: &Man
     for b in m.buckets.iter().filter(|b| b.name != rondine::assets::BUCKET) {
         let physical = n.bucket(&b.name);
         let path = path(account, &physical);
-        let config = c.api.get(&path).await?.unwrap_or(Value::Null);
+        let config = rules(c, &path).await?;
         let (missing, extra) = differences(&config, id, &handlers_of(m, &b.name));
         // first: Cloudflare refuses rules that overlap
         if !extra.is_empty() {
