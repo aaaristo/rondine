@@ -2,7 +2,7 @@
 
 use crate::engine::{Core, Fatal, Shared};
 use crate::model::{Event, Kind, Open, Outcome, Record, SavedError};
-use crate::{Workflow, MAX_STEP, SLICE};
+use crate::{Caller, Workflow, MAX_STEP, SLICE};
 use futures::future::{select, Either};
 use rondine::{BoxFuture, Ctx, Error, ErrorKind, Result, Timestamp, Ulid};
 use serde::de::DeserializeOwned;
@@ -144,8 +144,29 @@ impl Wf {
     /// Starts another workflow and waits for its result. `id` is that run's ID; if it already exists and
     /// this call didn't start it, that is a `Conflict`.
     pub fn child<W: Workflow>(&self, _: W, id: &str, input: &W::Input) -> Child<W::Output> {
-        let (wf, id, input) = (self.clone(), id.to_owned(), serde_json::to_value(input));
-        let key = self.shared.core().key(&format!("{}/{id}", W::NAME));
+        let (id, input) = (id.to_owned(), serde_json::to_value(input));
+        let name = format!("{}/{id}", W::NAME);
+        let child = Some((W::NAME.to_owned(), id.clone()));
+        self.call(&name, child, move |ctx, caller| Box::pin(async move { crate::client::start(&ctx, W::NAME, &id, input?, Some(caller.0)).await }))
+    }
+
+    /// Starts something outside and waits until it answers the [`Caller`]. `start` runs again after a crash.
+    #[doc(hidden)]
+    pub fn outside<T, F>(&self, name: &str, start: F) -> Child<T>
+    where
+        T: DeserializeOwned + Send + 'static,
+        F: FnOnce(Ctx, Caller) -> BoxFuture<'static, Result<()>> + Send + 'static,
+    {
+        self.call(name, None, start)
+    }
+
+    fn call<T, F>(&self, name: &str, child: Option<(String, String)>, start: F) -> Child<T>
+    where
+        T: DeserializeOwned + Send + 'static,
+        F: FnOnce(Ctx, Caller) -> BoxFuture<'static, Result<()>> + Send + 'static,
+    {
+        let wf = self.clone();
+        let key = self.shared.core().key(name);
         let kept = self.keep(&key);
         let limit = Arc::new(OnceLock::<Arc<Limit>>::new());
         let (key_, limit_) = (key.clone(), limit.clone());
@@ -156,12 +177,10 @@ impl Wf {
             }
             wf.turn_comes(&key, limit_.get()).await;
             let mut open = Open::new(Kind::Child, None);
-            open.child = Some((W::NAME.to_owned(), id.clone()));
+            open.child = child;
             wf.open(&key, open);
-            let started = match input {
-                Ok(v) => wf.running(&key, wf.shared.start_child(W::NAME, &id, v, &key)).await,
-                Err(e) => Err(e.into()),
-            };
+            let caller = Caller(wf.shared.parent(&key));
+            let started = wf.running(&key, start(wf.shared.ctx.clone(), caller)).await;
             let out = match started {
                 Err(e) if matches!(e.kind(), ErrorKind::Unavailable | ErrorKind::Internal) => {
                     wf.shared.stop(Fatal::Engine(e));

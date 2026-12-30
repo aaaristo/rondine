@@ -6,7 +6,8 @@ use crate::model::*;
 use crate::{JobFn, Wake};
 use rondine::blob::BlobRef;
 use rondine::{Ctx, Error, ErrorKind, Result, Timestamp};
-use serde::{de::DeserializeOwned, Serialize};
+use rondine_workflows::{Caller, Child, Wf};
+use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::marker::PhantomData;
 use std::time::Duration;
@@ -28,12 +29,13 @@ pub struct Plan<J> {
     inputs: BTreeMap<String, BlobRef>,
     outputs: BTreeMap<String, BlobRef>,
     timeout: Option<Duration>,
+    attempts: u32,
     _j: PhantomData<fn() -> J>,
 }
 
 impl<J: JobFn> Plan<J> {
     pub(crate) fn new(input: &J::Input) -> Self {
-        Plan { input: data("input", input), inputs: BTreeMap::new(), outputs: BTreeMap::new(), timeout: None, _j: PhantomData }
+        Plan { input: data("input", input), inputs: BTreeMap::new(), outputs: BTreeMap::new(), timeout: None, attempts: 1, _j: PhantomData }
     }
     /// A file of the app that the job opens as `name`.
     pub fn file_in(mut self, name: &str, file: &BlobRef) -> Self {
@@ -51,6 +53,13 @@ impl<J: JobFn> Plan<J> {
         self.timeout = Some(d);
         self
     }
+    /// Starts again by itself, up to this many attempts in all, when the container was interrupted or the job
+    /// failed with a temporary error (`Unavailable`, `Internal` or a panic). The next attempt gets the last
+    /// checkpoint and the finished files. The default is 1. `on_end` runs after the last attempt.
+    pub fn attempts(mut self, n: u32) -> Self {
+        self.attempts = n.clamp(1, 1000);
+        self
+    }
 }
 
 /// The runs of one job. See [`JobCtx::job`].
@@ -61,7 +70,7 @@ pub struct Client<J> {
 }
 
 /// What is known about a run.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Info<T> {
     pub id: String,
     pub state: State,
@@ -83,7 +92,10 @@ impl<T> Info<T> {
     }
 }
 
-pub(crate) async fn info<T: DeserializeOwned>(ctx: &Ctx, run: Run) -> Result<Info<T>> {
+pub(crate) async fn info<T: DeserializeOwned>(ctx: &Ctx, mut run: Run) -> Result<Info<T>> {
+    if run.goes_on() {
+        (run.state, run.finished) = (State::Starting, None);
+    }
     let output = match run.state {
         State::Completed => ctx.table::<Row>().get(&key(&run.job, &run.id, "result")).await?.and_then(|d| d.into_inner().into_data()).map(serde_json::from_value).transpose()?,
         _ => None,
@@ -101,6 +113,134 @@ pub(crate) async fn info<T: DeserializeOwned>(ctx: &Ctx, run: Run) -> Result<Inf
     })
 }
 
+async fn start<J: JobFn>(ctx: &Ctx, id: &str, plan: Plan<J>, caller: Option<Caller>) -> Result<()> {
+    check_name("run ID", id, 200)?;
+    for name in plan.inputs.keys().chain(plan.outputs.keys()) {
+        check_name("file name", name, 100)?;
+    }
+    if plan.timeout.is_some_and(|t| t < Duration::from_secs(1)) {
+        return Err(Error::invalid("the timeout of a job is at least 1 second"));
+    }
+    if ctx.platform().jobs().is_none() {
+        return Err(Error::invalid(format!("the target `{}` can't run jobs", ctx.platform().target())));
+    }
+    let now = ctx.now();
+    let run = Run {
+        job: J::NAME.into(),
+        id: id.into(),
+        state: State::Starting,
+        attempt: 1,
+        token: String::new(),
+        starting: None,
+        handle: None,
+        size: J::SIZE,
+        timeout_secs: plan.timeout.map(|t| t.as_secs()),
+        inputs: plan.inputs,
+        outputs: plan.outputs,
+        done: BTreeMap::new(),
+        open: BTreeMap::new(),
+        broken: BTreeMap::new(),
+        answered: 0,
+        checkpoint: 0,
+        attempts: plan.attempts,
+        first: 1,
+        caller,
+        started: now,
+        attempt_asked: now,
+        attempt_started: None,
+        finished: None,
+        cancel: None,
+        stopping: None,
+        error: None,
+        closing: false,
+        close_tries: 0,
+        poll_at: now,
+        sheet_at: now,
+    };
+    let input = Row::data(&run, "input", plan.input?);
+    match ctx.table::<Row>().batch(partition(J::NAME, id)).insert(&run.row()).put(&input).commit().await {
+        Ok(_) => {}
+        Err(e) if matches!(e.kind(), ErrorKind::Conflict | ErrorKind::PreconditionFailed) => {
+            return Err(Error::conflict(format!("a run {}/{id} already exists", J::NAME)));
+        }
+        Err(e) => return Err(e),
+    }
+    poll(ctx, &run, now).await
+}
+
+async fn again(ctx: &Ctx, job: &str, id: &str, size: rondine::jobs::Size) -> Result<()> {
+    let now = ctx.now();
+    let run = change(ctx, job, id, &[], |r| {
+        if !r.is_over() || r.state == State::Completed {
+            return Err(Error::conflict(format!("{} is {}", r.name(), if r.state == State::Completed { "completed" } else { "running" })));
+        }
+        if r.closing {
+            return Err(Error::unavailable(format!("{} is still ending; try again in a moment", r.name())));
+        }
+        r.next_attempt(now);
+        (r.first, r.size) = (r.attempt, size);
+        Ok(())
+    })
+    .await?;
+    let table = ctx.table::<Row>();
+    for part in ["input", "checkpoint"] {
+        if let Some(d) = table.get(&key(job, id, part)).await? {
+            table.put(&Row { expires: None, ..d.into_inner() }).await?;
+        }
+    }
+    poll(ctx, &run, now).await
+}
+
+/// `wf.job(..)` in workflows.
+pub trait JobWf {
+    /// Runs a job and waits for it, for as long as it takes; the workflow doesn't run meanwhile:
+    /// `let done = wf.job("clean", clean.input(&options).file_in("in.csv", &file).attempts(3)).await?;`.
+    ///
+    /// Returns what is known about the completed run: its `output`, and its files with `done.file("rows.jsonl")?`.
+    /// A run that did not complete is an error. After [`retry`](rondine_workflows::Client::retry) of the
+    /// workflow the job goes on from its last checkpoint. A workflow that ends or restarts cancels its jobs.
+    ///
+    /// The files stay until a step deletes them: `s.job(clean).clean_up(&done.id)`. The name must stay the same
+    /// as long as runs are under way.
+    fn job<J: JobFn>(&self, name: &str, plan: Plan<J>) -> Child<Info<J::Output>>;
+}
+impl JobWf for Wf {
+    fn job<J: JobFn>(&self, name: &str, plan: Plan<J>) -> Child<Info<J::Output>> {
+        self.outside(name, move |ctx, caller| Box::pin(async move { start_for(&ctx, plan, caller).await }))
+    }
+}
+
+/// An ID that shows where the run belongs, and that no other place in a workflow has.
+fn id_for(c: &Caller) -> String {
+    let hash = c.unique().bytes().fold(0xcbf2_9ce4_8422_2325_u64, |h, b| (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3));
+    let run: String = c.run().chars().take(80).map(|c| if c.is_ascii_alphanumeric() || c == '-' { c } else { '_' }).collect();
+    format!("{}-{run}-{hash:016x}", c.workflow())
+}
+
+/// May happen again after a crash, or because the workflow is retried.
+async fn start_for<J: JobFn>(ctx: &Ctx, plan: Plan<J>, caller: Caller) -> Result<()> {
+    let id = id_for(&caller);
+    let conflict = match start(ctx, &id, plan, Some(caller.clone())).await {
+        Err(e) if e.kind() == ErrorKind::Conflict => e,
+        done => return done,
+    };
+    let Some((run, _)) = read(ctx, J::NAME, &id).await? else { return Err(Error::unavailable(conflict.message().to_owned())) };
+    if run.caller.as_ref() != Some(&caller) {
+        return Err(conflict);
+    }
+    if !run.is_over() || caller.answered(ctx).await? {
+        return Ok(());
+    }
+    if run.closing {
+        return Err(Error::unavailable(format!("{} is still ending", run.name())));
+    }
+    if run.state == State::Completed {
+        return caller.answer(ctx, Ok(serde_json::to_value(info::<serde_json::Value>(ctx, run).await?)?)).await;
+    }
+    // the workflow has had the answer and was retried
+    again(ctx, J::NAME, &id, J::SIZE).await
+}
+
 impl<J: JobFn> Client<J> {
     /// Starts a run. The ID is yours, for example the import's: 1 to 200 characters of `a-z A-Z 0-9 - . _`. It
     /// is a `Conflict` if a run with it exists, also an ended one, which is kept for 30 days.
@@ -108,57 +248,9 @@ impl<J: JobFn> Client<J> {
         self.start_plan(id, Plan::new(input)).await
     }
 
-    /// Starts a run with files or a time limit: `ctx.job(clean).start_plan(id, clean.input(&o).file_in(..))`.
+    /// Starts a run with files, a time limit or several attempts: `ctx.job(clean).start_plan(id, clean.input(&o).file_in(..))`.
     pub async fn start_plan(&self, id: &str, plan: Plan<J>) -> Result<()> {
-        check_name("run ID", id, 200)?;
-        for name in plan.inputs.keys().chain(plan.outputs.keys()) {
-            check_name("file name", name, 100)?;
-        }
-        if plan.timeout.is_some_and(|t| t < Duration::from_secs(1)) {
-            return Err(Error::invalid("the timeout of a job is at least 1 second"));
-        }
-        if self.ctx.platform().jobs().is_none() {
-            return Err(Error::invalid(format!("the target `{}` can't run jobs", self.ctx.platform().target())));
-        }
-        let now = self.ctx.now();
-        let run = Run {
-            job: J::NAME.into(),
-            id: id.into(),
-            state: State::Starting,
-            attempt: 1,
-            token: String::new(),
-            starting: None,
-            handle: None,
-            size: J::SIZE,
-            timeout_secs: plan.timeout.map(|t| t.as_secs()),
-            inputs: plan.inputs,
-            outputs: plan.outputs,
-            done: BTreeMap::new(),
-            open: BTreeMap::new(),
-            broken: BTreeMap::new(),
-            answered: 0,
-            checkpoint: 0,
-            started: now,
-            attempt_asked: now,
-            attempt_started: None,
-            finished: None,
-            cancel: None,
-            stopping: None,
-            error: None,
-            closing: false,
-            close_tries: 0,
-            poll_at: now,
-            sheet_at: now,
-        };
-        let input = Row::data(&run, "input", plan.input?);
-        match self.ctx.table::<Row>().batch(partition(J::NAME, id)).insert(&run.row()).put(&input).commit().await {
-            Ok(_) => {}
-            Err(e) if matches!(e.kind(), ErrorKind::Conflict | ErrorKind::PreconditionFailed) => {
-                return Err(Error::conflict(format!("a run {}/{id} already exists", J::NAME)));
-            }
-            Err(e) => return Err(e),
-        }
-        poll(&self.ctx, &run, now).await
+        start(&self.ctx, id, plan, None).await
     }
 
     /// `None` if there is no such run.
@@ -173,7 +265,7 @@ impl<J: JobFn> Client<J> {
     /// until then. `Conflict` if it has ended.
     pub async fn cancel(&self, id: &str, reason: &str) -> Result<()> {
         change(&self.ctx, J::NAME, id, &[], |r| {
-            if r.state.is_ended() {
+            if r.is_over() {
                 return Err(Error::conflict(format!("{} has already ended", r.name())));
             }
             r.cancel.get_or_insert_with(|| reason.chars().take(1000).collect());
@@ -186,29 +278,7 @@ impl<J: JobFn> Client<J> {
     /// Starts the next attempt of a run that ended without completing. The job gets the same input, its last
     /// checkpoint and the files it has finished. `Conflict` if it is running or completed.
     pub async fn again(&self, id: &str) -> Result<()> {
-        let now = self.ctx.now();
-        let run = change(&self.ctx, J::NAME, id, &[], |r| {
-            if !r.state.is_ended() || r.state == State::Completed {
-                return Err(Error::conflict(format!("{} is {}", r.name(), if r.state.is_ended() { "completed" } else { "running" })));
-            }
-            if r.closing {
-                return Err(Error::unavailable(format!("{} is still ending; try again in a moment", r.name())));
-            }
-            r.attempt += 1;
-            (r.state, r.error, r.finished, r.cancel) = (State::Starting, None, None, None);
-            (r.handle, r.starting, r.stopping, r.attempt_started) = (None, None, None, None);
-            (r.token, r.close_tries, r.attempt_asked, r.poll_at) = (String::new(), 0, now, now);
-            r.size = J::SIZE;
-            Ok(())
-        })
-        .await?;
-        let table = self.ctx.table::<Row>();
-        for part in ["input", "checkpoint"] {
-            if let Some(d) = table.get(&key(J::NAME, id, part)).await? {
-                table.put(&Row { expires: None, ..d.into_inner() }).await?;
-            }
-        }
-        poll(&self.ctx, &run, now).await
+        again(&self.ctx, J::NAME, id, J::SIZE).await
     }
 
     /// Deletes the files that a run has left in the bucket `jobs`, of all attempts. Files with a place of their
@@ -216,7 +286,7 @@ impl<J: JobFn> Client<J> {
     pub async fn clean_up(&self, id: &str) -> Result<()> {
         check_name("run ID", id, 200)?;
         match change(&self.ctx, J::NAME, id, &[], |r| {
-            if !r.state.is_ended() {
+            if !r.is_over() {
                 return Err(Error::conflict(format!("{} is running", r.name())));
             }
             r.done.retain(|n, _| r.outputs.contains_key(n));

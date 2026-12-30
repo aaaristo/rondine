@@ -34,8 +34,10 @@
 //! reaches the tables, and trying again gives the same work. A file appears when it is finished.
 //!
 //! **Ends.** A run ends as completed, failed, interrupted, timed out or cancelled. Rondine doesn't start it
-//! again by itself: the app decides, with [`Client::again`]. The next attempt gets the last checkpoint
+//! again unless you say so, with [`Plan::attempts`] or [`Client::again`]. The next attempt gets the last checkpoint
 //! ([`Job::save_checkpoint`]) and the files that the earlier ones have finished.
+//!
+//! **In a workflow** `wf.job("clean", clean.input(&options)).await?` runs a job and waits for it, see [`JobWf::job`].
 //!
 //! **Two containers for one attempt** can exist for a moment, if the app was interrupted while it started
 //! one. Only one of them can write files, checkpoints and the result; the other one stops. Requests of the job to
@@ -46,7 +48,7 @@ mod follow;
 mod inside;
 mod model;
 
-pub use client::{Client, Info, JobCtx, Plan};
+pub use client::{Client, Info, JobCtx, JobWf, Plan};
 pub use inside::{Job, JobFile, JobWriter};
 pub use model::{Files, SavedError, State};
 pub use rondine::jobs::Size;
@@ -188,6 +190,6 @@ impl AppJobs for App {
 
 /// What an app with jobs needs besides `rondine::prelude`.
 pub mod prelude {
-    pub use crate::{job, jobs, AppJobs, Info, Job, JobCtx, JobFn};
+    pub use crate::{job, jobs, AppJobs, Info, Job, JobCtx, JobFn, JobWf};
     pub use rondine::prelude::*;
 }

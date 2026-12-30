@@ -345,7 +345,9 @@ Start it with `ctx.job(clean).start_plan(id, clean.input(&options).file_in("in.c
   `line()`, `chunk()`, `read_at(start, len)`; `job.create(name)` with `write(..)` and `finish()`.
 - Save progress with `job.save_checkpoint(&x)` after a file is finished, and begin with `job.checkpoint::<T>()?`. Only
   finished files survive an interruption, so write several if the work is long.
-- `Interrupted` is normal. Decide in `on_end` whether to call `ctx.job(clean).again(&run.id)`, with a limit on `run.attempt`.
+- `Interrupted` is normal: use `clean.input(&options).attempts(3)`. A job without it is tried once.
+- In a workflow use `let done = wf.job("clean", clean.input(&options).attempts(3)).await?` instead of `on_end`, then steps
+  that use `done.output` and `done.file("rows.jsonl")?`, and a last step with `s.job(clean).clean_up(&id)`.
 - Delete working files with `clean_up(id)` when they are no longer needed; nothing else does.
 - Jobs can't be deployed yet, only `rondine start` and tests run them.
 In tests: `rt.drain_jobs().await?`, `rt.kill_jobs()`, and `rt.tick(rondine_jobs::SCHEDULE).await?`.

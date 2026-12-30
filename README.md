@@ -692,10 +692,22 @@ and uses what it writes. So half-finished work never reaches the tables, and a s
 - Input, result and checkpoints are JSON of up to 350 KB. Everything larger is a file.
 - A run ends as `Completed`, `Failed`, `Interrupted`, `TimedOut` or `Cancelled`. `Interrupted` means that the
   container disappeared, which can happen on every cloud and says nothing about the job.
-- Rondine doesn't start a run again by itself. `ctx.job(clean).again(id)` does, with the last
-  `job.save_checkpoint(&position)` and the files that are finished.
+- `clean.input(&options).attempts(3)` starts again after an interruption or a temporary error, and
+  `ctx.job(clean).again(id)` whenever you want. The next attempt gets the last `job.save_checkpoint(&position)`
+  and the files that are finished.
 - There is no time limit unless you set one with `.timeout(d)`.
 - `ctx.job(clean)` also has `start`, `get` and `cancel`. `job.stopping().await` lets a job tidy up in its last seconds.
+
+In a workflow, one line runs a job and waits for it, for hours if needed, while the workflow itself doesn't run:
+
+```rust
+let done = wf.job("clean", clean.input(&options).file_in("export.csv", &upload).attempts(3)).await?;
+let rows = done.file("rows.jsonl")?.clone();
+wf.step("save", move |s| save_rows(s, rows.clone())).await?;
+wf.step("clean up", move |s| { let id = done.id.clone(); async move { s.job(clean).clean_up(&id).await } }).await?;
+```
+
+A workflow that ends or is cancelled cancels its jobs, and `retry` lets a failed job go on from its checkpoint.
 
 In tests, `rt.drain_jobs().await?` waits for the jobs, and `rt.kill_jobs()` ends them like a broken machine.
 

@@ -3067,6 +3067,7 @@ dependencies = [
  "rondine",
  "rondine-local",
  "rondine-macros",
+ "rondine-workflows",
  "serde",
  "serde_json",
  "tokio",

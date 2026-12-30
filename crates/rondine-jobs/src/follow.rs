@@ -95,6 +95,11 @@ pub(crate) async fn follow(defs: &[Def], ctx: &Ctx, job: &str, id: &str, poll_at
             return close(defs, ctx, run, doc).await;
         }
         let chain = poll_at == Some(run.poll_at.as_millis());
+        if let (true, None, false, Some(c)) = (chain, &run.cancel, run.state.is_ended(), &run.caller) {
+            if !c.waits(ctx).await? {
+                run.cancel = Some("the workflow that waited for it has ended".into());
+            }
+        }
         if run.state.is_ended() || (poll_at.is_some() && !chain) {
             return Ok(());
         }
@@ -449,6 +454,28 @@ async fn close(defs: &[Def], ctx: &Ctx, mut run: Run, doc: Doc<Row>) -> Result<(
             Err(e) if e.kind() != ErrorKind::NotFound => return Err(e),
             _ => {}
         }
+    }
+    if run.goes_on() {
+        if let Some(why) = run.cancel.clone() {
+            // asked for between two attempts
+            (run.state, run.error) = (State::Cancelled, Some(SavedError { kind: "Cancelled".into(), message: why }));
+        } else {
+            let why = run.error.as_ref().map(|e| e.message.clone()).unwrap_or_default();
+            rondine::warn!(ctx, "a job starts again", job = run.job, run = run.id, attempt = run.attempt + 1, error = why);
+            run.next_attempt(ctx.now());
+            if !save(ctx, &run, &doc, &[]).await? {
+                return Err(busy(&run.job, &run.id));
+            }
+            // if this fails the schedule does it
+            return poll(ctx, &run, run.poll_at).await;
+        }
+    }
+    if let Some(c) = &run.caller {
+        let out = match run.state {
+            State::Completed => serde_json::to_value(crate::client::info::<serde_json::Value>(ctx, run.clone()).await?).map_err(Error::from),
+            _ => Err(run.failure()),
+        };
+        c.answer(ctx, out).await?;
     }
     let table = ctx.table::<Row>();
     let expires = run.finished.map(|t| t + crate::KEEP_ENDED);

@@ -167,6 +167,11 @@ pub(crate) struct Parent {
     pub key: String,
 }
 
+/// Where the answer for a parent waits.
+pub(crate) fn answer_part(p: &Parent) -> String {
+    format!("event/child/{:012}/{}", p.round, p.key)
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct Event {
     pub name: String,

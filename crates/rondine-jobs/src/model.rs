@@ -9,6 +9,7 @@ use rondine::entity::{Entity, IndexDescriptor, IndexKey, Replicate, TableDescrip
 use rondine::jobs::Size;
 use rondine::key::{IndexPartition, KeyPart};
 use rondine::{Error, ErrorKind, Key, Partition, Result, Timestamp, UploadRef};
+use rondine_workflows::Caller;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -154,6 +155,14 @@ pub(crate) struct Run {
     /// The last checkpoint of this attempt that was saved.
     #[serde(default)]
     pub checkpoint: u64,
+    /// How many attempts Rondine makes by itself, and the first of them.
+    #[serde(default)]
+    pub attempts: u32,
+    #[serde(default)]
+    pub first: u32,
+    /// The workflow that waits for this run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub caller: Option<Caller>,
     pub started: Timestamp,
     /// When this attempt was asked for, and when its container was started.
     pub attempt_asked: Timestamp,
@@ -180,6 +189,38 @@ pub(crate) struct Run {
 }
 
 impl Run {
+    /// This attempt has ended, and the next one starts as soon as everything is tidied up.
+    pub fn goes_on(&self) -> bool {
+        let temporary = match self.state {
+            State::Interrupted => true,
+            State::Failed => self.error.as_ref().is_some_and(|e| matches!(Error::from(e).kind(), ErrorKind::Unavailable | ErrorKind::Internal)),
+            _ => false,
+        };
+        self.closing && temporary && self.attempt + 1 < self.first + self.attempts
+    }
+    pub fn is_over(&self) -> bool {
+        self.state.is_ended() && !self.goes_on()
+    }
+    /// The next attempt. It begins with the message for `poll_at`.
+    pub fn next_attempt(&mut self, now: Timestamp) {
+        self.attempt += 1;
+        (self.state, self.error, self.finished, self.cancel) = (State::Starting, None, None, None);
+        (self.handle, self.starting, self.stopping, self.attempt_started) = (None, None, None, None);
+        (self.closing, self.close_tries, self.attempt_asked, self.poll_at) = (false, 0, now, now);
+        self.token.clear();
+        self.open.clear();
+    }
+    /// Why a run that is over did not complete, for a workflow.
+    pub fn failure(&self) -> Error {
+        let e = self.error.clone().unwrap_or(SavedError { kind: String::new(), message: String::new() });
+        let kind = match self.state {
+            State::Interrupted | State::TimedOut => ErrorKind::Unavailable,
+            State::Cancelled => ErrorKind::Conflict,
+            _ => return (&e).into(),
+        };
+        let how = if self.state == State::Cancelled { "was cancelled: " } else { "" };
+        Error::new(kind, format!("the job {} {how}{}", self.name(), e.message))
+    }
     pub fn name(&self) -> String {
         format!("{}/{}", self.job, self.id)
     }

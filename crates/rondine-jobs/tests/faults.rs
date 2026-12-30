@@ -16,6 +16,7 @@ use rondine::{BoxFuture, ErrorKind, Platform};
 use rondine_jobs::prelude::*;
 use rondine_jobs::{Files, State, SCHEDULE};
 use rondine_local::LocalRuntime;
+use rondine_workflows::prelude::*;
 use std::collections::BTreeMap;
 use std::future::Future;
 use std::panic::AssertUnwindSafe;
@@ -273,8 +274,16 @@ async fn worked(_: Ctx, run: Info<String>) -> Result<()> {
     Ok(())
 }
 
+#[workflow]
+async fn flow(wf: Wf, hang: bool) -> Result<String> {
+    let done = wf.job("work", work.input(&hang).attempts(3)).await?;
+    let id = done.id.clone();
+    wf.step("clean up", move |s| { let id = id.clone(); async move { s.job(work).clean_up(&id).await } }).await?;
+    done.output.ok_or_else(|| Error::internal("no result"))
+}
+
 fn world(fault: Fault, break_at: i64) -> (Sim, App, Ctx) {
-    let app = App::new("jobs").jobs(jobs![work.on_end(worked)]);
+    let app = App::new("jobs").jobs(jobs![work.on_end(worked)]).workflows(workflows![flow]);
     let queue: Arc<Mutex<Vec<Queued>>> = Default::default();
     // the local runtime only has the containers; their reports go to the queue of this world
     let reports = queue.clone();
@@ -323,7 +332,9 @@ impl Sim {
             None => {
                 self.0.now.fetch_max(*next_tick, SeqCst);
                 *next_tick += 600_000;
-                let _ = AssertUnwindSafe(app.handle_tick(ctx, Tick::new(SCHEDULE.to_owned(), ctx.now()))).catch_unwind().await;
+                for name in [SCHEDULE, rondine_workflows::SCHEDULE] {
+                    let _ = AssertUnwindSafe(app.handle_tick(ctx, Tick::new(name.to_owned(), ctx.now()))).catch_unwind().await;
+                }
             }
         }
     }
@@ -411,6 +422,54 @@ async fn one(plan: &'static str, fault: Fault, break_at: i64) -> i64 {
     operations
 }
 
+/// A workflow whose job is interrupted once.
+async fn in_workflow(fault: Fault, break_at: i64) -> i64 {
+    let id = format!("flow-{fault:?}-{break_at}");
+    let (sim, app, ctx) = world(fault, break_at);
+    let files = sim.0.inner.ctx().bucket::<Files>();
+    let (calm, runs) = (sim.0.inner.ctx().workflow(flow), ctx.workflow(flow));
+    let mut next_tick = START + 600_000;
+    let broken = || format!("{id}, broken: {}", sim.0.broke.lock().unwrap());
+    while !matches!(AssertUnwindSafe(runs.start_once(&id, &true)).catch_unwind().await, Ok(Ok(_))) {
+        sim.next(&app, &ctx, &mut next_tick).await;
+    }
+    let (mut killed, mut end) = (false, None);
+    for _ in 0..3000 {
+        sim.next(&app, &ctx, &mut next_tick).await;
+        if !killed && sim.0.inner.running_jobs() > 0 && !files.list("files/", None).await.unwrap().items.is_empty() {
+            tokio::time::sleep(Duration::from_millis(3)).await;
+            sim.0.inner.drain().await.unwrap();
+            killed = true;
+            sim.0.inner.kill_jobs();
+        }
+        end = calm.get(&id).await.unwrap().filter(|i| i.state.is_finished());
+        if end.is_some() {
+            break;
+        }
+    }
+    let i = end.unwrap_or_else(|| panic!("{} does not end", broken()));
+    let operations = break_at - sim.0.left.load(SeqCst);
+    assert_eq!((i.output.as_deref(), i.error), (Some("one two"), None), "{}", broken());
+    let mut left = Vec::new();
+    for _ in 0..300 {
+        for _ in 0..3 {
+            sim.next(&app, &ctx, &mut next_tick).await;
+        }
+        left = files.list("", None).await.unwrap().items;
+        if left.is_empty() && sim.0.inner.running_jobs() == 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert!(left.is_empty(), "{}: {left:?}", broken());
+    assert!(sim.0.containers.load(SeqCst) <= 3, "{}", broken());
+    operations
+}
+
+async fn case(plan: &'static str, fault: Fault, break_at: i64) -> i64 {
+    if plan == "flow" { in_workflow(fault, break_at).await } else { one(plan, fault, break_at).await }
+}
+
 async fn all(plan: &'static str) {
     // a panic is planned here
     std::panic::set_hook(Box::new(|p| {
@@ -419,12 +478,12 @@ async fn all(plan: &'static str) {
             eprintln!("{p}");
         }
     }));
-    let count = one(plan, Fault::FailsBefore, i64::MAX / 2).await;
+    let count = case(plan, Fault::FailsBefore, i64::MAX / 2).await;
     assert!((30..400).contains(&count), "{count}");
     // a broken one leads to more operations, and some of the polls depend on timing
     let cases = (1..=count).flat_map(|n| FAULTS.map(|f| (f, n)));
     futures::StreamExt::for_each_concurrent(futures::stream::iter(cases), 24, |(f, n)| async move {
-        tokio::spawn(one(plan, f, n)).await.unwrap();
+        tokio::spawn(case(plan, f, n)).await.unwrap();
     })
     .await;
     eprintln!("{plan}: {count} operations, each broken in {} ways", FAULTS.len());
@@ -441,4 +500,8 @@ async fn killed() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn cancel() {
     all("cancel").await;
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn workflow() {
+    all("flow").await;
 }
