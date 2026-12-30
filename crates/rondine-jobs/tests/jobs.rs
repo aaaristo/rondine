@@ -258,3 +258,48 @@ async fn on_end_is_repeated() {
     assert_eq!(TRIES.load(SeqCst), 3);
     assert!(rt.ctx().platform().jobs().unwrap().state("unknown").await.is_ok());
 }
+
+#[tokio::test]
+async fn the_command_line_asks() {
+    use rondine::operate::Operation;
+    use rondine_jobs::{Ask, Details, Summary};
+    let app = App::new("jobs").bucket::<Exports>().jobs(jobs![double.on_end(doubled), steps]);
+    let rt = LocalRuntime::builder(app.clone()).in_memory().on_log(|_| ()).build().unwrap();
+    let ask = async |a: Ask| app.handle_operation(rt.ctx(), Operation { name: "jobs".into(), input: serde_json::to_value(a).unwrap() }).await.into_result();
+    let which = || ("steps".to_owned(), "x".to_owned());
+    rt.ctx().job(steps).start("x", &"error".to_owned()).await.unwrap();
+    rt.ctx().job(steps).start("y", &"tidy".to_owned()).await.unwrap();
+    until(&rt, "x", |i| i.state == State::Failed).await;
+    until(&rt, "y", |i| i.files.len() == 2).await;
+
+    let list: Vec<Summary> = serde_json::from_value(ask(Ask::List { job: None, running: false, limit: 10 }).await.unwrap()).unwrap();
+    let ids: Vec<_> = list.iter().map(|r| (r.id.as_str(), r.state)).collect();
+    assert_eq!(ids, [("y", State::Running), ("x", State::Failed)]);
+    let list: Vec<Summary> = serde_json::from_value(ask(Ask::List { job: Some("steps".into()), running: true, limit: 10 }).await.unwrap()).unwrap();
+    assert_eq!(list.len(), 1);
+
+    let (job, id) = which();
+    let d: Details = serde_json::from_value(ask(Ask::Show { job, id, contents: true }).await.unwrap()).unwrap();
+    assert_eq!((d.files.len(), d.input, d.checkpoint, d.output), (2, Some("error".into()), Some(2.into()), None));
+    let (job, id) = which();
+    let d: Details = serde_json::from_value(ask(Ask::Show { job, id, contents: false }).await.unwrap()).unwrap();
+    assert_eq!((d.input, d.checkpoint), (None, None));
+
+    ask(Ask::Cancel { job: "steps".into(), id: "y".into(), reason: "enough".into() }).await.unwrap();
+    for _ in 0..100 {
+        let (job, id) = which();
+        match ask(Ask::Again { job, id }).await {
+            Err(e) if e.kind() == ErrorKind::Unavailable => rt.drain().await.unwrap(),
+            done => {
+                done.unwrap();
+                break;
+            }
+        };
+    }
+    rt.drain_jobs().await.unwrap();
+    until(&rt, "x", |i| i.state == State::Completed).await;
+    let (job, id) = which();
+    ask(Ask::CleanUp { job, id }).await.unwrap();
+    assert!(keys(&rt).await.iter().all(|k| !k.starts_with("files/steps/x/")));
+    assert!(ask(Ask::Again { job: "other".into(), id: "x".into() }).await.unwrap_err().message().contains("double, steps"));
+}

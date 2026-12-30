@@ -168,7 +168,7 @@ async fn start<J: JobFn>(ctx: &Ctx, id: &str, plan: Plan<J>, caller: Option<Call
     poll(ctx, &run, now).await
 }
 
-async fn again(ctx: &Ctx, job: &str, id: &str, size: rondine::jobs::Size) -> Result<()> {
+pub(crate) async fn again(ctx: &Ctx, job: &str, id: &str, size: rondine::jobs::Size) -> Result<()> {
     let now = ctx.now();
     let run = change(ctx, job, id, &[], |r| {
         if !r.is_over() || r.state == State::Completed {
@@ -189,6 +189,45 @@ async fn again(ctx: &Ctx, job: &str, id: &str, size: rondine::jobs::Size) -> Res
         }
     }
     poll(ctx, &run, now).await
+}
+
+pub(crate) async fn cancel(ctx: &Ctx, job: &str, id: &str, reason: &str) -> Result<()> {
+    change(ctx, job, id, &[], |r| {
+        if r.is_over() {
+            return Err(Error::conflict(format!("{} has already ended", r.name())));
+        }
+        r.cancel.get_or_insert_with(|| reason.chars().take(1000).collect());
+        Ok(())
+    })
+    .await?;
+    ctx.send(Wake { job: job.into(), id: id.into(), poll: None }).await
+}
+
+pub(crate) async fn clean_up(ctx: &Ctx, job: &str, id: &str) -> Result<()> {
+    check_name("run ID", id, 200)?;
+    match change(ctx, job, id, &[], |r| {
+        if !r.is_over() {
+            return Err(Error::conflict(format!("{} is running", r.name())));
+        }
+        r.done.retain(|n, _| r.outputs.contains_key(n));
+        Ok(())
+    })
+    .await
+    {
+        // the run may have expired before its files
+        Err(e) if e.kind() == missing("", "").kind() => {}
+        done => drop(done?),
+    }
+    let (files, prefix) = (ctx.bucket::<Files>(), files_prefix(job, id));
+    loop {
+        let list = files.list(&prefix, None).await?;
+        for f in &list.items {
+            files.delete(&f.key).await?;
+        }
+        if list.cursor.is_none() {
+            return Ok(());
+        }
+    }
 }
 
 /// `wf.job(..)` in workflows.
@@ -264,15 +303,7 @@ impl<J: JobFn> Client<J> {
     /// Asks a run to stop. It ends as `Cancelled` once its container is gone, also if it returns a result
     /// until then. `Conflict` if it has ended.
     pub async fn cancel(&self, id: &str, reason: &str) -> Result<()> {
-        change(&self.ctx, J::NAME, id, &[], |r| {
-            if r.is_over() {
-                return Err(Error::conflict(format!("{} has already ended", r.name())));
-            }
-            r.cancel.get_or_insert_with(|| reason.chars().take(1000).collect());
-            Ok(())
-        })
-        .await?;
-        self.ctx.send(Wake { job: J::NAME.into(), id: id.into(), poll: None }).await
+        cancel(&self.ctx, J::NAME, id, reason).await
     }
 
     /// Starts the next attempt of a run that ended without completing. The job gets the same input, its last
@@ -284,29 +315,6 @@ impl<J: JobFn> Client<J> {
     /// Deletes the files that a run has left in the bucket `jobs`, of all attempts. Files with a place of their
     /// own stay. Nothing happens if there are none; `Conflict` while it runs.
     pub async fn clean_up(&self, id: &str) -> Result<()> {
-        check_name("run ID", id, 200)?;
-        match change(&self.ctx, J::NAME, id, &[], |r| {
-            if !r.is_over() {
-                return Err(Error::conflict(format!("{} is running", r.name())));
-            }
-            r.done.retain(|n, _| r.outputs.contains_key(n));
-            Ok(())
-        })
-        .await
-        {
-            // the run may have expired before its files
-            Err(e) if e.kind() == missing("", "").kind() => {}
-            done => drop(done?),
-        }
-        let (files, prefix) = (self.ctx.bucket::<Files>(), files_prefix(J::NAME, id));
-        loop {
-            let list = files.list(&prefix, None).await?;
-            for f in &list.items {
-                files.delete(&f.key).await?;
-            }
-            if list.cursor.is_none() {
-                return Ok(());
-            }
-        }
+        clean_up(&self.ctx, J::NAME, id).await
     }
 }

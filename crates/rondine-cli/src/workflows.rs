@@ -3,6 +3,7 @@
 use clap::{Args, Subcommand};
 use rondine::operate::Operation;
 use rondine::Timestamp;
+use crate::cloud::Asks;
 use rondine_workflows::{Ask, Details, State, Summary};
 use serde_json::Value;
 
@@ -123,21 +124,23 @@ struct Extra {
     from: Option<String>,
 }
 
-impl Asked {
-    pub fn is_list(&self) -> bool {
+impl Asks for Asked {
+    fn is_list(&self) -> bool {
         matches!(self.ask, Ask::List { .. })
     }
-    /// What to ask before doing it.
-    pub fn question(&self) -> Option<String> {
+    fn question(&self) -> Option<String> {
         self.question.clone()
     }
-    pub fn operation(&self) -> Result<Operation, String> {
+    fn operation(&self) -> Result<Operation, String> {
         Ok(Operation { name: "workflows".into(), input: serde_json::to_value(&self.ask).map_err(|e| e.to_string())? })
+    }
+    fn print(&self, answer: Value, now: Timestamp) -> Result<Vec<String>, String> {
+        print(self, answer, now)
     }
 }
 
 /// App data can hold anything; it must not control the terminal.
-fn clean(s: &str) -> String {
+pub(crate) fn clean(s: &str) -> String {
     s.chars().map(|c| if c.is_control() { ' ' } else { c }).collect()
 }
 
@@ -155,7 +158,7 @@ fn state_of(r: &Summary) -> &'static str {
     if r.pausing { "pausing" } else { name(r.state) }
 }
 
-fn ago(t: Timestamp, now: Timestamp) -> String {
+pub(crate) fn ago(t: Timestamp, now: Timestamp) -> String {
     let s = (now.as_millis() - t.as_millis()).max(0) / 1000;
     match s {
         0..60 => format!("{s}s ago"),
@@ -179,18 +182,18 @@ fn note(r: &Summary) -> String {
     r.open.iter().map(|(k, _)| clean(k)).collect::<Vec<_>>().join(", ")
 }
 
-fn short(s: String, max: usize) -> String {
+pub(crate) fn short(s: String, max: usize) -> String {
     match s.char_indices().nth(max) {
         Some((i, _)) => format!("{}…", &s[..i]),
         None => s,
     }
 }
 
-fn read<T: serde::de::DeserializeOwned>(v: Value) -> Result<T, String> {
+pub(crate) fn read<T: serde::de::DeserializeOwned>(v: Value) -> Result<T, String> {
     serde_json::from_value(v).map_err(|e| format!("the app answered something this version of `rondine` does not know: {e}"))
 }
 
-pub fn print(asked: &Asked, answer: Value, now: Timestamp) -> Result<Vec<String>, String> {
+fn print(asked: &Asked, answer: Value, now: Timestamp) -> Result<Vec<String>, String> {
     Ok(match &asked.ask {
         Ask::List { .. } => list(&read::<Vec<Summary>>(answer)?, now),
         Ask::Show { .. } => show(&read::<Details>(answer)?, now),

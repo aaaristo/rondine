@@ -2967,6 +2967,7 @@ dependencies = [
  "rondine-azure",
  "rondine-cloudflare",
  "rondine-gcp",
+ "rondine-jobs",
  "rondine-workflows",
  "serde",
  "serde_json",

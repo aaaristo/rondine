@@ -108,6 +108,7 @@ enforced locally, and tests need no cloud account.
 | `rondine status <env>` | Shows what is deployed |
 | `rondine metrics <env> [--since 2h]` | Shows runs, failures, durations and queues, as each cloud measures them |
 | `rondine logs <env> [--since 2h] [--level error] [--trace <id>] [--follow]` | Shows the log lines of every target, in order of time |
+| `rondine jobs list <env>` | Shows the runs of long jobs; `show`, `again`, `cancel` and `clean` work on one |
 | `rondine workflows list <env>` | Shows the runs of durable workflows; `show`, `pause`, `resume`, `retry` and `cancel` work on one |
 | `rondine restore <env> --to "2026-12-28 14:00"` | Restores the tables, as they were then (UTC), into a new copy |
 | `rondine repoint <env> --data <copy>` | Makes the app use a restored copy; `--data original` goes back |

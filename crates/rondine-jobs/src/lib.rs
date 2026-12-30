@@ -47,9 +47,12 @@ mod client;
 mod follow;
 mod inside;
 mod model;
+mod operate;
 
 pub use client::{Client, Info, JobCtx, JobWf, Plan};
 pub use inside::{Job, JobFile, JobWriter};
+#[doc(hidden)]
+pub use operate::{Ask, Details, File, Summary};
 pub use model::{Files, SavedError, State};
 pub use rondine::jobs::Size;
 pub use rondine_macros::job;
@@ -178,8 +181,9 @@ impl AppJobs for App {
         }
         let app = jobs.iter().fold(self, |app, d| app.job(d.job.clone()));
         let defs: Arc<Vec<Def>> = Arc::new(jobs);
-        let (reports, sweep) = (defs.clone(), defs.clone());
-        app.table::<Row>()
+        let (reports, sweep, operate) = (defs.clone(), defs.clone(), defs.clone());
+        app.on_operation("jobs", move |ctx, input| operate::run(operate.clone(), ctx, input))
+            .table::<Row>()
             .bucket::<Files>()
             .on_message(MessageHandlerDef::new::<Wake, _>("job-wake", move |ctx, m| {
                 let defs = defs.clone();

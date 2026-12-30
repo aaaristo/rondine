@@ -9,6 +9,7 @@ mod cloud;
 mod describe;
 mod extension;
 mod init;
+mod jobs;
 mod logs;
 mod metrics;
 mod project;
@@ -186,6 +187,11 @@ enum Cmd {
         #[command(subcommand)]
         cmd: workflows::Cmd,
     },
+    /// List, inspect, cancel and restart the long jobs of a deployed app, and delete their files.
+    Jobs {
+        #[command(subcommand)]
+        cmd: jobs::Cmd,
+    },
     /// Remove an environment's function and triggers; data is kept unless --delete-data.
     Down {
         env: String,
@@ -268,7 +274,11 @@ fn main() -> ExitCode {
         }
         Cmd::Workflows { cmd } => {
             let (env, target, ask) = cmd.split();
-            cloud_cmd(cli.deploy, cloud::Command::Workflows(ask), env, target)
+            cloud_cmd(cli.deploy, cloud::Command::Operate(Box::new(ask)), env, target)
+        }
+        Cmd::Jobs { cmd } => {
+            let (env, target, ask) = cmd.split();
+            cloud_cmd(cli.deploy, cloud::Command::Operate(Box::new(ask)), env, target)
         }
         Cmd::Down { env, target, delete_data, yes } => {
             cloud_cmd(cli.deploy, cloud::Command::Down { yes, delete_data }, Some(env), target)
