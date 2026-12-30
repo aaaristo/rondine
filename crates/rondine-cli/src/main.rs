@@ -178,6 +178,9 @@ enum Cmd {
         /// Only this trace: the `rondine-trace-id` header of an answer.
         #[arg(long)]
         trace: Option<String>,
+        /// Only the lines of this run of a long job or a workflow, by its ID.
+        #[arg(long)]
+        run: Option<String>,
         /// Keep showing new lines until Ctrl+C.
         #[arg(long, short)]
         follow: bool,
@@ -269,8 +272,8 @@ fn main() -> ExitCode {
         }
         Cmd::Status { env, target } => cloud_cmd(cli.deploy, cloud::Command::Status, env, target),
         Cmd::Metrics { env, target, since } => cloud_cmd(cli.deploy, cloud::Command::Metrics { since }, env, target),
-        Cmd::Logs { env, target, since, level, trace, follow } => {
-            cloud_cmd(cli.deploy, cloud::Command::Logs(logs::Options { since, level, trace, follow }), env, target)
+        Cmd::Logs { env, target, since, level, trace, run, follow } => {
+            cloud_cmd(cli.deploy, cloud::Command::Logs(logs::Options { since, level, trace, run, follow }), env, target)
         }
         Cmd::Workflows { cmd } => {
             let (env, target, ask) = cmd.split();

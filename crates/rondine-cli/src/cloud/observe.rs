@@ -148,7 +148,7 @@ pub(super) fn logs(rt: &tokio::runtime::Runtime, app: &str, env: &Env<'_>, o: lo
                         }
                     }
                 }
-                for line in printer.next(lines, level, width) {
+                for line in printer.next(lines, logs::Wanted { level, run: o.run.as_deref() }, width) {
                     println!("{line}");
                 }
                 if failed > 0 && (!o.follow || (first && failed == targets.len())) {

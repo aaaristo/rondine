@@ -108,7 +108,7 @@ enforced locally, and tests need no cloud account.
 | `rondine up <env> [--artifact <id>]` | Shows the changes, asks, then applies them |
 | `rondine status <env>` | Shows what is deployed |
 | `rondine metrics <env> [--since 2h]` | Shows runs, failures, durations and queues, as each cloud measures them |
-| `rondine logs <env> [--since 2h] [--level error] [--trace <id>] [--follow]` | Shows the log lines of every target, in order of time |
+| `rondine logs <env> [--since 2h] [--level error] [--trace <id>] [--run <id>] [--follow]` | Shows the log lines of every target, in order of time |
 | `rondine jobs list <env>` | Shows the runs of long jobs; `show`, `again`, `cancel` and `clean` work on one |
 | `rondine workflows list <env>` | Shows the runs of durable workflows; `show`, `pause`, `resume`, `retry` and `cancel` work on one |
 | `rondine restore <env> --to "2026-12-28 14:00"` | Restores the tables, as they were then (UTC), into a new copy |
@@ -701,7 +701,7 @@ and uses what it writes. So half-finished work never reaches the tables, and a s
 Sizes are `small` (1 processor, 2 GB of memory; the default), `medium` (2 and 4 GB) and `large` (4 and 8 GB).
 
 `rondine up` creates what the jobs need, the image included, and `rondine down` deletes it. `rondine logs` shows the
-lines of the containers too. Some things to know:
+lines of the containers too, with `--run <id>` only those of one run. Some things to know:
 
 - **AWS**: the containers run in the default VPC of the region, with a public address for requests to the internet
   and no open ports.
