@@ -43,6 +43,29 @@ pub const REQUIRED_APIS: &[&str] = &[
     "monitoring.googleapis.com",
 ];
 
+/// Needed for models on Vertex AI only.
+const MODELS_API: &str = "aiplatform.googleapis.com";
+/// Google's own roles for models include far more, such as deleting data sets.
+const MODELS_ROLE: &str = "rondineModels";
+const MODELS_PERMISSION: &str = "aiplatform.endpoints.predict";
+
+fn models_role(x: &Target<'_>) -> String {
+    format!("projects/{}/roles/{MODELS_ROLE}", x.project)
+}
+
+/// Whether this environment chose a model on Vertex AI.
+fn uses_vertex(t: &TargetSpec, m: &ManifestSpec) -> bool {
+    m.models.iter().any(|model| {
+        let default = m.vars.iter().find(|v| v.name == model.var).and_then(|v| v.default.as_ref());
+        let setting = t.vars.get(&model.var).or(default);
+        setting.and_then(|s| rondine::hosted::parse(s)).is_some_and(|h| h.service == "vertex")
+    })
+}
+
+fn required_apis(t: &TargetSpec, m: &ManifestSpec) -> Vec<&'static str> {
+    REQUIRED_APIS.iter().copied().chain(uses_vertex(t, m).then_some(MODELS_API)).collect()
+}
+
 /// API base URLs (overridable, e.g. for a recording proxy).
 #[derive(Debug, Clone)]
 pub struct Apis {
@@ -337,6 +360,9 @@ pub(crate) fn service_env(x: &Target<'_>, m: &ManifestSpec) -> BTreeMap<String, 
     set("RONDINE_REGION".into(), t.target.clone());
     set("RONDINE_TARGET".into(), t.target.clone());
     set("RONDINE_GCP_PROJECT".into(), x.project.clone());
+    if uses_vertex(t, m) {
+        set("RONDINE_GCP_LOCATION".into(), t.region.clone());
+    }
     set("RONDINE_FIRESTORE_DATABASE".into(), x.n.database());
     for tb in &m.tables {
         set(format!("RONDINE_TABLE_{}", env_key(&tb.name)), x.n.collection(&tb.name));
@@ -450,7 +476,7 @@ enum FieldConfig {
 #[derive(Debug, Clone)]
 pub(crate) struct Grant {
     pub api: PolicyApi,
-    pub role: &'static str,
+    pub role: String,
     pub member: Member,
     pub what: String,
 }
@@ -462,14 +488,18 @@ pub(crate) fn desired_grants(c: &Clients, x: &Target<'_>, m: &ManifestSpec) -> V
     let events = Member::ServiceAccount(x.events_email());
     let pubsub = Member::ServiceAccount(x.pubsub_agent());
     let mut g = Vec::new();
-    let mut add = |api: PolicyApi, role: &'static str, member: &Member, what: String| {
-        g.push(Grant { api, role, member: member.clone(), what });
+    let mut add = |api: PolicyApi, role: &str, member: &Member, what: String| {
+        g.push(Grant { api, role: role.to_owned(), member: member.clone(), what });
     };
     let project = PolicyApi::Methods { resource_url: format!("{}/v1/projects/{}", a.resourcemanager, x.project) };
     let sa = |email: String| PolicyApi::Methods { resource_url: format!("{}/v1/projects/{}/serviceAccounts/{email}", a.iam, x.project) };
 
     // Firestore has no per-collection IAM; the database is the narrowest scope
     add(project.clone(), "roles/datastore.user", &runtime, "Firestore access".into());
+    if uses_vertex(x.t, m) {
+        // there is no IAM on single models
+        add(project.clone(), &models_role(x), &runtime, "models on Vertex AI".into());
+    }
     // signed URLs: signBlob for itself
     add(sa(x.runtime_email()), "roles/iam.serviceAccountTokenCreator", &runtime, "URL signing".into());
     if !m.change_handlers.is_empty() {
@@ -745,7 +775,7 @@ pub async fn plan(c: &Clients, t: &TargetSpec, m: &ManifestSpec, artifact_hash: 
     }
 
     let enabled = enabled_apis(c, &x).await?;
-    for api in REQUIRED_APIS.iter().filter(|a| !enabled.contains(**a)) {
+    for api in required_apis(t, m).into_iter().filter(|a| !enabled.contains(*a)) {
         steps.push(step("api", api, api, Change::Create));
     }
 
@@ -757,6 +787,11 @@ pub async fn plan(c: &Clients, t: &TargetSpec, m: &ManifestSpec, artifact_hash: 
             }
             None => steps.push(step("service account", role, &email, Change::Create)),
         }
+    }
+
+    if uses_vertex(t, m) {
+        let change = if usable(models_role_now(c, &x).await?.as_ref()) { Change::Keep } else { Change::Create };
+        steps.push(step("role", "models", &models_role(&x), change));
     }
 
     let db = database(c, &x).await?;
@@ -1195,11 +1230,45 @@ async fn ensure_repository(c: &Clients, x: &Target<'_>) -> Result<()> {
 }
 
 /// New service accounts take a moment to become visible to IAM; retry those errors briefly.
+async fn models_role_now(c: &Clients, x: &Target<'_>) -> Result<Option<Value>> {
+    get_opt(c, &format!("{}/v1/{}", c.apis.iam, models_role(x)), "get role").await
+}
+
+fn usable(role: Option<&Value>) -> bool {
+    role.is_some_and(|r| r["deleted"] != true)
+}
+
+/// The project's role for apps that use models. Google keeps a deleted role for some time, with its name.
+async fn ensure_models_role(c: &Clients, x: &Target<'_>, log: &(dyn Fn(String) + Sync)) -> Result<()> {
+    let now = models_role_now(c, x).await?;
+    if usable(now.as_ref()) {
+        return Ok(());
+    }
+    if now.is_some() {
+        c.rest.post(&format!("{}/v1/{}:undelete", c.apis.iam, models_role(x)), &json!({})).await.map_err(api_err("restore role"))?;
+    } else {
+        let body = json!({ "roleId": MODELS_ROLE, "role": {
+            "title": "Rondine: use models",
+            "description": "Lets apps deployed with Rondine ask models on Vertex AI",
+            "includedPermissions": [MODELS_PERMISSION],
+            "stage": "GA",
+        } });
+        create(c, &format!("{}/v1/projects/{}/roles", c.apis.iam, x.project), &body, "create role").await?;
+    }
+    log(format!("role {MODELS_ROLE}"));
+    Ok(())
+}
+
+async fn revoke_models(c: &Clients, x: &Target<'_>) -> Result<bool> {
+    let project = PolicyApi::Methods { resource_url: format!("{}/v1/projects/{}", c.apis.resourcemanager, x.project) };
+    revoke(&c.rest, &project, &models_role(x), &Member::ServiceAccount(x.runtime_email()), "remove access to models").await
+}
+
 async fn grant_all(c: &Clients, grants: &[Grant], log: &(dyn Fn(String) + Sync)) -> Result<()> {
     for g in grants {
         let mut attempt = 0;
         loop {
-            match grant(&c.rest, &g.api, g.role, &g.member, &format!("grant {} for {}", g.role, g.what)).await {
+            match grant(&c.rest, &g.api, &g.role, &g.member, &format!("grant {} for {}", g.role, g.what)).await {
                 Ok(changed) => {
                     if changed {
                         log(format!("iam {} → {} ({})", g.role, g.member.principal(), g.what));
@@ -1245,7 +1314,7 @@ pub async fn apply(c: &Clients, t: &TargetSpec, m: &ManifestSpec, artifact: &Art
 
     // APIs
     let enabled = enabled_apis(c, &x).await?;
-    let missing: Vec<&str> = REQUIRED_APIS.iter().copied().filter(|a| !enabled.contains(*a)).collect();
+    let missing: Vec<&str> = required_apis(t, m).into_iter().filter(|a| !enabled.contains(*a)).collect();
     // an API can keep answering "disabled" for a few minutes after it was enabled, also when an
     // earlier `up` enabled it
     let c = &Clients { rest: c.rest.waiting_for_apis(Duration::from_secs(300), Duration::from_secs(5)), apis: c.apis.clone() };
@@ -1364,6 +1433,11 @@ pub async fn apply(c: &Clients, t: &TargetSpec, m: &ManifestSpec, artifact: &Art
         if revoke(&c.rest, &service, "roles/run.invoker", &Member::AllUsers, "make the service private").await? {
             log("public access removed (private)".into());
         }
+    }
+    if uses_vertex(t, m) {
+        ensure_models_role(c, &x, log).await?;
+    } else if revoke_models(c, &x).await? {
+        log("access to models on Vertex AI removed".into());
     }
     grant_all(c, &desired_grants(c, &x, m), log).await?;
     if !m.change_handlers.is_empty() {
@@ -1597,7 +1671,8 @@ pub async fn down(c: &Clients, t: &TargetSpec, m: &ManifestSpec, delete_data: bo
         }
     }
     let project = PolicyApi::Methods { resource_url: format!("{}/v1/projects/{}", c.apis.resourcemanager, x.project) };
-    for (role, email) in [("roles/datastore.user", x.runtime_email()), ("roles/eventarc.eventReceiver", x.events_email())] {
+    let models = models_role(&x);
+    for (role, email) in [("roles/datastore.user", x.runtime_email()), (models.as_str(), x.runtime_email()), ("roles/eventarc.eventReceiver", x.events_email())] {
         if service_account(c, &x, &email).await?.is_some() {
             revoke(&c.rest, &project, role, &Member::ServiceAccount(email), "remove project grant").await?;
         }
@@ -1696,6 +1771,7 @@ mod tests {
     fn manifest() -> ManifestSpec {
         ManifestSpec {
             calls: vec![],
+            models: vec![],
             app: "orders".into(),
             tables: vec![
                 TableSpec { name: "orders".into(), indexes: vec![IndexSpec { name: "by_status".into() }] },
@@ -2061,7 +2137,7 @@ mod tests {
         assert!(secrets.iter().all(|u| u.contains("/secrets/orders-prod-gcp-us-")));
         // project-wide roles are limited to what has no narrower scope
         let project_roles: Vec<&str> =
-            grants.iter().filter(|g| matches!(&g.api, PolicyApi::Methods { resource_url } if resource_url.ends_with("/projects/acme-orders"))).map(|g| g.role).collect();
+            grants.iter().filter(|g| matches!(&g.api, PolicyApi::Methods { resource_url } if resource_url.ends_with("/projects/acme-orders"))).map(|g| g.role.as_str()).collect();
         assert_eq!(project_roles, ["roles/datastore.user", "roles/eventarc.eventReceiver"]);
         assert!(!grants.iter().any(|g| g.role.contains("owner") || g.role.contains("editor") || g.role.ends_with(".admin")));
         // the Pub/Sub service agent can dead-letter the consumed queue only
@@ -2070,6 +2146,62 @@ mod tests {
         // public invoker, plus the event invoker
         let invokers = grants.iter().filter(|g| g.role == "roles/run.invoker").map(|g| g.member.principal()).collect::<Vec<_>>();
         assert_eq!(invokers, ["allUsers", format!("serviceAccount:{}", x.events_email()).as_str()]);
+    }
+
+    #[test]
+    fn models_need_a_role_only_if_they_are_googles() {
+        let mut t = test_target("orders", "prod", "gcp-us");
+        let mut m = manifest();
+        m.vars.push(super::super::spec::VarSpec { name: "MODEL_A".into(), default: Some("anthropic:claude-opus-5-6".into()) });
+        m.models = vec![super::super::spec::ModelSpec { var: "MODEL_A".into() }];
+        let c = Clients::new(Arc::new(crate::rest::NoAuth));
+        let role = |t: &TargetSpec| desired_grants(&c, &target(t), &m).into_iter().find(|g| g.role.ends_with("rondineModels"));
+        assert!(role(&t).is_none() && !required_apis(&t, &m).contains(&MODELS_API));
+        assert!(!service_env(&target(&t), &m).contains_key("RONDINE_GCP_LOCATION"));
+
+        t.vars.insert("MODEL_A".into(), "vertex:eu/claude-opus-5-6".into());
+        let g = role(&t).unwrap();
+        assert_eq!((g.role.as_str(), g.member), ("projects/acme-orders/roles/rondineModels", Member::ServiceAccount(target(&t).runtime_email())));
+        assert!(required_apis(&t, &m).contains(&MODELS_API));
+        let b = crate::Bindings::from_vars(service_env(&target(&t), &m));
+        assert_eq!(b.location.as_deref(), Some("us-central1"));
+    }
+
+    #[tokio::test]
+    async fn the_role_for_models_is_created_once() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        // what the project has → the write that follows
+        for (now, write) in [
+            (None, Some("POST /v1/projects/acme-orders/roles HTTP/1.1")),
+            (Some(json!({ "deleted": true })), Some("POST /v1/projects/acme-orders/roles/rondineModels:undelete HTTP/1.1")),
+            (Some(json!({ "name": "r" })), None),
+        ] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let mut c = Clients::new(Arc::new(crate::rest::NoAuth));
+            c.apis.iam = format!("http://{}", listener.local_addr().unwrap());
+            let writes = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+            let seen = writes.clone();
+            tokio::spawn(async move {
+                while let Ok((mut socket, _)) = listener.accept().await {
+                    let mut buf = vec![0u8; 8192];
+                    let n = socket.read(&mut buf).await.unwrap_or(0);
+                    let line = String::from_utf8_lossy(&buf[..n]).lines().next().unwrap_or_default().to_owned();
+                    let get = line.starts_with("GET");
+                    if !get {
+                        seen.lock().unwrap().push(line);
+                    }
+                    let (status, body) = match &now {
+                        None if get => ("404 Not Found", "{}".to_owned()),
+                        Some(role) if get => ("200 OK", role.to_string()),
+                        _ => ("200 OK", "{}".to_owned()),
+                    };
+                    let _ = socket.write_all(format!("HTTP/1.1 {status}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len()).as_bytes()).await;
+                }
+            });
+            let t = test_target("orders", "prod", "gcp-us");
+            ensure_models_role(&c, &target(&t), &|_| {}).await.unwrap();
+            assert_eq!(writes.lock().unwrap().iter().map(String::as_str).collect::<Vec<_>>(), write.into_iter().collect::<Vec<_>>());
+        }
     }
 
     #[test]

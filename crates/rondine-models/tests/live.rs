@@ -5,11 +5,14 @@
 //!     cargo test -p rondine-models --test live -- --nocapture
 //! AWS_PROFILE=mine RONDINE_TEST_MODEL=bedrock:openai.gpt-oss-20b-1:0 \
 //!     cargo test -p rondine-models --test live -- --nocapture
+//! RONDINE_GCP_PROJECT=mine RONDINE_GCP_LOCATION=europe-west1 RONDINE_TEST_MODEL=vertex:gemini-3.8-flash \
+//!     cargo test -p rondine-models --test live -- --nocapture   # with gcloud's login
 //! ```
 
 use rondine::prelude::*;
 use rondine::ErrorKind;
 use rondine_aws::AwsPlatform;
+use rondine_gcp::{Bindings, GcpPlatform, Services};
 use rondine_local::LocalRuntime;
 use rondine_models::prelude::*;
 use serde_json::json;
@@ -35,6 +38,11 @@ async fn a_real_model() {
     let ctx = if setting.starts_with("bedrock:") {
         std::env::set_var(M.var(), &setting);
         Ctx::new(Arc::new(AwsPlatform::new(&rondine_aws::sdk_config().await, Default::default())))
+    } else if setting.starts_with("vertex:") {
+        std::env::set_var(M.var(), &setting);
+        let b = Bindings::from_env();
+        let services = Services { auth: rondine_gcp::provision::gcloud_token(), ..Services::production(&b) };
+        Ctx::new(Arc::new(GcpPlatform::new(b, services)))
     } else {
         // a wrong key first: it costs nothing, and must not be repeated
         let e = runtime("wrong").unwrap().ctx().model(M).user("Hi").await.unwrap_err();

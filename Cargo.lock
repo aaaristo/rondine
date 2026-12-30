@@ -3025,6 +3025,7 @@ dependencies = [
  "futures",
  "rondine",
  "rondine-aws",
+ "rondine-gcp",
  "rondine-local",
  "serde",
  "serde_json",

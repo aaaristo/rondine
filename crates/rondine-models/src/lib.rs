@@ -26,12 +26,18 @@
 //! | `openai:<model>` | OpenAI's Chat Completions and embeddings |
 //! | `openai:<model>@https://example.com/v1` | any service with the same API, such as a model on your own computer |
 //! | `bedrock:<model>` | a model on Amazon Bedrock, on AWS targets; needs no key |
+//! | `vertex:<model>`, `vertex:<location>/<model>` | a model on Google's Vertex AI, on Google Cloud targets; needs no key |
 //!
 //! **Models of the cloud itself** need no key: `rondine up` allows the app to use the ones its environment
 //! chose. They only work on that cloud, so other environments, such as the local one, choose another model.
 //! On Bedrock the model is its ID or the ID of an inference profile, `eu.anthropic.claude-opus-5-5`; a
 //! profile may send requests to other Regions. Set [`Ask::max_tokens`] there: without it, every request
 //! counts with the model's maximum against your quota.
+//!
+//! On Vertex AI the model is `gemini-3.8-flash`, `claude-opus-5-6`, or `publisher/model` for others. Without
+//! a location the request goes to the target's region, which doesn't have every model: the newer Claude
+//! models need `eu`, `us` or `global`. `global` may process a request anywhere. Google can't limit an app to
+//! single models, so there `rondine up` allows it to use all that the project has.
 //!
 //! [`Model::new`] has the default. An environment replaces it with the variable `MODEL_<NAME>`, here
 //! `.var("MODEL_ASSISTANT", "openai:..")`, and has its own value of the secret.

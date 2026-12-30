@@ -52,6 +52,16 @@ pub(super) fn request(ask: &Ask, setting: &Setting) -> Value {
     body
 }
 
+/// Vertex AI has the model in the address, and the version in the body.
+pub(super) fn on_vertex(ask: &Ask, setting: &Setting) -> Value {
+    let mut body = request(ask, setting);
+    if let Some(b) = body.as_object_mut() {
+        b.remove("model");
+        b.insert("anthropic_version".into(), VERSION.into());
+    }
+    body
+}
+
 #[derive(Default)]
 pub(super) struct Reply {
     /// The blocks as they came, and the JSON of a tool's input while it is written.

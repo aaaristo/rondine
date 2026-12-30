@@ -6,15 +6,30 @@ use crate::turn::{Part, Role, ToolCall};
 use rondine::{Error, Result};
 use serde_json::{json, Value};
 
+/// Gemini signs its tool calls, and refuses a conversation in which the signature is missing. It is kept in
+/// a [`Part::Opaque`] of this provider before the call, as `{"call": id, "extra_content": ..}`.
+const SIGNED: &str = "google";
+
 pub(super) fn request(ask: &Ask, setting: &Setting) -> Value {
     let mut messages: Vec<Value> = ask.system.iter().map(|s| json!({ "role": "system", "content": s })).collect();
     for turn in &ask.turns {
         let mut calls = Vec::new();
+        let signature = |id: &str| {
+            let block = turn.parts.iter().find_map(|p| match p {
+                Part::Opaque { provider, block } if provider == SIGNED && block["call"] == id => Some(block),
+                _ => None,
+            });
+            block.filter(|_| setting.signs_calls()).map(|b| b["extra_content"].clone())
+        };
         for part in &turn.parts {
             match part {
                 Part::ToolResult { id, content, .. } => messages.push(json!({ "role": "tool", "tool_call_id": id, "content": content })),
                 Part::ToolCall(c) => {
-                    calls.push(json!({ "id": c.id, "type": "function", "function": { "name": c.name, "arguments": c.input.to_string() } }));
+                    let mut call = json!({ "id": c.id, "type": "function", "function": { "name": c.name, "arguments": c.input.to_string() } });
+                    if let Some(s) = signature(&c.id) {
+                        call["extra_content"] = s;
+                    }
+                    calls.push(call);
                 }
                 Part::Text { .. } | Part::Opaque { .. } => {}
             }
@@ -59,6 +74,7 @@ struct Call {
     id: String,
     name: String,
     input: String,
+    extra: Option<Value>,
 }
 
 #[derive(Default)]
@@ -79,7 +95,7 @@ impl Reply {
         Reply { held: setting.service.map(|_| String::new()), ..Default::default() }
     }
 
-    /// Bedrock puts the reasoning of some models at the start of their text, as `<reasoning>..</reasoning>`.
+    /// Clouds put the reasoning of some models at the start of their text, as `<reasoning>..</reasoning>`.
     /// This returns what belongs to the answer.
     fn shown(&mut self, text: &str) -> String {
         let Some(held) = &mut self.held else { return text.to_owned() };
@@ -129,6 +145,9 @@ impl Assemble for Reply {
                     *field = v.to_owned();
                 }
             }
+            if c["extra_content"][SIGNED].is_object() {
+                call.extra = Some(c["extra_content"].clone());
+            }
             call.input.push_str(c["function"]["arguments"].as_str().unwrap_or_default());
         }
         if let Some(why) = choice["finish_reason"].as_str() {
@@ -156,6 +175,9 @@ impl Assemble for Reply {
         }
         if self.tools {
             for c in self.calls.drain(..) {
+                if let Some(extra) = c.extra {
+                    parts.push(Part::Opaque { provider: SIGNED.into(), block: json!({ "call": c.id, "extra_content": extra }) });
+                }
                 parts.push(Part::ToolCall(ToolCall { input: input(&c.input)?, id: c.id, name: c.name }));
             }
         }

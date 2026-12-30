@@ -46,14 +46,18 @@ impl Setting {
             if h.model.is_empty() || h.model.contains(char::is_whitespace) || h.model.contains("@http") {
                 return Err(wrong(format!("after `{}:` there has to be a model, without an address", h.service)));
             }
-            let (kind, base) = if h.model.contains("anthropic.") { (Kind::Anthropic, "/anthropic/v1") } else { (Kind::OpenAi, "/openai/v1") };
-            return Ok(Setting { kind, model: h.model.to_owned(), base: base.to_owned(), elsewhere: false, service: Some(h.service) });
+            let (kind, model, base) = match h.service {
+                "vertex" => vertex(h.model).ok_or_else(|| wrong("after the location there has to be a model".into()))?,
+                _ if h.model.contains("anthropic.") => (Kind::Anthropic, h.model.to_owned(), "/anthropic/v1".to_owned()),
+                _ => (Kind::OpenAi, h.model.to_owned(), "/openai/v1".to_owned()),
+            };
+            return Ok(Setting { kind, model, base, elsewhere: false, service: Some(h.service) });
         }
         let (provider, rest) = text.split_once(':').ok_or_else(|| wrong("there is no provider".into()))?;
         let (kind, own) = match provider {
             "anthropic" => (Kind::Anthropic, "https://api.anthropic.com/v1"),
             "openai" => (Kind::OpenAi, "https://api.openai.com/v1"),
-            _ => return Err(wrong(format!("the provider `{provider}` is not `anthropic`, `openai` or `bedrock`"))),
+            _ => return Err(wrong(format!("the provider `{provider}` is not `anthropic`, `openai`, `bedrock` or `vertex`"))),
         };
         // some model names contain `@`, for example for a date
         let at = rest.find("@https://").or_else(|| rest.find("@http://"));
@@ -72,6 +76,11 @@ impl Setting {
         }
     }
 
+    /// Whether the server gives tool calls a signature that it wants back.
+    fn signs_calls(&self) -> bool {
+        self.service == Some("vertex") || self.host().ends_with(".googleapis.com")
+    }
+
     fn host(&self) -> &str {
         let rest = self.base.split_once("://").map_or("", |(_, r)| r);
         rest.split(['/', ':']).next().unwrap_or_default()
@@ -80,6 +89,25 @@ impl Setting {
     fn name(&self) -> String {
         format!("{}:{}", self.service.unwrap_or(self.provider()), self.model)
     }
+}
+
+/// `location/model`, or only the model for the target's own region. The adapter puts its host and project in
+/// front of the path, and the region unless the path starts with a location.
+fn vertex(text: &str) -> Option<(Kind, String, String)> {
+    let region = |l: &str| l.contains('-') && l.ends_with(|c: char| c.is_ascii_digit()) && l.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-');
+    let (at, model) = match text.split_once('/') {
+        Some((l, model)) if ["global", "eu", "us"].contains(&l) || region(l) => (format!("/locations/{l}"), model),
+        _ => (String::new(), text),
+    };
+    if model.is_empty() {
+        return None;
+    }
+    if model.starts_with("claude-") {
+        return Some((Kind::Anthropic, model.to_owned(), format!("{at}/publishers/anthropic/models/{model}:streamRawPredict")));
+    }
+    // models of others have their publisher in front
+    let model = if model.contains('/') { model.to_owned() } else { format!("google/{model}") };
+    Some((Kind::OpenAi, model, format!("{at}/endpoints/openapi")))
 }
 
 /// Puts an answer together from the provider's events.
@@ -104,6 +132,8 @@ pub(crate) async fn stream(ask: Ask) -> Result<Answers> {
         return Err(Error::invalid("a question to a model has to end with something the user says"));
     }
     let (path, mut body, assemble): (_, _, Box<dyn Assemble>) = match setting.kind {
+        // the model's whole address
+        Kind::Anthropic if setting.service == Some("vertex") => ("", anthropic::on_vertex(&ask, &setting), Box::<anthropic::Reply>::default()),
         Kind::Anthropic => ("/messages", anthropic::request(&ask, &setting), Box::<anthropic::Reply>::default()),
         Kind::OpenAi => ("/chat/completions", openai::request(&ask, &setting), Box::new(openai::Reply::new(&setting))),
     };
@@ -215,7 +245,7 @@ async fn send(ctx: &Ctx, model: Model, setting: &Setting, path: &str, body: &Val
     let mut attempt = 1;
     loop {
         let mut req = ctx.fetch(Method::POST, format!("{}{path}", setting.base)).json(body).timeout(pause.min(MAX_FETCH_TIMEOUT));
-        if setting.kind == Kind::Anthropic {
+        if setting.kind == Kind::Anthropic && setting.service != Some("vertex") {
             req = req.header("anthropic-version", anthropic::VERSION);
         }
         if let Some(service) = setting.service {
@@ -250,7 +280,7 @@ async fn send(ctx: &Ctx, model: Model, setting: &Setting, path: &str, body: &Val
 /// `Unavailable` is worth another try. The rest is a mistake in the app or its settings, so what the provider
 /// says goes to the log and not to the app's users.
 fn refused(model: &str, status: StatusCode, body: &str) -> Error {
-    let why = serde_json::from_str::<Value>(body).ok().and_then(|v| v.get("error").map(reason)).unwrap_or_else(|| body.chars().take(300).collect());
+    let why = serde_json::from_str::<Value>(body).ok().and_then(|v| v.get("error").or_else(|| v.get(0)?.get("error")).map(reason)).unwrap_or_else(|| body.chars().take(300).collect());
     let text = format!("{model} answered {}: {why}", status.as_u16());
     match status.as_u16() {
         408 | 409 | 429 | 500.. => Error::unavailable(text),
@@ -285,7 +315,13 @@ mod tests {
         assert_eq!(s("anthropic:claude-opus-5-6").unwrap(), ("anthropic:claude-opus-5-6".into(), "https://api.anthropic.com/v1".into(), false));
         assert_eq!(s("openai:llama3.3:70b@http://localhost:11434/v1/").unwrap(), ("openai:llama3.3:70b".into(), "http://localhost:11434/v1".into(), true));
         assert_eq!(s("openai:a@20260101").unwrap().0, "openai:a@20260101");
-        for wrong in ["claude-opus-5-6", "mistral:x", "anthropic:", "openai:@https://example.com", "openai:a b"] {
+        let v = |t: &str| s(t).map(|(name, base, _)| (name, base)).unwrap();
+        let pair = |a: &str, b: &str| (a.to_owned(), b.to_owned());
+        assert_eq!(v("vertex:gemini-3.8-flash"), pair("vertex:google/gemini-3.8-flash", "/endpoints/openapi"));
+        assert_eq!(v("vertex:europe-west1/openai/gpt-oss-120b-maas"), pair("vertex:openai/gpt-oss-120b-maas", "/locations/europe-west1/endpoints/openapi"));
+        assert_eq!(v("vertex:openai/gpt-oss-120b-maas").1, "/endpoints/openapi");
+        assert_eq!(v("vertex:eu/claude-opus-5-6"), pair("vertex:claude-opus-5-6", "/locations/eu/publishers/anthropic/models/claude-opus-5-6:streamRawPredict"));
+        for wrong in ["vertex:", "vertex:eu/", "claude-opus-5-6", "mistral:x", "anthropic:", "openai:@https://example.com", "openai:a b"] {
             assert_eq!(s(wrong).unwrap_err().kind(), ErrorKind::Invalid, "{wrong}");
         }
     }

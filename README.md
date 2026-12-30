@@ -562,8 +562,14 @@ The setting is `provider:model`. The provider is `anthropic` or `openai`, and
 computer.
 
 On AWS, `bedrock:<model>` is a model on Amazon Bedrock. It needs no key: `rondine up` allows the app's role to use
-the model that the environment chose, and no other. If AWS asks you to accept a model's terms, do that first. A
-`bedrock:` model only works on AWS targets, so give your local environment another one. In an environment with
+the model that the environment chose, and no other. If AWS asks you to accept a model's terms, do that first.
+
+On Google Cloud, `vertex:<model>` is a model on Vertex AI, such as `vertex:gemini-3.8-flash`, also without a key.
+The request goes to the target's region. `vertex:eu/claude-opus-5-6` chooses another location: the newer Claude
+models are only in `eu`, `us` and `global`. Enable Claude models in Google's Model Garden first. Google has no
+access control for single models, so `rondine up` allows the app to use all that the project has.
+
+These models only work on their own cloud, so give your local environment another one. In an environment with
 several clouds, a target can have its own: `aws::target("aws-eu").var("MODEL_ASSISTANT", "bedrock:<model>")`.
 
 - `.stream()` gives the answer while the model writes it; `examples/chat` sends it on to the browser. When the

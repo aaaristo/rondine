@@ -6,7 +6,7 @@
 use serde::Serialize;
 
 /// The setting's prefix → the provider of the targets that have this service.
-const SERVICES: [(&str, &str); 1] = [("bedrock", "aws")];
+const SERVICES: [(&str, &str); 2] = [("bedrock", "aws"), ("vertex", "gcp")];
 
 /// A setting such as `bedrock:openai.gpt-oss-20b-1:0`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -52,6 +52,7 @@ mod tests {
     #[test]
     fn settings_and_keys() {
         assert_eq!(parse("bedrock:openai.gpt-oss-20b-1:0"), Some(Hosted { service: "bedrock", provider: "aws", model: "openai.gpt-oss-20b-1:0" }));
+        assert_eq!(parse("vertex:eu/claude-opus-5-6"), Some(Hosted { service: "vertex", provider: "gcp", model: "eu/claude-opus-5-6" }));
         assert_eq!(parse("anthropic:claude-opus-5-6"), None);
         let models = [("bedrock:a", Some("A")), ("bedrock:b", Some("SHARED")), ("openai:c", Some("SHARED")), ("bedrock:d", None)];
         assert_eq!(unneeded_keys(models), ["A"]);

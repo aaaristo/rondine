@@ -319,6 +319,67 @@ async fn bedrock() {
     let rt = LocalRuntime::builder(App::new("hosted").models([HOSTED])).build().unwrap();
     assert!(rt.ctx().model(HOSTED).user("?").await.unwrap_err().to_string().contains("only works in its own cloud"));
 }
+
+/// Gemini refuses a conversation in which the signature of a tool call is missing.
+#[tokio::test]
+async fn vertex() {
+    const HOSTED: Model = Model::new("hosted", "vertex:eu/gemini-3.8-flash");
+    let signature = json!({ "google": { "thought_signature": "c2ln" } });
+    let call = |i: u32, id: &str, city: &str| json!({ "index": i, "id": id, "type": "function", "function": { "name": "weather", "arguments": json!({ "city": city }).to_string() } });
+    let mut first = call(0, "c1", "Rome");
+    first["extra_content"] = signature.clone();
+    let wants = events(&[
+        json!({ "choices": [{ "index": 0, "delta": { "tool_calls": [first, call(1, "c2", "Oslo")] } }] }),
+        json!({ "choices": [{ "index": 0, "delta": {}, "finish_reason": "tool_calls" }] }),
+    ]);
+    let says = events(&[json!({ "choices": [{ "index": 0, "delta": { "content": "Rome" }, "finish_reason": "stop" }] })]);
+    let run = |setting: &'static str, replies: Vec<(u16, String)>| {
+        let seen = Seen::default();
+        let (requests, replies) = (seen.clone(), Arc::new(Mutex::new(replies.into_iter())));
+        let rt = LocalRuntime::builder(App::new("hosted").models([HOSTED]))
+            .var("MODEL_HOSTED", setting)
+            .fetch_handler(move |req| {
+                requests.lock().unwrap().push(req);
+                let (status, body) = replies.lock().unwrap().next().expect("one more answer");
+                async move { Ok(FetchResponse { status: StatusCode::from_u16(status).unwrap(), headers: HeaderMap::new(), body: body.into() }) }
+            })
+            .build()
+            .unwrap();
+        (rt, seen)
+    };
+
+    let (rt, seen) = run("vertex:eu/gemini-3.8-flash", vec![wants, says.clone()]);
+    let tool = Tool::new("weather", "The weather", json!({ "type": "object" }));
+    let (answer, turns) = rt.ctx().model(HOSTED).user("Where is it warmer?").tool(tool).run(3, |_| async { Ok("28".to_owned()) }).await.unwrap();
+    assert_eq!((answer.text().unwrap().as_str(), answer.model.as_str()), ("Rome", "vertex:google/gemini-3.8-flash"));
+    assert_eq!(seen.lock().unwrap()[0].url, "https://vertex.test/locations/eu/endpoints/openapi/chat/completions");
+    assert_eq!(body(&seen, 0)["model"], "google/gemini-3.8-flash");
+    let calls = &body(&seen, 1)["messages"][1]["tool_calls"];
+    assert_eq!((&calls[0]["extra_content"], calls[1].get("extra_content")), (&signature, None));
+
+    // the conversation is stored, and another provider goes on with it
+    let turns: Vec<Turn> = serde_json::from_str(&serde_json::to_string(&turns).unwrap()).unwrap();
+    let (rt, seen) = run("openai:gpt", vec![says]);
+    rt.ctx().model(HOSTED).turns(turns).user("Sure?").await.unwrap();
+    let sent = body(&seen, 0);
+    let calls = sent["messages"].as_array().unwrap().iter().find_map(|m| m.get("tool_calls")).unwrap();
+    assert!(calls[0]["id"] == "c1" && calls[0].get("extra_content").is_none(), "{calls}");
+
+    // Claude: the model is in the address, the version in the body
+    let (rt, seen) = run("vertex:claude-opus-5-6", vec![claude_says("hi")]);
+    assert_eq!(rt.ctx().model(HOSTED).user("?").await.unwrap().text().unwrap(), "hi");
+    let sent = seen.lock().unwrap()[0].clone();
+    let b = body(&seen, 0);
+    assert_eq!(sent.url, "https://vertex.test/publishers/anthropic/models/claude-opus-5-6:streamRawPredict");
+    assert!(sent.headers.get("anthropic-version").is_none() && b.get("model").is_none());
+    assert_eq!((&b["anthropic_version"], &b["stream"]), (&json!("2026-10-21"), &json!(true)));
+
+    // Google puts some errors in a list
+    let (rt, _) = run("vertex:gemini-x", vec![(404, json!([{ "error": { "code": 404, "message": "no such model" } }]).to_string())]);
+    let e = rt.ctx().model(HOSTED).user("?").await.unwrap_err().to_string();
+    assert!(e.contains("404: no such model"), "{e}");
+}
+
 const HOSTED_NAME: &str = "bedrock:openai.gpt-oss-20b-1:0";
 
 #[tokio::test]
