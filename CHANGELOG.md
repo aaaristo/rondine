@@ -8,28 +8,9 @@ All notable changes to this project are documented in this file. All crates shar
 
 ### Added
 
-- *(models)* language and embedding models, with a key or hosted by each cloud ([#21](https://github.com/aaaristo/rondine/pull/21))
-- *(workflows)* steps that run at most once, and a limit for parallel work ([#19](https://github.com/aaaristo/rondine/pull/19))
-- rondine workflows commands, memory and scaling per target, and longer requests ([#11](https://github.com/aaaristo/rondine/pull/11))
-- *(cloudflare)* rondine login signs in with cf, Cloudflare's new CLI ([#9](https://github.com/aaaristo/rondine/pull/9))
-- durable workflows, and Cloudflare deployments with a Wrangler login ([#8](https://github.com/aaaristo/rondine/pull/8))
-- rondine logs and metrics, and OpenTelemetry export ([#7](https://github.com/aaaristo/rondine/pull/7))
-- protect production data, CORS, static files, extensions and calls between apps ([#6](https://github.com/aaaristo/rondine/pull/6))
-- *(cli)* build once and deploy saved releases ([#3](https://github.com/aaaristo/rondine/pull/3))
-
-### Fixed
-
-- deploy to real AWS accounts, including with aws login ([#2](https://github.com/aaaristo/rondine/pull/2))
-
-### Other
-
-- add static files and prebuilt downloads to the roadmap
-- Google Cloud works on a real account
-- Azure works on a real account
-- Cloudflare works on a real account
-- explain portable limits with a diagram
-- Install from crates.io; absolute links in the README
-- one Rust backend for AWS, Azure, Google Cloud, Cloudflare and local
+- *(models)* language and embedding models, with a key or hosted by each cloud, in the new crate `rondine-models` ([#21](https://github.com/aaaristo/rondine/pull/21))
+- `ctx.fetch(..).stream()` gives an answer while it arrives ([#21](https://github.com/aaaristo/rondine/pull/21))
+- *(deploy)* `.var(..)` on a single target ([#21](https://github.com/aaaristo/rondine/pull/21))
 
 ## [0.0.9](https://github.com/aaaristo/rondine/compare/v0.0.8...v0.0.9) - 2026-12-29
 
