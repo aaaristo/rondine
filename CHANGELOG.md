@@ -8,14 +8,17 @@ All notable changes to this project are documented in this file. All crates shar
 
 ### Added
 
-- run a handler for every new file in a bucket, with #[on_upload] ([#28](https://github.com/aaaristo/rondine/pull/28))
-- upload large files in parts, and go on after an interruption ([#27](https://github.com/aaaristo/rondine/pull/27))
-- atomic patches and deletes in a batch, several kinds of documents in one table, encrypted fields ([#25](https://github.com/aaaristo/rondine/pull/25))
+- `#[on_upload]` runs a handler for every new file in a bucket, on every cloud ([#28](https://github.com/aaaristo/rondine/pull/28))
+- large files in parts: straight to the bucket with `upload(..)`, which goes on after an interruption, or from a handler with `writer(..)` ([#27](https://github.com/aaaristo/rondine/pull/27))
+- `Encrypted<T>` for fields that only the app can read. `rondine up` creates the key; without it the values are lost, also those in backups ([#25](https://github.com/aaaristo/rondine/pull/25))
+- `patch` and `delete_unchanged` in a batch ([#25](https://github.com/aaaristo/rondine/pull/25))
+- several kinds of documents in one table, with `#[derive(Entity)]` on an enum ([#25](https://github.com/aaaristo/rondine/pull/25))
 - *(models)* images, PDFs and text files as input ([#23](https://github.com/aaaristo/rondine/pull/23))
 
-### Other
+### Changed
 
-- split the largest files by topic ([#26](https://github.com/aaaristo/rondine/pull/26))
+- a document can be in a batch only once; twice is now an error on every target ([#25](https://github.com/aaaristo/rondine/pull/25))
+- *(local)* `rondine start` takes up to 100 MB through a presigned link, like the clouds ([#27](https://github.com/aaaristo/rondine/pull/27))
 
 ## [0.0.10](https://github.com/aaaristo/rondine/compare/v0.0.9...v0.0.10) - 2026-12-30
 
