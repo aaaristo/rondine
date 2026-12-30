@@ -60,6 +60,7 @@ pub mod rest;
 pub mod secrets;
 pub mod server;
 pub mod sign;
+mod vertex;
 
 pub use bindings::{env_key, Bindings, Endpoints};
 pub use docs::{decode_doc_id, doc_id};

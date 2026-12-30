@@ -1,0 +1,25 @@
+[package]
+name = "rondine-models"
+description = "Language and embedding models for Rondine apps: one API for text, tools, JSON and streaming, with the provider chosen per environment"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+readme.workspace = true
+keywords = ["llm", "ai", "embeddings", "serverless", "multi-cloud"]
+categories = ["api-bindings", "web-programming"]
+rust-version.workspace = true
+
+[dependencies]
+rondine.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+futures.workspace = true
+
+[dev-dependencies]
+# without a version, so that publishing doesn't need it
+rondine-local = { path = "../rondine-local" }
+rondine-aws = { path = "../rondine-aws" }
+rondine-azure = { path = "../rondine-azure" }
+rondine-gcp = { path = "../rondine-gcp", features = ["provision"] }
+tokio.workspace = true

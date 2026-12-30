@@ -154,6 +154,9 @@ impl Platform for AzurePlatform {
     fn fetch(&self, req: rondine::fetch::FetchRequest) -> rondine::BoxFuture<'static, rondine::Result<rondine::fetch::FetchResponse>> {
         rondine_fetch::fetch(req)
     }
+    fn fetch_stream(&self, req: rondine::fetch::FetchRequest) -> rondine::BoxFuture<'static, rondine::Result<rondine::fetch::FetchStream>> {
+        rondine_fetch::fetch_stream(req)
+    }
     /// `key:<secret>@<url>`: a request with a function key from the Key Vault.
     /// `entra:<client id>@<url>`: a request with a token of the managed identity for that app
     /// registration.
@@ -186,6 +189,15 @@ impl Platform for AzurePlatform {
                     rondine_fetch::fetch(req).await
                 }
                 _ => Ok(res),
+            }
+        })
+    }
+    fn authorize(&self, service: &str, req: rondine::fetch::FetchRequest) -> BoxFuture<'static, Result<rondine::fetch::FetchRequest>> {
+        let (credential, service) = (self.credential.clone(), service.to_owned());
+        Box::pin(async move {
+            match service.as_str() {
+                "foundry" => crate::foundry::authorized(req, &credential.token(crate::foundry::SCOPE).await?.token),
+                _ => Err(Error::internal(format!("Azure has no `{service}`"))),
             }
         })
     }
@@ -287,6 +299,7 @@ mod tests {
             body: Default::default(),
             timeout: Duration::from_secs(5),
             follow_redirects: false,
+            service: None,
         };
         let by_key = format!("key:rondine-call-billing@{}", called_app("x-functions-key: k-new").await);
         assert_eq!(p.call(&by_key, req()).await.unwrap().status, 200);

@@ -32,6 +32,8 @@ pub const DOCS_BINDING: &str = "RONDINE_DOCS";
 pub const INDEX_BINDING: &str = "RONDINE_INDEX";
 /// Default change-feed queue producer binding.
 pub const CHANGES_BINDING: &str = "RONDINE_CHANGES";
+/// Workers AI, for apps that use its models.
+pub const AI_BINDING: &str = "RONDINE_AI";
 /// Default secret binding holding the presigning key.
 pub const SIGNING_KEY_BINDING: &str = "RONDINE_SIGNING_KEY";
 /// The exported Durable Object class (its name is part of the script's migrations).

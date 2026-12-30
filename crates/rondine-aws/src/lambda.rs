@@ -349,6 +349,7 @@ mod tests {
                 body: body.to_vec().into(),
                 timeout: std::time::Duration::from_secs(1),
                 follow_redirects: false,
+                service: None,
             };
             let Ok(lambda_runtime::FunctionResponse::BufferedResponse(v)) = invoke(&app, &ctx, &Bindings::default(), None, call_event(&req)).await else {
                 panic!("not a buffered answer")

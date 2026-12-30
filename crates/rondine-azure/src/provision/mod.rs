@@ -43,6 +43,7 @@ mod arm;
 mod cron;
 mod logs;
 mod metrics;
+mod models;
 mod package;
 mod restore;
 mod spec;

@@ -317,3 +317,31 @@ fn memory_and_scaling() {
     assert!(errors(both())[0].contains("Cloudflare always has 128 MB"));
     assert_eq!(errors(both().memory_may_differ()), none);
 }
+
+#[test]
+fn models_of_a_cloud_only_work_there() {
+    use rondine::hosted::ModelInfo;
+    let app = App::new("shop").var_or("MODEL_ASSISTANT", "bedrock:some.model").secret("KEY").model_info(ModelInfo { var: "MODEL_ASSISTANT", key: Some("KEY") });
+    let aws = aws::target("aws-eu").account("1").region("eu-west-1");
+    let gcp = gcp::target("gcp-eu").project("acme").region("europe-west1");
+    let errs = |env: Env| check(&app.manifest(), &Environments::new().env("test", env));
+
+    // no key needed
+    assert_eq!(errs(Env::new().target(&aws)), Vec::<String>::new());
+    let wrong = errs(Env::new().target(local::target())).join("\n");
+    assert!(wrong.contains("target `local` has no `bedrock`: it is part of AWS"), "{wrong}");
+    assert_eq!(errs(Env::new().targets(targets![&aws, &gcp])).iter().filter(|e| e.contains("target `gcp-eu` has no `bedrock`")).count(), 1);
+
+    // every target can have its own
+    let own = Env::new().targets(targets![&aws, &gcp.clone().var("MODEL_ASSISTANT", "anthropic:claude-opus-5-6")]);
+    let missing = errs(own.clone()).join("\n");
+    assert!(missing.contains("does not provide the secret `KEY`") && !missing.contains("has no `bedrock`"), "{missing}");
+    assert!(!errs(own.clone().secret("KEY")).join("\n").contains("MODEL_ASSISTANT"));
+    let vars = &rondine_deploy::describe(&app, &Environments::new().env("test", own.var("MODEL_ASSISTANT", "bedrock:b"))).environments[0].extension_vars;
+    assert_eq!((vars["aws-eu"].len(), vars["gcp-eu"]["MODEL_ASSISTANT"].as_str()), (0, "anthropic:claude-opus-5-6"));
+    assert!(errs(Env::new().target(aws.clone().var("NOPE", "x"))).join("\n").contains("sets variable `NOPE` on target `aws-eu`"));
+
+    let other = || Env::new().target(local::target()).var("MODEL_ASSISTANT", "anthropic:claude-opus-5-6");
+    assert!(errs(other()).join("\n").contains("does not provide the secret `KEY`"));
+    assert_eq!(errs(other().secret("KEY")), Vec::<String>::new());
+}

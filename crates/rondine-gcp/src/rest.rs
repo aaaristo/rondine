@@ -257,6 +257,10 @@ impl Rest {
             .map_err(|e| ApiError { status: 0, code: "UNAUTHENTICATED".into(), message: format!("no access token: {}", e.message()) })
     }
 
+    pub(crate) async fn token(&self) -> Result<Option<String>> {
+        self.auth.token().await
+    }
+
     pub(crate) async fn authorize(&self, rb: reqwest::RequestBuilder) -> ApiResult<reqwest::RequestBuilder> {
         match self.auth.token().await {
             Ok(Some(t)) => Ok(rb.bearer_auth(t)),

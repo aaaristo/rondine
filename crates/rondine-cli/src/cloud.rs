@@ -452,7 +452,8 @@ fn load_built(release: &Release, dir: &std::path::Path, env: &Env<'_>) -> Result
     Ok(built)
 }
 
-fn extension_var<'a>(env: &'a Env<'_>, t: &Value, var: &str) -> Option<&'a str> {
+/// What the target has instead of the environment's value.
+fn target_var<'a>(env: &'a Env<'_>, t: &Value, var: &str) -> Option<&'a str> {
     env.json["extension_vars"][t["name"].as_str().unwrap_or_default()][var].as_str()
 }
 
@@ -466,14 +467,15 @@ fn check_release(release: &Release, app: &str, env: &Env<'_>) -> Result<(), Stri
     let list = |k: &str| release.manifest[k].as_array().cloned().unwrap_or_default();
     for v in list("vars") {
         let name = v["name"].as_str().unwrap_or_default();
-        let from_extensions =
-            !env.targets.is_empty() && env.targets.iter().all(|t| extension_var(env, t, name).is_some());
-        if v["default"].is_null() && env.json["vars"][name].is_null() && !from_extensions {
+        let from_targets =
+            !env.targets.is_empty() && env.targets.iter().all(|t| target_var(env, t, name).is_some());
+        if v["default"].is_null() && env.json["vars"][name].is_null() && !from_targets {
             return Err(format!("release {id} needs the variable `{name}`, which environment `{}` does not set", env.name));
         }
     }
     let provided = env.json["secrets"].as_array().cloned().unwrap_or_default();
-    for v in list("secrets") {
+    let needed = without_unneeded_keys(release.manifest.clone(), env);
+    for v in needed["secrets"].as_array().into_iter().flatten() {
         if !provided.contains(&v["name"]) {
             return Err(format!("release {id} needs the secret {}, which environment `{}` does not provide", v["name"], env.name));
         }
@@ -851,8 +853,30 @@ fn local_secrets(p: &Project) -> BTreeMap<String, String> {
     std::fs::read_to_string(local_secrets_path(p)).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default()
 }
 
-/// The manifest with the secrets that only the environment's telemetry needs.
-fn with_telemetry(mut manifest: Value, env: &Env<'_>) -> Value {
+/// The manifest without the keys of models that this environment doesn't use, because its cloud hosts the
+/// ones it chose. One that it provides anyway stays.
+fn without_unneeded_keys(mut manifest: Value, env: &Env<'_>) -> Value {
+    let list = |k: &str| manifest[k].as_array().cloned().unwrap_or_default();
+    let (vars, provided) = (list("vars"), env.json["secrets"].as_array().cloned().unwrap_or_default());
+    let mut chosen: Vec<(String, Option<String>)> = Vec::new();
+    for m in list("models") {
+        let var = m["var"].as_str().unwrap_or_default();
+        let default = vars.iter().find(|v| v["name"] == var).and_then(|v| v["default"].as_str()).unwrap_or_default();
+        for t in &env.targets {
+            let setting = target_var(env, t, var).or(env.json["vars"][var].as_str()).unwrap_or(default);
+            chosen.push((setting.to_owned(), m["key"].as_str().map(str::to_owned)));
+        }
+    }
+    let unneeded = rondine::hosted::unneeded_keys(chosen.iter().map(|(s, k)| (s.as_str(), k.as_deref())));
+    if let Some(secrets) = manifest["secrets"].as_array_mut() {
+        secrets.retain(|s| provided.contains(&s["name"]) || !s["name"].as_str().is_some_and(|n| unneeded.contains(&n)));
+    }
+    manifest
+}
+
+/// The manifest with exactly the secrets this environment needs, those of its telemetry included.
+fn with_telemetry(manifest: Value, env: &Env<'_>) -> Value {
+    let mut manifest = without_unneeded_keys(manifest, env);
     for name in env.json["telemetry"]["secret_headers"].as_object().into_iter().flat_map(|h| h.values()) {
         if let Some(have) = manifest["secrets"].as_array_mut().filter(|a| !a.iter().any(|s| s["name"] == *name)) {
             have.push(serde_json::json!({ "name": name }));
@@ -1487,5 +1511,25 @@ mod tests {
         assert!(check("other", full).is_err());
         assert!(check("x", serde_json::json!({ "vars": {}, "secrets": ["S"] })).unwrap_err().contains("variable `A`"));
         assert!(check("x", serde_json::json!({ "vars": { "A": "1" }, "secrets": [] })).unwrap_err().contains("secret"));
+    }
+
+    #[test]
+    fn a_model_of_the_cloud_needs_no_key() {
+        let manifest = serde_json::json!({
+            "vars": [{ "name": "MODEL_A", "default": "anthropic:x" }],
+            "secrets": [{ "name": "KEY" }, { "name": "S" }],
+            "models": [{ "var": "MODEL_A", "key": "KEY" }],
+        });
+        let target = serde_json::json!({ "name": "aws" });
+        let secrets = |json: Value| {
+            let env = Env { name: "e".into(), production: false, targets: vec![&target], leader: None, json: &json, local: false, root: Default::default() };
+            with_telemetry(manifest.clone(), &env)["secrets"].as_array().unwrap().iter().map(|s| s["name"].as_str().unwrap().to_owned()).collect::<Vec<_>>()
+        };
+        assert_eq!(secrets(serde_json::json!({ "vars": {}, "secrets": ["KEY", "S"] })), ["KEY", "S"]);
+        assert_eq!(secrets(serde_json::json!({ "vars": { "MODEL_A": "bedrock:y" }, "secrets": ["S"] })), ["S"]);
+        assert_eq!(secrets(serde_json::json!({ "vars": { "MODEL_A": "bedrock:y" }, "secrets": ["KEY", "S"] })), ["KEY", "S"]);
+        // the target's own value wins
+        let own = |model: &str| serde_json::json!({ "vars": { "MODEL_A": "openai:z" }, "extension_vars": { "aws": { "MODEL_A": model } }, "secrets": ["S"] });
+        assert_eq!((secrets(own("bedrock:y")), secrets(own("openai:y"))), (vec!["S".to_owned()], vec!["KEY".to_owned(), "S".to_owned()]));
     }
 }

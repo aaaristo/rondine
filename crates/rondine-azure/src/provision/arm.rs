@@ -73,7 +73,7 @@ impl Arm {
     }
 
     fn url(&self, path: &str, api: &str) -> String {
-        if path.starts_with("https://") {
+        if path.starts_with("https://") || path.starts_with(&self.endpoint) {
             return path.to_owned();
         }
         let sep = if path.contains('?') { '&' } else { '?' };

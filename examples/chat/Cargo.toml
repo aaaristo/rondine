@@ -1,0 +1,17 @@
+[package]
+name = "chat"
+description = "Example rondine app: a chat with a language model that streams its answers to the browser"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+rondine.workspace = true
+rondine-models.workspace = true
+serde.workspace = true
+
+[dev-dependencies]
+rondine-local.workspace = true
+tokio.workspace = true
+serde_json.workspace = true

@@ -417,6 +417,7 @@ impl Otel {
                     timeout: TIMEOUT,
                     // the key must not follow
                     follow_redirects: false,
+                    service: None,
                 };
                 all.push(async move { (signal, platform.fetch(req).await) });
             }

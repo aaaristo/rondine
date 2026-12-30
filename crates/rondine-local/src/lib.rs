@@ -1,6 +1,6 @@
 //! # rondine-local
 //!
-//! Runs a rondine [`App`](rondine::App) as one native process with nothing to install:
+//! Runs a rondine [`App`] as one native process with nothing to install:
 //! documents, the change feed, queues and schedule state live in SQLite, blobs on the
 //! filesystem. The same adapter runs fully in memory for tests and the conformance suite.
 //!

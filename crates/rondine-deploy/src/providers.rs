@@ -20,6 +20,12 @@ fn days(d: std::time::Duration) -> u32 {
 
 macro_rules! common_target_methods {
     () => {
+        /// Sets a variable for this target only, instead of the value that the environment has for all of
+        /// them. Useful for a model that only this cloud has.
+        pub fn var(mut self, name: &str, value: &str) -> Self {
+            self.vars.insert(name.to_owned(), value.to_owned());
+            self
+        }
         /// Sets up something Rondine doesn't know about, with `preview`, `up` and `down`
         /// (see [`crate::extension`]). Extensions are applied in the order they are added.
         pub fn extension(mut self, e: impl crate::Extension + 'static) -> Self {
@@ -84,6 +90,8 @@ pub mod aws {
         pub log_days: Option<u32>,
         /// Memory and scaling of the function.
         pub compute: Compute,
+        /// Variables that differ from the environment's.
+        pub vars: std::collections::BTreeMap<String, String>,
         pub extensions: Vec<ExtensionRef>,
     }
 
@@ -101,6 +109,7 @@ pub mod aws {
             secret_refs: Default::default(),
             log_days: None,
             compute: Compute::default(),
+            vars: Default::default(),
             extensions: Vec::new(),
         }
     }
@@ -233,6 +242,8 @@ pub mod azure {
         pub secret_refs: std::collections::BTreeMap<String, String>,
         /// Memory and scaling of the function.
         pub compute: Compute,
+        /// Variables that differ from the environment's.
+        pub vars: std::collections::BTreeMap<String, String>,
         pub extensions: Vec<ExtensionRef>,
     }
 
@@ -263,6 +274,7 @@ pub mod azure {
             bindings: Vec::new(),
             secret_refs: Default::default(),
             compute: Compute::default(),
+            vars: Default::default(),
             extensions: Vec::new(),
         }
     }
@@ -413,6 +425,8 @@ pub mod gcp {
         pub secret_refs: std::collections::BTreeMap<String, String>,
         /// Memory and scaling of the function.
         pub compute: Compute,
+        /// Variables that differ from the environment's.
+        pub vars: std::collections::BTreeMap<String, String>,
         pub extensions: Vec<ExtensionRef>,
     }
 
@@ -425,6 +439,7 @@ pub mod gcp {
             bindings: Vec::new(),
             secret_refs: Default::default(),
             compute: Compute::default(),
+            vars: Default::default(),
             extensions: Vec::new(),
         }
     }
@@ -479,11 +494,13 @@ pub mod cloudflare {
         pub name: String,
         pub account: Option<String>,
         pub bindings: Vec<Binding>,
+        /// Variables that differ from the environment's.
+        pub vars: std::collections::BTreeMap<String, String>,
         pub extensions: Vec<ExtensionRef>,
     }
 
     pub fn target(name: &str) -> CloudflareTarget {
-        CloudflareTarget { name: name.to_owned(), account: None, bindings: Vec::new(), extensions: Vec::new() }
+        CloudflareTarget { name: name.to_owned(), account: None, bindings: Vec::new(), vars: Default::default(), extensions: Vec::new() }
     }
 
     impl CloudflareTarget {

@@ -1,11 +1,11 @@
 use super::blobs::R2Blobs;
 use super::docs::PartitionDocs;
 use super::queues::CfQueues;
-use super::send::send;
+use super::send::{send, SendWrapper};
 use super::worker_err;
-use crate::bindings::{Bindings, BINDINGS_VAR};
+use crate::bindings::{Bindings, AI_BINDING, BINDINGS_VAR};
 use rondine::app::VarDescriptor;
-use rondine::fetch::{FetchRequest, FetchResponse};
+use rondine::fetch::{FetchRequest, FetchResponse, FetchStream};
 use rondine::http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
 use rondine::limits::MAX_FETCH_RESPONSE_BYTES;
 use futures::future::{select, Either};
@@ -17,22 +17,34 @@ use rondine::{BoxFuture, Error, Platform, Result, Timestamp};
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
+use wasm_bindgen::JsCast;
 use worker::Env;
 
 /// The host of requests that come through a service binding. Cloudflare only routes a script's own
 /// hosts to it, so a request from the internet can never carry this one.
 pub(crate) const INTERNAL_HOST: &str = "app.rondine.internal";
 
+/// Only names the model in messages: these requests never leave through `fetch`.
+const AI_ADDRESS: &str = "https://workers-ai.internal/";
+
+/// What a request goes through.
+enum Via {
+    Internet,
+    /// Another Worker of the same account.
+    Worker(worker::Fetcher),
+    /// The Workers AI binding. The path is the model, the body what the model gets.
+    Ai(js_sys::Object),
+}
+
 /// Outbound HTTP with the runtime's `fetch`: redirects followed, the whole exchange (headers
 /// and body) bounded by the request's timeout, which aborts it; network failures and timeouts
 /// are `Unavailable`; bodies over [`MAX_FETCH_RESPONSE_BYTES`] are `LimitExceeded`.
-/// With a `service`, the request goes to that Worker of the same account instead of the internet.
-async fn fetch(req: FetchRequest, service: Option<worker::Fetcher>) -> Result<FetchResponse> {
+async fn fetch(req: FetchRequest, via: Via) -> Result<FetchResponse> {
     let url = req.url.clone();
     let timeout = req.timeout;
     let controller = worker::AbortController::default();
     let signal = controller.signal();
-    let exchange = Box::pin(exchange(req, signal, service));
+    let exchange = Box::pin(exchange(req, signal, via));
     match select(exchange, worker::Delay::from(timeout)).await {
         Either::Left((res, _)) => res,
         Either::Right(_) => {
@@ -42,7 +54,45 @@ async fn fetch(req: FetchRequest, service: Option<worker::Fetcher>) -> Result<Fe
     }
 }
 
-async fn exchange(req: FetchRequest, signal: worker::AbortSignal, service: Option<worker::Fetcher>) -> Result<FetchResponse> {
+/// Ends the request when the app stops reading its answer.
+struct AbortOnDrop(Option<worker::AbortController>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        if let Some(c) = self.0.take() {
+            c.abort();
+        }
+    }
+}
+
+/// The same, returned when the answer starts. The core applies the timeouts and limits.
+async fn fetch_stream(req: FetchRequest, via: Via) -> Result<FetchStream> {
+    let what = format!("fetch {}", req.url);
+    let controller = worker::AbortController::default();
+    let signal = controller.signal();
+    let guard = AbortOnDrop(Some(controller));
+    let (status, headers, mut res) = start(req, signal, via).await?;
+    let chunks = match res.stream() {
+        Ok(s) => s,
+        Err(_) => return Ok(FetchResponse { status, headers, body: Default::default() }.into()),
+    };
+    let body = futures::stream::unfold(SendWrapper::new((chunks, guard)), move |mut state| {
+        let what = what.clone();
+        send(async move {
+            match state.0 .0.next().await {
+                Some(chunk) => Some((chunk.map(Into::into).map_err(|e| Error::unavailable(format!("{what}: {e}"))), state)),
+                None => {
+                    drop(state.0 .1 .0.take()); // complete, nothing to abort
+                    None
+                }
+            }
+        })
+    });
+    Ok(FetchStream { status, headers, body: Box::pin(body) })
+}
+
+/// Sends the request and waits until its answer starts.
+async fn start(req: FetchRequest, signal: worker::AbortSignal, via: Via) -> Result<(StatusCode, HeaderMap, worker::Response)> {
     let what = format!("fetch {}", req.url);
     let failed = |e: worker::Error| Error::unavailable(format!("{what}: {e}"));
     let headers = worker::Headers::new();
@@ -57,10 +107,11 @@ async fn exchange(req: FetchRequest, signal: worker::AbortSignal, service: Optio
     if !req.body.is_empty() {
         init.with_body(Some(js_sys::Uint8Array::from(&req.body[..]).into()));
     }
-    let request = worker::Request::new_with_init(&req.url, &init).map_err(|e| Error::invalid(format!("{what}: {e}")))?;
-    let mut res = match service {
-        Some(s) => s.fetch_request(request).await,
-        None => worker::Fetch::Request(request).send_with_signal(&signal).await,
+    let request = || worker::Request::new_with_init(&req.url, &init).map_err(|e| Error::invalid(format!("{what}: {e}")));
+    let res = match via {
+        Via::Worker(s) => s.fetch_request(request()?).await,
+        Via::Internet => worker::Fetch::Request(request()?).send_with_signal(&signal).await,
+        Via::Ai(ai) => run_model(&ai, &req).await,
     }
     .map_err(failed)?;
     let status = StatusCode::from_u16(res.status_code()).map_err(|e| Error::unavailable(format!("{what}: bad status: {e}")))?;
@@ -70,6 +121,26 @@ async fn exchange(req: FetchRequest, signal: worker::AbortSignal, service: Optio
             out_headers.append(k, v);
         }
     }
+    Ok((status, out_headers, res))
+}
+
+/// `env.AI.run(model, input, { returnRawResponse: true })`: with that option, errors come as a response with
+/// a status too, and a stream as it is.
+async fn run_model(ai: &js_sys::Object, req: &FetchRequest) -> worker::Result<worker::Response> {
+    let model = req.url.strip_prefix(AI_ADDRESS).unwrap_or_default();
+    let input = js_sys::JSON::parse(&String::from_utf8_lossy(&req.body))?;
+    let options = js_sys::Object::new();
+    js_sys::Reflect::set(&options, &"returnRawResponse".into(), &true.into())?;
+    let run: js_sys::Function = js_sys::Reflect::get(ai, &"run".into())?.dyn_into()?;
+    let answer: js_sys::Promise = run.call3(ai, &model.into(), &input, &options)?.dyn_into()?;
+    let res: worker::web_sys::Response = wasm_bindgen_futures::JsFuture::from(answer).await?.dyn_into()?;
+    Ok(res.into())
+}
+
+async fn exchange(req: FetchRequest, signal: worker::AbortSignal, via: Via) -> Result<FetchResponse> {
+    let what = format!("fetch {}", req.url);
+    let failed = |e: worker::Error| Error::unavailable(format!("{what}: {e}"));
+    let (status, out_headers, mut res) = start(req, signal, via).await?;
     let too_large = || Error::limit_exceeded(format!("{what}: response is larger than the portable 20 MB"));
     let declared = out_headers.get("content-length").and_then(|v| v.to_str().ok()).and_then(|v| v.parse::<usize>().ok());
     if declared.is_some_and(|n| n > MAX_FETCH_RESPONSE_BYTES) {
@@ -161,11 +232,34 @@ impl CloudflarePlatform {
     pub fn r2(&self) -> &Arc<R2Blobs> {
         &self.blobs
     }
+
+    fn via(&self, req: &FetchRequest) -> Result<Via> {
+        if req.service.is_none() {
+            return Ok(Via::Internet);
+        }
+        let binding = js_sys::Reflect::get(&self.env, &AI_BINDING.into()).ok().and_then(|b| b.dyn_into().ok());
+        binding.map(Via::Ai).ok_or_else(|| Error::internal(format!("the script has no `{AI_BINDING}` binding; run `rondine up`")))
+    }
 }
 
 impl Platform for CloudflarePlatform {
     fn fetch(&self, req: FetchRequest) -> BoxFuture<'static, Result<FetchResponse>> {
-        Box::pin(send(fetch(req, None)))
+        let via = self.via(&req);
+        Box::pin(send(async move { fetch(req, via?).await }))
+    }
+    fn fetch_stream(&self, req: FetchRequest) -> BoxFuture<'static, Result<FetchStream>> {
+        let via = self.via(&req);
+        Box::pin(send(async move { fetch_stream(req, via?).await }))
+    }
+    /// Workers AI needs no credentials: the request goes through a binding that only this script has.
+    fn authorize(&self, service: &str, mut req: FetchRequest) -> BoxFuture<'static, Result<FetchRequest>> {
+        let done = if service == "workers-ai" {
+            req.url = format!("{AI_ADDRESS}{}", req.url.trim_start_matches('/'));
+            Ok(req)
+        } else {
+            Err(Error::internal(format!("Cloudflare has no `{service}`")))
+        };
+        Box::pin(async move { done })
     }
     /// `service:<binding>`: a service binding, which only this script has.
     fn call(&self, address: &str, mut req: FetchRequest) -> BoxFuture<'static, Result<FetchResponse>> {
@@ -174,7 +268,7 @@ impl Platform for CloudflarePlatform {
             .ok_or_else(|| Error::internal(format!("unknown address `{address}`")))
             .and_then(|b| self.env.service(b).map_err(|e| Error::internal(format!("service binding `{b}`: {e}"))));
         req.url = format!("https://{INTERNAL_HOST}{}", req.url);
-        Box::pin(send(async move { fetch(req, Some(service?)).await }))
+        Box::pin(send(async move { fetch(req, Via::Worker(service?)).await }))
     }
     fn docs(&self) -> Arc<dyn DocStore> {
         self.docs.clone()

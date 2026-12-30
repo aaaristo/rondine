@@ -41,6 +41,8 @@ pub enum ScriptBinding {
     Queue { name: String, queue_name: String },
     /// Another Worker of the same account.
     Service { name: String, service: String },
+    /// Workers AI.
+    Ai { name: String },
 }
 
 impl ScriptBinding {
@@ -51,7 +53,8 @@ impl ScriptBinding {
             | ScriptBinding::D1 { name, .. }
             | ScriptBinding::R2Bucket { name, .. }
             | ScriptBinding::Queue { name, .. }
-            | ScriptBinding::Service { name, .. } => name,
+            | ScriptBinding::Service { name, .. }
+            | ScriptBinding::Ai { name } => name,
         }
     }
 }
@@ -181,6 +184,9 @@ pub fn config_bindings(t: &TargetSpec, m: &ManifestSpec, index_db: Option<&str>,
     if let Some(text) = rondine::calls::addresses(&m.calls, &t.callees, |app, _| format!("service:{}", service_binding(app))) {
         out.push(ScriptBinding::PlainText { name: rondine::calls::CALLS_VAR.into(), text });
     }
+    if uses_workers_ai(t, m) {
+        out.push(ScriptBinding::Ai { name: crate::bindings::AI_BINDING.into() });
+    }
     for name in rondine::log::SETTINGS {
         if let Some(value) = t.vars.get(name) {
             out.push(ScriptBinding::PlainText { name: name.into(), text: value.clone() });
@@ -196,6 +202,15 @@ pub fn config_bindings(t: &TargetSpec, m: &ManifestSpec, index_db: Option<&str>,
         out.push(ScriptBinding::PlainText { name: rondine::cors::ALLOWED_ORIGINS_VAR.into(), text: t.allowed_origins.join(" ") });
     }
     Ok(out)
+}
+
+/// Whether this target chose a model of Workers AI.
+fn uses_workers_ai(t: &TargetSpec, m: &ManifestSpec) -> bool {
+    m.models.iter().any(|model| {
+        let default = m.vars.iter().find(|v| v.name == model.var).and_then(|v| v.default.as_ref());
+        let setting = t.vars.get(&model.var).or(default);
+        setting.and_then(|s| rondine::hosted::parse(s)).is_some_and(|h| h.service == "workers-ai")
+    })
 }
 
 /// Hash of a binding list (configuration drift detection).
@@ -354,6 +369,7 @@ pub fn wrangler_toml(t: &TargetSpec, m: &ManifestSpec, main: &str, public_url: O
             ScriptBinding::Service { name, service } => {
                 s.push_str(&format!("\n[[services]]\nbinding = {}\nservice = {}\n", toml_str(name), toml_str(service)))
             }
+            ScriptBinding::Ai { name } => s.push_str(&format!("\n[ai]\nbinding = {}\n", toml_str(name))),
             ScriptBinding::DurableObjectNamespace { name, class_name } => s.push_str(&format!(
                 "\n[[durable_objects.bindings]]\nname = {}\nclass_name = {}\n\n[[migrations]]\ntag = {}\nnew_sqlite_classes = [{}]\n",
                 toml_str(name),
@@ -439,6 +455,22 @@ mod tests {
         assert!(find("APP_RATES").is_null());
         assert_eq!(find("RONDINE_CALLS")["text"], r#"{"pdf-maker":"service:APP_PDF_MAKER","rates":"https://rates.example.com"}"#);
         assert_eq!(find("RONDINE_PRIVATE")["text"], "1");
+    }
+
+    #[test]
+    fn workers_ai_is_bound_only_if_a_model_needs_it() {
+        let (mut t, mut m) = (sample_target(), sample_manifest());
+        let bound = |t: &TargetSpec, m: &ManifestSpec| {
+            let b = serde_json::to_value(config_bindings(t, m, Some("db"), None).unwrap()).unwrap();
+            b.as_array().unwrap().contains(&json!({ "type": "ai", "name": "RONDINE_AI" }))
+        };
+        assert!(!bound(&t, &m));
+        m.models.push(super::super::spec::ModelSpec { var: "MODEL_ASSISTANT".into() });
+        m.vars.push(super::super::spec::VarSpec { name: "MODEL_ASSISTANT".into(), default: Some("anthropic:claude-opus-5-6".into()) });
+        assert!(!bound(&t, &m));
+        t.vars.insert("MODEL_ASSISTANT".into(), "workers-ai:@cf/a/b".into());
+        assert!(bound(&t, &m));
+        assert!(wrangler_toml(&t, &m, "x.js", None).unwrap().contains("[ai]\nbinding = \"RONDINE_AI\""));
     }
 
     #[test]

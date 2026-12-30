@@ -254,6 +254,7 @@ mod tests {
     pub(crate) fn manifest() -> ManifestSpec {
         ManifestSpec {
             calls: vec![],
+            models: vec![],
             app: "orders".into(),
             tables: vec![],
             buckets: vec![],

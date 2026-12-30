@@ -46,6 +46,10 @@
 //! verified by the service); an Eventarc trigger on the outbox; and IAM bindings scoped to
 //! each resource. Firestore access cannot be scoped below the database, so the runtime
 //! account gets `roles/datastore.user` on the project.
+//!
+//! An app that uses models on Vertex AI also gets that API and the custom role `rondineModels`, whose only
+//! permission is to ask models. Google can't limit it to single models, so it is for all of the project's.
+//! Apps share the role, so `down` removes the access but leaves the role.
 
 use crate::rest::{enc, ApiResult, Rest};
 use rondine::{Error, Result};

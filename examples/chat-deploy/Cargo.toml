@@ -1,0 +1,11 @@
+[package]
+name = "chat-deploy"
+description = "Where the chat app runs"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+chat = { path = "../chat" }
+rondine-deploy.workspace = true

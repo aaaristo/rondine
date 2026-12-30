@@ -64,6 +64,7 @@ impl Endpoints {
 /// |---|---|
 /// | `RONDINE_REGION`, `RONDINE_TARGET` | origin of writes, target name |
 /// | `RONDINE_GCP_PROJECT` | project id (falls back to `GOOGLE_CLOUD_PROJECT`) |
+/// | `RONDINE_GCP_LOCATION` | the service's region, for models on Vertex AI (unset: the app uses none) |
 /// | `RONDINE_FIRESTORE_DATABASE` | database id, default `(default)` |
 /// | `RONDINE_TABLE_<NAME>` | Firestore collection id of a logical table |
 /// | `RONDINE_BUCKET_<NAME>` | Cloud Storage bucket |
@@ -85,6 +86,7 @@ pub struct Bindings {
     pub region: String,
     pub target: String,
     pub project: String,
+    pub location: Option<String>,
     pub database: String,
     pub tables: HashMap<String, String>,
     pub buckets: HashMap<String, String>,
@@ -133,6 +135,7 @@ impl Bindings {
             region: get("RONDINE_REGION").unwrap_or_else(|| "gcp".to_owned()),
             target: get("RONDINE_TARGET").unwrap_or_else(|| "gcp".to_owned()),
             project: get("RONDINE_GCP_PROJECT").or_else(|| get("GOOGLE_CLOUD_PROJECT")).unwrap_or_default(),
+            location: get("RONDINE_GCP_LOCATION"),
             database: get("RONDINE_FIRESTORE_DATABASE").unwrap_or_else(|| "(default)".to_owned()),
             outbox: get("RONDINE_OUTBOX"),
             change_tables: get("RONDINE_CHANGE_TABLES")

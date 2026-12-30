@@ -15,7 +15,7 @@ use crate::blob::{Blob, BlobInfo, BlobList, BlobRange, BlobStore, ByteRange, Pre
 use crate::ctx::Platform;
 use crate::entity::Meta;
 use crate::error::{Error, Result};
-use crate::fetch::{FetchRequest, FetchResponse};
+use crate::fetch::{FetchRequest, FetchResponse, FetchStream};
 use crate::http::{Body, HeaderMap, RawRequest, RawResponse};
 use crate::log::{Level, Line, Trace, LEVEL_VAR};
 use crate::otel::Otel;
@@ -343,6 +343,41 @@ fn origin(url: &str) -> String {
     format!("{scheme}://{}", host.rsplit('@').next().unwrap_or_default())
 }
 
+/// A streamed answer that is still arriving: writes its line when it ends or the app stops reading.
+struct Arriving {
+    w: Watch,
+    started: Timestamp,
+    req: FetchRequest,
+    done: Result<FetchResponse>,
+    size: usize,
+    /// The body, only if it is going to be logged.
+    kept: Vec<u8>,
+}
+
+impl Arriving {
+    fn chunk(&mut self, chunk: &Result<bytes::Bytes>) {
+        match chunk {
+            Ok(c) => {
+                self.size += c.len();
+                if self.w.hide.is_some() && self.size <= MAX_READ {
+                    self.kept.extend_from_slice(c);
+                }
+            }
+            Err(e) => self.done = Err(e.clone()),
+        }
+    }
+}
+
+impl Drop for Arriving {
+    fn drop(&mut self) {
+        if let Ok(res) = &mut self.done {
+            res.body = std::mem::take(&mut self.kept).into();
+        }
+        let line = self.w.line(format!("fetch {} {}", self.req.method, origin(&self.req.url)), "fetch", self.started).field("streamed", &true);
+        fetched(&self.w, line.field("bytes", &self.size), &self.req, &self.done);
+    }
+}
+
 fn fetched(w: &Watch, line: Line, req: &FetchRequest, done: &Result<FetchResponse>) {
     let kind = |h: &HeaderMap| h.get("content-type").and_then(|v| v.to_str().ok()).map(str::to_owned);
     let mut line = line.field("sent_bytes", &req.body.len());
@@ -350,7 +385,10 @@ fn fetched(w: &Watch, line: Line, req: &FetchRequest, done: &Result<FetchRespons
     line = w.contents(line, "headers", |h| h.headers(&req.headers));
     line = w.contents(line, "body", |h| h.body(&req.body, kind(&req.headers).as_deref()));
     if let Ok(res) = done {
-        line = line.field("status", &res.status.as_u16()).field("bytes", &res.body.len());
+        line = line.field("status", &res.status.as_u16());
+        if !line.fields.contains_key("bytes") {
+            line = line.field("bytes", &res.body.len());
+        }
         line = w.contents(line, "answer_headers", |h| h.headers(&res.headers));
         line = w.contents(line, "answer", |h| h.body(&res.body, kind(&res.headers).as_deref()));
     }
@@ -375,6 +413,30 @@ impl Platform for Watch {
             fetched(&w, w.line(format!("fetch {} {}", copy.method, origin(&copy.url)), "fetch", started), &copy, &done);
             done
         })
+    }
+    fn fetch_stream(&self, req: FetchRequest) -> BoxFuture<'static, Result<FetchStream>> {
+        let (w, started, copy) = (self.clone(), self.platform.now(), req.clone());
+        let sent = self.platform.fetch_stream(req);
+        Box::pin(async move {
+            let not_yet = Err(crate::Error::unavailable("no answer"));
+            let mut arriving = Arriving { w, started, req: copy, done: not_yet, size: 0, kept: Vec::new() };
+            let res = match sent.await {
+                Ok(res) => res,
+                Err(e) => {
+                    arriving.done = Err(e.clone());
+                    return Err(e);
+                }
+            };
+            arriving.done = Ok(FetchResponse { status: res.status, headers: res.headers.clone(), body: Default::default() });
+            let body = futures::StreamExt::map(res.body, move |chunk| {
+                arriving.chunk(&chunk);
+                chunk
+            });
+            Ok(FetchStream { status: res.status, headers: res.headers, body: Box::pin(body) })
+        })
+    }
+    fn authorize(&self, service: &str, req: FetchRequest) -> BoxFuture<'static, Result<FetchRequest>> {
+        self.platform.authorize(service, req)
     }
     fn call(&self, address: &str, req: FetchRequest) -> BoxFuture<'static, Result<FetchResponse>> {
         let (w, started, copy, to) = (self.clone(), self.platform.now(), req.clone(), address.to_owned());

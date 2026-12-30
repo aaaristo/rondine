@@ -20,6 +20,7 @@ mod blobs;
 mod bindings;
 mod docs;
 pub mod lambda;
+mod bedrock;
 mod platform;
 #[cfg(feature = "provision")]
 pub mod provision;

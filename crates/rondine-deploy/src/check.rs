@@ -124,7 +124,7 @@ pub fn check(manifest: &Manifest, envs: &Environments) -> Vec<String> {
                 errs.push(p(format!("sets variable `{var}`, which the app does not declare")));
             }
         }
-        let mut from_extensions = Vec::new();
+        let mut from_targets = Vec::new();
         for t in &env.targets {
             let mut ext_names = HashSet::new();
             for e in t.extensions() {
@@ -135,7 +135,10 @@ pub fn check(manifest: &Manifest, envs: &Environments) -> Vec<String> {
                     errs.push(p(format!("target `{}` has two extensions named `{}`", t.name(), e.name())));
                 }
             }
-            let mut provided = HashSet::new();
+            for var in t.vars().keys().filter(|var| !manifest.vars.iter().any(|v| v.name == **var)) {
+                errs.push(p(format!("sets variable `{var}` on target `{}`, which the app does not declare", t.name())));
+            }
+            let mut provided: HashSet<String> = t.vars().keys().cloned().collect();
             for (ext, var, _) in vars_of(&manifest.app, name, env, t) {
                 let who = format!("extension `{ext}` of target `{}` provides `{var}`", t.name());
                 if !manifest.vars.iter().any(|v| v.name == var) {
@@ -146,11 +149,11 @@ pub fn check(manifest: &Manifest, envs: &Environments) -> Vec<String> {
                 }
                 provided.insert(var);
             }
-            from_extensions.push(provided);
+            from_targets.push(provided);
         }
         for v in manifest.vars.iter().filter(|v| v.default.is_none()) {
-            let extensions_do = !from_extensions.is_empty() && from_extensions.iter().all(|p| p.contains(v.name));
-            if !env.vars.contains_key(v.name) && !extensions_do {
+            let targets_do = !from_targets.is_empty() && from_targets.iter().all(|p| p.contains(v.name));
+            if !env.vars.contains_key(v.name) && !targets_do {
                 errs.push(p(format!("does not set the required variable `{}`", v.name)));
             }
         }
@@ -163,7 +166,28 @@ pub fn check(manifest: &Manifest, envs: &Environments) -> Vec<String> {
                 errs.push(p(format!("provides secret `{s}`, which the app does not declare")));
             }
         }
-        for s in &manifest.secrets {
+        // each model's setting on each target
+        let mut chosen = Vec::new();
+        for m in &manifest.models {
+            let default = manifest.vars.iter().find(|v| v.name == m.var).and_then(|v| v.default).unwrap_or_default();
+            for t in &env.targets {
+                let from_extension = vars_of(&manifest.app, name, env, t).into_iter().find(|(_, var, _)| var == m.var).map(|(_, _, v)| v);
+                let setting = t.vars().get(m.var).or(env.vars.get(m.var)).cloned().or(from_extension).unwrap_or_else(|| default.to_owned());
+                if let Some(h) = rondine::hosted::parse(&setting).filter(|h| h.provider != t.provider()) {
+                    errs.push(p(format!(
+                        "`{}` is `{setting}`, but target `{}` has no `{}`: it is part of {}. Choose another model with `.var(\"{}\", ..)`, on the environment or on this target",
+                        m.var,
+                        t.name(),
+                        h.service,
+                        h.provider.to_uppercase(),
+                        m.var
+                    )));
+                }
+                chosen.push((setting, m.key));
+            }
+        }
+        let unneeded = rondine::hosted::unneeded_keys(chosen.iter().map(|(s, k)| (s.as_str(), *k)));
+        for s in manifest.secrets.iter().filter(|s| !unneeded.contains(&s.name)) {
             if !env.secrets.contains(s.name) {
                 errs.push(p(format!("does not provide the secret `{}` (add `.secret(\"{}\")`)", s.name, s.name)));
             }
