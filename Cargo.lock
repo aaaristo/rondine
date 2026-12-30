@@ -3005,6 +3005,7 @@ dependencies = [
  "async-trait",
  "futures",
  "rondine",
+ "rondine-jobs",
  "rondine-workflows",
  "serde",
  "serde_json",

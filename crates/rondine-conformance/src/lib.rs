@@ -17,6 +17,7 @@ mod docs;
 mod encrypted;
 mod fixtures;
 mod http;
+mod jobs;
 mod platform;
 mod queues;
 mod replication;
@@ -31,11 +32,13 @@ use fixtures::{arrived, item_changed, login_changed, ping, rn_child, rn_events, 
 pub use fixtures::{Bank, Files, Item, Login, OtherFiles, Ping, Seen};
 pub use http::check_http;
 use http::http_streaming;
+use jobs::*;
 use platform::*;
 use queues::*;
 use replication::*;
 use rondine::prelude::*;
 use rondine::ErrorKind;
+use rondine_jobs::prelude::*;
 use rondine_workflows::prelude::*;
 use std::future::Future;
 use std::sync::Arc;
@@ -135,6 +138,7 @@ pub fn app() -> App {
         .on_upload(arrived)
         .schedule(yearly)
         .workflows(workflows![rn_flow, rn_child])
+        .jobs(rondine_jobs::jobs![rn_job])
 }
 
 // -------------------------------------------------------------------- the suite
@@ -206,6 +210,7 @@ checks![
     fetch_outbound,
     docs_versions_monotonic,
     workflows,
+    jobs,
 ];
 
 /// Results of a suite run.
