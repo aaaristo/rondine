@@ -91,10 +91,10 @@ pub(crate) fn desired_grants(c: &Clients, x: &Target<'_>, m: &ManifestSpec) -> V
         let api = PolicyApi::ReadWithGet { resource_url: format!("{}/v1/{}", a.secretmanager, x.secret(&s.name).0) };
         add(api, "roles/secretmanager.secretAccessor", &runtime, format!("secret {}", s.name));
     }
-    for size in super::jobs::sizes(m) {
-        let job = PolicyApi::ReadWithGet { resource_url: super::jobs::url(c, x, size) };
-        add(job.clone(), "roles/run.jobsExecutorWithOverrides", &runtime, format!("{} jobs", size.name()));
-        add(job, "roles/run.viewer", &runtime, format!("{} jobs", size.name()));
+    for place in super::jobs::places(m) {
+        let job = PolicyApi::ReadWithGet { resource_url: super::jobs::url(c, x, &place) };
+        add(job.clone(), "roles/run.jobsExecutorWithOverrides", &runtime, format!("{place} jobs"));
+        add(job, "roles/run.viewer", &runtime, format!("{place} jobs"));
     }
     let service = PolicyApi::ReadWithGet { resource_url: format!("{}/v2/{}", a.run, x.service_name()) };
     // public: the app authenticates its own users; internal deliveries are verified in-process

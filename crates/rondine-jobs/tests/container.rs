@@ -11,8 +11,11 @@ use std::time::Duration;
 
 const LARGE: usize = 20 * 1024 * 1024;
 
-#[job]
+#[job(secrets)]
 async fn work(job: Job, mode: String) -> Result<usize> {
+    if mode == "secret" {
+        return Ok(job.secret("login").await?.len());
+    }
     if mode == "tidy" {
         job.create("started").await?.finish().await?;
         job.stopping().await;
@@ -84,10 +87,13 @@ async fn test() {
 
     let client = rt.ctx().job(work);
     client.start("copy", &"copy".to_owned()).await.unwrap();
+    client.start_plan("secret", work.input(&"secret".to_owned()).secret("login", "12345")).await.unwrap();
     client.start("abort", &"abort".to_owned()).await.unwrap();
     client.start("tidy", &"tidy".to_owned()).await.unwrap();
     let i = ended(&rt, "copy").await;
     assert_eq!((i.state, i.output, i.error), (State::Completed, Some(LARGE), None));
+    let i = ended(&rt, "secret").await;
+    assert_eq!((i.output, i.error), (Some(5), None));
     let i = ended(&rt, "abort").await;
     assert_eq!((i.state, i.files.len()), (State::Interrupted, 1), "{:?}", i.error);
 

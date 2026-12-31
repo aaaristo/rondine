@@ -745,6 +745,39 @@ async fn only_so_many_run_at_once() {
 }
 
 #[workflow]
+async fn each_result(wf: Wf, limit: usize) -> Result<Vec<String>> {
+    let steps = (0..5u64).map(|i| {
+        wf.step("part", move |s| async move {
+            did(&s, i);
+            match i {
+                1 => Err(Error::invalid("never")),
+                3 if s.attempt() < 3 => Err(Error::unavailable("later")),
+                _ => Ok(i),
+            }
+        })
+        .backoff(1.minutes(), 1.minutes())
+    });
+    let all = wf.all(steps).each().at_once(limit).await;
+    Ok(all.into_iter().map(|r| r.map_or_else(|e| e.message().to_owned(), |v| v.to_string())).collect())
+}
+
+#[tokio::test]
+async fn every_operation_has_a_result() {
+    let rt = runtime(App::new("flows").workflows(workflows![each_result]));
+    let c = client(&rt, each_result);
+    for limit in [1usize, 100] {
+        let id = format!("each-{limit}");
+        c.start(&id, &limit).await.unwrap();
+        pass(&rt, 40.minutes()).await;
+        let out = result(&rt, each_result, &id).await.1.unwrap();
+        assert_eq!(out[1], "never");
+        assert_eq!([&out[0], &out[2], &out[3], &out[4]], ["0", "2", "3", "4"], "{out:?}");
+        assert_eq!(done(&id).len(), 7, "{:?}", done(&id));
+        testing::replay(rt.ctx(), each_result, &c.history(&id).await.unwrap().unwrap()).await.unwrap();
+    }
+}
+
+#[workflow]
 async fn small(wf: Wf, n: u64) -> Result<u64> {
     wf.sleep("a while", 10.minutes()).await;
     Ok(n * 2)

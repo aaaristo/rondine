@@ -1,17 +1,17 @@
 //! What jobs need: a registry with the app's program as a container image, an identity that may load it, a
-//! Container Apps environment and a job for every size in use. The containers can't use the identity.
+//! Container Apps environment and a job for every size and base image in use. The containers can't use the identity.
 //!
 //! While no job runs, only the registry costs something.
 
 use super::permissions::{assign_role, roles};
 use super::resources::{check_owner, ensure_owned, tag_map, tags, Ids};
-use super::spec::{ManifestSpec, Names, TargetSpec};
+use super::spec::{JobSpec, ManifestSpec, Names, TargetSpec};
 use super::target::{step, Change, Clients, Step};
 use super::{logs, package::Artifact};
 use crate::auth::ARM_SCOPE;
 use crate::jobs::API;
 use crate::util::transport;
-use rondine::jobs::Size;
+use rondine::jobs::{base_key, Size};
 use rondine::{Error, Result};
 use serde_json::{json, Value};
 use std::time::Duration;
@@ -30,19 +30,27 @@ const CODE: &str = "rondine:code";
 /// The most that Container Apps takes, 68 years: Rondine ends jobs by itself.
 const LONGEST: i64 = 2_147_483_647;
 
-/// The sizes the app's jobs have.
-pub(super) fn sizes(m: &ManifestSpec) -> Vec<Size> {
-    Size::ALL.into_iter().filter(|s| m.jobs.iter().any(|j| j.size == *s)).collect()
+/// The names of the places that the app's jobs need.
+pub(super) fn places(m: &ManifestSpec) -> Vec<String> {
+    JobSpec::places(&m.jobs).iter().map(JobSpec::place).collect()
 }
 
 /// What the app may do with its own jobs: (scope, role).
 pub(super) fn roles(m: &ManifestSpec, ids: &Ids, n: &Names) -> Vec<(String, &'static str)> {
-    sizes(m).into_iter().map(|s| (ids.resource(JOBS, &n.job(s)), roles::JOBS_OPERATOR)).collect()
+    places(m).iter().map(|p| (ids.resource(JOBS, &n.job(p)), roles::JOBS_OPERATOR)).collect()
 }
 
-/// Every resource that jobs can need: (kind for people, type, name, size of a job).
-fn resources(n: &Names) -> Vec<(&'static str, &'static str, String, Option<Size>)> {
-    let mut all: Vec<_> = Size::ALL.into_iter().map(|s| ("job", JOBS, n.job(s), Some(s))).collect();
+/// Every resource that jobs need or have: (kind for people, type, name, place of a job).
+fn resources(n: &Names, wanted: &[String], inventory: &[Value]) -> Vec<(&'static str, &'static str, String, Option<String>)> {
+    let prefix = n.job_prefix();
+    let jobs = inventory.iter().filter(|r| r["type"].as_str().is_some_and(|k| k.eq_ignore_ascii_case(JOBS)));
+    let there = jobs.filter_map(|r| r["name"].as_str()?.strip_prefix(&prefix)).filter(|p| rondine::jobs::is_place(p)).map(str::to_owned);
+    let mut places: Vec<String> = wanted.iter().cloned().chain(there).collect();
+    // the plain ones from small to large, then those with a base
+    let order = |p: &String| (Size::ALL.iter().position(|s| s.name() == p).unwrap_or(9), p.clone());
+    places.sort_by_key(order);
+    places.dedup();
+    let mut all: Vec<_> = places.into_iter().map(|p| ("job", JOBS, n.job(&p), Some(p))).collect();
     all.push(("container environment", ENVIRONMENTS, n.jobs(), None));
     all.push(("registry", REGISTRIES, n.registry(), None));
     all.push(("identity", IDENTITIES, n.jobs(), None));
@@ -54,9 +62,9 @@ fn find<'a>(inventory: &'a [Value], kind: &str, name: &str) -> Option<&'a Value>
 }
 
 pub(super) fn plan(t: &TargetSpec, m: &ManifestSpec, n: &Names, inventory: &[Value], code: Option<&str>, steps: &mut Vec<Step>) -> Result<()> {
-    let wanted = sizes(m);
-    for (kind, arm_type, name, size) in resources(n) {
-        let want = size.map_or(!wanted.is_empty(), |s| wanted.contains(&s));
+    let wanted = places(m);
+    for (kind, arm_type, name, place) in resources(n, &wanted, inventory) {
+        let want = place.as_ref().map_or(!wanted.is_empty(), |p| wanted.contains(p));
         let found = find(inventory, arm_type, &name);
         if let Some(r) = found {
             check_owner(kind, &name, &tag_map(r), t)?;
@@ -65,10 +73,10 @@ pub(super) fn plan(t: &TargetSpec, m: &ManifestSpec, n: &Names, inventory: &[Val
             (false, None) => continue,
             (false, Some(_)) => Change::Delete,
             (true, None) => Change::Create,
-            (true, Some(r)) if size.is_some() && code.is_some_and(|c| tag_map(r).get(CODE).map(String::as_str) != Some(c)) => Change::Update("new code".into()),
+            (true, Some(r)) if place.is_some() && code.is_some_and(|c| tag_map(r).get(CODE).map(String::as_str) != Some(c)) => Change::Update("new code".into()),
             _ => Change::Keep,
         };
-        steps.push(step(kind, size.map_or("jobs", Size::name), &name, change));
+        steps.push(step(kind, place.as_deref().unwrap_or("jobs"), &name, change));
     }
     Ok(())
 }
@@ -170,7 +178,9 @@ async fn ensure_environment(c: &Clients, t: &TargetSpec, ids: &Ids, n: &Names, l
     }
 }
 
-async fn ensure_image(c: &Clients, t: &TargetSpec, ids: &Ids, n: &Names, tenant: &str, artifact: &Artifact) -> Result<String> {
+/// Returns the references of the images, one for each base.
+#[allow(clippy::too_many_arguments)]
+async fn ensure_images<'a>(c: &Clients, t: &TargetSpec, m: &'a ManifestSpec, ids: &Ids, n: &Names, tenant: &str, artifact: &Artifact, log: &(dyn Fn(String) + Sync)) -> Result<Vec<(Option<&'a str>, String)>> {
     let (registry, identity) = (ids.resource(REGISTRIES, &n.registry()), ids.resource(IDENTITIES, &n.jobs()));
     ensure_owned(c, t, "registry", &registry, API_REGISTRY, &n.registry()).await?;
     ensure_owned(c, t, "identity", &identity, API_IDENTITY, &n.jobs()).await?;
@@ -180,35 +190,45 @@ async fn ensure_image(c: &Clients, t: &TargetSpec, ids: &Ids, n: &Names, tenant:
     let principal = made["properties"]["principalId"].as_str().ok_or_else(|| Error::unavailable("the identity of the jobs has no ID"))?;
     assign_role(c, ids, &registry, roles::ACR_PULL, principal, "ServicePrincipal").await?;
 
-    let image = rondine_fetch::image::build(&artifact.binary, "amd64")?;
     let host = format!("{}.azurecr.io", n.registry());
-    let token = patiently(Duration::from_secs(5), || registry_token(c, &host, tenant)).await?;
-    rondine_fetch::image::push(&format!("{host}/{IMAGE}"), &format!("Bearer {token}"), &image, &artifact.hash).await
+    let mut all = Vec::new();
+    for base in JobSpec::bases(&m.jobs) {
+        let image = rondine_fetch::image::build_for_job(&artifact.binary, "amd64", base).await?;
+        if let Some(b) = &image.base {
+            log(format!("image {} ({} MB, copied the first time)", b.reference, b.bytes().div_ceil(1_000_000)));
+        }
+        let tag = base.map_or_else(|| artifact.hash.clone(), |b| format!("{}-{}", artifact.hash, base_key(b)));
+        let token = patiently(Duration::from_secs(5), || registry_token(c, &host, tenant)).await?;
+        let made = rondine_fetch::image::push(&format!("{host}/{IMAGE}"), &format!("Bearer {token}"), &image, &tag).await?;
+        log(format!("image {made}"));
+        all.push((base, made));
+    }
+    Ok(all)
 }
 
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn apply(c: &Clients, t: &TargetSpec, m: &ManifestSpec, ids: &Ids, n: &Names, tenant: &str, artifact: &Artifact, log: &(dyn Fn(String) + Sync)) -> Result<()> {
-    let wanted = sizes(m);
-    if wanted.is_empty() {
+    if m.jobs.is_empty() {
         return Ok(());
     }
-    let (image, ()) = tokio::try_join!(ensure_image(c, t, ids, n, tenant, artifact), ensure_environment(c, t, ids, n, log))?;
-    log(format!("image {image}"));
-    for size in wanted {
-        let path = ids.resource(JOBS, &n.job(size));
-        ensure_owned(c, t, "job", &path, API, &n.job(size)).await?;
-        let body = job_body(t, ids, n, size, &image, &artifact.hash);
+    let (images, ()) = tokio::try_join!(ensure_images(c, t, m, ids, n, tenant, artifact, log), ensure_environment(c, t, ids, n, log))?;
+    for job in JobSpec::places(&m.jobs) {
+        let name = n.job(&job.place());
+        let image = images.iter().find(|(b, _)| *b == job.base.as_deref()).map(|(_, i)| i).ok_or_else(|| Error::internal("a job without an image"))?;
+        let path = ids.resource(JOBS, &name);
+        ensure_owned(c, t, "job", &path, API, &name).await?;
+        let body = job_body(t, ids, n, job.size, image, &artifact.hash);
         // Azure looks at the image, for which the identity needs its new permission
         patiently(Duration::from_secs(15), || c.arm.put(&path, API, &body)).await?;
-        log(format!("jobs {}", n.job(size)));
+        log(format!("jobs {name}"));
     }
     Ok(())
 }
 
-/// Deletes the jobs of all sizes but `keep`, and the rest too if none is left.
-pub(super) async fn delete(c: &Clients, t: &TargetSpec, ids: &Ids, n: &Names, keep: &[Size], inventory: &[Value], log: &(dyn Fn(String) + Sync)) -> Result<()> {
-    for (kind, arm_type, name, size) in resources(n) {
-        let Some(found) = find(inventory, arm_type, &name).filter(|_| size.map_or(keep.is_empty(), |s| !keep.contains(&s))) else { continue };
+/// Deletes all jobs but those in the places `keep`, and the rest too if none is left.
+pub(super) async fn delete(c: &Clients, t: &TargetSpec, ids: &Ids, n: &Names, keep: &[String], inventory: &[Value], log: &(dyn Fn(String) + Sync)) -> Result<()> {
+    for (kind, arm_type, name, place) in resources(n, keep, inventory) {
+        let Some(found) = find(inventory, arm_type, &name).filter(|_| place.map_or(keep.is_empty(), |p| !keep.contains(&p))) else { continue };
         check_owner(kind, &name, &tag_map(found), t)?;
         let api = match arm_type {
             REGISTRIES => API_REGISTRY,
@@ -226,7 +246,6 @@ pub(super) async fn delete(c: &Clients, t: &TargetSpec, ids: &Ids, n: &Names, ke
 
 #[cfg(test)]
 mod tests {
-    use super::super::spec::JobSpec;
     use super::super::target::tests::{manifest, spec};
     use super::*;
 
@@ -241,13 +260,21 @@ mod tests {
             steps.iter().map(|s| format!("{} {}: {}", s.kind, s.logical, s.change)).collect::<Vec<_>>()
         };
         assert!(show(&m, &[]).is_empty(), "an app without jobs doesn't hear of them");
-        m.jobs = vec![JobSpec { size: Size::Large }];
+        m.jobs = vec![JobSpec { size: Size::Large, base: None }];
         assert_eq!(show(&m, &[]), ["job large: create", "container environment jobs: create", "registry jobs: create", "identity jobs: create"]);
 
         let mut old = tags(&t, "jobs");
         old[CODE] = json!("old");
-        let there: Vec<Value> = resources(&n).into_iter().filter(|r| r.3 != Some(Size::Medium)).map(|(_, k, name, _)| json!({ "type": k, "name": name, "tags": old })).collect();
+        let there: Vec<Value> = resources(&n, &["small".into(), "large".into()], &[]).into_iter().map(|(_, k, name, _)| json!({ "type": k, "name": name, "tags": old })).collect();
         assert_eq!(show(&m, &there), ["job small: delete", "job large: update (new code)", "container environment jobs: no change", "registry jobs: no change", "identity jobs: no change"]);
+        // the same size with a base image is another job
+        let mut based = m.clone();
+        let shot = JobSpec { size: Size::Large, base: Some("me/chrome@sha256:a".into()) };
+        based.jobs.push(shot.clone());
+        assert_eq!(show(&based, &there)[2], format!("job {}: create", shot.place()));
+        let mut more = there.clone();
+        more.push(json!({ "type": JOBS, "name": n.job(&shot.place()), "tags": old }));
+        assert_eq!(show(&m, &more)[2], format!("job {}: delete", shot.place()));
         m.jobs.clear();
         assert!(show(&m, &there).iter().all(|s| s.ends_with("delete")));
     }
@@ -264,11 +291,11 @@ mod tests {
         assert!(environment_body(&t, false)["properties"]["appLogsConfiguration"]["destination"].is_null());
 
         let mut m = manifest();
-        m.jobs = vec![JobSpec { size: Size::Small }, JobSpec { size: Size::Small }];
+        m.jobs = vec![JobSpec { size: Size::Small, base: None }, JobSpec { size: Size::Small, base: None }];
         let mine = roles(&m, &ids, &n);
         assert!(mine.len() == 1 && mine[0].0.ends_with("/providers/Microsoft.App/jobs/orders-prod-azure-eu-small"), "{mine:?}");
         let settings = super::super::function::app_settings(&t, &n, &m, &Default::default(), None);
         let account = t.account.clone().unwrap();
-        assert_eq!(format!("{}small", settings[crate::jobs::JOBS_VAR]), format!("https://management.azure.com{}", Ids::new(&account, &n).resource(JOBS, &n.job(Size::Small))));
+        assert_eq!(format!("{}small", settings[crate::jobs::JOBS_VAR]), format!("https://management.azure.com{}", Ids::new(&account, &n).resource(JOBS, &n.job("small"))));
     }
 }

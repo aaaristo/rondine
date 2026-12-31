@@ -346,6 +346,23 @@ fn models_of_a_cloud_only_work_there() {
     assert_eq!(errs(other().secret("KEY")), Vec::<String>::new());
 }
 
+#[test]
+fn base_images_of_jobs() {
+    use rondine::jobs::{JobDef, JobDescriptor, Size};
+    let job = |name, base| JobDef { info: JobDescriptor { name, size: Size::Small, base }, run: std::sync::Arc::new(|_| Box::pin(async {})) };
+    let envs = Environments::new().env("dev", Env::new().target(local::target()));
+    let errors = |bases: &[&'static str]| {
+        let names = ["one", "two"];
+        let app = bases.iter().zip(names).fold(app(), |a, (b, name)| a.job(job(name, Some(*b)))).job(job("plain", None));
+        check(&app.manifest(), &envs)
+    };
+    let a = "me/chrome@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let b = "docker.io/me/chrome@sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    assert_eq!(errors(&[a, a]), Vec::<String>::new());
+    assert!(errors(&["me/chrome:1"])[0].contains("rondine jobs image me/chrome:1"));
+    assert!(errors(&[a, b])[0].contains("different versions of the image docker.io/me/chrome"));
+}
+
 /// The `rondine` command reads these names.
 #[test]
 fn cpu_settings_of_google_cloud() {

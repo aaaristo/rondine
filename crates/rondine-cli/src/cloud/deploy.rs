@@ -32,6 +32,10 @@ pub(super) fn preview_or_up(rt: &tokio::runtime::Runtime, p: &Project, d: &Value
         _ => None,
     };
     rt.block_on(async {
+        crate::images::check(&release.manifest, env.targets.iter().filter_map(|t| t["provider"].as_str())).await?;
+        for n in crate::images::notes(&release.manifest).await {
+            println!("  note: {n}");
+        }
         let mut plans = Vec::new();
         for t in &env.targets {
             let mut ctx = target_ctx(app, env, t, built.assets.clone()).await?;

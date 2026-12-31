@@ -643,7 +643,8 @@ same on every target and in tests, where you control the clock.
 
 - `wf.step(name, ..)` tries again after temporary errors: 8 times by default, or `.attempts(3)`,
   `.backoff(first, longest)`, `.timeout(d)`. `wf.all(steps)` runs several at the same time,
-  and `wf.all(steps).at_once(20)` no more than 20 of them. Children work too.
+  and `wf.all(steps).at_once(20)` no more than 20 of them. Children work too. The first error ends the waiting;
+  `wf.all(steps).each()` waits for all and returns a `Vec` with a `Result` for each.
 - `wf.step(name, ..).at_most_once()` is for what must never be repeated silently: see below.
 - `wf.sleep(name, 30.days())`, `wf.event::<T>(name)`, and `wf.child(other_workflow, id, &input)`.
 - `return wf.restart(&state)` starts again with an empty history, for workflows that run for years.
@@ -749,6 +750,7 @@ ctx.job(clean).start_plan("import-2026-12", clean.input(&options).file_in("expor
 **Files in, files out.** A job has no access to tables, queues or buckets. The app names the files it reads,
 and uses what it writes. So half-finished work never reaches the tables, and a second try does the same work.
 
+- Another program next to yours, such as a browser: see [Other programs](#other-programs-in-a-job).
 - Sizes: `small` (1 processor, 2 GB, the default), `medium` (2 and 4 GB) and `large` (4 and 8 GB).
 - An output file appears when it is finished: in the place given with `.file_out(name, &file)`, or else in the
   bucket `jobs` until `ctx.job(clean).clean_up(id)` deletes it.
@@ -772,6 +774,58 @@ lines of the containers too, with `--run <id>` only those of one run. Some thing
   time to work everywhere.
 - **Cloudflare**: needs the Workers Paid plan. The first deployment with jobs can take some minutes longer. An API
   token of your own needs the permission "Workers Containers Write".
+
+### Other programs in a job
+
+A browser, ffmpeg or LibreOffice comes from a public container image that has it. Rondine adds your program to that
+image and copies it into your cloud's registry; you need no Docker:
+
+```rust
+#[job(size = "medium", base = "docker.io/chromedp/headless-shell@sha256:4e0b...")]
+async fn screenshot(job: Job, page: Page) -> Result<()> {
+    let mut chrome = std::process::Command::new("headless-shell")
+        .args(["--no-sandbox", "--remote-debugging-port=9222"])
+        .spawn()
+        .map_err(|e| Error::internal(format!("start Chrome: {e}")))?;
+    ..
+}
+```
+
+- `rondine jobs image docker.io/chromedp/headless-shell:latest` shows the digest to write there. An image never
+  changes by itself, so security updates need a new digest: `rondine preview` says so when an image is older than 30 days.
+- Use the digest that this command shows: it stands for the versions for both kinds of processors. AWS runs arm64,
+  the other clouds amd64, and an image without the version for your cloud is refused before anything changes.
+- The environment, the folder and the user of the image stay as they are. Many images run as root.
+- Jobs with the same image have to name the same digest. Different images are fine, also in one app.
+- The first deployment copies the whole image from the internet through your computer, later ones only your program.
+- `rondine start` and tests don't use the image, but the programs that are installed on your computer.
+- On Google Cloud, files that the other program writes count towards the memory of the job.
+
+### Secrets in a job
+
+```rust
+#[job(secrets)]
+async fn sign_in(job: Job, shop: Shop) -> Result<()> {
+    let password = job.secret("login").await?;
+    let smtp = job.secret("SMTP_PASSWORD").await?;
+    ..
+}
+
+let plan = sign_in.input(&shop).secret("login", customer.password.expose()).app_secret("SMTP_PASSWORD");
+ctx.job(sign_in).start_plan(id, plan).await?;
+```
+
+- `.app_secret(name)` passes on a secret of the app, declared with `App::secret`. `.secret(name, value)` is for anything else,
+  such as a password of a customer. The job has to be marked with `#[job(secrets)]` for that, because the value is stored,
+  [encrypted](#encrypted-fields), until the run is over.
+- In a workflow use `.secret_from(name, |ctx| async move { .. })`, which reads the value when the job starts. A workflow saves
+  the results of its steps as they are, so a secret must never be one.
+- The app encrypts the values for the one container that asks. They are never in its settings, in a file or a log as plain
+  text, and the container gets no access to your secret store.
+- A run that has ended has no secrets any more: start it again with `ctx.job(sign_in).again_with(id, plan)`.
+- What the job does with a secret is up to you: don't log it, and don't put it into a checkpoint, a result or a file.
+- Who can read the settings of a starting container in your cloud account, or write to the bucket `jobs`, could ask in
+  its place. If they are faster than the container, they get the secrets; the job then fails and the app logs an error.
 
 In a workflow, one line runs a job and waits for it, for hours if needed, while the workflow itself doesn't run:
 

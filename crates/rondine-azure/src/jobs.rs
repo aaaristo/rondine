@@ -1,15 +1,16 @@
-//! Jobs as executions of Container Apps jobs, of which there is one per size, all with the program of the function.
+//! Jobs as executions of Container Apps jobs, of which there is one per size and base image, all with the program
+//! of the function.
 
 use crate::auth::{Credential, ARM_SCOPE};
 use crate::util::transport;
 use async_trait::async_trait;
 use reqwest::Method;
-use rondine::jobs::{ContainerState, JobRunner, JobStart};
+use rondine::jobs::{place, ContainerState, JobRunner, JobStart};
 use rondine::{Error, Result};
 use serde_json::{json, Value};
 use std::time::Duration;
 
-/// The variable with the start of the addresses of the Container Apps jobs; the size follows.
+/// The variable with the start of the addresses of the Container Apps jobs; the place follows.
 pub(crate) const JOBS_VAR: &str = "RONDINE_JOBS";
 pub(crate) const API: &str = "2026-07-01";
 
@@ -79,21 +80,21 @@ impl ContainerJobs {
     }
 }
 
-/// `<size>/<execution>`
+/// `<place>/<execution>`
 fn path(handle: &str) -> Result<String> {
-    let (size, name) = handle.split_once('/').ok_or_else(|| Error::invalid("not a job of Container Apps"))?;
-    Ok(format!("{size}/executions/{name}"))
+    let (place, name) = handle.split_once('/').ok_or_else(|| Error::invalid("not a job of Container Apps"))?;
+    Ok(format!("{place}/executions/{name}"))
 }
 
 #[async_trait]
 impl JobRunner for ContainerJobs {
     async fn start(&self, start: JobStart) -> Result<String> {
-        let (what, size) = ("start a Container Apps job", start.size.name());
-        let missing = || Error::not_found("there is no Container Apps job for this size; run `rondine up` again");
-        let job = self.ask(what, Method::GET, size, None).await?.ok_or_else(missing)?;
-        let started = self.ask(what, Method::POST, &format!("{size}/start"), Some(&request(&job, &start)?)).await?.ok_or_else(missing)?;
+        let (what, place) = ("start a Container Apps job", place(start.size, start.base.as_deref()));
+        let missing = || Error::not_found("there is no Container Apps job for this size and image; run `rondine up` again");
+        let job = self.ask(what, Method::GET, &place, None).await?.ok_or_else(missing)?;
+        let started = self.ask(what, Method::POST, &format!("{place}/start"), Some(&request(&job, &start)?)).await?.ok_or_else(missing)?;
         let name = started["name"].as_str().ok_or_else(|| Error::unavailable("Container Apps did not say what it started"))?;
-        Ok(format!("{size}/{name}"))
+        Ok(format!("{place}/{name}"))
     }
 
     async fn state(&self, handle: &str) -> Result<ContainerState> {
@@ -133,7 +134,7 @@ mod tests {
     #[test]
     fn requests() {
         let job = json!({ "properties": { "template": { "containers": [{ "name": "job", "image": "r/app@sha256:a", "resources": { "cpu": 2.0, "memory": "4Gi", "ephemeralStorage": "4Gi" } }] } } });
-        let start = JobStart { job: "clean".into(), token: "t".into(), size: rondine::jobs::Size::Medium, env: [("A".to_owned(), "1".to_owned())].into() };
+        let start = JobStart { job: "clean".into(), token: "t".into(), size: rondine::jobs::Size::Medium, base: None, env: [("A".to_owned(), "1".to_owned())].into() };
         let want = json!({ "containers": [{ "name": "job", "image": "r/app@sha256:a", "resources": { "cpu": 2.0, "memory": "4Gi" }, "env": [{ "name": "A", "value": "1" }] }] });
         assert_eq!(request(&job, &start).unwrap(), want);
         assert!(request(&json!({}), &start).is_err());

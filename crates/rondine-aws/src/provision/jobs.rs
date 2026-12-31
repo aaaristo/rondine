@@ -4,7 +4,7 @@
 //! All of it costs nothing while no job runs, except for the storage of the images.
 
 use super::permissions::{delete_role, ensure_role, role_arn};
-use super::spec::{ManifestSpec, Names, TargetSpec};
+use super::spec::{JobSpec, ManifestSpec, Names, TargetSpec};
 use super::target::{check_owner, step, Artifact, Change, Clients, Step};
 use super::{logs, Tags};
 use crate::jobs::{call, post, Place, Refused, CONTAINER};
@@ -17,8 +17,8 @@ use std::time::Duration;
 const TASKS_TRUST: &str = r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":{"Service":"ecs-tasks.amazonaws.com"},"Action":"sts:AssumeRole"}]}"#;
 /// The tag with the hash of the program.
 const CODE: &str = "rondine:code";
-/// Older images are deleted by the registry.
-const KEEP_IMAGES: u32 = 10;
+/// Of how many deployments the registry keeps the images.
+const KEEP_IMAGES: usize = 10;
 /// How long a program gets to end after it was asked to; the most that Fargate allows.
 const STOP_SECS: u32 = 120;
 
@@ -54,10 +54,11 @@ fn tags_in(v: &Value) -> HashMap<String, String> {
 }
 
 /// The statements that let the app start, watch and stop its own jobs.
-pub(super) fn statements(region: &str, account: &str, n: &Names) -> Vec<Value> {
+pub(super) fn statements(region: &str, account: &str, n: &Names, m: &ManifestSpec) -> Vec<Value> {
     let (arn, name) = (|rest: String| format!("arn:aws:ecs:{region}:{account}:{rest}"), n.jobs());
+    let families: Vec<String> = JobSpec::bases(&m.jobs).into_iter().map(|b| arn(format!("task-definition/{}:*", n.jobs_on(b)))).collect();
     vec![
-        json!({ "Effect": "Allow", "Action": "ecs:RunTask", "Resource": arn(format!("task-definition/{name}:*")), "Condition": { "ArnEquals": { "ecs:cluster": arn(format!("cluster/{name}")) } } }),
+        json!({ "Effect": "Allow", "Action": "ecs:RunTask", "Resource": families, "Condition": { "ArnEquals": { "ecs:cluster": arn(format!("cluster/{name}")) } } }),
         json!({ "Effect": "Allow", "Action": ["ecs:DescribeTasks", "ecs:StopTask"], "Resource": arn(format!("task/{name}/*")) }),
         json!({ "Effect": "Allow", "Action": "iam:PassRole", "Resource": format!("arn:aws:iam::{account}:role/{}", n.jobs_role()), "Condition": { "StringEquals": { "iam:PassedToService": "ecs-tasks.amazonaws.com" } } }),
     ]
@@ -106,10 +107,10 @@ async fn cluster(c: &Clients, name: &str, lenient: bool) -> Result<Option<HashMa
     Ok((found["status"].as_str().unwrap_or("INACTIVE") != "INACTIVE").then(|| tags_in(&found["tags"])))
 }
 
-/// The hash of the program in the newest task definition.
-async fn deployed_code(c: &Clients, name: &str) -> Result<Option<String>> {
+/// The newest revision of a task definition, and the hash of its program.
+async fn deployed(c: &Clients, name: &str) -> Result<Option<(String, String)>> {
     match ecs(c, "DescribeTaskDefinition", json!({ "taskDefinition": name, "include": ["TAGS"] })).await? {
-        Ok(v) => Ok(tags_in(&v["tags"]).remove(CODE)),
+        Ok(v) => Ok(v["taskDefinition"]["taskDefinitionArn"].as_str().map(str::to_owned).zip(tags_in(&v["tags"]).remove(CODE))),
         Err(e) if e.code == "ClientException" => Ok(None), // "Unable to describe task definition."
         Err(e) => Err(failed("DescribeTaskDefinition", e)),
     }
@@ -132,10 +133,14 @@ pub(super) async fn plan(c: &Clients, t: &TargetSpec, m: &ManifestSpec, n: &Name
         }
         return Ok(None);
     }
-    let change = match (&found, deployed_code(c, &name).await?) {
-        (None, _) | (_, None) => Change::Create,
-        (_, Some(have)) if code.is_some_and(|want| want != have) => Change::Update("new code".into()),
-        _ => Change::Keep,
+    let names: Vec<String> = JobSpec::bases(&m.jobs).into_iter().map(|b| n.jobs_on(b)).collect();
+    let have = futures::future::try_join_all(names.iter().map(|f| deployed(c, f))).await?;
+    let change = match &found {
+        Some(_) if have.iter().any(Option::is_some) => match have.iter().all(|h| h.as_ref().is_some_and(|(_, have)| code.is_none_or(|want| want == have))) {
+            true => Change::Keep,
+            false => Change::Update("new code".into()),
+        },
+        _ => Change::Create,
     };
     steps.push(step("jobs", "app", &name, change));
     Ok(Some(place(c, n).await?))
@@ -165,19 +170,30 @@ pub(super) async fn apply(c: &Clients, t: &TargetSpec, m: &ManifestSpec, n: &Nam
         Err(e) if e.code != "RepositoryAlreadyExistsException" => return Err(failed("CreateRepository", e)),
         _ => {}
     }
-    let expire = json!({ "rules": [{ "rulePriority": 1, "selection": { "tagStatus": "any", "countType": "imageCountMoreThan", "countNumber": KEEP_IMAGES }, "action": { "type": "expire" } }] });
+    let bases = JobSpec::bases(&m.jobs);
+    let expire = json!({ "rules": [{ "rulePriority": 1, "selection": { "tagStatus": "any", "countType": "imageCountMoreThan", "countNumber": KEEP_IMAGES * bases.len() }, "action": { "type": "expire" } }] });
     do_ecr(c, "PutLifecyclePolicy", json!({ "repositoryName": name, "lifecyclePolicyText": expire.to_string() })).await?;
 
-    if deployed_code(c, &name).await?.as_deref() != Some(&artifact.hash) {
-        let image = rondine_fetch::image::build(&artifact.binary, "arm64")?;
+    let mut newest = Vec::new();
+    for base in bases {
+        let family = n.jobs_on(base);
+        if let Some((arn, _)) = deployed(c, &family).await?.filter(|(_, code)| *code == artifact.hash) {
+            newest.push(arn);
+            continue;
+        }
+        let image = rondine_fetch::image::build_for_job(&artifact.binary, "arm64", base).await?;
+        if let Some(b) = &image.base {
+            log(format!("image {} ({} MB, copied the first time)", b.reference, b.bytes().div_ceil(1_000_000)));
+        }
         let auth = do_ecr(c, "GetAuthorizationToken", json!({})).await?;
         let token = auth["authorizationData"][0]["authorizationToken"].as_str().ok_or_else(|| Error::unavailable("ECR gave no token"))?;
+        let tag = crate::jobs::family(&artifact.hash[..32], base.map(rondine::jobs::base_key).as_deref());
         let path = format!("{account}.dkr.ecr.{region}.amazonaws.com/{name}");
-        let image = rondine_fetch::image::push(&path, &format!("Basic {token}"), &image, &artifact.hash[..32]).await?;
+        let image = rondine_fetch::image::push(&path, &format!("Basic {token}"), &image, &tag).await?;
         let mut tags = pairs(false, "jobs");
         tags.push(json!({ "key": CODE, "value": artifact.hash }));
         let new = do_ecs(c, "RegisterTaskDefinition", json!({
-            "family": name,
+            "family": family,
             "requiresCompatibilities": ["FARGATE"],
             "networkMode": "awsvpc",
             // every start brings its own size
@@ -191,22 +207,22 @@ pub(super) async fn apply(c: &Clients, t: &TargetSpec, m: &ManifestSpec, n: &Nam
             }],
             "tags": tags,
         })).await?;
-        let newest = new["taskDefinition"]["taskDefinitionArn"].as_str().unwrap_or_default().to_owned();
-        retire(c, &name, Some(&newest)).await?;
+        newest.push(new["taskDefinition"]["taskDefinitionArn"].as_str().unwrap_or_default().to_owned());
     }
+    retire(c, &name, &newest).await?;
     log(format!("jobs {name}"));
     Ok(Some(place))
 }
 
-/// Takes all revisions but `newest` out of use, and without a newest one deletes them all, also those of earlier
+/// Takes all revisions but `newest` out of use, and without any deletes them all, also those of earlier
 /// deployments. Tasks that already run are not affected.
-async fn retire(c: &Clients, name: &str, newest: Option<&str>) -> Result<()> {
+async fn retire(c: &Clients, name: &str, newest: &[String]) -> Result<()> {
     for arn in revisions(c, name, "ACTIVE").await? {
-        if Some(arn.as_str()) != newest {
+        if !newest.contains(&arn) {
             do_ecs(c, "DeregisterTaskDefinition", json!({ "taskDefinition": arn })).await?;
         }
     }
-    if newest.is_none() {
+    if newest.is_empty() {
         for arn in revisions(c, name, "INACTIVE").await? {
             do_ecs(c, "DeleteTaskDefinitions", json!({ "taskDefinitions": [arn] })).await?;
         }
@@ -214,21 +230,33 @@ async fn retire(c: &Clients, name: &str, newest: Option<&str>) -> Result<()> {
     Ok(())
 }
 
+/// Whether a family belongs to the app: to its jobs without a base image, or to those with one.
+fn is_ours(family: &str, name: &str) -> bool {
+    family.strip_prefix(name).is_some_and(|rest| rest.is_empty() || rest.starts_with('_'))
+}
+
 async fn revisions(c: &Clients, name: &str, status: &str) -> Result<Vec<String>> {
-    let (mut found, mut next) = (Vec::new(), Value::Null);
+    // here it is a prefix: another app's name may begin with ours
+    let mut families = list(c, "ListTaskDefinitionFamilies", json!({ "familyPrefix": name, "status": "ALL" }), "families").await?;
+    families.retain(|f| is_ours(f, name));
+    let mut found = Vec::new();
+    for family in families {
+        // and here a whole name, although it is called the same
+        found.extend(list(c, "ListTaskDefinitions", json!({ "familyPrefix": family, "status": status }), "taskDefinitionArns").await?);
+    }
+    Ok(found)
+}
+
+/// All pages of a list of texts.
+async fn list(c: &Clients, action: &'static str, mut ask: Value, field: &str) -> Result<Vec<String>> {
+    let mut found = Vec::new();
     loop {
-        let mut ask = json!({ "familyPrefix": name, "status": status });
-        if !next.is_null() {
-            ask["nextToken"] = next;
-        }
-        let page = do_ecs(c, "ListTaskDefinitions", ask).await?;
-        let arns = page["taskDefinitionArns"].as_array().into_iter().flatten().filter_map(Value::as_str);
-        // it is a prefix: another app's name may begin with ours
-        found.extend(arns.filter(|a| a.rsplit('/').next().and_then(|f| f.split(':').next()) == Some(name)).map(str::to_owned));
-        next = page["nextToken"].clone();
-        if next.is_null() {
+        let page = do_ecs(c, action, ask.clone()).await?;
+        found.extend(page[field].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_owned));
+        if page["nextToken"].is_null() {
             return Ok(found);
         }
+        ask["nextToken"] = page["nextToken"].clone();
     }
 }
 
@@ -263,7 +291,7 @@ pub(super) async fn delete(c: &Clients, t: &TargetSpec, n: &Names, lenient: bool
     let Some(tags) = cluster(c, &name, lenient).await? else { return Ok(()) };
     check_owner("ECS cluster", &name, &tags, t)?;
     stop_all(c, &name, log).await?;
-    retire(c, &name, None).await?;
+    retire(c, &name, &[]).await?;
     match ecr(c, "DeleteRepository", json!({ "repositoryName": name, "force": true })).await? {
         Err(e) if e.code != "RepositoryNotFoundException" => return Err(failed("DeleteRepository", e)),
         _ => {}
@@ -296,6 +324,11 @@ mod tests {
         assert!(!function_policy(&t, &Names::new(&t), &m(json!([])), "111").contains("ecs:"));
         let policy = function_policy(&t, &Names::new(&t), &m(json!([{ "name": "clean", "size": "small" }])), "111");
         assert!(policy.contains("arn:aws:ecs:eu-west-1:111:task-definition/orders-prod-aws-eu:*") && policy.contains("role/orders-prod-aws-eu-jobs"), "{policy}");
+        assert!(!policy.contains("aws-eu_"));
+        let with_base = function_policy(&t, &Names::new(&t), &m(json!([{ "name": "shot", "size": "small", "base": "debian@sha256:a" }])), "111");
+        assert!(with_base.contains(&format!("task-definition/orders-prod-aws-eu_{}:*", rondine::jobs::base_key("debian"))) && !with_base.contains("aws-eu:*"), "{with_base}");
+        let ours = |family: &str| is_ours(family, "orders-prod-aws");
+        assert!(ours("orders-prod-aws") && ours("orders-prod-aws_0a1b2") && !ours("orders-prod-aws-eu") && !ours("orders-prod"));
     }
 
     #[test]

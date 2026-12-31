@@ -151,7 +151,7 @@ pub(crate) async fn run(defs: Arc<Vec<Def>>, ctx: Ctx, input: Value) -> Result<V
             Ok(serde_json::to_value(show(&ctx, &job, &id, contents).await?)?)
         }
         Ask::Again { job, id } => {
-            client::again(&ctx, &job, &id, known(&job)?).await?;
+            client::again(&ctx, &job, &id, known(&job)?, None).await?;
             changed("started again", &job, &id)
         }
         Ask::Cancel { job, id, reason } => {

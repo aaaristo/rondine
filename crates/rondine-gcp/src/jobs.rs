@@ -2,11 +2,11 @@
 
 use crate::rest::{ApiError, Rest};
 use async_trait::async_trait;
-use rondine::jobs::{ContainerState, JobRunner, JobStart};
+use rondine::jobs::{place, ContainerState, JobRunner, JobStart};
 use rondine::{Error, Result};
 use serde_json::{json, Value};
 
-/// The variable with the start of the addresses of the Cloud Run jobs; the size follows.
+/// The variable with the start of the addresses of the Cloud Run jobs; the place follows.
 pub(crate) const JOBS_VAR: &str = "RONDINE_JOBS";
 
 pub(crate) struct CloudRunJobs {
@@ -53,7 +53,7 @@ impl CloudRunJobs {
 #[async_trait]
 impl JobRunner for CloudRunJobs {
     async fn start(&self, start: JobStart) -> Result<String> {
-        let url = format!("{}{}:run", self.base, start.size.name());
+        let url = format!("{}{}:run", self.base, place(start.size, start.base.as_deref()));
         let op = self.rest.post(&url, &request(&start)).await.map_err(failed("start a Cloud Run job"))?;
         op["metadata"]["name"].as_str().map(str::to_owned).ok_or_else(|| Error::unavailable("Cloud Run did not say what it started"))
     }
@@ -102,7 +102,7 @@ mod tests {
     fn requests() {
         let jobs = CloudRunJobs { rest: Rest::new(Arc::new(crate::rest::NoAuth)), base: "https://run.googleapis.com/v2/projects/p/locations/r/jobs/app-".into() };
         assert_eq!(jobs.execution("projects/p/locations/r/jobs/app-small/executions/x"), "https://run.googleapis.com/v2/projects/p/locations/r/jobs/app-small/executions/x");
-        let start = JobStart { job: "clean".into(), token: "t".into(), size: rondine::jobs::Size::Small, env: [("A".to_owned(), "1".to_owned())].into() };
+        let start = JobStart { job: "clean".into(), token: "t".into(), size: rondine::jobs::Size::Small, base: None, env: [("A".to_owned(), "1".to_owned())].into() };
         assert_eq!(request(&start), json!({ "overrides": { "containerOverrides": [{ "env": [{ "name": "A", "value": "1" }] }] } }));
     }
 }

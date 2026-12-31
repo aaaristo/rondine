@@ -5,10 +5,10 @@
 //! writes, and whatever follows from a saved state can be done twice.
 
 use crate::model::*;
-use crate::{Def, Wake, LINKS, PARTS_AHEAD};
+use crate::{secrets, Def, Wake, LINKS, PARTS_AHEAD};
 use futures::{StreamExt, TryStreamExt};
 use rondine::blob::{BlobRef, BlobStore, PresignMethod};
-use rondine::jobs::{ContainerState, JobRunner, JobStart, JOB_VAR, LINK_VAR};
+use rondine::jobs::{base_key, ContainerState, JobRunner, JobStart, JOB_VAR, LINK_VAR};
 use rondine::key::SortKey;
 use rondine::limits::{MAX_PARTS, UPDATE_RETRIES};
 use rondine::upload::UploadAt;
@@ -115,7 +115,7 @@ pub(crate) async fn follow(defs: &[Def], ctx: &Ctx, job: &str, id: &str, poll_at
             };
             run.poll_at = at;
         }
-        let done = if run.handle.is_none() { begin(ctx, run, doc).await? } else { look(ctx, run, doc, chain).await? };
+        let done = if run.handle.is_none() { begin(defs, ctx, run, doc).await? } else { look(ctx, run, doc, chain).await? };
         match done {
             Next::Done => return Ok(()),
             Next::Again => {}
@@ -164,15 +164,13 @@ fn cancelled(run: &Run) -> (State, Option<SavedError>) {
 }
 
 /// There is no container yet.
-async fn begin(ctx: &Ctx, mut run: Run, doc: Doc<Row>) -> Result<Next> {
+async fn begin(defs: &[Def], ctx: &Ctx, mut run: Run, doc: Doc<Row>) -> Result<Next> {
     let now = ctx.now();
     if let Some(since) = run.starting {
         if now.millis_since(since) < STARTING.as_millis() as i64 {
             return Ok(if save(ctx, &run, &doc, &[]).await? { Next::Done } else { Next::Again });
         }
-        // that container may exist; without its sheet it ends by itself
-        forget(ctx, &run).await?;
-        (run.starting, run.token) = (None, String::new());
+        run.starting = None;
     }
     if run.cancel.is_some() {
         let (state, error) = cancelled(&run);
@@ -184,15 +182,18 @@ async fn begin(ctx: &Ctx, mut run: Run, doc: Doc<Row>) -> Result<Next> {
         return save_end(ctx, run, &doc, State::Interrupted, Some(error), &[]).await;
     }
 
+    // the last container may exist all the same; without its sheet it ends by itself. After a failed start its files are
+    // already deleted, but it may have reported since then, and with the new token nobody would find that
+    forget(ctx, &run).await?;
     // from here on nobody else starts one
     run.token = ctx.ulid().to_string().to_ascii_lowercase();
     run.starting = Some(now);
-    (run.answered, run.checkpoint, run.sheet_at) = (0, 0, now);
+    (run.answered, run.checkpoint, run.sheet_at, run.key) = (0, 0, now, None);
     run.broken.clear();
     if !save(ctx, &run, &doc, &[]).await? {
         return Ok(Next::Again);
     }
-    let handle = match launch(ctx, &run).await {
+    let handle = match launch(defs, ctx, &run).await {
         Ok(h) => h,
         Err(e) => {
             rondine::warn!(ctx, "a job could not be started", job = run.job, run = run.id, error = e.to_string());
@@ -238,7 +239,7 @@ async fn begin(ctx: &Ctx, mut run: Run, doc: Doc<Row>) -> Result<Next> {
     }
 }
 
-async fn launch(ctx: &Ctx, run: &Run) -> Result<String> {
+async fn launch(defs: &[Def], ctx: &Ctx, run: &Run) -> Result<String> {
     let runner = runner(ctx)?;
     let table = ctx.table::<Row>();
     let input = table.get(&key(&run.job, &run.id, "input")).await?.and_then(|d| d.into_inner().into_data()).unwrap_or_default();
@@ -246,7 +247,8 @@ async fn launch(ctx: &Ctx, run: &Run) -> Result<String> {
     put_json(ctx, &start_key(run), &Start { id: run.id.clone(), attempt: run.attempt, input, checkpoint }).await?;
     let link = write_sheet(ctx, run).await?;
     let env = [(JOB_VAR.to_owned(), run.job.clone()), (LINK_VAR.to_owned(), link)].into();
-    runner.start(JobStart { job: run.job.clone(), token: run.token.clone(), size: run.size, env }).await
+    let base = defs.iter().find(|d| d.job.info.name == run.job).and_then(|d| d.job.info.base).map(base_key);
+    runner.start(JobStart { job: run.job.clone(), token: run.token.clone(), size: run.size, base, env }).await
 }
 
 /// There is a container: is it still there, and what does it say?
@@ -279,6 +281,7 @@ async fn look(ctx: &Ctx, mut run: Run, doc: Doc<Row>, chain: bool) -> Result<Nex
         if r.no > run.answered {
             fresh = true;
             take_over(ctx, &mut run, &r).await?;
+            take_key(ctx, &mut run, r.key.as_deref());
             if let Some((number, value)) = r.checkpoint.filter(|(n, _)| *n > run.checkpoint) {
                 run.checkpoint = number;
                 extra.push(Row::data(&run, "checkpoint", value));
@@ -348,6 +351,41 @@ fn days_passed(start: Timestamp, before: Timestamp, now: Timestamp) -> Option<i6
 
 fn at(u: &UploadRef) -> UploadAt<'_> {
     UploadAt { bucket: &u.bucket, key: &u.key, id: &u.id }
+}
+
+/// Remembers the first key that comes from the container.
+fn take_key(ctx: &Ctx, run: &mut Run, key: Option<&str>) {
+    let Some(key) = key.filter(|_| !run.secrets.is_empty()) else { return };
+    match &run.key {
+        None if secrets::seal([1; 32], key, "", "", "").is_ok() => run.key = Some(key.to_owned()),
+        Some(first) if first == key => {}
+        _ => rondine::error!(ctx, "somebody else may have answered in the place of a job to get its secrets", job = run.job, run = run.id),
+    }
+}
+
+/// Encrypts the secrets of the run for its container.
+async fn seal(ctx: &Ctx, run: &Run) -> Result<Option<Sealed>> {
+    let Some(container) = run.key.clone() else { return Ok(None) };
+    let mut sealed = Sealed { key: container, values: Default::default(), errors: Default::default() };
+    let mut plain = std::collections::BTreeMap::new();
+    if let Some(part) = &run.secrets.part {
+        let row = ctx.table::<Row>().get(&key(&run.job, &run.id, part)).await?;
+        plain = row.and_then(|d| d.into_inner().secrets).map(rondine::Encrypted::into_inner).unwrap_or_default();
+    }
+    for name in &run.secrets.app {
+        match ctx.secret(name).await {
+            Ok(v) => drop(plain.insert(name.clone(), v)),
+            // the store may answer the next time
+            Err(e) if e.kind() == ErrorKind::Unavailable => return Err(e),
+            Err(e) => drop(sealed.errors.insert(name.clone(), SavedError::from(&e))),
+        }
+    }
+    for (name, value) in plain {
+        let mut random = [0; 32];
+        random.as_chunks_mut::<16>().0.iter_mut().for_each(|c| *c = ctx.platform().random_u128().to_le_bytes());
+        sealed.values.insert(name.clone(), secrets::seal(random, &sealed.key, &run.name(), &name, &value)?);
+    }
+    Ok(Some(sealed))
 }
 
 /// Starts and finishes the files a container writes.
@@ -445,6 +483,8 @@ async fn write_sheet(ctx: &Ctx, run: &Run) -> Result<String> {
         uploads,
         done: run.done.iter().filter(|(_, d)| d.attempt == run.attempt).map(|(n, _)| n.clone()).collect(),
         broken: run.broken.clone(),
+        secrets: run.secrets.given.iter().chain(&run.secrets.app).cloned().collect(),
+        sealed: seal(ctx, run).await?,
     };
     put_json(ctx, &sheet_key(run), &sheet).await?;
     Ok(sheet.next)
@@ -495,6 +535,9 @@ async fn close(defs: &[Def], ctx: &Ctx, mut run: Run, doc: Doc<Row>) -> Result<(
         c.answer(ctx, out).await?;
     }
     let table = ctx.table::<Row>();
+    if let Some(part) = &run.secrets.part {
+        table.delete(&key(&run.job, &run.id, part)).await?;
+    }
     let expires = run.finished.map(|t| t + crate::KEEP_ENDED);
     for part in ["input", "checkpoint", "result"] {
         if let Some(d) = table.get(&key(&run.job, &run.id, part)).await? {

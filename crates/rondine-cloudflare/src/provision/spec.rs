@@ -104,11 +104,7 @@ pub struct PieceSpec {
     pub name: String,
 }
 
-/// A job; its containers get their size when they start.
-#[derive(Debug, Clone, Deserialize)]
-pub struct JobSpec {
-    pub name: String,
-}
+pub use rondine::jobs::JobSpec;
 
 impl ManifestSpec {
     pub fn from_json(v: &serde_json::Value) -> rondine::Result<Self> {

@@ -45,7 +45,12 @@ pub const JOBS_BINDING: &str = "RONDINE_JOBS";
 /// The exported class of those objects.
 pub const JOB_CLASS: &str = "RondineJob";
 /// What the class calls its container image.
-pub const JOB_IMAGE: &str = "job";
+const JOB_IMAGE: &str = "job";
+
+/// The name of the image with this [`base_key`](rondine::jobs::base_key).
+pub fn job_image(base: Option<&str>) -> String {
+    format!("{JOB_IMAGE}{}", base.unwrap_or_default())
+}
 
 /// Durable Object namespace of the pieces of fan-outs, for apps that have any.
 pub const PIECES_BINDING: &str = "RONDINE_PIECES";

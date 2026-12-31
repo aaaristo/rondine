@@ -9,7 +9,7 @@ use serde_json::{json, Value};
 fn filter(service: &str, jobs: &str, region: &str, q: &Query) -> String {
     let mut f = format!(
         "((resource.type=\"cloud_run_revision\" AND resource.labels.service_name=\"{service}\") \
-         OR (resource.type=\"cloud_run_job\" AND resource.labels.job_name=(\"{jobs}small\" OR \"{jobs}medium\" OR \"{jobs}large\"))) \
+         OR (resource.type=\"cloud_run_job\" AND resource.labels.job_name=~\"^{jobs}(small|medium|large|[sml][0-9a-f]{{5}})$\")) \
          AND resource.labels.location=\"{region}\" \
          AND timestamp>=\"{}\" AND NOT log_id(\"run.googleapis.com/requests\") AND NOT log_id(\"cloudaudit.googleapis.com/activity\") \
          AND NOT log_id(\"cloudaudit.googleapis.com/system_event\")",

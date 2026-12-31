@@ -3,7 +3,7 @@ use serde_json::Value;
 use std::process::{Command, Stdio};
 
 /// The newest protocol this CLI speaks; it also understands older ones.
-const PROTOCOL: u64 = 4;
+const PROTOCOL: u64 = 5;
 
 /// Builds the deploy crate and asks it to describe the app and its environments.
 pub fn describe(p: &Project) -> Result<Value, String> {

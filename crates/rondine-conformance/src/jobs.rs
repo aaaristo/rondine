@@ -5,12 +5,15 @@ use rondine_jobs::State;
 
 const PART: usize = 16 * 1024 * 1024;
 
-/// Copies a file and adds one byte. The first attempt fails after its checkpoint; `wait` waits to be stopped.
-#[job]
+/// Copies a file and adds one byte. Every attempt needs a secret. The first attempt fails after its checkpoint; `wait` waits to be stopped.
+#[job(secrets)]
 pub(super) async fn rn_job(job: Job, mode: String) -> Result<u64> {
     if mode == "wait" {
         job.stopping().await;
         return Ok(0);
+    }
+    if job.secret("pin").await? != "p\u{1f510}n" {
+        return Err(Error::invalid("another secret"));
     }
     if job.checkpoint::<String>()?.is_none() {
         let (mut from, mut to) = (job.open("in").await?, job.create("copy").await?);
@@ -53,7 +56,7 @@ pub(super) async fn jobs(h: Arc<dyn Harness>) -> std::result::Result<Outcome, St
     let client = ctx.job(rn_job);
     let input = ctx.bucket::<Files>().put("job/in.bin", vec![7u8; PART]).await.map_err(e2s)?;
     let file = BlobRef { bucket: "rn-files".into(), key: input.key };
-    let plan = || rn_job.input(&"copy".to_owned()).file_in("in", &file);
+    let plan = || rn_job.input(&"copy".to_owned()).file_in("in", &file).secret("pin", "p\u{1f510}n");
     client.start_plan("copy", plan()).await.map_err(e2s)?;
     kind(client.start_plan("copy", plan()).await, ErrorKind::Conflict)?;
     client.start("wait", &"wait".to_owned()).await.map_err(e2s)?;
@@ -64,7 +67,7 @@ pub(super) async fn jobs(h: Arc<dyn Harness>) -> std::result::Result<Outcome, St
     ensure!(i.file("copy").is_ok(), "a finished file is not kept");
     // `on_end` may still be running
     for _ in 0..50 {
-        match client.again("copy").await {
+        match client.again_with("copy", plan()).await {
             Err(e) if e.kind() == ErrorKind::Unavailable => h.drain().await.map_err(e2s)?,
             done => {
                 done.map_err(e2s)?;

@@ -342,7 +342,29 @@ pub fn check(manifest: &Manifest, envs: &Environments) -> Vec<String> {
             }
         }
     }
+    errs.extend(check_base_images(manifest));
     errs.extend(check_isolation(envs));
+    errs
+}
+
+/// The clouds copy base images by digest, and jobs with the same image share its place.
+fn check_base_images(manifest: &Manifest) -> Vec<String> {
+    use rondine::jobs::{base_key, base_name};
+    let mut errs = Vec::new();
+    let mut seen: std::collections::BTreeMap<String, (&str, &str)> = Default::default();
+    for (job, base) in manifest.jobs.iter().filter_map(|j| Some((j.name, j.base?))) {
+        let digest = base.split_once("@sha256:").map(|(_, d)| d);
+        if !digest.is_some_and(|d| d.len() == 64 && d.bytes().all(|b| b.is_ascii_hexdigit())) {
+            errs.push(format!("job `{job}`: the base image `{base}` needs its digest; `rondine jobs image {base}` shows it"));
+            continue;
+        }
+        let (other, first) = *seen.entry(base_key(base)).or_insert((job, base));
+        if base_name(first) == base_name(base) && first != base {
+            errs.push(format!("jobs `{other}` and `{job}` name different versions of the image {}; use the same one", base_name(base)));
+        } else if base_name(first) != base_name(base) {
+            errs.push(format!("jobs `{other}` and `{job}`: the names of the images {} and {} can't be told apart; copy one of them to another name", base_name(first), base_name(base)));
+        }
+    }
     errs
 }
 

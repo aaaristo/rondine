@@ -54,7 +54,7 @@ pub use operate::{Ask, Details, Done, Summary};
 pub use client::{Client, History, Info, WorkflowCtx};
 pub use model::{SavedError, State};
 pub use rondine_macros::workflow;
-pub use wf::{All, Child, EventWait, OnceStep, Parallel, Step, StepCtx, Wf};
+pub use wf::{All, Child, Each, EventWait, OnceStep, Parallel, Step, StepCtx, Wf};
 
 use model::Row;
 use rondine::app::{MessageHandlerDef, ScheduleDef};

@@ -201,7 +201,8 @@ impl Wf {
     /// `wf.all(ids.iter().map(|id| wf.step(..))).await?`. For different types use `futures::try_join!`.
     ///
     /// All of them start at once; with many, set a limit with [`All::at_once`]. Steps share the memory of one
-    /// instance. For work that needs an instance of its own use a child.
+    /// instance. For work that needs an instance of its own use a child. The first error ends the waiting; with
+    /// [`All::each`] every operation finishes and has a result of its own.
     pub fn all<S: Parallel>(&self, steps: impl IntoIterator<Item = S>) -> All<S> {
         All { steps: steps.into_iter().collect(), limit: None }
     }
@@ -690,17 +691,46 @@ impl<S: Parallel> All<S> {
         self.limit = Some(n.max(1));
         self
     }
+
+    /// Waits for all of them, also if some fail, and returns a result for each, in their order:
+    /// `for r in wf.all(steps).each().await { .. }`.
+    pub fn each(self) -> Each<S> {
+        Each(self)
+    }
+
+    fn start(mut self) -> Vec<S::IntoFuture> {
+        if let Some(at_once) = self.limit {
+            let limit = Arc::new(Limit { keys: self.steps.iter().map(|s| s.key().to_owned()).collect(), at_once });
+            self.steps.iter_mut().for_each(|s| s.limit(limit.clone()));
+        }
+        self.steps.into_iter().map(IntoFuture::into_future).collect()
+    }
 }
 
 impl<S: Parallel> IntoFuture for All<S> {
     type Output = Result<Vec<S::Value>>;
     type IntoFuture = BoxFuture<'static, Self::Output>;
-    fn into_future(mut self) -> Self::IntoFuture {
-        if let Some(at_once) = self.limit {
-            let limit = Arc::new(Limit { keys: self.steps.iter().map(|s| s.key().to_owned()).collect(), at_once });
-            self.steps.iter_mut().for_each(|s| s.limit(limit.clone()));
-        }
-        Box::pin(futures::future::try_join_all(self.steps.into_iter().map(IntoFuture::into_future).collect::<Vec<_>>()))
+    fn into_future(self) -> Self::IntoFuture {
+        Box::pin(futures::future::try_join_all(self.start()))
+    }
+}
+
+/// Like [`All`], with a result for each operation; see [`All::each`].
+#[must_use = "nothing runs until this is awaited"]
+pub struct Each<S>(All<S>);
+
+impl<S: Parallel> Each<S> {
+    /// See [`All::at_once`].
+    pub fn at_once(self, n: usize) -> Self {
+        Each(self.0.at_once(n))
+    }
+}
+
+impl<S: Parallel> IntoFuture for Each<S> {
+    type Output = Vec<Result<S::Value>>;
+    type IntoFuture = BoxFuture<'static, Self::Output>;
+    fn into_future(self) -> Self::IntoFuture {
+        Box::pin(futures::future::join_all(self.0.start()))
     }
 }
 

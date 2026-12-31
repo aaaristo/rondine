@@ -17,6 +17,7 @@ path = "src/main.rs"
 [dependencies]
 futures.workspace = true
 rondine.workspace = true
+rondine-fetch = { workspace = true, features = ["images"] }
 rondine-jobs.workspace = true
 rondine-workflows.workspace = true
 rondine-aws = { workspace = true, features = ["provision"] }

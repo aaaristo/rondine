@@ -51,7 +51,7 @@ fn runtime() -> Result<tokio::runtime::Runtime, String> {
     tokio::runtime::Builder::new_multi_thread().enable_all().build().map_err(s)
 }
 
-fn now() -> rondine::Timestamp {
+pub(crate) fn now() -> rondine::Timestamp {
     let since = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
     rondine::Timestamp::from_millis(since.as_millis() as i64)
 }

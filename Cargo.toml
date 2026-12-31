@@ -69,6 +69,7 @@ hyper-util = { version = "0.1", features = ["tokio"] }
 http-body-util = "0.1"
 hmac = "0.12"
 sha2 = "0.10"
+x25519-dalek = { version = "3", default-features = false, features = ["static_secrets", "zeroize"] }
 getrandom = "0.2"
 
 # AWS adapter only

@@ -60,10 +60,7 @@ pub struct ModelSpec {
     pub var: String,
 }
 
-#[derive(Debug, Clone, Deserialize)]
-pub struct JobSpec {
-    pub name: String,
-}
+pub use rondine::jobs::JobSpec;
 
 /// A handler for new files in a bucket.
 #[derive(Debug, Clone, Deserialize)]
@@ -232,6 +229,10 @@ impl Names {
     /// The cluster, the registry and the task definition of the jobs.
     pub fn jobs(&self) -> String {
         fit(&self.base, 200)
+    }
+    /// The task definition for jobs on a base image. No name of an app has `_`, so it can't be another app's.
+    pub fn jobs_on(&self, base: Option<&str>) -> String {
+        crate::jobs::family(&self.jobs(), base.map(rondine::jobs::base_key).as_deref())
     }
     pub fn jobs_role(&self) -> String {
         fit(&format!("{}-jobs", self.base), 64)
