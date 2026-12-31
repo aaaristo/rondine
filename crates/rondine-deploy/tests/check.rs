@@ -375,3 +375,36 @@ fn cpu_settings_of_google_cloud() {
     assert_eq!(settings(t.clone().cpu_idle(false)), (false.into(), true.into()));
     assert_eq!(settings(t.startup_cpu_boost(false)), (true.into(), false.into()));
 }
+
+#[endpoint(GET "/me")]
+async fn me(user: User) -> String {
+    user.id().to_owned()
+}
+
+#[endpoint(GET "/hello")]
+async fn hello(user: Option<User>) -> String {
+    user.map(|u| u.id().to_owned()).unwrap_or_default()
+}
+
+#[test]
+fn user_sign_in() {
+    let errors = |app: App, env: Env| check(&app.manifest(), &Environments::new().env("test", env));
+    let cloud = || Env::new().target(aws::target("aws").account("1").region("eu-north-1"));
+    let here = || Env::new().target(local::target());
+    let good = || oidc("https://issuer.example.com").audience("shop-api");
+
+    for app in [|| app().endpoint(me), || app().endpoint(hello)] {
+        assert_eq!(errors(app(), cloud().sign_in(good())), Vec::<String>::new());
+        assert!(errors(app(), cloud())[0].contains("does not say who signs users in"));
+        assert_eq!(errors(app(), here()), Vec::<String>::new(), "test users");
+        assert_eq!(errors(app(), here().sign_in(oidc("http://localhost:8080").audience("shop"))), Vec::<String>::new());
+    }
+    let with = |c| errors(app().endpoint(me), cloud().sign_in(c));
+    assert!(with(oidc("https://issuer.example.com"))[0].contains("the audience is missing"));
+    assert!(with(oidc("http://issuer.example.com").audience("x"))[0].contains("must start with https://"));
+    assert!(with(oidc("http://localhost:8080").audience("x"))[0].contains("only exists on this computer"));
+    assert!(errors(app(), cloud().sign_in(good()))[0].contains("no endpoint takes a `User`"));
+
+    let d = serde_json::to_value(describe(&app().endpoint(me), &Environments::new().env("test", cloud().sign_in(good())))).unwrap();
+    assert_eq!(d["environments"][0]["sign_in"], serde_json::json!({ "issuer": "https://issuer.example.com", "audience": "shop-api" }));
+}

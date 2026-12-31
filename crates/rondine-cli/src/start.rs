@@ -70,6 +70,9 @@ fn make_plan(d: &Value, opts: &Options) -> Result<Plan, String> {
     if e["telemetry"].is_object() {
         vars.push((rondine::otel::OTLP_VAR.to_owned(), e["telemetry"].to_string()));
     }
+    if e["sign_in"].is_object() {
+        vars.push((rondine::sign_in::SIGN_IN_VAR.to_owned(), e["sign_in"].to_string()));
+    }
     // on this computer it needs no end
     let until = if opts.payloads { Some("9999-12-31T00:00:00Z") } else { e["log_payloads_until"].as_str() };
     if let Some(until) = until {

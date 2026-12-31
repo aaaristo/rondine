@@ -8,6 +8,7 @@ use crate::error::{Error, Result};
 use crate::http::{Method, RawRequest, RawResponse};
 use crate::queue::{Message, QueueDescriptor, RawMessage};
 use crate::schedule::{Cron, RunPolicy, Tick};
+use crate::sign_in::TakesUser;
 use crate::BoxFuture;
 use std::sync::Arc;
 use std::time::Duration;
@@ -41,6 +42,8 @@ pub struct EndpointDef {
     pub name: &'static str,
     /// How long it may take until the response starts.
     pub timeout: Duration,
+    /// Whether it takes a [`User`](crate::User).
+    pub user: TakesUser,
     pub(super) handler: HttpHandler,
 }
 
@@ -50,13 +53,20 @@ impl EndpointDef {
     where
         F: Fn(Ctx, RawRequest) -> BoxFuture<'static, RawResponse> + Send + Sync + 'static,
     {
-        EndpointDef { method, path, name, timeout: crate::limits::RESPONSE_DEADLINE, handler: Arc::new(handler) }
+        EndpointDef { method, path, name, timeout: crate::limits::RESPONSE_DEADLINE, user: TakesUser::No, handler: Arc::new(handler) }
     }
 
     /// At most [`MAX_RESPONSE_DEADLINE`](crate::limits::MAX_RESPONSE_DEADLINE).
     #[doc(hidden)]
     pub fn timeout(mut self, d: Duration) -> Self {
         self.timeout = d;
+        self
+    }
+
+    /// What its arguments say.
+    #[doc(hidden)]
+    pub fn takes(mut self, user: TakesUser) -> Self {
+        self.user = self.user.max(user);
         self
     }
 }
