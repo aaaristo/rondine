@@ -9,7 +9,8 @@
 //! `rn-seen` table, so every check goes through the portable API only.
 //!
 //! Harnesses must provide the secrets in [`SECRETS`], and allow the
-//! website [`ALLOWED_ORIGIN`] by setting [`rondine::cors::ALLOWED_ORIGINS_VAR`] to it.
+//! website [`ALLOWED_ORIGIN`] by setting [`rondine::cors::ALLOWED_ORIGINS_VAR`] to it. If they have an HTTP client, they
+//! also need a server that answers with [`outside`], and [`rondine::sign_in::SIGN_IN_VAR`] set to [`sign_in_setting`].
 
 mod blobs;
 mod changes;
@@ -22,6 +23,7 @@ mod jobs;
 mod platform;
 mod queues;
 mod replication;
+mod sign_in;
 mod workflows;
 
 use async_trait::async_trait;
@@ -42,6 +44,8 @@ use rondine::prelude::*;
 use rondine::ErrorKind;
 use rondine_jobs::prelude::*;
 use rondine_workflows::prelude::*;
+pub use sign_in::{outside, sign_in_setting};
+use sign_in::{rn_issuer, rn_user, rn_visitor, sign_in};
 use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
@@ -130,7 +134,7 @@ pub fn app() -> App {
     App::new("conformance")
         .var_or("RN_GREETING", "hello")
         .secret(SECRET_NAME)
-        .endpoints(endpoints![rn_events, rn_hello])
+        .endpoints(endpoints![rn_events, rn_hello, rn_user, rn_visitor, rn_issuer])
         .tables(tables![Item, Seen, Bank, Login])
         .bucket::<Files>()
         .bucket::<OtherFiles>()
@@ -216,6 +220,7 @@ checks![
     workflows,
     jobs,
     fan_out,
+    sign_in,
 ];
 
 /// Results of a suite run.

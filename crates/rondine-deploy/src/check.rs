@@ -4,6 +4,7 @@ use rondine::app::Manifest;
 use rondine::entity::Replicate;
 use rondine::names::validate_resource_name;
 use rondine::schedule::RunPolicy;
+use rondine::sign_in::TakesUser;
 use rondine::ResourceKind;
 use std::collections::HashSet;
 
@@ -167,6 +168,23 @@ pub fn check(manifest: &Manifest, envs: &Environments) -> Vec<String> {
         let for_telemetry = |s: &str| env.telemetry.as_ref().is_some_and(|t| t.secret_headers.values().any(|x| x == s));
         if let Some(t) = &env.telemetry {
             errs.extend(t.problems().into_iter().map(|e| p(format!("sends telemetry, but {e}"))));
+        }
+        let takes_user = manifest.endpoints.iter().find(|e| e.user != TakesUser::No);
+        let in_a_cloud = env.targets.iter().any(|t| !matches!(t, Target::Local(_)));
+        match (&env.sign_in, takes_user) {
+            (Some(c), user) => {
+                errs.extend(c.problems().into_iter().map(|e| p(format!("signs users in, but {e}"))));
+                if c.is_local() && in_a_cloud {
+                    errs.push(p(format!("signs users in with `{}`, which only exists on this computer", c.issuer)));
+                }
+                if user.is_none() {
+                    errs.push(p("has `.sign_in(..)`, but no endpoint takes a `User`, so all of them are open to everyone".to_owned()));
+                }
+            }
+            (None, Some(e)) if in_a_cloud => {
+                errs.push(p(format!("does not say who signs users in, but endpoint `{}` takes a `User` (add `.sign_in(oidc(..).audience(..))`)", e.name)));
+            }
+            _ => {}
         }
         for s in &env.secrets {
             if !manifest.secrets.iter().any(|x| x.name == s) && !for_telemetry(s) {

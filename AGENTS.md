@@ -414,7 +414,15 @@ them with `ctx.var("NAME")` and `ctx.secret("NAME").await?`. Every environment i
 must provide them: `Env::new().var("NAME", "value").secret("NAME")`. In tests, use `.var(..)` and
 `.secret(..)` on the `LocalRuntime` builder.
 
-**Extractors:** `Ctx`, `Path`, `Query`, `Json`, `HeaderMap`, `LastEventId`, `RawRequest`.
+**User sign-in:** an endpoint that takes `user: User` answers 401 without a valid token; `Option<User>` is `None` without
+a token, and still a 401 for an invalid one. `user.id()` is the ID to store, `user.claim::<String>("email")` reads another claim.
+Always take the ID from the `User`, never from the path or body, and check in the handler what this user may do.
+Every cloud environment needs `Env::sign_in(oidc("https://issuer").audience("shop-api"))` with the issuer and audience of the
+user's OpenID Connect service: ask for them, don't make them up. Local environments without it have test users: in tests
+`RawRequest::get("/me").bearer(&rt.test_token("ada"))`, or `rt.test_token_with("ada", json!({ "email": "a@example.com" }))`;
+with `rondine start`, `curl -X POST localhost:8700/_rondine/test-token -d '{"sub":"ada"}'`.
+
+**Extractors:** `Ctx`, `Path`, `Query`, `Json`, `HeaderMap`, `LastEventId`, `RawRequest`, `User`, `Option<User>`.
 **Responses:** `Json`, `Created`, `NoContent`, `Redirect`, `Sse`, `RawResponse`.
 **Errors:** endpoints return `ApiResult<T>`, other handlers `Result<T>`; `?` converts one into the
 other. Kinds: `NotFound`, `Conflict`, `PreconditionFailed`, `Invalid`, `LimitExceeded`,
@@ -438,8 +446,10 @@ of message delay, 14 minutes for a schedule or stream. All of them:
 - **Old values in change handlers.** You get the latest version, and quick intermediate versions can
   be skipped. Act on the current state.
 - **WebSockets.** Use `Sse` for server-to-client updates.
-- **Middleware and built-in authentication.** Check credentials in the handler; `examples/orders`
-  has a webhook that does.
+- **Middleware.** To know the user, take a `User` (see "User sign-in"). Check other credentials in the handler;
+  `examples/orders` has a webhook that does.
+- **Roles, sign-in pages, accounts, passwords and session cookies.** The OpenID Connect service has the accounts and the
+  pages; the client sends its token in the `Authorization` header. A call to another app doesn't pass the user on.
 - **Data replication between clouds.** Only local regions replicate today.
 
 ## Common mistakes

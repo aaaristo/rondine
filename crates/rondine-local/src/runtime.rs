@@ -12,6 +12,7 @@ use rondine::entity::Meta;
 use rondine::http::{ApiError, IntoResponse, RawRequest, RawResponse, StatusCode};
 use rondine::queue::RawMessage;
 use rondine::schedule::{RunPolicy, Tick};
+use rondine::sign_in::SIGN_IN_VAR;
 use rondine::entity::Replicate;
 use rondine::store::{ReplicatedWrite, StoredDoc};
 use rondine::http::Method;
@@ -181,6 +182,11 @@ impl LocalBuilder {
             .iter()
             .filter_map(|v| v.default.map(|d| (v.name.to_owned(), d.to_owned())))
             .collect();
+        let test_users = !self.vars.contains_key(SIGN_IN_VAR) && std::env::var_os(SIGN_IN_VAR).is_none();
+        if test_users {
+            let config = serde_json::to_string(&crate::test_users::config(self.app.name())).map_err(|e| Error::internal(e.to_string()))?;
+            self.vars.insert(SIGN_IN_VAR.to_owned(), config);
+        }
         let jobs = Arc::new(crate::jobs::LocalJobs {
             defs: self.app.job_defs().to_vec(),
             blobs: blobs.clone(),
@@ -204,6 +210,7 @@ impl LocalBuilder {
             fetch_handler: self.fetch_handler,
             called_apps: self.called_apps,
             on_log: self.on_log,
+            test_users,
         });
         let ctx = Ctx::new(platform.clone());
         Ok(LocalRuntime {
@@ -347,6 +354,22 @@ impl LocalRuntime {
 
     pub(crate) fn set_base_url(&self, url: String) {
         self.inner.platform.blobs.presigner.set_base_url(url);
+    }
+
+    /// A token of the test user `id`, for endpoints that take a `User`; it is valid for an hour:
+    /// `rt.call(RawRequest::get("/me").bearer(&rt.test_token("ada")))`. Only for runtimes without another issuer.
+    pub fn test_token(&self, id: &str) -> String {
+        self.test_token_with(id, serde_json::json!({}))
+    }
+
+    /// The same with more claims, or other ones: `rt.test_token_with("ada", json!({ "email": "ada@example.com" }))`.
+    pub fn test_token_with(&self, id: &str, claims: serde_json::Value) -> String {
+        let serde_json::Value::Object(claims) = claims else { panic!("claims are a JSON object, not {claims}") };
+        crate::test_users::token(self.inner.app.name(), self.now(), id, claims)
+    }
+
+    pub(crate) fn has_test_users(&self) -> bool {
+        self.inner.platform.test_users
     }
 
     /// Handles one HTTP request in-process, with the response deadline.

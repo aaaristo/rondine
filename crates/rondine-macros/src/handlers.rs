@@ -162,6 +162,7 @@ pub fn endpoint(attr: TokenStream, item: TokenStream) -> Result<TokenStream> {
                     },
                 )
                 #timeout
+                #(.takes(<#tys as ::rondine::http::FromRequest>::USER))*
             }
         }
     })
