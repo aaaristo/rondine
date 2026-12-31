@@ -96,7 +96,15 @@ impl Engine {
     fn go_on(&mut self, mut next: Result<ReplProgress, Box<ReplStartError>>) -> Event {
         loop {
             next = match next {
-                Err(e) => return Event::Failed { error: e.error.to_string(), output: self.output.take() },
+                Err(e) => {
+                    let error = match e.error.exc_type() {
+                        ExcType::MemoryError if memory::large_numbers::full() => {
+                            "MemoryError: the program calculates with numbers that are too large, or sorts too many values at once".into()
+                        }
+                        _ => e.error.to_string(),
+                    };
+                    return Event::Failed { error, output: self.output.take() };
+                }
                 Ok(ReplProgress::Complete { value, .. }) => return Event::Done { value: to_json(value.as_ref()), output: self.output.take() },
                 Ok(ReplProgress::FunctionCall(call)) => match self.input(&call) {
                     Ok(input) => {
@@ -158,11 +166,14 @@ struct Output {
     end: VecDeque<char>,
     left_out: usize,
     half: usize,
+    /// How much more the program can print before it ends. Without this, a program that only prints works for minutes
+    /// within its limit of steps.
+    room: usize,
 }
 
 impl Output {
     fn new(max: usize) -> Self {
-        Output { start: String::new(), end: VecDeque::new(), left_out: 0, half: max / 2 }
+        Output { start: String::new(), end: VecDeque::new(), left_out: 0, half: max / 2, room: max.saturating_mul(10).max(1 << 20) }
     }
     fn push(&mut self, c: char) {
         if self.end.is_empty() && self.start.len() + c.len_utf8() <= self.half {
@@ -189,12 +200,14 @@ impl Output {
 
 impl monty_types::PrintWriterCallback for Output {
     fn stdout_write(&mut self, text: std::borrow::Cow<'_, str>) -> Result<(), MontyException> {
+        self.room = self.room.checked_sub(text.len()).ok_or_else(|| {
+            MontyException::new(ExcType::MemoryError, Some("the program printed too much".into()))
+        })?;
         text.chars().for_each(|c| self.push(c));
         Ok(())
     }
     fn stdout_push(&mut self, end: char) -> Result<(), MontyException> {
-        self.push(end);
-        Ok(())
+        self.stdout_write(end.encode_utf8(&mut [0; 4]).to_owned().into())
     }
 }
 

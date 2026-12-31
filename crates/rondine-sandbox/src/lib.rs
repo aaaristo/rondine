@@ -33,8 +33,8 @@
 //!
 //! **Where it runs.** In a process of its own, without the app's environment variables: the app's program starts itself
 //! again for every run. That is why [`AppSandbox::sandbox`] has to be in `app()`. On Cloudflare there are no processes, so it runs in the
-//! app's Worker. There the computing time is counted in steps, and one calculation with enormous numbers only ends with
-//! Cloudflare's own limit, together with the request. In tests it runs in a thread, without the limit for memory.
+//! app's Worker. There the computing time is counted in steps, and there is a limit for calculations with
+//! numbers of many thousand digits, which also ends a program that sorts more than 100,000 to 300,000 values with a `key`. In tests it runs in a thread, without the limit for memory.
 //!
 //! **Security.** The interpreter is the only wall. What the code gives back, prints, or passes to a tool is untrusted: it can
 //! contain a script, or instructions for a model. A tool is also a way out, so don't combine private data with tools that reach

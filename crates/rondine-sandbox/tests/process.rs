@@ -45,6 +45,8 @@ fn main() {
             ("[0] * 10**10", "MemoryError"),
             ("def f(n): return f(n + 1)\nf(0)", "RecursionError"),
             ("while True: echo(1)", "more than 100 times"),
+            ("while True: print('x' * 1000)", "printed too much"),
+            ("while True:\n    try: print('x' * 1000)\n    except BaseException: pass", "Error"),
         ] {
             let e = error(code).await;
             assert!(e.contains(expected), "{code}: {e}");
