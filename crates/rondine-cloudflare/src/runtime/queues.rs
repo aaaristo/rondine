@@ -7,7 +7,7 @@
 //! queue after `max_retries = max_attempts - 1` retries, which the provisioner configures.
 
 use super::platform::CloudflarePlatform;
-use super::send::send;
+use super::send::{again, send};
 use super::worker_err;
 use crate::bindings::Bindings;
 use crate::wire::{decode_message, encode_message, retry_delay_seconds};
@@ -39,11 +39,18 @@ impl QueueStore for CfQueues {
         let producer = self.env.queue(&q.binding).map_err(worker_err("queue binding"))?;
         let text = encode_message(&self.bindings.namespace, &body);
         send(async move {
-            let mut msg = MessageBuilder::new(text).content_type(QueueContentType::Text);
-            if !delay.is_zero() {
-                msg = msg.delay_seconds(delay.as_secs().max(1) as u32);
-            }
-            producer.send(msg.build()).await.map_err(worker_err("queue send"))
+            again(
+                |e| crate::refusals::queue(&e.to_string()),
+                || {
+                    let mut msg = MessageBuilder::new(text.clone()).content_type(QueueContentType::Text);
+                    if !delay.is_zero() {
+                        msg = msg.delay_seconds(delay.as_secs().max(1) as u32);
+                    }
+                    producer.send(msg.build())
+                },
+            )
+            .await
+            .map_err(worker_err("queue send"))
         })
         .await
     }

@@ -667,7 +667,7 @@ pub(super) mod tests {
         assert_eq!(quick(&c).get(&url).await.unwrap_err().status, 429);
         assert_eq!(calls.load(SeqCst), 6);
         assert!(Rest::new(Arc::new(crate::rest::NoAuth)).get(&url).await.is_err());
-        assert_eq!(calls.load(SeqCst), 7, "a deployed app decides itself");
+        assert_eq!(calls.load(SeqCst), 12, "a deployed app tries as often, with shorter pauses");
     }
 
     #[test]

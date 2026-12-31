@@ -394,6 +394,9 @@ must provide them: `Env::new().var("NAME", "value").secret("NAME")`. In tests, u
 other. Kinds: `NotFound`, `Conflict`, `PreconditionFailed`, `Invalid`, `LimitExceeded`,
 `Unavailable`, `Internal`, and `NotStarted` for a piece of a fan-out that never ran.
 
+Don't write retry loops around tables, buckets and queues: Rondine already asks a busy service again (HTTP 429), with
+exponential backoff. `ctx.fetch` doesn't: repeat it yourself, in a queue handler or a workflow step, if that's safe.
+
 ## Limits, enforced locally too
 
 6 MB bodies, 25 s to start a response (up to 225 s with `#[endpoint(GET "/report", timeout = 120)]`), 400 KB documents, 1023-byte keys, 64 KB messages, 15 minutes

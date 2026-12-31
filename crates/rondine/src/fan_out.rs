@@ -313,7 +313,7 @@ async fn start<P: Piece>(ctx: &Ctx, call: PieceCall, until: Timestamp, set: impl
             Outcome::Failed(e) => return Err(e),
             Outcome::Refused(why) => {
                 set(State::Waiting(Some(why.clone())));
-                ctx.sleep(jitter(pause, ctx.platform().random_u128())).await;
+                ctx.sleep(crate::pauses::jitter(pause, ctx.platform().random_u128())).await;
                 pause = (pause * 2).min(LONGEST_PAUSE);
                 if ctx.now() >= until {
                     return State::Waiting(Some(why)).end();
@@ -321,12 +321,6 @@ async fn start<P: Piece>(ctx: &Ctx, call: PieceCall, until: Timestamp, set: impl
             }
         }
     }
-}
-
-/// Between half of `pause` and all of it, so that pieces refused together don't come back together.
-fn jitter(pause: Duration, random: u128) -> Duration {
-    let half = pause / 2;
-    half + Duration::from_micros((random % (half.as_micros() + 1)) as u64)
 }
 
 impl Request {
@@ -338,14 +332,6 @@ impl Request {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn pauses_vary() {
-        let p = Duration::from_millis(100);
-        assert_eq!(jitter(p, 0), p / 2);
-        assert_eq!(jitter(p, 50_000), p);
-        assert!((0..1000u128).all(|r| (p / 2..=p).contains(&jitter(p, r * 7919))));
-    }
 
     #[test]
     fn answers_keep_their_kind_of_error() {

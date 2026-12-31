@@ -1,6 +1,7 @@
 //! A thin JSON-over-HTTPS client for Google APIs: one `reqwest` client, a pluggable
 //! [`TokenSource`] for OAuth bearer tokens, and Google's error format mapped to [`ApiError`].
 
+use rondine::pauses::Pauses;
 use async_trait::async_trait;
 use rondine::{Error, Result};
 use reqwest::Method;
@@ -190,6 +191,23 @@ impl ApiError {
     pub fn is_transient(&self) -> bool {
         self.status == 0 || self.status == 429 || self.status >= 500
     }
+    /// It surely had no effect, or (`repeatable`) having it twice changes nothing.
+    fn may_try_again(&self, repeatable: bool) -> bool {
+        self.status == 429 || self.code == NOT_CONNECTED || repeatable && self.is_transient() && self.code != "UNAUTHENTICATED"
+    }
+}
+
+/// Waits before the next attempt; `false` if there is none.
+async fn pause(pauses: &mut Pauses) -> bool {
+    let mut random = [0u8; 16];
+    getrandom::getrandom(&mut random).expect("OS randomness");
+    match pauses.next(u128::from_le_bytes(random), None) {
+        Some(d) => {
+            tokio::time::sleep(d).await;
+            true
+        }
+        None => false,
+    }
 }
 
 impl std::fmt::Display for ApiError {
@@ -222,21 +240,19 @@ pub struct Rest {
     auth: Arc<dyn TokenSource>,
     /// How long to keep trying an API that is not enabled, and how often.
     api_wait: (Duration, Duration),
-    /// The first pause before a throttled request (or an interrupted read) is tried again;
-    /// each further pause is twice as long. `None`: never tried again.
-    backoff: Option<Duration>,
+    /// The pauses before a throttled request (or an interrupted read) is tried again.
+    pauses: Pauses,
 }
 
 impl Rest {
     pub fn new(auth: Arc<dyn TokenSource>) -> Self {
-        Rest { http: http_client(), auth, api_wait: (Duration::ZERO, Duration::ZERO), backoff: None }
+        Rest { http: http_client(), auth, api_wait: (Duration::ZERO, Duration::ZERO), pauses: Pauses::for_requests() }
     }
 
-    /// For the provisioner, which can afford to wait: JSON requests that are throttled, and reads
-    /// that fail for a passing reason, are tried up to 6 times. Everyone signed in with `gcloud`
+    /// For the provisioner, which can afford to wait longer than an app. Everyone signed in with `gcloud`
     /// shares some per-minute quotas, so with a `first` pause of 2 s this outlasts a minute.
     pub fn retrying(&self, first: Duration) -> Self {
-        Rest { backoff: Some(first), ..self.clone() }
+        Rest { pauses: Pauses::new(first, first * 16, 6), ..self.clone() }
     }
 
     /// For right after enabling APIs, which takes up to a few minutes to have an effect: JSON
@@ -269,8 +285,21 @@ impl Rest {
         }
     }
 
-    /// Sends a request and returns the raw response if it succeeded.
+    /// Sends a request and returns the raw response if it succeeded. Refused requests, and reads that fail for a
+    /// passing reason, are tried again.
     pub(crate) async fn send(&self, rb: reqwest::RequestBuilder) -> ApiResult<reqwest::Response> {
+        let reads = rb.try_clone().and_then(|rb| rb.build().ok()).is_some_and(|r| r.method() == Method::GET);
+        let mut pauses = self.pauses.clone();
+        loop {
+            let Some(again) = rb.try_clone() else { return self.send_once(rb).await };
+            match self.send_once(again).await {
+                Err(e) if e.may_try_again(reads) && pause(&mut pauses).await => {}
+                done => return done,
+            }
+        }
+    }
+
+    async fn send_once(&self, rb: reqwest::RequestBuilder) -> ApiResult<reqwest::Response> {
         let res = self
             .authorize(rb)
             .await?
@@ -289,19 +318,13 @@ impl Rest {
     pub async fn json(&self, method: Method, url: &str, body: Option<&Value>) -> ApiResult<Value> {
         let started = Instant::now();
         let (limit, poll) = self.api_wait;
-        let mut retries = 0;
-        // reading a policy is a POST in some APIs; writing one carries the etag that was read
-        let repeatable = method == Method::GET || url.ends_with(":getIamPolicy") || url.ends_with(":setIamPolicy");
+        let mut pauses = self.pauses.clone();
+        // some reads are a POST; writing a policy carries the etag that was read; messages may arrive twice
+        let repeatable = method == Method::GET
+            || [":getIamPolicy", ":setIamPolicy", ":batchGet", ":runQuery", ":publish", ":signBlob"].iter().any(|end| url.ends_with(end));
         loop {
             match self.json_once(method.clone(), url, body).await {
-                Err(e)
-                    if retries < 5
-                        && self.backoff.is_some()
-                        && (e.status == 429 || e.code == NOT_CONNECTED || repeatable && e.is_transient() && e.code != "UNAUTHENTICATED") =>
-                {
-                    tokio::time::sleep(self.backoff.unwrap_or_default() * 2u32.pow(retries)).await;
-                    retries += 1;
-                }
+                Err(e) if e.may_try_again(repeatable) && pause(&mut pauses).await => {}
                 Err(e) if e.is_api_disabled() && started.elapsed() < limit => tokio::time::sleep(poll).await,
                 done => return done,
             }
@@ -313,7 +336,7 @@ impl Rest {
         if let Some(b) = body {
             rb = rb.header("content-type", "application/json").body(serde_json::to_vec(b).unwrap_or_default());
         }
-        let res = self.send(rb).await?;
+        let res = self.send_once(rb).await?;
         let bytes = res.bytes().await.map_err(|e| ApiError { status: 0, code: "UNAVAILABLE".into(), message: e.to_string() })?;
         if bytes.is_empty() {
             return Ok(Value::Null);
@@ -422,5 +445,50 @@ mod tests {
         assert!(e.is_transient());
         assert_eq!(e.message, "upstream down");
         assert_eq!(e.into_error("Firestore").kind(), rondine::ErrorKind::Unavailable);
+    }
+}
+
+#[cfg(test)]
+mod busy_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+
+    /// Answers `refusals` requests with 429 and the others with `ok`; counts them all.
+    async fn busy(refusals: usize, header: &'static str, ok: &'static str) -> (String, Arc<AtomicUsize>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (address, asked) = (format!("http://{}", listener.local_addr().unwrap()), Arc::new(AtomicUsize::new(0)));
+        let count = asked.clone();
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let _ = socket.read(&mut [0u8; 8192]).await;
+                let answer = if count.fetch_add(1, SeqCst) < refusals {
+                    format!("HTTP/1.1 429 Too Many Requests\r\n{header}content-length: 0\r\nconnection: close\r\n\r\n")
+                } else {
+                    format!("HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{ok}", ok.len())
+                };
+                let _ = socket.write_all(answer.as_bytes()).await;
+            }
+        });
+        (address, asked)
+    }
+
+    #[tokio::test]
+    async fn an_app_asks_a_busy_service_again() {
+        let rest = Rest::new(Arc::new(NoAuth));
+        for what in ["file", "stored file", "write", "message"] {
+            let (address, asked) = busy(3, "", "{}").await;
+            match what {
+                "file" => rest.send(rest.http().get(&address)).await.map(|_| ()),
+                "stored file" => rest.send(rest.http().post(&address).body("content")).await.map(|_| ()),
+                "write" => rest.post(&format!("{address}/documents:commit"), &Value::Null).await.map(|_| ()),
+                _ => rest.post(&format!("{address}/topics/t:publish"), &Value::Null).await.map(|_| ()),
+            }
+            .unwrap_or_else(|e| panic!("{what}: {e}"));
+            assert_eq!(asked.load(SeqCst), 4, "{what}");
+        }
+        let (address, asked) = busy(usize::MAX, "", "").await;
+        assert_eq!(rest.get(&address).await.unwrap_err().status, 429);
+        assert_eq!(asked.load(SeqCst), 6);
     }
 }

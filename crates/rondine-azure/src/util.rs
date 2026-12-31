@@ -13,6 +13,23 @@ pub fn now() -> Timestamp {
     Timestamp::from_millis(ms)
 }
 
+/// What a service asks for with `retry-after` (seconds) or `x-ms-retry-after-ms`.
+pub fn retry_after(headers: &reqwest::header::HeaderMap) -> Option<std::time::Duration> {
+    let number = |name: &str| headers.get(name)?.to_str().ok()?.trim().parse::<f64>().ok().filter(|n| (0.0..1e6).contains(n));
+    number("x-ms-retry-after-ms").map(|ms| ms / 1000.0).or_else(|| number("retry-after")).map(std::time::Duration::from_secs_f64)
+}
+
+/// Waits before the next attempt; `false` if there is none.
+pub async fn pause(pauses: &mut rondine::pauses::Pauses, asked: Option<std::time::Duration>) -> bool {
+    match pauses.next(u128::from_le_bytes(random_bytes()), asked) {
+        Some(d) => {
+            tokio::time::sleep(d).await;
+            true
+        }
+        None => false,
+    }
+}
+
 pub fn random_bytes<const N: usize>() -> [u8; N] {
     let mut b = [0u8; N];
     getrandom::getrandom(&mut b).expect("OS randomness");

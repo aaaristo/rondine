@@ -226,6 +226,11 @@ pub enum PartitionRequest {
 }
 
 impl PartitionRequest {
+    pub fn only_reads(&self) -> bool {
+        use PartitionRequest::*;
+        matches!(self, Get { .. } | GetMany { .. } | Query { .. } | Pending { .. })
+    }
+
     pub fn id(&self) -> &PartitionId {
         match self {
             PartitionRequest::Get { id, .. }

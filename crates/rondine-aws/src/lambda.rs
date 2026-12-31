@@ -213,7 +213,20 @@ pub(crate) async fn call(lambda: aws_sdk_lambda::Client, address: String, req: r
     use rondine::Error;
     let name = address.strip_prefix("lambda:").ok_or_else(|| Error::internal(format!("unknown address `{address}`")))?;
     let payload = aws_sdk_lambda::primitives::Blob::new(call_event(&req).to_string());
-    let sent = lambda.invoke().function_name(name).payload(payload).send();
+    let sent = async {
+        let mut pauses = rondine::pauses::Pauses::for_requests();
+        loop {
+            let done = lambda.invoke().function_name(name).payload(payload.clone()).send().await;
+            // too many functions are running, so this one didn't start. A 429 of the other app itself is in its answer
+            let refused = done.as_ref().is_err_and(|e| e.raw_response().is_some_and(|r| r.status().as_u16() == 429));
+            let mut random = [0u8; 16];
+            getrandom::getrandom(&mut random).expect("OS randomness");
+            match refused.then(|| pauses.next(u128::from_le_bytes(random), None)).flatten() {
+                Some(d) => tokio::time::sleep(d).await,
+                None => return done,
+            }
+        }
+    };
     let out = tokio::time::timeout(req.timeout, sent)
         .await
         .map_err(|_| Error::unavailable(format!("no answer within {} ms", req.timeout.as_millis())))?
