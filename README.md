@@ -976,7 +976,7 @@ Env::new().var("EMAIL_RECEIPTS", "postmark:Acme <orders@acme.com>").secret("EMAI
 ```
 
 The provider is [`postmark`](https://postmarkapp.com) or [`resend`](https://resend.com); both work on every cloud. Both store
-their data in the USA. The own services of AWS and Cloudflare, which need no key, are
+their data in the USA. Amazon SES and Cloudflare Email Sending are
 [planned](https://github.com/aaaristo/rondine/blob/main/docs/design/email.md). `rondine preview` says what a
 person has to do first, such as adding DNS records for the domain.
 

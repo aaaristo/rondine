@@ -18,10 +18,12 @@ Env::new().var("EMAIL_RECEIPTS", "postmark:Acme <orders@acme.com>").secret("EMAI
 ```
 
 - **Postmark and Resend** work on every cloud, with a key.
-- **Amazon SES and Cloudflare** should come next, without a key, each only on its own cloud.
+- **Amazon SES and Cloudflare** should come next, without a key on their own cloud.
+- **Cloudflare is also the default for clouds without a service of their own:** Azure, Google Cloud and servers. There it needs a
+  Cloudflare API token.
 - **Azure's service shouldn't be built.** Microsoft [switches it off on 2028-09-30](https://learn.microsoft.com/en-us/azure/communication-services/acs-retirement-and-breaking-changes-guide),
   and new customers can't start with it since 2026-10-23.
-- **Google Cloud has no service for this.** Apps there and on Azure use a provider with a key.
+- **Google Cloud has no service for this.** Apps there and on Azure use Cloudflare, or another provider with a key.
 
 ## The providers
 
@@ -118,8 +120,16 @@ which the suite already covers.
 
 ## Next: the clouds' own services
 
-The setting would be `cloud:Acme <orders@acme.com>`. The mailer needs no `.key(..)`, and the target's own service sends. On Azure, Google Cloud and
-servers the deploy check refuses it and names the providers with a key. The app's code doesn't change.
+The setting would be `cloud:Acme <orders@acme.com>`. The app's code doesn't change. Who sends depends on the target:
+
+| Target | Who sends | Signed in with |
+|---|---|---|
+| AWS | Amazon SES | The app's identity |
+| Cloudflare | Cloudflare, by the binding | The app's binding |
+| Azure, Google Cloud, servers and Kubernetes | Cloudflare, by its [REST API](https://developers.cloudflare.com/email-service/api/send-emails/rest-api/) | An API token, in the secret of `.key(..)` |
+
+`cloud:` is still written down for each environment. If nothing is set, the deploy check refuses a cloud target as it does now: an app must not
+start to send through a company that nobody chose.
 
 It needs a method in `Platform`, because a Cloudflare binding can't be reached with `ctx.fetch`. Then it also gets checks in
 the conformance suite, against a fake server.
@@ -151,6 +161,23 @@ A `send_email` binding of the Worker, with `send()`.
 - It is a beta, and for transactional emails [only](https://developers.cloudflare.com/email-service/reference/faq/).
 - There is no ID: only `E_RATE_LIMIT_EXCEEDED` is repeated.
 - To check: which API call answers whether a domain is ready, and the binding's name in the upload of a Worker.
+
+### Cloudflare on the other clouds
+
+`POST /accounts/<account>/email/sending/send` with `ctx.fetch`, built like Postmark and Resend. It could therefore come before the
+other two.
+
+| Who | Permission | For |
+|---|---|---|
+| The app | An API token with [Email Sending Edit](https://developers.cloudflare.com/fundamentals/api/reference/permissions/), limited to the one account. To check whether it can be limited to one domain or sender | Sending. The token can send as every domain of the account that is set up |
+
+- **The sender's domain [must use Cloudflare's DNS](https://developers.cloudflare.com/email-service/get-started/send-emails/).** An app whose domain
+  can't move there uses Postmark or Resend.
+- It needs a Cloudflare account with the Workers Paid plan, also for an app that runs nothing on Cloudflare. `preview` says both.
+- Besides the token, the environment has to name the Cloudflare account. The setting for that is open.
+- The deploy check asks for the token on these targets only. On AWS and Cloudflare the same mailer needs none.
+- There is no ID, so it behaves like Postmark. Only a 429 and `10206`, "no email was sent", are repeated.
+- One more company sees the emails.
 
 ### Azure Communication Services: better not
 
