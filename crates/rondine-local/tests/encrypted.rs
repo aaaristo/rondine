@@ -53,7 +53,7 @@ async fn a_ciphertext_only_works_in_its_place() {
     let (a, b) = (raw.get(&Raw::key(&"a".into())).await.unwrap().unwrap(), raw.get(&Raw::key(&"b".into())).await.unwrap().unwrap());
     let mut changed = b.t.clone();
     let text = changed["_rn_sealed"].as_str().unwrap().to_owned();
-    let flipped = if text.ends_with("A") { "B" } else { "A" };
+    let flipped = if text.starts_with('A') { "B" } else { "A" };
     changed["_rn_sealed"] = format!("{flipped}{}", &text[1..]).into();
     let mut other_key = b.t.clone();
     other_key["key"] = 2.into();

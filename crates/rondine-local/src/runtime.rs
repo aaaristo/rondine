@@ -5,7 +5,7 @@ use crate::docs::SqliteDocStore;
 use crate::platform::LocalPlatform;
 use crate::queue::SqliteQueue;
 use rondine::cors::Cors;
-use rondine::app::Manifest;
+use rondine::app::{Manifest, ScheduleDef};
 use rondine::change::RawChange;
 use rondine::entity::Meta;
 use rondine::http::{ApiError, IntoResponse, RawRequest, RawResponse, StatusCode};
@@ -19,7 +19,7 @@ use rondine::entity::IndexKey;
 use rondine::{App, Ctx, Error, Result, Timestamp};
 use futures::stream::{FuturesUnordered, StreamExt};
 use rusqlite::{params, OptionalExtension};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -27,6 +27,12 @@ use bytes::Bytes;
 
 /// Change deliveries attempted before a change is set aside in `failed_changes`.
 const MAX_CHANGE_ATTEMPTS: u32 = 5;
+/// Attempts at one run of a schedule, as on AWS and Google Cloud.
+const MAX_TICK_ATTEMPTS: u32 = 4;
+/// The pause after the first failed attempt; each further one is twice as long.
+const TICK_PAUSE: Duration = Duration::from_secs(10);
+/// How long a run stays reserved after its process has died. A living process renews it.
+const TICK_LEASE: Duration = Duration::from_secs(60);
 /// Messages the background loop handles at the same time.
 const MESSAGES_AT_ONCE: usize = 16;
 /// ID, queue, body and earlier attempts.
@@ -191,6 +197,7 @@ impl LocalBuilder {
                 platform,
                 db,
                 change_failures: Mutex::new(HashMap::new()),
+                schedules_at_work: Mutex::new(HashSet::new()),
                 leader: self.leader,
                 peers: self.peers,
                 token: self.token,
@@ -220,6 +227,8 @@ struct Inner {
     platform: Arc<LocalPlatform>,
     db: Db,
     change_failures: Mutex<HashMap<i64, u32>>,
+    /// The schedules that work in this process at the moment.
+    schedules_at_work: Mutex<HashSet<&'static str>>,
     leader: bool,
     peers: Vec<Peer>,
     token: Option<String>,
@@ -233,6 +242,20 @@ fn chance(p: f64) -> bool {
 
 fn random_ms(max: u64) -> u64 {
     u64::from_le_bytes(random_bytes::<8>()) % max.max(1)
+}
+
+/// One attempt at a run of a schedule. While it exists, this process doesn't start the schedule again.
+struct TickRun {
+    name: &'static str,
+    due: Timestamp,
+    attempt: u32,
+    inner: Arc<Inner>,
+}
+
+impl Drop for TickRun {
+    fn drop(&mut self) {
+        self.inner.schedules_at_work.lock().unwrap_or_else(|p| p.into_inner()).remove(self.name);
+    }
 }
 
 /// What a [`LocalRuntime::drain`] call delivered.
@@ -485,7 +508,7 @@ impl LocalRuntime {
     /// Several at the same time, as in the cloud, so a slow handler doesn't hold up the others.
     async fn deliver_messages(&self) {
         let mut under_way = FuturesUnordered::new();
-        let mut ids = std::collections::HashSet::new();
+        let mut ids = HashSet::new();
         loop {
             match self.ready_messages() {
                 Ok(ready) => {
@@ -538,6 +561,14 @@ impl LocalRuntime {
                 .map_err(sql)?;
             return Ok(());
         }
+        let max_attempts = self.inner.app.max_attempts(&queue);
+        if attempts >= max_attempts {
+            return self.dead_letter(&id, &queue, &body, attempts, "the process ended during its last attempt");
+        }
+        // exponential backoff: 1 s, 2 s, 4 s ... capped at 60 s
+        let backoff = Duration::from_secs((1u64 << (attempt - 1).min(6)).min(60));
+        // counted before the handler runs, in case it takes the whole process down
+        self.count_attempt(&id, attempt, backoff)?;
         let msg = RawMessage { queue: queue.clone(), id: id.clone(), body: body.clone().into(), attempt };
         match self.inner.app.handle_message(&self.inner.ctx, msg).await {
             Ok(()) if self.inner.chaos && chance(0.1) => {
@@ -550,20 +581,17 @@ impl LocalRuntime {
             Ok(()) => {
                 lock(&self.inner.db).execute("DELETE FROM messages WHERE id = ?1", params![id]).map_err(sql)?;
             }
-            Err(e) if attempt >= self.inner.app.max_attempts(&queue) => {
-                self.dead_letter(&id, &queue, &body, attempt, &e.to_string())?;
-            }
-            Err(_) => {
-                // exponential backoff: 1 s, 2 s, 4 s ... capped at 60 s
-                let backoff = Duration::from_secs((1u64 << (attempt - 1).min(6)).min(60));
-                lock(&self.inner.db)
-                    .execute(
-                        "UPDATE messages SET attempts = ?1, visible_at = ?2 WHERE id = ?3",
-                        params![attempt, (self.now() + backoff).as_millis(), id],
-                    )
-                    .map_err(sql)?;
-            }
+            Err(e) if attempt >= max_attempts => self.dead_letter(&id, &queue, &body, attempt, &e.to_string())?,
+            Err(_) => self.count_attempt(&id, attempt, backoff)?,
         }
+        Ok(())
+    }
+
+    /// The next attempt at the message waits for `pause`.
+    fn count_attempt(&self, id: &str, attempts: u32, pause: Duration) -> Result<()> {
+        lock(&self.inner.db)
+            .execute("UPDATE messages SET attempts = ?1, visible_at = ?2 WHERE id = ?3", params![attempts, (self.now() + pause).as_millis(), id])
+            .map_err(sql)?;
         Ok(())
     }
 
@@ -580,66 +608,140 @@ impl LocalRuntime {
         tx.commit().map_err(sql)
     }
 
-    /// Fires schedules that are due. The first time a schedule is seen it starts counting from now.
+    /// Runs the schedules that are due, one after the other. The first time a schedule is seen it starts counting
+    /// from now. A run that failed, or whose process died, is tried again later, up to 4 times in all.
     pub async fn process_schedules(&self) -> Result<usize> {
-        let now = self.now();
         let mut fired = 0;
         for s in self.inner.app.schedules() {
-            if s.run == RunPolicy::OnceGlobally && !self.inner.leader {
-                continue;
-            }
-            let Ok(cron) = &s.cron else { continue };
-            let last: Option<i64> = lock(&self.inner.db)
-                .query_row("SELECT last_fired FROM schedule_state WHERE name = ?1", params![s.name], |r| r.get(0))
-                .optional()
-                .map_err(sql)?;
-            let Some(last) = last else {
-                self.set_last_fired(s.name, now)?;
-                continue;
-            };
-            // the latest due time at or before now (missed runs collapse into one)
-            let mut due = None;
-            let mut t = Timestamp::from_millis(last);
-            while let Some(next) = cron.next_after(t) {
-                if next > now {
-                    break;
-                }
-                due = Some(next);
-                t = next;
-            }
-            if let Some(scheduled_at) = due {
-                self.set_last_fired(s.name, scheduled_at)?;
-                let tick = Tick::new(s.name.to_owned(), scheduled_at);
-                if let Err(e) = self.inner.app.handle_tick(&self.inner.ctx, tick).await {
-                    eprintln!("rondine-local: schedule `{}` failed: {e}", s.name);
-                }
+            if let Some(run) = self.claim_schedule(s)? {
+                self.run_schedule(run).await?;
                 fired += 1;
             }
         }
         Ok(fired)
     }
 
-    fn set_last_fired(&self, name: &str, at: Timestamp) -> Result<()> {
+    /// Several at the same time, as in the cloud, so a slow schedule doesn't hold up the others.
+    async fn run_schedules(&self) {
+        let mut under_way = FuturesUnordered::new();
+        loop {
+            for s in self.inner.app.schedules() {
+                match self.claim_schedule(s) {
+                    Ok(Some(run)) => under_way.push(self.run_schedule(run)),
+                    Ok(None) => {}
+                    Err(e) => eprintln!("rondine-local: schedules: {e}"),
+                }
+            }
+            let pause = tokio::time::sleep(Duration::from_millis(200));
+            tokio::select! {
+                Some(done) = under_way.next() => {
+                    if let Err(e) = done {
+                        eprintln!("rondine-local: schedules: {e}");
+                    }
+                }
+                _ = pause => {}
+            }
+        }
+    }
+
+    /// Reserves the run of `s` that is due, if there is one and nobody works on it.
+    fn claim_schedule(&self, s: &ScheduleDef) -> Result<Option<TickRun>> {
+        if s.run == RunPolicy::OnceGlobally && !self.inner.leader {
+            return Ok(None);
+        }
+        let Ok(cron) = &s.cron else { return Ok(None) };
+        let mut at_work = self.inner.schedules_at_work.lock().unwrap_or_else(|p| p.into_inner());
+        if at_work.contains(s.name) {
+            return Ok(None);
+        }
+        let now = self.now();
+        let mut conn = lock(&self.inner.db);
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(sql)?;
+        let state: Option<(i64, Option<i64>, u32, i64)> = tx
+            .query_row("SELECT last_fired, due, attempts, free_at FROM schedule_state WHERE name = ?1", params![s.name], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+            })
+            .optional()
+            .map_err(sql)?;
+        let Some((last, pending, mut attempts, free_at)) = state else {
+            tx.execute("INSERT INTO schedule_state (name, last_fired) VALUES (?1, ?2)", params![s.name, now.as_millis()]).map_err(sql)?;
+            tx.commit().map_err(sql)?;
+            return Ok(None);
+        };
+        let mut last = Timestamp::from_millis(last);
+        let mut due = pending.map(Timestamp::from_millis);
+        if let Some(at) = due {
+            if free_at > now.as_millis() {
+                return Ok(None);
+            }
+            if attempts >= MAX_TICK_ATTEMPTS {
+                eprintln!("rondine-local: schedule `{}`: the process ended during the last attempt; waiting for its next time", s.name);
+                (last, due) = (at, None);
+            }
+        }
+        if due.is_none() {
+            attempts = 0;
+            // the latest due time at or before now (missed runs collapse into one)
+            let mut t = last;
+            while let Some(next) = cron.next_after(t).filter(|next| *next <= now) {
+                due = Some(next);
+                t = next;
+            }
+        }
+        if due.is_none() && pending.is_none() {
+            return Ok(None);
+        }
+        let attempt = attempts + 1;
+        tx.execute(
+            "UPDATE schedule_state SET last_fired = ?2, due = ?3, attempts = ?4, free_at = ?5 WHERE name = ?1",
+            params![s.name, last.as_millis(), due.map(|d| d.as_millis()), attempt, (now + TICK_LEASE).as_millis()],
+        )
+        .map_err(sql)?;
+        tx.commit().map_err(sql)?;
+        let Some(due) = due else { return Ok(None) };
+        at_work.insert(s.name);
+        Ok(Some(TickRun { name: s.name, due, attempt, inner: self.inner.clone() }))
+    }
+
+    async fn run_schedule(&self, run: TickRun) -> Result<()> {
+        let work = self.inner.app.handle_tick(&self.inner.ctx, Tick::new(run.name.to_owned(), run.due));
+        tokio::pin!(work);
+        let done = loop {
+            tokio::select! {
+                done = &mut work => break done,
+                _ = tokio::time::sleep(TICK_LEASE / 3) => self.free_schedule(&run, TICK_LEASE)?,
+            }
+        };
+        match done {
+            Err(e) if run.attempt < MAX_TICK_ATTEMPTS => {
+                let pause = TICK_PAUSE * 2u32.pow(run.attempt - 1);
+                eprintln!("rondine-local: schedule `{}` failed, trying again in {} s: {e}", run.name, pause.as_secs());
+                return self.free_schedule(&run, pause);
+            }
+            Err(e) => eprintln!("rondine-local: schedule `{}` failed {} times; waiting for its next time: {e}", run.name, run.attempt),
+            Ok(()) => {}
+        }
         lock(&self.inner.db)
-            .execute(
-                "INSERT INTO schedule_state (name, last_fired) VALUES (?1, ?2)
-                 ON CONFLICT (name) DO UPDATE SET last_fired = excluded.last_fired",
-                params![name, at.as_millis()],
-            )
+            .execute("UPDATE schedule_state SET last_fired = ?2, due = NULL, attempts = 0 WHERE name = ?1", params![run.name, run.due.as_millis()])
+            .map_err(sql)?;
+        Ok(())
+    }
+
+    /// Nobody may start this run before `after` has passed.
+    fn free_schedule(&self, run: &TickRun, after: Duration) -> Result<()> {
+        lock(&self.inner.db)
+            .execute("UPDATE schedule_state SET free_at = ?2 WHERE name = ?1", params![run.name, (self.now() + after).as_millis()])
             .map_err(sql)?;
         Ok(())
     }
 
     /// Background loop used by [`LocalRuntime::serve`]: schedules, change feed and queues.
     pub async fn run_background(&self) {
-        futures::join!(self.deliver_messages(), self.run_the_rest());
+        futures::join!(self.deliver_messages(), self.run_schedules(), self.run_the_rest());
     }
 
     async fn run_the_rest(&self) {
         loop {
-            if let Err(e) = self.process_schedules().await {
-                eprintln!("rondine-local: schedules: {e}");
-            }
             let changes = async {
                 while self.process_changes().await? > 0 {}
                 self.inner.platform.docs.purge_expired()
