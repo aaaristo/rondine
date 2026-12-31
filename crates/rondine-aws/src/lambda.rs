@@ -26,7 +26,7 @@ pub async fn invoke(app: &App, ctx: &Ctx, bindings: &Bindings, sqs: Option<&aws_
     if event["rondine"] == "call" {
         let deadline = app.deadline(&request(&event));
         let late = json!({ "statusCode": 504, "headers": {}, "body": rondine::app::too_late(deadline) });
-        let res = tokio::time::timeout(deadline + std::time::Duration::from_secs(5), http(app, ctx, &event)).await.unwrap_or(late);
+        let res = tokio::time::timeout(deadline + std::time::Duration::from_secs(5), http(app, ctx, request(&event))).await.unwrap_or(late);
         app.flush(ctx).await;
         return Ok(lambda_runtime::FunctionResponse::BufferedResponse(res));
     }
@@ -62,7 +62,11 @@ pub async fn handle(app: &App, ctx: &Ctx, bindings: &Bindings, event: Value) -> 
 
 async fn route(app: &App, ctx: &Ctx, bindings: &Bindings, sqs: Option<&aws_sdk_sqs::Client>, event: Value) -> Result<Value, Error> {
     if event["requestContext"]["http"]["method"].is_string() {
-        return Ok(http(app, ctx, &event).await);
+        let mut req = request(&event);
+        return Ok(match rondine::front::refuse(ctx, &mut req).await {
+            Some(no) => buffered(no).await,
+            None => http(app, ctx, req).await,
+        });
     }
     if let Some(records) = event["Records"].as_array() {
         return match records.first().and_then(|r| r["eventSource"].as_str()) {
@@ -111,8 +115,11 @@ fn request(event: &Value) -> RawRequest {
 }
 
 /// A function URL request answered in buffered mode (the JSON response shape).
-async fn http(app: &App, ctx: &Ctx, event: &Value) -> Value {
-    let res = app.handle_http(ctx, request(event)).await;
+async fn http(app: &App, ctx: &Ctx, req: RawRequest) -> Value {
+    buffered(app.handle_http(ctx, req).await).await
+}
+
+async fn buffered(res: rondine::http::RawResponse) -> Value {
     let mut headers = Map::new();
     let mut cookies = Vec::new();
     for (k, v) in &res.headers {
@@ -143,20 +150,26 @@ async fn http(app: &App, ctx: &Ctx, event: &Value) -> Value {
 /// A function URL request answered in streaming mode: a metadata prelude, then each chunk
 /// as the app produces it.
 async fn http_streaming(app: &App, ctx: &Ctx, event: &Value) -> Response {
-    use futures::StreamExt;
+    let mut req = request(event);
+    if let Some(no) = rondine::front::refuse(ctx, &mut req).await {
+        return streamed(app.flush_with(ctx, no).await);
+    }
     // the function timeout is long enough for streams, so the deadline (until the
     // response starts) is enforced here, a little longer than the app's own code should take
-    let req = request(event);
     let deadline = app.deadline(&req);
     let cors = rondine::cors::Cors::new(ctx, &req.headers);
     let res = match tokio::time::timeout(deadline + std::time::Duration::from_secs(5), app.handle_http(ctx, req)).await {
         Ok(res) => res,
-        Err(_) => cors.apply(rondine::http::IntoResponse::into_response(rondine::http::ApiError::new(
+        Err(_) => rondine::front::no_store(cors.apply(rondine::http::IntoResponse::into_response(rondine::http::ApiError::new(
             rondine::http::StatusCode::GATEWAY_TIMEOUT,
             rondine::app::too_late(deadline),
-        ))),
+        )))),
     };
-    let res = app.flush_with(ctx, res).await;
+    streamed(app.flush_with(ctx, res).await)
+}
+
+fn streamed(res: rondine::http::RawResponse) -> Response {
+    use futures::StreamExt;
     let mut headers = res.headers;
     let cookies = headers
         .get_all(rondine::http::header::SET_COOKIE)

@@ -42,6 +42,7 @@ mod access;
 mod arm;
 mod buckets;
 mod cron;
+pub mod domain;
 mod function;
 mod jobs;
 mod lock;

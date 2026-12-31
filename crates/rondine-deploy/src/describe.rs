@@ -8,7 +8,7 @@ use std::collections::BTreeMap;
 /// calls between apps, which an
 /// older CLI would silently leave out. 3 added the log settings and telemetry. 4 added memory and scaling. 5 added
 /// base images for jobs.
-pub const PROTOCOL_VERSION: u32 = 5;
+pub const PROTOCOL_VERSION: u32 = 6;
 
 /// What `<deploy binary> __rondine describe` prints.
 #[derive(Debug, Serialize)]

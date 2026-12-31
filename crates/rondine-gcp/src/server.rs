@@ -71,7 +71,7 @@ impl Service {
 
     /// Handles one request: internal events after authentication, everything else as an app
     /// endpoint with the portable response deadline.
-    pub async fn handle(&self, req: RawRequest) -> RawResponse {
+    pub async fn handle(&self, mut req: RawRequest) -> RawResponse {
         if req.path.starts_with(EVENTS_PREFIX) {
             if req.method != rondine::http::Method::POST {
                 return ApiError::new(StatusCode::METHOD_NOT_ALLOWED, "events are POSTed").into_response();
@@ -108,12 +108,15 @@ impl Service {
         if req.path.starts_with("/_rondine/") {
             return ApiError::not_found(format!("no route for {}", req.path)).into_response();
         }
+        if let Some(res) = rondine::front::refuse(&self.ctx, &mut req).await {
+            return res;
+        }
         let deadline = self.app.deadline(&req);
         // a little longer than the deadline, which the app's own code should meet
         let cors = rondine::cors::Cors::new(&self.ctx, &req.headers);
         match tokio::time::timeout(deadline + Duration::from_secs(5), self.app.handle_http(&self.ctx, req)).await {
             Ok(res) => res,
-            Err(_) => cors.apply(ApiError::new(StatusCode::GATEWAY_TIMEOUT, rondine::app::too_late(deadline)).into_response()),
+            Err(_) => rondine::front::no_store(cors.apply(ApiError::new(StatusCode::GATEWAY_TIMEOUT, rondine::app::too_late(deadline)).into_response())),
         }
     }
 

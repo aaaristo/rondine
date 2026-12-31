@@ -344,6 +344,52 @@ pub fn check(manifest: &Manifest, envs: &Environments) -> Vec<String> {
     }
     errs.extend(check_base_images(manifest));
     errs.extend(check_isolation(envs));
+    errs.extend(check_domains(envs));
+    errs
+}
+
+/// Domains, and what is in front of the app.
+fn check_domains(envs: &Environments) -> Vec<String> {
+    let mut errs = Vec::new();
+    let mut seen: std::collections::BTreeMap<&str, String> = Default::default();
+    for (name, env) in &envs.envs {
+        for t in &env.targets {
+            let who = format!("env `{name}`, target `{}`", t.name());
+            let (behind, account) = t.behind_cloudflare();
+            if account.is_some() && !behind {
+                errs.push(format!("{who} has `.cloudflare_account(..)`, which only `.behind_cloudflare()` uses"));
+            }
+            if account.is_some_and(|a| a.len() != 32 || !a.bytes().all(|b| b.is_ascii_hexdigit())) {
+                errs.push(format!("{who}: a Cloudflare account ID has 32 characters, 0 to 9 and a to f"));
+            }
+            let Some(domain) = t.domain() else {
+                if behind {
+                    errs.push(format!("{who} has `.behind_cloudflare()`, but no domain; add `.domain(\"app.example.com\")`"));
+                }
+                continue;
+            };
+            if let Err(e) = rondine::front::check_domain(domain) {
+                errs.push(format!("{who}: {e}"));
+                continue;
+            }
+            if env.private {
+                errs.push(format!("{who} has a domain, but the app is private, so nobody could open it"));
+            }
+            if let Some(other) = seen.insert(domain, who.clone()) {
+                errs.push(format!("{who} has the domain `{domain}`, which {other} has too; one domain can't have several targets"));
+            }
+            match t {
+                Target::Gcp(_) if env.production && !behind => errs.push(format!(
+                    "{who} is production, but Google doesn't recommend its domain mappings for that; add `.behind_cloudflare()`, or \
+                     put a load balancer in front yourself and leave out `.domain(..)`"
+                )),
+                Target::Azure(_) if !behind && domain.split('.').count() == 2 => errs.push(format!(
+                    "{who}: `{domain}` is the top of a zone, which Rondine can't set up on Azure yet; use a subdomain or `.behind_cloudflare()`"
+                )),
+                _ => {}
+            }
+        }
+    }
     errs
 }
 

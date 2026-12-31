@@ -30,6 +30,9 @@ pub struct Clients {
     pub secrets: aws_sdk_secretsmanager::Client,
     pub logs: aws_sdk_cloudwatchlogs::Client,
     pub cloudwatch: aws_sdk_cloudwatch::Client,
+    pub acm: aws_sdk_acm::Client,
+    pub cloudfront: aws_sdk_cloudfront::Client,
+    pub route53: aws_sdk_route53::Client,
     /// For services without an SDK here.
     pub(crate) signer: crate::signer::Signer,
 }
@@ -37,7 +40,12 @@ pub struct Clients {
 impl Clients {
     pub fn new(sdk: &aws_config::SdkConfig, s3_path_style: bool) -> Self {
         let s3 = aws_sdk_s3::config::Builder::from(sdk).force_path_style(s3_path_style).build();
+        // these are the same for every region, and CloudFront only takes certificates from there
+        let global = sdk.to_builder().region(aws_config::Region::new("us-east-1")).build();
         Clients {
+            acm: aws_sdk_acm::Client::new(&global),
+            cloudfront: aws_sdk_cloudfront::Client::new(&global),
+            route53: aws_sdk_route53::Client::new(&global),
             ddb: aws_sdk_dynamodb::Client::new(sdk),
             s3: aws_sdk_s3::Client::from_conf(s3),
             sqs: aws_sdk_sqs::Client::new(sdk),
@@ -421,6 +429,7 @@ pub(super) mod tests {
             assets: None,
             private: false,
             callees: Default::default(),
+            domain: Default::default(),
             compute: Default::default(),
         }
     }

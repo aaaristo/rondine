@@ -170,6 +170,9 @@ pub struct TargetSpec {
     pub private: bool,
     /// Where called apps run, if not in the environment and target with this one's names.
     pub callees: std::collections::BTreeMap<String, rondine::calls::Callee>,
+    /// The app's own domain as the deployed app is told about it, and whether it requires the secret header
+    /// (see [`rondine::front`]).
+    pub domain: rondine::front::Deployed,
 }
 
 impl TargetSpec {
@@ -329,6 +332,7 @@ pub(crate) fn test_target(app: &str, env: &str, name: &str) -> TargetSpec {
         assets: None,
         private: false,
         callees: Default::default(),
+        domain: Default::default(),
         compute: Default::default(),
         cpu_idle: true,
         startup_cpu_boost: true,

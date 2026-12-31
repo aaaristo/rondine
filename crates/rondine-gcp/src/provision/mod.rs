@@ -57,6 +57,7 @@ use serde_json::{json, Map, Value};
 use std::collections::HashMap;
 
 mod buckets;
+pub mod domain;
 mod events;
 mod function;
 pub mod image;

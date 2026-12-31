@@ -32,6 +32,30 @@ macro_rules! common_target_methods {
             self.extensions.push(ExtensionRef::new(e));
             self
         }
+        /// The app's own domain on this target, such as `app.example.com`. `rondine preview` prints the DNS
+        /// records it needs. Rondine adds them itself only if the zone is in the target's own account.
+        pub fn domain(mut self, domain: &str) -> Self {
+            self.domain = Some(domain.to_owned());
+            self
+        }
+    };
+}
+
+macro_rules! behind_cloudflare_methods {
+    () => {
+        /// Puts Cloudflare in front of the app: a small generated Worker has the [`domain`](Self::domain),
+        /// follows `cache-control`, and forwards the rest. The app refuses requests that don't come
+        /// from it. The zone must be active in a Cloudflare account you can sign in to.
+        pub fn behind_cloudflare(mut self) -> Self {
+            self.behind_cloudflare = true;
+            self
+        }
+        /// The Cloudflare account for [`behind_cloudflare`](Self::behind_cloudflare); any other is refused.
+        /// A login with `cf` needs it. Otherwise it is optional, because the zone says which account it is.
+        pub fn cloudflare_account(mut self, id: &str) -> Self {
+            self.cloudflare_account = Some(id.to_owned());
+            self
+        }
     };
 }
 
@@ -93,6 +117,8 @@ pub mod aws {
         /// Variables that differ from the environment's.
         pub vars: std::collections::BTreeMap<String, String>,
         pub extensions: Vec<ExtensionRef>,
+        /// The app's own domain.
+        pub domain: Option<String>,
     }
 
     pub fn target(name: &str) -> AwsTarget {
@@ -111,6 +137,7 @@ pub mod aws {
             compute: Compute::default(),
             vars: Default::default(),
             extensions: Vec::new(),
+            domain: None,
         }
     }
 
@@ -245,6 +272,11 @@ pub mod azure {
         /// Variables that differ from the environment's.
         pub vars: std::collections::BTreeMap<String, String>,
         pub extensions: Vec<ExtensionRef>,
+        /// The app's own domain.
+        pub domain: Option<String>,
+        /// A generated Worker on Cloudflare has the domain and forwards to the app.
+        pub behind_cloudflare: bool,
+        pub cloudflare_account: Option<String>,
     }
 
     /// Where log lines go.
@@ -276,6 +308,9 @@ pub mod azure {
             compute: Compute::default(),
             vars: Default::default(),
             extensions: Vec::new(),
+            domain: None,
+            behind_cloudflare: false,
+            cloudflare_account: None,
         }
     }
 
@@ -361,6 +396,7 @@ pub mod azure {
             "On Azure they only serve requests, not queues or schedules."
         );
         concurrency_method!("How many requests an instance works on at once, 1 to 1000. Azure decides otherwise, by the memory.");
+        behind_cloudflare_methods!();
         common_target_methods!();
     }
 
@@ -432,6 +468,11 @@ pub mod gcp {
         /// Variables that differ from the environment's.
         pub vars: std::collections::BTreeMap<String, String>,
         pub extensions: Vec<ExtensionRef>,
+        /// The app's own domain.
+        pub domain: Option<String>,
+        /// A generated Worker on Cloudflare has the domain and forwards to the app.
+        pub behind_cloudflare: bool,
+        pub cloudflare_account: Option<String>,
     }
 
     pub fn target(name: &str) -> GcpTarget {
@@ -447,6 +488,9 @@ pub mod gcp {
             startup_cpu_boost: true,
             vars: Default::default(),
             extensions: Vec::new(),
+            domain: None,
+            behind_cloudflare: false,
+            cloudflare_account: None,
         }
     }
 
@@ -493,6 +537,7 @@ pub mod gcp {
             self.startup_cpu_boost = boost;
             self
         }
+        behind_cloudflare_methods!();
         common_target_methods!();
     }
 
@@ -516,10 +561,12 @@ pub mod cloudflare {
         /// Variables that differ from the environment's.
         pub vars: std::collections::BTreeMap<String, String>,
         pub extensions: Vec<ExtensionRef>,
+        /// The app's own domain.
+        pub domain: Option<String>,
     }
 
     pub fn target(name: &str) -> CloudflareTarget {
-        CloudflareTarget { name: name.to_owned(), account: None, bindings: Vec::new(), vars: Default::default(), extensions: Vec::new() }
+        CloudflareTarget { name: name.to_owned(), account: None, bindings: Vec::new(), vars: Default::default(), extensions: Vec::new(), domain: None }
     }
 
     impl CloudflareTarget {

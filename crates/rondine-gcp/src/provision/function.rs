@@ -80,6 +80,9 @@ pub(crate) fn service_env(x: &Target<'_>, m: &ManifestSpec) -> BTreeMap<String, 
     if let Some(v) = rondine::calls::addresses(&m.calls, &t.callees, |app, at| format!("run:{}", of(app, at))) {
         set(rondine::calls::CALLS_VAR.into(), v);
     }
+    for (k, v) in rondine::front::vars(&t.domain) {
+        set(k.into(), v);
+    }
     if let Some(a) = &t.assets {
         set(rondine::assets::ASSETS_VAR.into(), a.id.clone());
     }
