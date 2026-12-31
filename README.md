@@ -634,7 +634,8 @@ same on every target and in tests, where you control the clock.
 
 - `wf.step(name, ..)` tries again after temporary errors: 8 times by default, or `.attempts(3)`,
   `.backoff(first, longest)`, `.timeout(d)`. `wf.all(steps)` runs several at the same time,
-  and `wf.all(steps).at_once(20)` no more than 20 of them. Children work too.
+  and `wf.all(steps).at_once(20)` no more than 20 of them. Children work too. The first error ends the waiting;
+  `wf.all(steps).each()` waits for all and returns a `Vec` with a `Result` for each.
 - `wf.step(name, ..).at_most_once()` is for what must never be repeated silently: see below.
 - `wf.sleep(name, 30.days())`, `wf.event::<T>(name)`, and `wf.child(other_workflow, id, &input)`.
 - `return wf.restart(&state)` starts again with an empty history, for workflows that run for years.
