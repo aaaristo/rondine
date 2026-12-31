@@ -4,6 +4,12 @@ All notable changes to this project are documented in this file. All crates shar
 
 ## [Unreleased]
 
+## [0.0.15](https://github.com/aaaristo/rondine/compare/v0.0.14...v0.0.15) - 2026-12-31
+
+### Added
+
+- [**breaking**] batches of up to 100 operations and 2 MB ([#40](https://github.com/aaaristo/rondine/pull/40))
+
 ## [0.0.14](https://github.com/aaaristo/rondine/compare/v0.0.13...v0.0.14) - 2026-12-31
 
 ### Added
