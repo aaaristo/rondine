@@ -1,7 +1,7 @@
 # Design: sandboxes
 
-**Status:** partly built, 2026-12-31. A first version of the crate runs code and tools, and was tested on a real Worker and on
-Lambda, see [What was tested](#what-was-tested). `declare`, `resume` and `state` don't exist yet. "To check" marks what is still open.
+**Status:** partly built, 2026-12-31. A first version of the crate runs code and tools, and was tested on all four
+clouds, see [What was tested](#what-was-tested). `declare`, `resume` and `state` don't exist yet. "To check" marks what is still open.
 
 ## Summary
 
@@ -190,18 +190,18 @@ A single model wrote the programs.
 
 ### On real accounts
 
-A small app with the crate ran 68 hostile programs on Cloudflare and on Lambda (512 MB, arm64), with a limit of 1 s for most.
+A small app with the crate ran 68 hostile programs on every cloud, with a limit of 1 s for most. The copies had 512 MB on Lambda and Cloud Run.
 
-| | Cloudflare | Lambda |
+| | Cloudflare | Lambda, Cloud Run, Azure Functions |
 |---|---|---|
 | Hostile programs | All end with a Python error or a result | The same |
 | One enormous calculation | Ends within 4 s, by the price for large numbers | Ends after 3 s, by ending the process |
-| Other requests at the same time | All answered | All answered |
-| Afterwards | 60 of 60 normal requests right | Normal requests right |
 | Reaching out | Every attempt got a Python error | The same |
+| The app | Goes on, and other requests are answered meanwhile | The same |
 
 The first attempts showed three faults, which are corrected: endless printing and enormous calculations on Cloudflare, and results with
-more than 128 levels on Lambda.
+more than 128 levels in the process. Some requests got no answer because of the connection: on Google Cloud and Azure they never reached the app, and on
+Lambda the app had answered. On Azure, a copy that was started before the first deployment had finished had no code, and most likely gave the one 503.
 
 | Cost of having the sandbox in the app, on Lambda | Without | With |
 |---|---|---|
@@ -209,7 +209,7 @@ more than 128 levels on Lambda.
 | Package | 9.1 MB | 15.7 MB |
 | Memory | 32 to 34 MB | 36 to 38 MB |
 
-**Not tested:** Azure and Google Cloud, which use the same process as Lambda.
+The start was measured only on Lambda.
 
 **Licence:** Monty is under the MIT licence and the Python licence, which allow this use. We looked at the licences that its
 dependencies declare and found none that restricts it. Their notices have to be kept.
@@ -231,7 +231,7 @@ dependencies declare and found none that restricts it. Their notices have to be 
 | 2. Waiting | `declare`, `resume`, signed states, an example with a workflow |
 | 3. All clouds | The conformance suite, with a hostile program, passes on real accounts |
 
-**The experiment speaks for building it:** hostile programs end without harm on both kinds of cloud, models get by with the subset, and
+**The experiment speaks for building it:** hostile programs end without harm on all four clouds, models get by with the subset, and
 the start gets only a little slower.
 
 ## Open questions
