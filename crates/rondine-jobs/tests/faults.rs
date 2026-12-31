@@ -588,6 +588,9 @@ async fn case(plan: &'static str, fault: Fault, break_at: i64) -> i64 {
     }
 }
 
+/// The more a computer has to do, the more often a run is polled. So operations are counted while no case is running.
+static QUIET: tokio::sync::RwLock<()> = tokio::sync::RwLock::const_new(());
+
 async fn all(plan: &'static str) {
     // a panic is planned here
     std::panic::set_hook(Box::new(|p| {
@@ -596,11 +599,14 @@ async fn all(plan: &'static str) {
             eprintln!("{p}");
         }
     }));
+    let quiet = QUIET.write().await;
     let count = case(plan, Fault::FailsBefore, i64::MAX / 2).await;
+    drop(quiet);
     assert!((30..400).contains(&count), "{count}");
-    // a broken one leads to more operations, and some of the polls depend on timing
+    // a broken one leads to more operations
     let cases = (1..=count).flat_map(|n| FAULTS.map(|f| (f, n)));
     futures::StreamExt::for_each_concurrent(futures::stream::iter(cases), 24, |(f, n)| async move {
+        let _busy = QUIET.read().await;
         tokio::spawn(case(plan, f, n)).await.unwrap();
     })
     .await;
