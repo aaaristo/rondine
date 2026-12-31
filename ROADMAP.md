@@ -20,6 +20,13 @@ if something here matters to you, or is missing, please
   for days without running, in the separate crate `rondine-workflows`.
 - **Language and embedding models:** hosted by each cloud, with the app's own identity instead of a key, or
   from a provider with a key, in the separate crate `rondine-models`. Tested on all four clouds.
+- **Persistence enhancements:** conditional updates and deletes in an atomic batch, several kinds of documents
+  in one table, and encrypted fields with the key in the cloud's own secret store.
+- **Large files:** uploads in parts that go on after an interruption, and `#[on_upload]` to run a handler for
+  every new file in a bucket.
+- **Long jobs** (in the next release): work that takes hours, or needs a program such as ffmpeg, in a container
+  that only runs, and costs, while there is something to do. Files in, files out, started by a workflow, in the
+  separate crate `rondine-jobs`.
 
 ## 1. Prove it on every cloud (almost done)
 
@@ -30,49 +37,39 @@ emulators.
 Alongside it, a smaller task: prebuilt downloads of the `rondine` command for macOS and Linux, so
 installing it no longer means compiling it.
 
-## 2. Persistence enhancements
-
-More changes in one atomic step: conditional updates and deletes in a batch, and several kinds of documents
-in one table. And encrypted fields, for example for a customer's access token, with the key in the cloud's own
-secret store.
-
-## 3. Long jobs
-
-Work that takes hours, or needs a program such as ffmpeg, in a container that only runs, and costs, while
-there is something to do. Files in, files out, started by a workflow.
-
-It starts with a feature that is useful on its own: uploading huge files in parts, and going on after an
-interruption instead of starting again.
-
-## 4. Sandboxes
+## 2. Sandboxes
 
 Run code that a language model wrote, without internet and without access to the app's data, on each cloud's
 own service for this.
 
-## 5. User sign-in
+## 3. User sign-in
 
 Handlers that know who is calling. Rondine checks the tokens of any OpenID Connect service, the same way on
 every cloud. Passwords and accounts stay with that service.
 
-## 6. MCP
+## 4. MCP
 
 Connect an app or an agent to MCP servers, with the app's key or a user's own access, and find the right tool
 among hundreds.
 
-## 7. React to new files
-
-A handler that runs when a new file has arrived in a bucket.
-
-## 8. Email
+## 5. Email
 
 One way to send email, with the provider chosen per environment: the cloud's own service, or another one.
 
-## 9. Custom domains
+## 6. Custom domains
 
 Your own domain and certificate for an app, using what each cloud offers. Cloudflare in front of
 another cloud will be optional.
 
-## 10. Easier to start with
+## 7. Your own server or Kubernetes
+
+Two new targets for almost any provider, with the same app code. First a single server, for the lowest cost, with
+continuous backup. Then a Kubernetes cluster that keeps running when one availability zone fails.
+
+Unlike the other targets, these aren't serverless: the machines cost money while idle, and you look after them.
+The [design](docs/design/server-and-kubernetes.md) has the details.
+
+## 8. Easier to start with
 
 A website with the documentation, and better guidance for coding agents.
 
@@ -82,5 +79,5 @@ A website with the documentation, and better guidance for coding agents.
   compute cost while idle. No SQL database meets that on all of them today.
 - **A shared memory cache** like Redis, for the same reason.
 - **Search.** That is what [Gheppio](https://github.com/aaaristo/gheppio) is for, a separate app built on
-  Rondine: by words today, and by meaning later.
+  Rondine: by words and by meaning.
 - **Registering domains.**
