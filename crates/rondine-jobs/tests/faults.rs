@@ -224,14 +224,17 @@ impl Platform for Sim {
     fn var(&self, _: &str) -> Option<String> {
         None
     }
-    fn secret<'a>(&'a self, _: &'a str) -> BoxFuture<'a, Result<String>> {
-        Box::pin(async { Err(Error::internal("not used")) })
+    fn secret<'a>(&'a self, name: &'a str) -> BoxFuture<'a, Result<String>> {
+        Box::pin(async move { self.op("secret", self.0.inner.ctx().secret(name)).await })
     }
 }
 
 /// In the container, time passes a thousand times faster.
 struct Fast(Arc<dyn JobHost>);
 impl JobHost for Fast {
+    fn random(&self) -> [u8; 32] {
+        self.0.random()
+    }
     fn env(&self, name: &str) -> Option<String> {
         self.0.env(name)
     }
@@ -253,8 +256,12 @@ impl JobHost for Fast {
 static ENDS: Mutex<BTreeMap<String, Vec<State>>> = Mutex::new(BTreeMap::new());
 
 /// The first attempt hangs after its checkpoint if it is asked to.
-#[job]
+#[job(secrets)]
 async fn work(job: Job, hang: bool) -> Result<String> {
+    // every attempt needs them
+    if (job.secret("pin").await?, job.secret("APP").await?) != ("1234".into(), "of the app".into()) {
+        return Err(Error::invalid("wrong secrets"));
+    }
     let mut done: String = job.checkpoint()?.unwrap_or_default();
     if done.is_empty() {
         let mut f = job.create("first").await?;
@@ -279,9 +286,13 @@ async fn worked(_: Ctx, run: Info<String>) -> Result<()> {
     Ok(())
 }
 
+fn plan(hang: bool) -> rondine_jobs::Plan<work> {
+    work.input(&hang).app_secret("APP").secret_from("pin", |_| async { Ok("1234".into()) })
+}
+
 #[workflow]
 async fn flow(wf: Wf, hang: bool) -> Result<String> {
-    let done = wf.job("work", work.input(&hang).attempts(3)).await?;
+    let done = wf.job("work", plan(hang).attempts(3)).await?;
     let id = done.id.clone();
     wf.step("clean up", move |s| { let id = id.clone(); async move { s.job(work).clean_up(&id).await } }).await?;
     done.output.ok_or_else(|| Error::internal("no result"))
@@ -301,7 +312,7 @@ fn world(fault: Fault, break_at: i64) -> (Sim, App, Ctx) {
         let run = d.run.clone();
         inner = inner.job(JobDef { info: d.info.clone(), run: Arc::new(move |host| run(Arc::new(Fast(host)))) });
     }
-    let inner = LocalRuntime::builder(inner).in_memory().on_log(|_| ()).build().unwrap();
+    let inner = LocalRuntime::builder(inner).in_memory().secret("APP", "of the app").on_log(|_| ()).build().unwrap();
     let sim = Sim(Arc::new(World { inner, now: AtomicI64::new(START), queue, left: AtomicI64::new(break_at), fault, broke: Mutex::default(), containers: AtomicU32::new(0) }));
     let ctx = Ctx::new(Arc::new(sim.clone()));
     (sim, app, ctx)
@@ -368,7 +379,7 @@ async fn one(plan: &'static str, fault: Fault, break_at: i64) -> i64 {
             }
         };
     }
-    insist!(client.start(&id, &(plan != "plain")));
+    insist!(client.start_plan(&id, self::plan(plan != "plain")));
 
     let want = match plan {
         "cancel" => State::Cancelled,
@@ -381,7 +392,7 @@ async fn one(plan: &'static str, fault: Fault, break_at: i64) -> i64 {
         let i = calm.get(&id).await.unwrap().unwrap();
         if i.state.is_ended() && i.state != want {
             assert_eq!((i.state, plan), (State::Interrupted, "killed"), "{}: {:?}", broken(), i.error);
-            insist!(client.again(&id));
+            insist!(client.again_with(&id, self::plan(true)));
             continue;
         }
         // the first attempt has got as far as it goes

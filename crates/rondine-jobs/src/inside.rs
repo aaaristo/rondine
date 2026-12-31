@@ -1,6 +1,7 @@
 //! The job's side: what runs in the container.
 
 use crate::model::*;
+use crate::secrets::Keys;
 use crate::{JobFn, MAX_DATA};
 use bytes::Bytes;
 use futures::future::{select, Either};
@@ -38,6 +39,8 @@ struct Shared {
     host: Arc<dyn JobHost>,
     name: &'static str,
     start: Start,
+    /// If the run has secrets.
+    keys: Option<Keys>,
     talk: Mutex<Talk>,
 }
 
@@ -199,6 +202,34 @@ impl Job {
     /// Sends a request to another service. Answers have up to 95 MiB.
     pub async fn fetch(&self, req: FetchRequest) -> Result<FetchResponse> {
         self.shared.host.send(req).await
+    }
+
+    /// A secret that the app gave this run with [`Plan::secret`](crate::Plan::secret) or
+    /// [`Plan::app_secret`](crate::Plan::app_secret). `NotFound` if there is none with this name. Don't log it, and don't
+    /// write it into a checkpoint, a result or a file.
+    pub async fn secret(&self, name: &str) -> Result<String> {
+        let mut talk = self.shared.talk.lock().await;
+        let keys = self.shared.keys.as_ref().filter(|_| talk.sheet.secrets.iter().any(|n| n == name));
+        let keys = keys.ok_or_else(|| Error::not_found(format!("the app gave this run no secret `{name}`")))?;
+        for step in 0..3 {
+            if let Some(s) = &talk.sheet.sealed {
+                if s.key != keys.public() {
+                    return Err(Error::internal("the app encrypted the secrets for somebody else, who may have answered in the place of this container"));
+                }
+                if let Some(e) = s.errors.get(name) {
+                    return Err(e.into());
+                }
+                if let Some(v) = s.values.get(name) {
+                    return keys.open(&format!("{}/{}", self.shared.name, self.id()), name, v);
+                }
+            }
+            match step {
+                // the answer to the first report may be there
+                0 => self.shared.refresh(&mut talk).await?,
+                _ => self.shared.sync(&mut talk).await?,
+            }
+        }
+        Err(Error::internal(format!("the app did not send the secret `{name}`")))
     }
 
     /// The last checkpoint of this run, also of an earlier attempt.
@@ -512,9 +543,17 @@ pub(crate) async fn main<J: JobFn>(host: Arc<dyn JobHost>) {
         }
     };
     let input = start.input.clone();
-    let talk = Mutex::new(Talk { sheet, report: Report::default(), lost: false });
-    let shared = Arc::new(Shared { host: host.clone(), name: J::NAME, start, talk });
+    let keys = (!sheet.secrets.is_empty()).then(|| Keys::new(host.random()));
+    let report = Report { key: keys.as_ref().map(Keys::public), ..Report::default() };
+    let talk = Mutex::new(Talk { sheet, report, lost: false });
+    let shared = Arc::new(Shared { host: host.clone(), name: J::NAME, start, keys, talk });
     let job = Job { shared: shared.clone() };
+    if shared.keys.is_some() {
+        // at once, because the app accepts only the first key. If this fails, the next report has it too
+        let mut talk = shared.talk.lock().await;
+        talk.report.no += 1;
+        let _ = shared.put_report(&talk).await;
+    }
 
     let work = async {
         let input = serde_json::from_value(input).map_err(|e| Error::invalid(format!("the input does not fit its type: {e}")))?;
@@ -561,6 +600,9 @@ mod tests {
     }
 
     impl JobHost for NewApp {
+        fn random(&self) -> [u8; 32] {
+            [0; 32]
+        }
         fn env(&self, name: &str) -> Option<String> {
             (name == MARK_VAR).then(|| self.mark.map(str::to_owned)).flatten()
         }

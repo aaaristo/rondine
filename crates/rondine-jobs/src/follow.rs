@@ -5,7 +5,7 @@
 //! writes, and whatever follows from a saved state can be done twice.
 
 use crate::model::*;
-use crate::{Def, Wake, LINKS, PARTS_AHEAD};
+use crate::{secrets, Def, Wake, LINKS, PARTS_AHEAD};
 use futures::{StreamExt, TryStreamExt};
 use rondine::blob::{BlobRef, BlobStore, PresignMethod};
 use rondine::jobs::{base_key, ContainerState, JobRunner, JobStart, JOB_VAR, LINK_VAR};
@@ -187,7 +187,7 @@ async fn begin(defs: &[Def], ctx: &Ctx, mut run: Run, doc: Doc<Row>) -> Result<N
     // from here on nobody else starts one
     run.token = ctx.ulid().to_string().to_ascii_lowercase();
     run.starting = Some(now);
-    (run.answered, run.checkpoint, run.sheet_at) = (0, 0, now);
+    (run.answered, run.checkpoint, run.sheet_at, run.key) = (0, 0, now, None);
     run.broken.clear();
     if !save(ctx, &run, &doc, &[]).await? {
         return Ok(Next::Again);
@@ -280,6 +280,7 @@ async fn look(ctx: &Ctx, mut run: Run, doc: Doc<Row>, chain: bool) -> Result<Nex
         if r.no > run.answered {
             fresh = true;
             take_over(ctx, &mut run, &r).await?;
+            take_key(ctx, &mut run, r.key.as_deref());
             if let Some((number, value)) = r.checkpoint.filter(|(n, _)| *n > run.checkpoint) {
                 run.checkpoint = number;
                 extra.push(Row::data(&run, "checkpoint", value));
@@ -349,6 +350,41 @@ fn days_passed(start: Timestamp, before: Timestamp, now: Timestamp) -> Option<i6
 
 fn at(u: &UploadRef) -> UploadAt<'_> {
     UploadAt { bucket: &u.bucket, key: &u.key, id: &u.id }
+}
+
+/// Remembers the first key that comes from the container.
+fn take_key(ctx: &Ctx, run: &mut Run, key: Option<&str>) {
+    let Some(key) = key.filter(|_| !run.secrets.is_empty()) else { return };
+    match &run.key {
+        None if secrets::seal([1; 32], key, "", "", "").is_ok() => run.key = Some(key.to_owned()),
+        Some(first) if first == key => {}
+        _ => rondine::error!(ctx, "somebody else may have answered in the place of a job to get its secrets", job = run.job, run = run.id),
+    }
+}
+
+/// Encrypts the secrets of the run for its container.
+async fn seal(ctx: &Ctx, run: &Run) -> Result<Option<Sealed>> {
+    let Some(container) = run.key.clone() else { return Ok(None) };
+    let mut sealed = Sealed { key: container, values: Default::default(), errors: Default::default() };
+    let mut plain = std::collections::BTreeMap::new();
+    if let Some(part) = &run.secrets.part {
+        let row = ctx.table::<Row>().get(&key(&run.job, &run.id, part)).await?;
+        plain = row.and_then(|d| d.into_inner().secrets).map(rondine::Encrypted::into_inner).unwrap_or_default();
+    }
+    for name in &run.secrets.app {
+        match ctx.secret(name).await {
+            Ok(v) => drop(plain.insert(name.clone(), v)),
+            // the store may answer the next time
+            Err(e) if e.kind() == ErrorKind::Unavailable => return Err(e),
+            Err(e) => drop(sealed.errors.insert(name.clone(), SavedError::from(&e))),
+        }
+    }
+    for (name, value) in plain {
+        let mut random = [0; 32];
+        random.as_chunks_mut::<16>().0.iter_mut().for_each(|c| *c = ctx.platform().random_u128().to_le_bytes());
+        sealed.values.insert(name.clone(), secrets::seal(random, &sealed.key, &run.name(), &name, &value)?);
+    }
+    Ok(Some(sealed))
 }
 
 /// Starts and finishes the files a container writes.
@@ -446,6 +482,8 @@ async fn write_sheet(ctx: &Ctx, run: &Run) -> Result<String> {
         uploads,
         done: run.done.iter().filter(|(_, d)| d.attempt == run.attempt).map(|(n, _)| n.clone()).collect(),
         broken: run.broken.clone(),
+        secrets: run.secrets.given.iter().chain(&run.secrets.app).cloned().collect(),
+        sealed: seal(ctx, run).await?,
     };
     put_json(ctx, &sheet_key(run), &sheet).await?;
     Ok(sheet.next)
@@ -496,6 +534,9 @@ async fn close(defs: &[Def], ctx: &Ctx, mut run: Run, doc: Doc<Row>) -> Result<(
         c.answer(ctx, out).await?;
     }
     let table = ctx.table::<Row>();
+    if let Some(part) = &run.secrets.part {
+        table.delete(&key(&run.job, &run.id, part)).await?;
+    }
     let expires = run.finished.map(|t| t + crate::KEEP_ENDED);
     for part in ["input", "checkpoint", "result"] {
         if let Some(d) = table.get(&key(&run.job, &run.id, part)).await? {

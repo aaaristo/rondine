@@ -8,7 +8,7 @@ use rondine::blob::{BlobRef, Bucket, BucketDescriptor, PresignedRequest};
 use rondine::entity::{Entity, IndexDescriptor, IndexKey, Replicate, TableDescriptor};
 use rondine::jobs::Size;
 use rondine::key::{IndexPartition, KeyPart};
-use rondine::{Error, ErrorKind, Key, Partition, Result, Timestamp, UploadRef};
+use rondine::{Encrypted, Error, ErrorKind, Key, Partition, Result, Timestamp, UploadRef};
 use rondine_workflows::Caller;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -114,6 +114,23 @@ pub(crate) struct Open {
     pub sent: u32,
 }
 
+/// Which secrets a run has.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub(crate) struct Secrets {
+    /// Stored with the run until it is over.
+    pub given: Vec<String>,
+    /// The part of the run that has them. Every set has its own, so that a late end of the attempts before doesn't
+    /// delete new ones.
+    pub part: Option<String>,
+    /// Secrets of the app.
+    pub app: Vec<String>,
+}
+impl Secrets {
+    pub fn is_empty(&self) -> bool {
+        self.given.is_empty() && self.app.is_empty()
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct Run {
     pub job: String,
@@ -144,6 +161,11 @@ pub(crate) struct Run {
     /// Outputs that couldn't be finished in this attempt.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub broken: BTreeMap<String, SavedError>,
+    #[serde(default, skip_serializing_if = "Secrets::is_empty")]
+    pub secrets: Secrets,
+    /// The public key of the container, for its secrets. The first one counts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key: Option<String>,
     /// The last report that was taken over.
     #[serde(default)]
     pub answered: u64,
@@ -226,7 +248,7 @@ impl Run {
     pub fn row(&self) -> Row {
         // the schedule must still find a run that is closing
         let expires = self.finished.filter(|_| !self.closing).map(|t| t + crate::KEEP_ENDED);
-        Row { run: self.name(), part: "run".into(), body: Body::Run(Box::new(self.clone())), expires }
+        Row { run: self.name(), part: "run".into(), body: Body::Run(Box::new(self.clone())), secrets: None, expires }
     }
     /// The time limit of this attempt.
     pub fn time_is_up(&self, now: Timestamp) -> bool {
@@ -241,9 +263,12 @@ impl Run {
 pub(crate) struct Row {
     /// `<job>/<id>`.
     pub run: String,
-    /// `run`, `input`, `checkpoint` or `result`.
+    /// `run`, `input`, `checkpoint`, `result` or `secrets-..`.
     pub part: String,
     pub body: Body,
+    /// Only in the part `secrets-..`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secrets: Option<Encrypted<BTreeMap<String, String>>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expires: Option<Timestamp>,
 }
@@ -257,7 +282,14 @@ pub(crate) enum Body {
 
 impl Row {
     pub fn data(run: &Run, part: &str, value: Value) -> Self {
-        Row { run: run.name(), part: part.into(), body: Body::Data(value), expires: None }
+        Row { run: run.name(), part: part.into(), body: Body::Data(value), secrets: None, expires: None }
+    }
+    pub fn secrets(job: &str, id: &str, part: &str, values: BTreeMap<String, String>) -> Self {
+        Row { run: format!("{job}/{id}"), part: part.into(), body: Body::Data(Value::Null), secrets: Some(values.into()), expires: None }
+    }
+    /// The table of an app whose jobs get secrets. The CLI creates the key when it sees an encrypted field.
+    pub fn with_secrets() -> TableDescriptor {
+        TableDescriptor { encrypted: Self::ENCRYPTED, ..Self::descriptor() }
     }
     pub fn run(&self) -> Option<&Run> {
         match &self.body {
@@ -290,6 +322,7 @@ pub(crate) fn index_partition(job: &str, group: &str, shard: u32) -> IndexPartit
 
 impl Entity for Row {
     const TABLE: &'static str = TABLE;
+    const ENCRYPTED: &'static [&'static str] = &["secrets"];
     fn descriptor() -> TableDescriptor {
         TableDescriptor {
             name: TABLE,
@@ -342,6 +375,22 @@ pub(crate) struct Sheet {
     /// Outputs that are finished in this attempt.
     pub done: Vec<String>,
     pub broken: BTreeMap<String, SavedError>,
+    /// The names of the secrets that this run has.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub secrets: Vec<String>,
+    /// Once the app knows the container's key.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sealed: Option<Sealed>,
+}
+
+/// The secrets, encrypted for one container; see [`crate::secrets`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct Sealed {
+    /// The public key they are encrypted for.
+    pub key: String,
+    pub values: BTreeMap<String, String>,
+    /// Why others are missing.
+    pub errors: BTreeMap<String, SavedError>,
 }
 
 /// Links for the next parts of an output.
@@ -359,6 +408,9 @@ pub(crate) struct Report {
     pub files: BTreeMap<String, Progress>,
     /// Its number, and the checkpoint.
     pub checkpoint: Option<(u64, Value)>,
+    /// The container's public key, if the run has secrets.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key: Option<String>,
     pub end: Option<End>,
 }
 

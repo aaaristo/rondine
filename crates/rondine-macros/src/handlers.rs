@@ -425,6 +425,8 @@ pub fn workflow(attr: TokenStream, item: TokenStream) -> Result<TokenStream> {
     })
 }
 
+const JOB_USAGE: &str = "expected `name = \"...\"`, `size = \"...\"`, `base = \"...\"` or `secrets`";
+
 pub fn job(attr: TokenStream, item: TokenStream) -> Result<TokenStream> {
     let func: ItemFn = syn::parse2(item)?;
     let tys = handler_args(&func, "job")?;
@@ -435,7 +437,16 @@ pub fn job(attr: TokenStream, item: TokenStream) -> Result<TokenStream> {
     let mut stored = LitStr::new(&name.to_string().replace('_', "-"), name.span());
     let mut size = quote!(Small);
     let mut base = quote!(::std::option::Option::None);
-    for nv in Punctuated::<syn::MetaNameValue, Token![,]>::parse_terminated.parse2(attr)? {
+    let mut secrets = false;
+    for meta in Punctuated::<syn::Meta, Token![,]>::parse_terminated.parse2(attr)? {
+        let nv = match meta {
+            syn::Meta::NameValue(nv) => nv,
+            syn::Meta::Path(p) if p.is_ident("secrets") => {
+                secrets = true;
+                continue;
+            }
+            other => return Err(Error::new_spanned(other, JOB_USAGE)),
+        };
         let Expr::Lit(syn::ExprLit { lit: syn::Lit::Str(s), .. }) = &nv.value else {
             return Err(Error::new_spanned(&nv.value, "expected a string"));
         };
@@ -454,7 +465,7 @@ pub fn job(attr: TokenStream, item: TokenStream) -> Result<TokenStream> {
             }
             base = quote!(::std::option::Option::Some(#s));
         } else {
-            return Err(Error::new_spanned(&nv.path, "expected `name = \"...\"`, `size = \"...\"` or `base = \"...\"`"));
+            return Err(Error::new_spanned(&nv.path, JOB_USAGE));
         }
     }
     let valid = |b: u8| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-';
@@ -470,6 +481,7 @@ pub fn job(attr: TokenStream, item: TokenStream) -> Result<TokenStream> {
             const NAME: &'static str = #stored;
             const SIZE: ::rondine_jobs::Size = ::rondine_jobs::Size::#size;
             const BASE: ::std::option::Option<&'static str> = #base;
+            const SECRETS: bool = #secrets;
             type Input = #input;
             type Output = #output;
             fn run(job: #job, input: Self::Input) -> ::rondine::BoxFuture<'static, ::rondine::Result<Self::Output>> {

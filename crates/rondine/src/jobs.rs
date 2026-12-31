@@ -174,6 +174,8 @@ pub trait JobRunner: Send + Sync {
 
 /// The surroundings of a job inside its container.
 pub trait JobHost: Send + Sync {
+    /// Unpredictable bytes from the operating system, for keys.
+    fn random(&self) -> [u8; 32];
     fn env(&self, name: &str) -> Option<String>;
     /// Sends a request as it is, with bodies and answers of up to
     /// [`MAX_PART_BYTES`](crate::limits::MAX_PART_BYTES). Failing to get an answer is `Unavailable`.

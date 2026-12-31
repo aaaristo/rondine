@@ -53,6 +53,11 @@ struct Container {
 }
 
 impl JobHost for Container {
+    fn random(&self) -> [u8; 32] {
+        let mut b = [0; 32];
+        getrandom::getrandom(&mut b).expect("OS randomness");
+        b
+    }
     fn env(&self, name: &str) -> Option<String> {
         std::env::var(name).ok()
     }

@@ -360,6 +360,10 @@ Start it with `ctx.job(clean).start_plan(id, clean.input(&options).file_in("in.c
 - For a browser, ffmpeg and the like: `#[job(base = "docker.io/<name>@sha256:<digest>")]`, a public image that Rondine puts
   the program on; start the other program with `std::process::Command`. Get the digest from `rondine jobs image <name>:<tag>`,
   never invent one. Locally the program has to be installed.
+- Secrets: never in the input, a checkpoint, a result, a file or a log. `clean.input(&x).app_secret("SMTP_PASSWORD")` passes on a
+  secret of the app, `.secret("login", value)` any other one, which needs `#[job(secrets)]`; read both with
+  `job.secret("login").await?`. In a workflow use `.secret_from("login", |ctx| async move { .. })`, never the result of a step.
+  After the end, only `ctx.job(clean).again_with(id, plan)` starts such a run again.
 - Wait with `job.sleep(d).await`: the crate must also compile for WebAssembly, so don't use an async runtime directly.
 In tests: `rt.drain_jobs().await?`, `rt.kill_jobs()`, and `rt.tick(rondine_jobs::SCHEDULE).await?`.
 

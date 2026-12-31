@@ -5,11 +5,13 @@ use crate::inside::data;
 use crate::model::*;
 use crate::{JobFn, Wake};
 use rondine::blob::BlobRef;
-use rondine::{Ctx, Error, ErrorKind, Result, Timestamp};
+use rondine::{BoxFuture, Ctx, Encrypted, Error, ErrorKind, Result, Timestamp};
 use rondine_workflows::{Caller, Child, Wf};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::collections::BTreeMap;
+use std::future::Future;
 use std::marker::PhantomData;
+use std::sync::Arc;
 use std::time::Duration;
 
 /// `ctx.job(clean)` in endpoints and all other handlers.
@@ -22,12 +24,63 @@ impl JobCtx for Ctx {
     }
 }
 
+type Read = Arc<dyn Fn(Ctx) -> BoxFuture<'static, Result<String>> + Send + Sync>;
+
+/// Where a secret comes from.
+#[derive(Clone)]
+enum Source {
+    Value(Encrypted<String>),
+    Read(Read),
+    App,
+}
+impl std::fmt::Debug for Source {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("..")
+    }
+}
+
+/// All secrets of a run together.
+const MAX_SECRETS: usize = 64 * 1024;
+
+/// Which secrets there are, and the row with those that have to be stored.
+async fn secrets_for<J: JobFn>(ctx: &Ctx, id: &str, sources: &BTreeMap<String, Source>) -> Result<(Secrets, Option<Row>)> {
+    let (mut values, mut app) = (BTreeMap::new(), Vec::new());
+    for (name, source) in sources {
+        check_name("name of a secret", name, 100)?;
+        let value = match source {
+            Source::App if name.starts_with("RONDINE_") => return Err(Error::invalid(format!("`{name}` is not for jobs"))),
+            Source::App => {
+                // says at once that it is missing; the value is read again when the container is there
+                ctx.secret(name).await?;
+                app.push(name.clone());
+                continue;
+            }
+            Source::Value(v) => v.expose().clone(),
+            Source::Read(f) => f(ctx.clone()).await?,
+        };
+        values.insert(name.clone(), value);
+    }
+    if values.is_empty() {
+        return Ok((Secrets { app, ..Default::default() }, None));
+    }
+    if !J::SECRETS {
+        return Err(Error::invalid(format!("the job `{}` gets secrets, so it has to be marked with `#[job(secrets)]`", J::NAME)));
+    }
+    if values.values().map(String::len).sum::<usize>() > MAX_SECRETS {
+        return Err(Error::limit_exceeded(format!("the secrets of a run have more than {MAX_SECRETS} bytes")));
+    }
+    let part = format!("secrets-{:032x}", ctx.platform().random_u128());
+    let secrets = Secrets { given: values.keys().cloned().collect(), part: Some(part.clone()), app };
+    Ok((secrets, Some(Row::secrets(J::NAME, id, &part, values))))
+}
+
 /// What a run works on: made by [`JobFn::input`].
 #[derive(Debug, Clone)]
 pub struct Plan<J> {
     input: Result<serde_json::Value>,
     inputs: BTreeMap<String, BlobRef>,
     outputs: BTreeMap<String, BlobRef>,
+    secrets: BTreeMap<String, Source>,
     timeout: Option<Duration>,
     attempts: u32,
     _j: PhantomData<fn() -> J>,
@@ -35,7 +88,7 @@ pub struct Plan<J> {
 
 impl<J: JobFn> Plan<J> {
     pub(crate) fn new(input: &J::Input) -> Self {
-        Plan { input: data("input", input), inputs: BTreeMap::new(), outputs: BTreeMap::new(), timeout: None, attempts: 1, _j: PhantomData }
+        Plan { input: data("input", input), inputs: BTreeMap::new(), outputs: BTreeMap::new(), secrets: BTreeMap::new(), timeout: None, attempts: 1, _j: PhantomData }
     }
     /// A file of the app that the job opens as `name`.
     pub fn file_in(mut self, name: &str, file: &BlobRef) -> Self {
@@ -46,6 +99,27 @@ impl<J: JobFn> Plan<J> {
     /// [`Client::clean_up`]. It appears as soon as the job has finished that file, even if the job fails later.
     pub fn file_out(mut self, name: &str, file: &BlobRef) -> Self {
         self.outputs.insert(name.to_owned(), file.clone());
+        self
+    }
+    /// A value that only the job can read, with [`Job::secret`](crate::Job::secret), such as a customer's password. It is
+    /// stored encrypted until the run is over. The job has to be marked with `#[job(secrets)]`.
+    pub fn secret(mut self, name: &str, value: impl Into<String>) -> Self {
+        self.secrets.insert(name.to_owned(), Source::Value(Encrypted::new(value.into())));
+        self
+    }
+    /// Like [`Plan::secret`], with a value that is read when the job starts. In a workflow this is the only right way,
+    /// because it saves the results of steps as they are.
+    pub fn secret_from<F, Fut>(mut self, name: &str, read: F) -> Self
+    where
+        F: Fn(Ctx) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<String>> + Send + 'static,
+    {
+        self.secrets.insert(name.to_owned(), Source::Read(Arc::new(move |ctx| Box::pin(read(ctx)))));
+        self
+    }
+    /// A secret of the app, declared with `App::secret`, that the job may read under the same name.
+    pub fn app_secret(mut self, name: &str) -> Self {
+        self.secrets.insert(name.to_owned(), Source::App);
         self
     }
     /// Stops every attempt after this time. Without it there is no limit but the cloud's own.
@@ -124,6 +198,7 @@ async fn start<J: JobFn>(ctx: &Ctx, id: &str, plan: Plan<J>, caller: Option<Call
     if ctx.platform().jobs().is_none() {
         return Err(Error::invalid(format!("the target `{}` can't run jobs", ctx.platform().target())));
     }
+    let (secrets, stored) = secrets_for::<J>(ctx, id, &plan.secrets).await?;
     let now = ctx.now();
     let run = Run {
         job: J::NAME.into(),
@@ -140,6 +215,8 @@ async fn start<J: JobFn>(ctx: &Ctx, id: &str, plan: Plan<J>, caller: Option<Call
         done: BTreeMap::new(),
         open: BTreeMap::new(),
         broken: BTreeMap::new(),
+        secrets,
+        key: None,
         answered: 0,
         checkpoint: 0,
         attempts: plan.attempts,
@@ -158,7 +235,11 @@ async fn start<J: JobFn>(ctx: &Ctx, id: &str, plan: Plan<J>, caller: Option<Call
         sheet_at: now,
     };
     let input = Row::data(&run, "input", plan.input?);
-    match ctx.table::<Row>().batch(partition(J::NAME, id)).insert(&run.row()).put(&input).commit().await {
+    let mut batch = ctx.table::<Row>().batch(partition(J::NAME, id)).insert(&run.row()).put(&input);
+    if let Some(s) = &stored {
+        batch = batch.put(s);
+    }
+    match batch.commit().await {
         Ok(_) => {}
         Err(e) if matches!(e.kind(), ErrorKind::Conflict | ErrorKind::PreconditionFailed) => {
             return Err(Error::conflict(format!("a run {}/{id} already exists", J::NAME)));
@@ -168,14 +249,23 @@ async fn start<J: JobFn>(ctx: &Ctx, id: &str, plan: Plan<J>, caller: Option<Call
     poll(ctx, &run, now).await
 }
 
-pub(crate) async fn again(ctx: &Ctx, job: &str, id: &str, size: rondine::jobs::Size) -> Result<()> {
+/// `secrets`: from [`secrets_for`]; those of the run were deleted when it ended.
+pub(crate) async fn again(ctx: &Ctx, job: &str, id: &str, size: rondine::jobs::Size, secrets: Option<(Secrets, Option<Row>)>) -> Result<()> {
     let now = ctx.now();
-    let run = change(ctx, job, id, &[], |r| {
+    let extra: Vec<Row> = secrets.iter().filter_map(|(_, row)| row.clone()).collect();
+    let run = change(ctx, job, id, &extra, |r| {
         if !r.is_over() || r.state == State::Completed {
             return Err(Error::conflict(format!("{} is {}", r.name(), if r.state == State::Completed { "completed" } else { "running" })));
         }
         if r.closing {
             return Err(Error::unavailable(format!("{} is still ending; try again in a moment", r.name())));
+        }
+        let have = secrets.as_ref().map(|(s, _)| s.given.as_slice()).unwrap_or_default();
+        if let Some(name) = r.secrets.given.iter().find(|n| !have.contains(n)) {
+            return Err(Error::invalid(format!("{} needs the secret `{name}` again, which was deleted at its end; the app can start it with `again_with`", r.name())));
+        }
+        if let Some((s, _)) = &secrets {
+            r.secrets = s.clone();
         }
         r.next_attempt(now);
         (r.first, r.size) = (r.attempt, size);
@@ -258,7 +348,7 @@ fn id_for(c: &Caller) -> String {
 
 /// May happen again after a crash, or because the workflow is retried.
 async fn start_for<J: JobFn>(ctx: &Ctx, plan: Plan<J>, caller: Caller) -> Result<()> {
-    let id = id_for(&caller);
+    let (id, secrets) = (id_for(&caller), plan.secrets.clone());
     let conflict = match start(ctx, &id, plan, Some(caller.clone())).await {
         Err(e) if e.kind() == ErrorKind::Conflict => e,
         done => return done,
@@ -277,7 +367,8 @@ async fn start_for<J: JobFn>(ctx: &Ctx, plan: Plan<J>, caller: Caller) -> Result
         return caller.answer(ctx, Ok(serde_json::to_value(info::<serde_json::Value>(ctx, run).await?)?)).await;
     }
     // the workflow has had the answer and was retried
-    again(ctx, J::NAME, &id, J::SIZE).await
+    let secrets = secrets_for::<J>(ctx, &id, &secrets).await?;
+    again(ctx, J::NAME, &id, J::SIZE, Some(secrets)).await
 }
 
 impl<J: JobFn> Client<J> {
@@ -309,7 +400,14 @@ impl<J: JobFn> Client<J> {
     /// Starts the next attempt of a run that ended without completing. The job gets the same input, its last
     /// checkpoint and the files it has finished. `Conflict` if it is running or completed.
     pub async fn again(&self, id: &str) -> Result<()> {
-        again(&self.ctx, J::NAME, id, J::SIZE).await
+        again(&self.ctx, J::NAME, id, J::SIZE, None).await
+    }
+
+    /// Like [`Client::again`], for a run with secrets: they are deleted when a run ends. Only the secrets of `plan` are
+    /// used; the input and the files stay as they were.
+    pub async fn again_with(&self, id: &str, plan: Plan<J>) -> Result<()> {
+        let secrets = secrets_for::<J>(&self.ctx, id, &plan.secrets).await?;
+        again(&self.ctx, J::NAME, id, J::SIZE, Some(secrets)).await
     }
 
     /// Deletes the files that a run has left in the bucket `jobs`, of all attempts. Files with a place of their

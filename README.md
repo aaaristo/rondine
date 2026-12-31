@@ -792,6 +792,32 @@ async fn screenshot(job: Job, page: Page) -> Result<()> {
 - `rondine start` and tests don't use the image, but the programs that are installed on your computer.
 - On Google Cloud, files that the other program writes count towards the memory of the job.
 
+### Secrets in a job
+
+```rust
+#[job(secrets)]
+async fn sign_in(job: Job, shop: Shop) -> Result<()> {
+    let password = job.secret("login").await?;
+    let smtp = job.secret("SMTP_PASSWORD").await?;
+    ..
+}
+
+let plan = sign_in.input(&shop).secret("login", customer.password.expose()).app_secret("SMTP_PASSWORD");
+ctx.job(sign_in).start_plan(id, plan).await?;
+```
+
+- `.app_secret(name)` passes on a secret of the app, declared with `App::secret`. `.secret(name, value)` is for anything else,
+  such as a password of a customer. The job has to be marked with `#[job(secrets)]` for that, because the value is stored,
+  [encrypted](#encrypted-fields), until the run is over.
+- In a workflow use `.secret_from(name, |ctx| async move { .. })`, which reads the value when the job starts. A workflow saves
+  the results of its steps as they are, so a secret must never be one.
+- The app encrypts the values for the one container that asks. They are never in its settings, in a file or a log as plain
+  text, and the container gets no access to your secret store.
+- A run that has ended has no secrets any more: start it again with `ctx.job(sign_in).again_with(id, plan)`.
+- What the job does with a secret is up to you: don't log it, and don't put it into a checkpoint, a result or a file.
+- Who can read the settings of a starting container in your cloud account, or write to the bucket `jobs`, could ask in
+  its place. If they are faster than the container, they get the secrets; the job then fails and the app logs an error.
+
 In a workflow, one line runs a job and waits for it, for hours if needed, while the workflow itself doesn't run:
 
 ```rust

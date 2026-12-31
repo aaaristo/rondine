@@ -47,6 +47,19 @@
 //! a version for arm64 on AWS and for amd64 on the other clouds; the digest of a tag stands for all of them.
 //! `rondine start` and tests use the programs that are installed on your computer.
 //!
+//! **Secrets:** `job.secret("smtp").await?` returns a value that the app gave the run. It is encrypted for this one
+//! container, so nobody finds it in a table, a file, the settings of the container or a log:
+//!
+//! - `clean.input(&options).app_secret("SMTP_PASSWORD")`: a secret of the app, declared with `App::secret`.
+//! - `.secret("shop-login", login.expose())`: any other value, such as a customer's password. The job has to say
+//!   `#[job(secrets)]`: such values are kept encrypted until the run is over, with a key that `rondine up` creates.
+//! - `.secret_from("shop-login", |ctx| async move { .. })`: the same, read when the job starts. Use this in workflows:
+//!   a workflow saves the results of its steps as they are, so a secret must never be one.
+//!
+//! The container shows its key to the app in the first seconds, and the app accepts only the first one. Whoever can read the
+//! settings of a starting container in your cloud account, or write to the bucket `jobs`, could be faster. Then the
+//! job gets no secrets, and the app logs an error. What the job itself logs or writes is not protected.
+//!
 //! **Two containers for one attempt** can exist for a moment, if the app was interrupted while it started
 //! one. Only one of them can write files, checkpoints and the result; the other one stops. Requests of the job to
 //! other services can happen twice.
@@ -56,6 +69,7 @@ mod follow;
 mod inside;
 mod model;
 mod operate;
+mod secrets;
 
 pub use client::{Client, Info, JobCtx, JobWf, Plan};
 pub use inside::{Job, JobFile, JobWriter};
@@ -66,6 +80,7 @@ pub use rondine::jobs::Size;
 pub use rondine_macros::job;
 
 use model::{Row, Run, REPORTS};
+use rondine::entity::Entity;
 use rondine::app::{MessageHandlerDef, ScheduleDef, UploadHandlerDef};
 use rondine::jobs::{JobDef, JobDescriptor};
 use rondine::schedule::RunPolicy;
@@ -95,6 +110,8 @@ pub trait JobFn: Copy + Send + Sync + 'static {
     const SIZE: Size;
     /// The image that the program is added to.
     const BASE: Option<&'static str> = None;
+    /// Whether it can get secrets that the app passes with [`Plan::secret`].
+    const SECRETS: bool = false;
     type Input: Serialize + DeserializeOwned + Send + Sync + 'static;
     type Output: Serialize + DeserializeOwned + Send + 'static;
     fn run(job: Job, input: Self::Input) -> BoxFuture<'static, Result<Self::Output>>;
@@ -130,6 +147,7 @@ type OnEnd = Arc<dyn Fn(Ctx, Run) -> BoxFuture<'static, Result<()>> + Send + Syn
 pub struct Def {
     pub(crate) job: JobDef,
     pub(crate) on_end: Option<OnEnd>,
+    pub(crate) secrets: bool,
 }
 
 impl Def {
@@ -147,7 +165,7 @@ pub trait IntoJob {
 impl<J: JobFn> IntoJob for J {
     fn into_job(self) -> Def {
         let info = JobDescriptor { name: J::NAME, size: J::SIZE, base: J::BASE };
-        Def { job: JobDef { info, run: Arc::new(|host| Box::pin(inside::main::<J>(host))) }, on_end: None }
+        Def { job: JobDef { info, run: Arc::new(|host| Box::pin(inside::main::<J>(host))) }, on_end: None, secrets: J::SECRETS }
     }
 }
 impl IntoJob for Def {
@@ -189,11 +207,13 @@ impl AppJobs for App {
             let name = d.job.info.name;
             assert!(!jobs[..i].iter().any(|o| o.job.info.name == name), "two jobs are named `{name}`");
         }
+        // only then the app needs an encryption key, which costs something on some clouds
+        let table = if jobs.iter().any(|d| d.secrets) { Row::with_secrets() } else { Row::descriptor() };
         let app = jobs.iter().fold(self, |app, d| app.job(d.job.clone()));
         let defs: Arc<Vec<Def>> = Arc::new(jobs);
         let (reports, sweep, operate) = (defs.clone(), defs.clone(), defs.clone());
         app.on_operation("jobs", move |ctx, input| operate::run(operate.clone(), ctx, input))
-            .table::<Row>()
+            .tables(vec![table])
             .bucket::<Files>()
             .on_message(MessageHandlerDef::new::<Wake, _>("job-wake", move |ctx, m| {
                 let defs = defs.clone();
