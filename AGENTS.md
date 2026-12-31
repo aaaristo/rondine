@@ -301,7 +301,8 @@ OpenTelemetry service. The secret belongs to the environment, so don't declare i
 **Memory and scaling:** on a target in the deploy crate: `.memory_mb(1024)`, `.max_instances(20)`,
 `.requests_per_instance(10)` (Azure and Google Cloud) and `.always_on(1)`; Cloudflare
 has none of them. `always_on` costs money all the time, so only add it if the user asked. Prefer the defaults:
-more than 128 MB of memory means the app may not fit on Cloudflare.
+more than 128 MB of memory means the app may not fit on Cloudflare. Google Cloud also has `.cpu_idle(false)` (instances
+are billed for as long as they run) and `.startup_cpu_boost(false)`; use them only if the user asked.
 
 **Backups and restore:** `.production()` turns on 7 days of backups; `.backups(30.days())` changes it.
 `rondine restore <env> --to "<UTC time>"` makes a copy of the tables and changes nothing else;

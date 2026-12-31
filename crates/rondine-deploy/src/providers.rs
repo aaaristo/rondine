@@ -425,6 +425,10 @@ pub mod gcp {
         pub secret_refs: std::collections::BTreeMap<String, String>,
         /// Memory and scaling of the function.
         pub compute: Compute,
+        /// Cloud Run's `cpuIdle`.
+        pub cpu_idle: bool,
+        /// Cloud Run's `startupCpuBoost`.
+        pub startup_cpu_boost: bool,
         /// Variables that differ from the environment's.
         pub vars: std::collections::BTreeMap<String, String>,
         pub extensions: Vec<ExtensionRef>,
@@ -439,6 +443,8 @@ pub mod gcp {
             bindings: Vec::new(),
             secret_refs: Default::default(),
             compute: Compute::default(),
+            cpu_idle: true,
+            startup_cpu_boost: true,
             vars: Default::default(),
             extensions: Vec::new(),
         }
@@ -474,6 +480,19 @@ pub mod gcp {
             "On Google Cloud they serve everything the app does."
         );
         concurrency_method!("How many requests an instance works on at once, 1 to 1000. 80 otherwise.");
+        /// Whether instances get CPU only while they work on requests, which Google Cloud calls request-based
+        /// billing. That is the default. With `false` an instance is billed for as long as it runs, at a lower rate and
+        /// without a fee per request, which can be cheaper for an app that is always busy.
+        pub fn cpu_idle(mut self, only_during_requests: bool) -> Self {
+            self.cpu_idle = only_during_requests;
+            self
+        }
+        /// Whether instances get more CPU while they start, for shorter cold starts. They do by default, and Google
+        /// Cloud bills it for that time.
+        pub fn startup_cpu_boost(mut self, boost: bool) -> Self {
+            self.startup_cpu_boost = boost;
+            self
+        }
         common_target_methods!();
     }
 

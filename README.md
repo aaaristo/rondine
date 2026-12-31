@@ -185,6 +185,9 @@ aws::target("aws").memory_mb(1024).max_instances(20).always_on(1)
 - On AWS, `max_instances` reserves them for this app, and AWS refuses if too few remain for other functions.
   New accounts have a limit of 10, which leaves nothing for `max_instances` or `always_on`: ask for more
   "Concurrent executions" of Lambda in Service Quotas first. `rondine preview` checks it.
+- On Google Cloud, instances get CPU only while they work on requests, and more of it while they start.
+  `.cpu_idle(false)` bills them for as long as they run instead, at a lower rate and without a fee per request, which
+  can be cheaper for an app that is always busy. `.startup_cpu_boost(false)` turns the extra CPU off.
 - An app that needs more than 128 MB doesn't fit on Cloudflare. `rondine preview` reminds you, and an
   environment with both has to say `.memory_may_differ()`.
 

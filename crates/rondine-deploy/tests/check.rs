@@ -362,3 +362,16 @@ fn base_images_of_jobs() {
     assert!(errors(&["me/chrome:1"])[0].contains("rondine jobs image me/chrome:1"));
     assert!(errors(&[a, b])[0].contains("different versions of the image docker.io/me/chrome"));
 }
+
+/// The `rondine` command reads these names.
+#[test]
+fn cpu_settings_of_google_cloud() {
+    let settings = |t: gcp::GcpTarget| {
+        let v = serde_json::to_value(Env::new().target(t)).unwrap();
+        (v["targets"][0]["cpu_idle"].clone(), v["targets"][0]["startup_cpu_boost"].clone())
+    };
+    let t = gcp::target("gcp").project("p").region("us-central1");
+    assert_eq!(settings(t.clone()), (true.into(), true.into()));
+    assert_eq!(settings(t.clone().cpu_idle(false)), (false.into(), true.into()));
+    assert_eq!(settings(t.startup_cpu_boost(false)), (true.into(), false.into()));
+}

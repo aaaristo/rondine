@@ -39,8 +39,9 @@ installing it no longer means compiling it.
 
 ## 2. Sandboxes
 
-Run code that a language model wrote, without internet and without access to the app's data, on each cloud's
-own service for this.
+Run Python code that a language model wrote, without internet and without access to the app's data, on each
+cloud's own service for this. The code can call tools that the app hands it. The
+[design](docs/design/sandboxes.md) has the details.
 
 ## 3. User sign-in
 
