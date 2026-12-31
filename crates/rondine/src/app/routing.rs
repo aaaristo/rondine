@@ -100,7 +100,7 @@ impl App {
                     if e.user != TakesUser::No {
                         match self.sign_in.check(ctx, &req, e.user).await {
                             Ok(user) => req.set_user(user),
-                            Err(refused) => return refused,
+                            Err(refused) => return *refused,
                         }
                     }
                     let mut res = (e.handler)(ctx.clone(), req).await;

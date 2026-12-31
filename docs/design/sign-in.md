@@ -104,6 +104,8 @@ The core gets `rsa`, `p256` and `sha2`, which compile to WebAssembly. `ring` nee
 - **A token without `aud` is refused.** Some services leave it out of access tokens.
 - **Every token has to name its key** (`kid`).
 - **One issuer per environment.**
+- **Not together with an app registration on Azure.** Calls between apps then carry Azure's own token in the `Authorization` header,
+  so an endpoint that takes a `User` answers them with 401. Access by function key, the default, has no such conflict.
 
 ## Tests
 

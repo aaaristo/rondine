@@ -272,11 +272,11 @@ impl SignIn {
     }
 
     /// The user of a request to an endpoint that takes one, or the answer if it doesn't get that far.
-    pub(crate) async fn check(&self, ctx: &Ctx, req: &RawRequest, takes: TakesUser) -> std::result::Result<Option<User>, RawResponse> {
+    pub(crate) async fn check(&self, ctx: &Ctx, req: &RawRequest, takes: TakesUser) -> std::result::Result<Option<User>, Box<RawResponse>> {
         match self.user(ctx, &req.headers).await {
             Ok(user) => Ok(Some(user)),
             Err(Refused::Missing) if takes != TakesUser::Required => Ok(None),
-            Err(refused) => Err(refused.into_response()),
+            Err(refused) => Err(Box::new(refused.into_response())),
         }
     }
 
