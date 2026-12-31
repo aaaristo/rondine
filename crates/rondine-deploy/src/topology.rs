@@ -254,6 +254,8 @@ pub struct Env {
     pub log_payloads_until: Option<String>,
     /// Where telemetry goes, besides the cloud's own logs (see [`Env::telemetry`]).
     pub telemetry: Option<rondine::otel::Config>,
+    /// Which service signs users in (see [`Env::sign_in`]).
+    pub sign_in: Option<rondine::sign_in::Config>,
     /// Only apps that declare a call to this one can reach it (see [`Env::private`]).
     pub private: bool,
     /// See [`Env::memory_may_differ`].
@@ -378,6 +380,18 @@ impl Env {
         self.telemetry = Some(to);
         self
     }
+    /// The OpenID Connect service whose tokens endpoints with a `User` accept. It keeps the accounts and passwords;
+    /// Rondine only checks the tokens. See [`rondine::sign_in`].
+    ///
+    /// ```ignore
+    /// .sign_in(oidc("https://acme.eu.auth0.com/").audience("shop-api"))
+    /// ```
+    ///
+    /// Endpoints without a `User` stay open to everyone. A local environment without this has test users.
+    pub fn sign_in(mut self, with: rondine::sign_in::Config) -> Self {
+        self.sign_in = Some(with);
+        self
+    }
     /// The secrets to set up: the app's, and those of [`Env::telemetry`].
     pub fn wanted_secrets(&self) -> std::collections::BTreeSet<String> {
         let telemetry = self.telemetry.iter().flat_map(|t| t.secret_headers.values().cloned());
@@ -404,6 +418,12 @@ impl Env {
 /// [`Env::telemetry`].
 pub fn otlp(endpoint: &str) -> rondine::otel::Config {
     rondine::otel::Config { endpoint: endpoint.to_owned(), ..Default::default() }
+}
+
+/// An OpenID Connect service, by its issuer: the address before `/.well-known/openid-configuration`, exactly as the
+/// service writes it, for [`Env::sign_in`]. It also needs an `.audience(..)`.
+pub fn oidc(issuer: &str) -> rondine::sign_in::Config {
+    rondine::sign_in::Config { issuer: issuer.to_owned(), ..Default::default() }
 }
 
 /// All environments of an app, for example `dev`, `staging` and `prod`.

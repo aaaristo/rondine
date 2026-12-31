@@ -7,8 +7,8 @@ use std::collections::BTreeMap;
 /// Version of the CLI ⇄ deploy binary protocol. 2 added allowed origins, extensions, static files, private apps and
 /// calls between apps, which an
 /// older CLI would silently leave out. 3 added the log settings and telemetry. 4 added memory and scaling. 5 added
-/// base images for jobs.
-pub const PROTOCOL_VERSION: u32 = 5;
+/// base images for jobs. 6 added user sign-in.
+pub const PROTOCOL_VERSION: u32 = 6;
 
 /// What `<deploy binary> __rondine describe` prints.
 #[derive(Debug, Serialize)]
@@ -40,6 +40,7 @@ pub struct EnvDescribe {
     pub log_level: Option<rondine::log::Level>,
     pub log_payloads_until: Option<String>,
     pub telemetry: Option<rondine::otel::Config>,
+    pub sign_in: Option<rondine::sign_in::Config>,
     pub private: bool,
     pub encryption_keys: u32,
     pub callees: BTreeMap<String, rondine::calls::Callee>,
@@ -57,7 +58,7 @@ impl EnvDescribe {
                 (t.name().to_owned(), provided.chain(t.vars().clone()).collect())
             })
             .collect();
-        EnvDescribe { name: name.to_owned(), production: e.production, targets: e.targets.clone(), leader: e.leader.clone(), replication: e.replication.clone(), vars: e.vars.clone(), secrets: e.wanted_secrets(), allowed_origins: e.allowed_origins.clone(), allow_data_deletion: e.allow_data_deletion, backup_days: e.wanted_backup_days(), log_level: e.log_level, log_payloads_until: e.log_payloads_until.clone(), telemetry: e.telemetry.clone().map(|t| rondine::otel::Config { environment: name.to_owned(), ..t }), private: e.private, encryption_keys: e.encryption_keys.unwrap_or(1), callees: e.callees.clone(), extension_vars }
+        EnvDescribe { name: name.to_owned(), production: e.production, targets: e.targets.clone(), leader: e.leader.clone(), replication: e.replication.clone(), vars: e.vars.clone(), secrets: e.wanted_secrets(), allowed_origins: e.allowed_origins.clone(), allow_data_deletion: e.allow_data_deletion, backup_days: e.wanted_backup_days(), log_level: e.log_level, log_payloads_until: e.log_payloads_until.clone(), telemetry: e.telemetry.clone().map(|t| rondine::otel::Config { environment: name.to_owned(), ..t }), sign_in: e.sign_in.clone(), private: e.private, encryption_keys: e.encryption_keys.unwrap_or(1), callees: e.callees.clone(), extension_vars }
     }
 }
 

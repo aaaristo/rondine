@@ -1,5 +1,6 @@
 use crate::blobs::SqliteBlobStore;
 use crate::runtime::LocalRuntime;
+use crate::test_users::TOKEN_PATH;
 use bytes::Bytes;
 use rondine::app::percent_decode;
 use rondine::blob::BlobStore;
@@ -78,6 +79,12 @@ impl LocalRuntime {
                     }
                 } else if raw.path.starts_with(REPLICATE_PREFIX) {
                     self.handle_replicate(raw).await
+                } else if raw.path == TOKEN_PATH && self.has_test_users() {
+                    let cors = self.cors(&raw.headers);
+                    match cors.preflight(&raw, &[rondine::http::Method::POST]) {
+                        Some(res) => res,
+                        None => cors.apply(self.hand_out_token(&raw)),
+                    }
                 } else {
                     self.call(raw).await
                 }
@@ -90,6 +97,20 @@ impl LocalRuntime {
             h.extend(res.headers);
         }
         builder.body(hyper_body(res.body)).unwrap_or_else(|_| hyper::Response::new(hyper_body(Bytes::new().into())))
+    }
+
+    /// A token of a test user, from its claims as JSON; only `sub` has to be there.
+    fn hand_out_token(&self, req: &RawRequest) -> RawResponse {
+        if req.method != rondine::http::Method::POST {
+            return ApiError::new(StatusCode::METHOD_NOT_ALLOWED, "use POST").into_response();
+        }
+        match serde_json::from_slice::<serde_json::Value>(&req.body) {
+            Ok(claims) if claims["sub"].as_str().is_some_and(|s| !s.is_empty()) => {
+                let id = claims["sub"].as_str().unwrap_or_default().to_owned();
+                RawResponse::text(StatusCode::OK, self.test_token_with(&id, claims))
+            }
+            _ => ApiError::bad_request("send the claims of a test user as JSON, such as `{\"sub\":\"ada\"}`").into_response(),
+        }
     }
 
     /// Endpoints peers call to replicate documents and blobs into this region.

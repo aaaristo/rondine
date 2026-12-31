@@ -19,8 +19,9 @@ use std::fmt;
 
 /// Environment variable with the lowest level to write: `debug`, `info`, `warn` or `error`.
 pub const LEVEL_VAR: &str = "RONDINE_LOG";
-/// The variables that decide what is logged and where it goes; provisioners pass them on.
-pub const SETTINGS: [&str; 3] = [LEVEL_VAR, crate::watch::PAYLOADS_VAR, crate::otel::OTLP_VAR];
+/// Settings of the environment that provisioners pass on as they are: what is logged and where it goes, and who signs
+/// users in.
+pub const SETTINGS: [&str; 4] = [LEVEL_VAR, crate::watch::PAYLOADS_VAR, crate::otel::OTLP_VAR, crate::sign_in::SIGN_IN_VAR];
 /// The response header with the trace ID.
 pub const TRACE_HEADER: &str = "rondine-trace-id";
 /// The W3C header that carries a trace from app to app.

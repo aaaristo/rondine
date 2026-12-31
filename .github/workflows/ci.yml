@@ -40,7 +40,8 @@ jobs:
           v=$(sed -n 's/^rust-version = "\(.*\)"/\1/p' Cargo.toml)
           rustup toolchain install "$v" --profile minimal && rustup default "$v"
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-      - run: cargo check --workspace --all-features --locked
+      # rondine-sandbox needs a newer one, because of Monty
+      - run: cargo check --workspace --exclude rondine-sandbox --all-features --locked
 
   package:
     name: crates can be published

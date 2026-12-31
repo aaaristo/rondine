@@ -40,7 +40,8 @@ installing it no longer means compiling it.
 ## 2. Sandboxes
 
 Run Python code that a language model wrote, without internet and without access to the app's data. The code
-can call tools that the app hands it, and wait for days for an answer. It runs inside the app with
+can call tools that the app hands it. If a person has to approve what it proposes, the app waits for that in a
+workflow. It runs inside the app with
 [Monty](https://github.com/pydantic/monty), so it needs no service of the cloud. The
 [design](docs/design/sandboxes.md) has the details.
 
