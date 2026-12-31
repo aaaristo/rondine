@@ -118,14 +118,18 @@ most. The first one calls it, and `Run::Waiting` brings every tool call back.
 | State | 5 MB | A document has room for about 350 KB; larger ones go to a bucket |
 
 **Cloudflare is different in one point.** A Worker's [clock stands still](https://developers.cloudflare.com/workers/reference/security-model/)
-while code computes, so Monty's time limit doesn't end an endless loop there. Only Cloudflare's own limit for computing time does, and
-that ends the whole request. Ways out, to check:
+while code computes, so a time limit alone doesn't end an endless loop there. **The way out is to count steps:** in WebAssembly,
+Monty asks JavaScript for the time at every check, and during a run Rondine answers with a counter. After a million checks the
+program ends with a normal error. In the test that took 0.5 to 5 s, depending on the code.
 
-1. Ask Monty's developers for a limit on the number of steps. That would be best on all clouds, as it doesn't depend on speed.
-2. Run it in a separate Worker or Durable Object, so that only that request ends and the app gets an error.
+**What neither clock nor counter can stop** is one calculation with enormous numbers, because Monty doesn't interrupt a single
+operation. Natively the worst case took 2.6 s with a limit of 1 s. In WebAssembly it ran for 42 s, so there Cloudflare's own
+limit for computing time has to end the request. A limit on the size of numbers in Monty would be better; to ask its developers.
 
-Monty's memory limit needs its own allocator for the whole program. In a worker process that is no problem. To check for
-Cloudflare.
+**Memory** needs an allocator that counts, because Monty reads its use from there. A small one of our own is enough, on all
+targets. As a program has only one allocator, `rondine-sandbox` or the deployed program has to set it.
+
+**Nested calls** need room on the stack. 1,000 levels work with 2 MB, 200 levels also with 1 MB and in a Worker.
 
 ## What was tested
 
@@ -137,9 +141,36 @@ records, filtered them, and called a second tool. There it was saved, loaded and
 | Native | Works, 8 ms for everything |
 | WebAssembly, in Node.js | Works, 30 ms the first time, then 3 ms |
 | Saved state with the 500 records | 34 KB |
-| Size of the WebAssembly program | 11 MB, or 3.5 MB compressed. A Worker can have 64 MB |
+| Size of the WebAssembly program | 11 to 14 MB, or 3.5 to 4.5 MB compressed. A Worker can have 64 MB |
 
-**Not tested:** a real Worker or any other cloud, hostile code, and code that models really write.
+### Hostile programs
+
+Endless loops, growing lists, huge numbers, deep recursion, deeply nested data and source code, slow regular expressions, floods
+of output and tool calls, and attempts to reach files, the internet and environment variables. Limits: 1 s, 32 MB, 100 tool calls.
+
+| | Result |
+|---|---|
+| Native, 59 programs | No crash with 2 MB of stack or more. Loops ended after about 1 s, growing memory within 50 ms |
+| Cloudflare's runtime on a laptop, 64 programs | No crash. The step counter ended every loop. Four calculations with enormous numbers were left out, see [Limits](#limits) |
+| Reaching out | Every attempt got a Python error |
+
+Without settings of its own, `time.sleep` crashes the WebAssembly version. The time, the time zone, sleeping and the start value for random numbers must
+therefore come from Rondine.
+
+### Programs that a model wrote
+
+A model wrote 50 programs for typical requests, such as grouping orders, parsing a log or comparing two texts. It knew the tools, but
+not that the interpreter is Monty. The results were compared with Python 3.14.
+
+| | |
+|---|---|
+| Same result at the first attempt | 45 of 50 |
+| Same result after the model saw the error once | 49 of 50 |
+
+All failures were missing parts: `enum`, `abc`, `contextlib`, `string.Template`, `dataclasses.asdict` and own exception classes. Of the
+five larger programs with classes, four failed at first. `describe()` should name what is missing.
+
+**Not tested:** a real Worker, Lambda or any other cloud. A single model wrote the programs.
 
 **Licence:** Monty is under the MIT licence and the Python licence, which allow this use. We looked at the licences that its
 dependencies declare and found none that restricts it. Their notices have to be kept.
@@ -162,8 +193,8 @@ dependencies declare and found none that restricts it. Their notices have to be 
 | 3. Worker process | The app survives a crash of the sandbox |
 | 4. All clouds | The conformance suite, with a hostile program, passes on real accounts |
 
-**The experiment decides.** If an endless loop can't be stopped cleanly on Cloudflare, or models fail too often with the
-subset, we think again before building.
+**The experiment decides.** Its local part speaks for building it: loops can be stopped on Cloudflare too, and models get by with the
+subset. Still open are a real Worker, where one enormous calculation must not harm other requests, and Lambda.
 
 ## Open questions
 
