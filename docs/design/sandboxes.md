@@ -1,7 +1,7 @@
 # Design: sandboxes
 
-**Status:** proposal, 2026-12-31. The crate isn't built and its API is a sketch. A small test program has shown that the
-main idea works, see [What was tested](#what-was-tested). "To check" marks what is still open.
+**Status:** partly built, 2026-12-31. A first version of the crate runs code and tools, and was tested on a real Worker and on
+Lambda, see [What was tested](#what-was-tested). `declare`, `resume` and `state` don't exist yet. "To check" marks what is still open.
 
 ## Summary
 
@@ -123,16 +123,24 @@ most. The first one calls it, and `Run::Waiting` brings every tool call back.
 | Memory | 32 MB | Cloudflare has 128 MB for everything |
 | Tool calls | 100 per run | |
 | Output | 100 KB, with the middle left out | It usually goes to a model |
+| Printing | 10 times the output, at least 1 MB | Then the program ends |
+| Nested values | 100 levels, in and out | The same on all clouds |
 | State | 5 MB | A document has room for about 350 KB; larger ones go to a bucket |
 
 **Cloudflare is different in one point.** A Worker's [clock stands still](https://developers.cloudflare.com/workers/reference/security-model/)
 while code computes, so a time limit alone doesn't end an endless loop there. **The way out is to count steps:** in WebAssembly,
-Monty asks JavaScript for the time at every check, and during a run Rondine answers with a counter. After a million checks the
-program ends with a normal error. In the test that took 0.5 to 5 s, depending on the code.
+Monty asks JavaScript for the time at every check, and during a run Rondine answers with a counter. 200,000 checks count as one
+second. Then the program ends with a normal error. With a limit of 1 s, this took up to 5 s on a real Worker, depending on the code.
 
-**What neither clock nor counter can stop** is one calculation with enormous numbers, because Monty doesn't interrupt a single
-operation. Natively the worst case took 2.6 s with a limit of 1 s. In WebAssembly it ran for 42 s, so there Cloudflare's own
-limit for computing time has to end the request. A limit on the size of numbers in Monty would be better; to ask its developers.
+**Neither clock nor counter can stop** one calculation with enormous numbers, because Monty doesn't interrupt a single operation.
+
+- **Outside Cloudflare,** the app ends the process 2 s after the time limit.
+- **On Cloudflare,** the first version ran until Cloudflare ended the request after about 34 s, and some other requests in the same
+  Worker failed with it. Now Rondine's allocator recognises large numbers, and each one has a price in steps. When the steps are used
+  up, the memory counts as full, which Monty checks before every large calculation. The longest one now takes 4 s.
+
+The price has a side effect on Cloudflare: sorting with a `key` fails somewhere between 100,000 and 300,000 values. A limit on the
+size of numbers in Monty would be better; to ask its developers.
 
 **Memory** needs an allocator that counts, because Monty reads its use from there. A small one of our own is enough, on all
 targets. As a program has only one allocator, `rondine-sandbox` or the deployed program has to set it.
@@ -178,7 +186,30 @@ not that the interpreter is Monty. The results were compared with Python 3.14.
 All failures were missing parts: `enum`, `abc`, `contextlib`, `string.Template`, `dataclasses.asdict` and own exception classes. Of the
 five larger programs with classes, four failed at first. `describe()` should name what is missing.
 
-**Not tested:** a real Worker, Lambda or any other cloud. A single model wrote the programs.
+A single model wrote the programs.
+
+### On real accounts
+
+A small app with the crate ran 68 hostile programs on Cloudflare and on Lambda (512 MB, arm64), with a limit of 1 s for most.
+
+| | Cloudflare | Lambda |
+|---|---|---|
+| Hostile programs | All end with a Python error or a result | The same |
+| One enormous calculation | Ends within 4 s, by the price for large numbers | Ends after 3 s, by ending the process |
+| Other requests at the same time | All answered | All answered |
+| Afterwards | 60 of 60 normal requests right | Normal requests right |
+| Reaching out | Every attempt got a Python error | The same |
+
+The first attempts showed three faults, which are corrected: endless printing and enormous calculations on Cloudflare, and results with
+more than 128 levels on Lambda.
+
+| Cost of having the sandbox in the app, on Lambda | Without | With |
+|---|---|---|
+| Start of a new copy, median of 8 | 127 ms | 147 ms |
+| Package | 9.1 MB | 15.7 MB |
+| Memory | 32 to 34 MB | 36 to 38 MB |
+
+**Not tested:** Azure and Google Cloud, which use the same process as Lambda.
 
 **Licence:** Monty is under the MIT licence and the Python licence, which allow this use. We looked at the licences that its
 dependencies declare and found none that restricts it. Their notices have to be kept.
@@ -189,21 +220,20 @@ dependencies declare and found none that restricts it. Their notices have to be 
 - **Saved programs must survive an update.** A state has a version, and Monty reads some older ones. Rondine
   fixes the version of Monty and tests states of earlier releases. If a state is too old, the app gets a clear error.
 - **It needs Rust 1.98,** and Rondine 1.94.1. Only apps with this crate would need the newer one.
-- **The size** adds to the start-up time of every function that contains it. To measure.
+- **The size** adds about 20 ms to the start of every new copy of a function that contains it, measured on Lambda.
 
 ## Build order
 
 | Step | Done when |
 |---|---|
-| **0. Experiment** | It runs in a real Worker and on Lambda; an endless loop, deep recursion and a huge list end without harm; 50 programs written by a model show how often the subset is not enough |
-| 1. Runs and tools | `python`, `tool`, limits and errors, in a worker process, with tests. The app survives a crash of the sandbox |
+| **0. Experiment** (done) | It runs in a real Worker and on Lambda; an endless loop, deep recursion and a huge list end without harm; 50 programs written by a model show how often the subset is not enough |
+| 1. Runs and tools (built, not released) | `python`, `tool`, limits and errors, in a worker process, with tests. The app survives a crash of the sandbox |
 | 2. Waiting | `declare`, `resume`, signed states, an example with a workflow |
 | 3. All clouds | The conformance suite, with a hostile program, passes on real accounts |
 
-**The experiment decides.** Its local part speaks for building it: loops can be stopped on Cloudflare too, and models get by with the
-subset. Still open are a real Worker, where one enormous calculation must not harm other requests, and Lambda.
+**The experiment speaks for building it:** hostile programs end without harm on both kinds of cloud, models get by with the subset, and
+the start gets only a little slower.
 
 ## Open questions
 
-1. Should `Tool` move from `rondine-models` to the core, so that models, sandboxes and MCP share one type?
-2. Should the state be kept by Rondine if the app doesn't want to? The first version says no.
+1. Should the state be kept by Rondine if the app doesn't want to? The first version says no.
