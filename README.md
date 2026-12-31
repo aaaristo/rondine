@@ -857,7 +857,8 @@ let view = ctx.job(browse).ask("session-7", "step-1", &Command::Look).await?;
 - The key, here `step-1`, names one message of the run. The same key is never delivered twice and always gets the same
   answer, so a workflow step or a handler can repeat it safely.
 - An error in `reply` reaches whoever asked, and the job goes on.
-- An answer takes about a second longer than the work itself, because the job looks for messages twice a second. So send
+- An answer takes longer than the work itself: about 0.3 seconds on AWS and Azure, 0.6 on Google Cloud and 1.4 on
+  Cloudflare (measured in December 2026), and a little more after a quiet minute, when the job looks less often. So send
   several small steps in one message. This isn't for live video or a mouse.
 - `ask` waits 20 seconds, or what you set with `.wait(d)`, and is `Unavailable` then. Ask again with the same key to go on
   waiting. The first answer takes longer, because the container has to start.

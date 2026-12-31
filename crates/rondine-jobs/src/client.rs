@@ -407,7 +407,7 @@ impl<J: JobFn> Client<J> {
     }
 
     /// Sends a message to a running job and waits for its answer: `ctx.job(browse).ask(id, "step-3", &Command::Look).await?`.
-    /// The job gets it with [`Job::next_message`](crate::Job::next_message), one after the other. This takes about a second,
+    /// The job gets it with [`Job::next_message`](crate::Job::next_message), one after the other. This takes 0.3 to 1.5 seconds,
     /// because the job has to look for new messages.
     ///
     /// The key names this one message of the run, with up to 100 characters of `a-z A-Z 0-9 - . _`. The same key is never
