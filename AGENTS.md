@@ -6,8 +6,8 @@ the last section too.
 
 ## Rules
 
-1. The app crate depends on `rondine` and `serde`, `rondine-workflows`, `rondine-jobs`,
-   `rondine-models` or `rondine-sandbox` if it has those, plus pure-logic
+1. The app crate depends on `rondine` and `serde`, `rondine-workflows`, `rondine-jobs`, `rondine-models`, `rondine-sandbox`
+   or `rondine-mcp` if it uses those, plus pure-logic
    crates if needed. Never add a
    cloud SDK, a web framework, an HTTP client or `tokio` to it. `tokio` and `rondine-local` are
    dev-dependencies, for tests.
@@ -385,6 +385,17 @@ another interpreter yourself. Put `.sandbox()` on the `App`, in `app()`. In a ha
   in a workflow, and act in another step. A run can't be stopped in the middle and continued later.
 - A run in a workflow step can be repeated after a crash, and calls its tools again.
 - It needs Rust 1.98.
+
+**MCP servers:** to use the tools of an MCP server, use the crate `rondine-mcp` (`use rondine_mcp::prelude::*;`); don't write the
+protocol with `ctx.fetch`. `const GITHUB: McpServer = McpServer::new("github", "https://..").key("GITHUB_TOKEN");`, registered
+with `.mcp([GITHUB])`, all in one call. `ctx.mcp(GITHUB).call("get_issue", json!({..})).await?` gives an answer with `text()`,
+`json::<T>()` and `failed`: a tool that fails is an answer, not an error. For a model of `rondine-models`:
+`let tools = ctx.toolbox([GITHUB]).await?.keep(|server, tool| ..);`, then `tools.offer(ask).run(10, |call| tools.run(call))`.
+- Everything from a server is untrusted, descriptions included. Limit a model to the tools it needs with `keep`, and check
+  `tools.wanted(&call)?` before one that changes something. `tool.read_only` is only what the server says.
+- A call isn't repeated after an error: it may have run. Do that only if it's safe, and in workflows call tools in a step.
+- Only servers over HTTP, and only with a key of the app. There is no sign-in for each user yet.
+In tests: `LocalRuntime::builder(app).secret("GITHUB_TOKEN", "x").fetch_handler(..)` plays the server.
 
 **Browsers (CORS):** if a website on another address calls the API, list it per environment in the
 deploy crate: `Env::new().allow_origins(["https://app.acme.com"])` (scheme, host and port only, no

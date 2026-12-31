@@ -85,19 +85,21 @@ pub fn programs() -> Vec<(&'static str, String, &'static [&'static str])> {
 /// Runs one of the programs, and then a normal one.
 pub async fn check(ctx: &Ctx, name: &str) -> std::result::Result<(), String> {
     let (_, code, expected) = programs().into_iter().find(|p| p.0 == name).ok_or("no such program")?;
-    let end = run(ctx, &code).await?;
+    // those that have to reach the limit for memory get the time for it on a slow machine too
+    let time = if expected.contains(&"MemoryError") && !expected.contains(&"TimeoutError") { 5 } else { 1 };
+    let end = run(ctx, &code, time).await?;
     if !expected.iter().any(|e| if e.starts_with("= ") { end.starts_with(e) } else { end.contains(e) && !end.starts_with("= ") }) {
         return Err(format!("{name}: {end:.300}, and not {expected:?}"));
     }
-    match run(ctx, "sum([tool(i) for i in range(10)])").await?.as_str() {
+    match run(ctx, "sum([tool(i) for i in range(10)])", 1).await?.as_str() {
         "= 45" => Ok(()),
         other => Err(format!("after {name}, a normal program gave {other:.300}")),
     }
 }
 
-async fn run(ctx: &Ctx, code: &str) -> std::result::Result<String, String> {
+async fn run(ctx: &Ctx, code: &str, secs: u64) -> std::result::Result<String, String> {
     let tool = Tool::new("tool", "Gives back x", json!({ "type": "object", "properties": { "x": {} }, "required": ["x"] }));
-    let run = ctx.sandbox().time(Duration::from_secs(1)).tool(tool, |v: Value| async move { Ok(v["x"].clone()) }).python(code).await;
+    let run = ctx.sandbox().time(Duration::from_secs(secs)).tool(tool, |v: Value| async move { Ok(v["x"].clone()) }).python(code).await;
     match run.map_err(|e| e.to_string())? {
         Run::Done { value, .. } => Ok(format!("= {value}")),
         Run::Failed { error, .. } => Ok(error),

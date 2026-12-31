@@ -1,7 +1,7 @@
-//! Reads server-sent events from chunks that may be cut anywhere.
+//! Reads server-sent events from chunks that may be cut anywhere. `rondine-mcp` uses it too.
 
 #[derive(Default)]
-pub(crate) struct Reader {
+pub struct Reader {
     /// What has arrived of the current line.
     line: Vec<u8>,
     data: Option<String>,
