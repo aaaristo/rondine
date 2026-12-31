@@ -8,10 +8,13 @@ pub use base::{look_up, BaseImage, Found};
 
 use crate::client;
 use flate2::write::GzEncoder;
+use futures::{Stream, StreamExt};
+use rondine::http::Bytes;
 use rondine::{Error, Result};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::io::Write;
+use std::time::Duration;
 
 fn sha256_hex(b: &[u8]) -> String {
     Sha256::digest(b).iter().map(|b| format!("{b:02x}")).collect()
@@ -178,42 +181,88 @@ impl Target<'_> {
         Ok(head.status().is_success())
     }
 
-    /// Uploads a blob in one piece.
-    async fn put(&self, digest: &str, size: u64, body: reqwest::Body, limit: std::time::Duration) -> Result<()> {
-        let http = client(true);
-        let start = http
-            .post(format!("{}/blobs/uploads/", self.base))
-            .header("authorization", self.auth)
-            .header("content-length", "0")
-            .send()
-            .await
-            .map_err(|e| self.fail("start upload", e))?;
-        if !start.status().is_success() {
-            return Err(self.fail("start upload", start.status()));
-        }
-        let location = start.headers().get("location").and_then(|v| v.to_str().ok()).ok_or_else(|| self.fail("start upload", "no Location header"))?;
-        let origin = origin(self.host);
-        let location = if location.starts_with("http") { location.to_owned() } else { format!("{origin}{location}") };
-        let sep = if location.contains('?') { '&' } else { '?' };
-        let mut put = http.put(format!("{location}{sep}digest={}", digest.replace(':', "%3A")));
+    /// Sends one request of an upload. Returns where the next one goes.
+    async fn send(&self, what: &str, req: reqwest::RequestBuilder, to: &str) -> Result<reqwest::Response> {
         // some registries store elsewhere, with a signed link
-        if location.starts_with(&format!("{origin}/")) {
-            put = put.header("authorization", self.auth);
+        let ours = to.starts_with(&format!("{}/", origin(self.host)));
+        let req = if ours { req.header("authorization", self.auth) } else { req };
+        let res = req.send().await.map_err(|e| self.fail(what, e))?;
+        if !res.status().is_success() {
+            return Err(self.fail(what, format!("{} {}", res.status(), res.text().await.unwrap_or_default())));
         }
-        let put = put
+        Ok(res)
+    }
+
+    fn location(&self, res: &reqwest::Response) -> Option<String> {
+        let to = res.headers().get("location")?.to_str().ok()?;
+        Some(if to.starts_with("http") { to.to_owned() } else { format!("{}{to}", origin(self.host)) })
+    }
+
+    /// Uploads a blob: in one request, or in pieces if the registry says how large they may be.
+    async fn put(&self, digest: &str, size: u64, body: impl Stream<Item = reqwest::Result<Bytes>> + Send + 'static, limit: Duration) -> Result<()> {
+        let http = client(true);
+        let begin = format!("{}/blobs/uploads/", self.base);
+        let start = self.send("start upload", http.post(&begin).header("content-length", "0"), &begin).await?;
+        let mut to = self.location(&start).ok_or_else(|| self.fail("start upload", "no Location header"))?;
+        let says = |name: &str| start.headers().get(name).and_then(|v| v.to_str().ok()?.parse::<usize>().ok()).filter(|n| *n > 0);
+        let piece = says("oci-chunk-max-length").map(|max| PIECE.max(says("oci-chunk-min-length").unwrap_or(0)).min(max));
+
+        let (mut rest, mut length) = (reqwest::Body::from(Bytes::new()), 0);
+        match piece.filter(|p| (*p as u64) < size) {
+            None => (rest, length) = (reqwest::Body::wrap_stream(body), size),
+            Some(piece) => {
+                let (mut body, mut buffer, mut sent) = (std::pin::pin!(body), Vec::new(), 0);
+                loop {
+                    let next = body.next().await.transpose().map_err(|e| self.fail("read the layer", e))?;
+                    let ended = next.is_none();
+                    buffer.extend_from_slice(&next.unwrap_or_default());
+                    while buffer.len() >= piece || (ended && !buffer.is_empty()) {
+                        let later = buffer.split_off(piece.min(buffer.len()));
+                        let part = Bytes::from(std::mem::replace(&mut buffer, later));
+                        to = self.put_piece(http, &to, sent, part.clone()).await?;
+                        sent += part.len();
+                    }
+                    if ended {
+                        break;
+                    }
+                }
+            }
+        }
+        let sep = if to.contains('?') { '&' } else { '?' };
+        let end = http
+            .put(format!("{to}{sep}digest={}", digest.replace(':', "%3A")))
             .header("content-type", "application/octet-stream")
-            .header("content-length", size)
-            .body(body)
-            .timeout(limit)
-            .send()
-            .await
-            .map_err(|e| self.fail("upload", e))?;
-        if !put.status().is_success() {
-            return Err(self.fail("upload", format!("{} {}", put.status(), put.text().await.unwrap_or_default())));
+            .header("content-length", length)
+            .body(rest)
+            .timeout(limit);
+        self.send("upload", end, &to).await.map(drop)
+    }
+
+    /// One piece, again if it doesn't arrive. Returns where the next one goes.
+    async fn put_piece(&self, http: &reqwest::Client, to: &str, from: usize, piece: Bytes) -> Result<String> {
+        let mut attempt = 1;
+        loop {
+            let req = http
+                .patch(to)
+                .header("content-type", "application/octet-stream")
+                .header("content-length", piece.len())
+                .header("content-range", format!("{from}-{}", from + piece.len() - 1))
+                .body(piece.clone())
+                .timeout(SMALL);
+            match self.send("upload a piece", req, to).await {
+                Ok(res) => return self.location(&res).ok_or_else(|| self.fail("upload a piece", "no Location header")),
+                Err(e) if attempt >= 3 => return Err(e),
+                Err(_) => attempt += 1,
+            }
+            tokio::time::sleep(Duration::from_secs(attempt)).await;
         }
-        Ok(())
     }
 }
+
+/// How much is sent at once, if the registry wants pieces.
+const PIECE: usize = 16 * 1024 * 1024;
+/// For several megabytes, maybe on a slow line.
+const SMALL: Duration = Duration::from_secs(900);
 
 /// Pushes the image (blobs, then the manifest under `tag`) to `path`, which is `<registry>/<name>`. `auth` is
 /// the `Authorization` header. Returns the pinned reference `<path>@sha256:...`. Blobs already present are skipped;
@@ -227,8 +276,8 @@ pub async fn push(path: &str, auth: &str, image: &ContainerImage, tag: &str) -> 
     for blob in [&image.layer, &image.config] {
         let digest = format!("sha256:{}", sha256_hex(blob));
         if !to.has(&digest).await? {
-            // several megabytes, maybe on a slow line
-            to.put(&digest, blob.len() as u64, blob.clone().into(), std::time::Duration::from_secs(900)).await?;
+            let body = Bytes::from(blob.clone());
+            to.put(&digest, body.len() as u64, futures::stream::iter([Ok(body)]), SMALL).await?;
         }
     }
     let res = client(true)

@@ -198,12 +198,19 @@ impl BaseImage {
     /// Copies the layers that are missing, without keeping them in memory or on disk.
     pub(super) async fn copy_to(&self, to: &Target<'_>) -> Result<()> {
         for l in &self.layers {
-            let mut attempt = 1;
+            let (mut attempt, mut first) = (1, None);
             while !to.has(&l.digest).await? {
                 match self.copy(l, to).await {
                     Ok(()) => break,
-                    Err(e) if attempt >= 3 => return Err(Error::new(e.kind(), format!("copy the base image {}: {}", self.reference, e.message()))),
-                    Err(_) => attempt += 1,
+                    Err(e) if attempt >= 3 => {
+                        // the first error often says more than what follows from it
+                        let first = first.filter(|f| f != e.message()).map(|f| format!("{f}; then ")).unwrap_or_default();
+                        return Err(Error::new(e.kind(), format!("copy the base image {}: {first}{}", self.reference, e.message())));
+                    }
+                    Err(e) => {
+                        first.get_or_insert_with(|| e.message().to_owned());
+                        attempt += 1;
+                    }
                 }
             }
         }
@@ -215,7 +222,7 @@ impl BaseImage {
         let res = Source { auth: None, ..self.source.clone() }.get(&format!("blobs/{}", l.digest)).await?;
         let body = futures::stream::try_unfold(res, |mut res| async move { Ok::<_, reqwest::Error>(res.chunk().await?.map(|c| (c, res))) });
         // the registry compares the content with the digest
-        to.put(&l.digest, l.size, reqwest::Body::wrap_stream(body), COPY).await
+        to.put(&l.digest, l.size, body, COPY).await
     }
 }
 
@@ -250,6 +257,10 @@ mod tests {
         asked: Vec<String>,
         /// Requests that end in the middle of the answer or with an error, once each.
         broken: HashSet<String>,
+        /// The most bytes in one request, if there is a limit.
+        limit: Option<usize>,
+        /// An upload in pieces.
+        pieces: Vec<u8>,
     }
 
     fn id(b: &[u8]) -> String {
@@ -295,9 +306,22 @@ mod tests {
                 "head" => (if r.blobs.contains_key(&format!("to {last}")) { 200 } else { 404 }, String::new(), vec![], false),
                 _ if auth != "basic pw" => (401, String::new(), vec![], false),
                 "post" if broken => (500, String::new(), vec![], false),
-                "post" => (202, "location: /v2/up/1?state=x\r\n".into(), vec![], false),
+                _ if r.limit.is_some_and(|l| body.len() > l) => (413, String::new(), vec![], false),
+                "post" => {
+                    r.pieces.clear();
+                    let limit = r.limit.map(|l| format!("oci-chunk-max-length: {l}\r\n")).unwrap_or_default();
+                    (202, format!("location: /v2/up/1?state=x\r\n{limit}"), vec![], false)
+                }
+                "patch" if broken => (500, String::new(), vec![], false),
+                "patch" => {
+                    let from = r.pieces.len();
+                    assert_eq!(header("content-range"), Some(format!("{from}-{}", from + body.len() - 1)));
+                    r.pieces.extend_from_slice(&body);
+                    (202, "location: /v2/up/1?state=x\r\n".into(), vec![], false)
+                }
                 _ if path.starts_with("/v2/up/1?state=x&digest=") => {
                     let digest = path.rsplit('=').next()?.replace("%3a", ":");
+                    let body = if body.is_empty() { std::mem::take(&mut r.pieces) } else { body };
                     if id(&body) == digest {
                         r.blobs.insert(format!("to {digest}"), body);
                         (201, String::new(), vec![], false)
@@ -395,6 +419,16 @@ mod tests {
         let asked = r.lock().unwrap().asked.clone();
         assert_eq!(asked.iter().filter(|a| a.starts_with("post")).count(), 2, "{asked:?}");
         assert!(!asked.iter().any(|a| a.starts_with("get") && a.contains(&id(&big))), "{asked:?}");
+
+        // a registry that takes at most 1 MB at once, and fails once in the middle
+        r.lock().unwrap().limit = Some(1_000_000);
+        r.lock().unwrap().blobs.retain(|k, _| !k.starts_with("to "));
+        r.lock().unwrap().broken = ["patch 1?state=x".into()].into();
+        r.lock().unwrap().asked.clear();
+        push(&format!("{host}/mine/app"), "Basic pw", &next, "v3").await.unwrap();
+        assert_eq!(there(&id(&big)), big);
+        let asked = r.lock().unwrap().asked.clone();
+        assert_eq!(asked.iter().filter(|a| a.starts_with("patch")).count(), 4, "{asked:?}");
 
         // the digest of one version doesn't fit every cloud
         let only = format!("{host}/me/base@{one}");

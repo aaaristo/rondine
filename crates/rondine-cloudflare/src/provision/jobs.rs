@@ -51,9 +51,9 @@ pub(super) async fn plan(c: &Clients, account: &str, n: &Names, m: &ManifestSpec
     Ok(())
 }
 
-/// The value of the `Authorization` header for the registry, valid for 15 minutes.
-async fn registry_auth(c: &Clients, account: &str) -> Result<String> {
-    let body = json!({ "expiration_minutes": 15, "permissions": ["pull", "push"] });
+/// The value of the `Authorization` header for the registry, valid for so many minutes, at most 720.
+async fn registry_auth(c: &Clients, account: &str, minutes: u32) -> Result<String> {
+    let body = json!({ "expiration_minutes": minutes, "permissions": ["pull", "push"] });
     let made = c.api.post(&format!("/accounts/{account}/containers/registries/{REGISTRY}/credentials"), &body).await?;
     match (made["username"].as_str(), made["password"].as_str()) {
         (Some(user), Some(password)) => Ok(format!("Basic {}", base64::engine::general_purpose::STANDARD.encode(format!("{user}:{password}")))),
@@ -74,7 +74,8 @@ pub(super) async fn publish(c: &Clients, account: &str, n: &Names, m: &ManifestS
             log(format!("image {} ({} MB, copied the first time)", b.reference, b.bytes().div_ceil(1_000_000)));
         }
         let tag = tag(&artifact.hash, key.as_deref());
-        let auth = registry_auth(c, account).await?;
+        // copying a large image can take long on a slow line
+        let auth = registry_auth(c, account, if image.base.is_some() { 240 } else { 60 }).await?;
         let reference = rondine_fetch::image::push(&format!("{REGISTRY}/{account}/{}", n.jobs()), &auth, &image, &tag).await?;
         log(format!("container image {}:{tag}", n.jobs()));
         all.push((job_image(key.as_deref()), reference));
@@ -167,7 +168,7 @@ fn is_kept(tag: &str, keep: &[&str]) -> bool {
 /// Deletes the images except those of the deployments in `keep`. The one before must stay for a while: a
 /// container may be about to start from it.
 pub(super) async fn delete_images(c: &Clients, account: &str, n: &Names, keep: &[&str]) -> Result<()> {
-    let auth = registry_auth(c, account).await?;
+    let auth = registry_auth(c, account, 15).await?;
     let base = format!("https://{REGISTRY}/v2/{account}/{}", n.jobs());
     let http = reqwest::Client::new();
     let ask = |method: reqwest::Method, url: String| {
