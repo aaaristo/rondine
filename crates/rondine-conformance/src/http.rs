@@ -60,6 +60,7 @@ where
             ensure!([403, 404].contains(&t.status.as_u16()), "a piece from outside got the answer {}", t.status);
         }
     }
+    crate::sign_in::check_tokens(&send).await?;
     check_cors(&send).await
 }
 

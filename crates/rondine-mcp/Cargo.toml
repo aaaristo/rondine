@@ -1,0 +1,24 @@
+[package]
+name = "rondine-mcp"
+description = "MCP client for Rondine apps: lists and calls the tools of MCP servers, for the app or for a language model"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+readme.workspace = true
+keywords = ["mcp", "llm", "tools", "serverless", "multi-cloud"]
+categories = ["api-bindings", "web-programming"]
+rust-version.workspace = true
+
+[dependencies]
+rondine.workspace = true
+rondine-models.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+futures.workspace = true
+base64.workspace = true
+
+[dev-dependencies]
+# without a version, so that publishing doesn't need it
+rondine-local = { path = "../rondine-local" }
+tokio.workspace = true

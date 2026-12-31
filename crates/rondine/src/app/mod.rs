@@ -46,6 +46,7 @@ pub struct App {
     sensitive: Vec<&'static str>,
     pub(crate) operations: Vec<(&'static str, crate::operate::Handler)>,
     otel: Arc<Otel>,
+    sign_in: Arc<crate::sign_in::SignIn>,
 }
 
 impl App {
@@ -71,6 +72,7 @@ impl App {
             sensitive: Vec::new(),
             operations: Vec::new(),
             otel: Default::default(),
+            sign_in: Default::default(),
         }
     }
 

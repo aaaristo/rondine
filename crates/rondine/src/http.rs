@@ -3,6 +3,7 @@
 use crate::ctx::Ctx;
 use crate::error::{Error, ErrorKind};
 use crate::id::Ulid;
+use crate::sign_in::{TakesUser, User};
 pub use bytes::Bytes;
 pub use http::{header, HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
 use serde::{de::DeserializeOwned, Serialize};
@@ -20,6 +21,7 @@ pub struct RawRequest {
     pub headers: HeaderMap,
     pub body: Bytes,
     params: Vec<(String, String)>,
+    user: Option<User>,
 }
 
 impl RawRequest {
@@ -29,7 +31,7 @@ impl RawRequest {
             Some((p, q)) => (p.to_owned(), Some(q.to_owned())),
             None => (uri.to_owned(), None),
         };
-        RawRequest { method, path, query, headers: HeaderMap::new(), body: Bytes::new(), params: Vec::new() }
+        RawRequest { method, path, query, headers: HeaderMap::new(), body: Bytes::new(), params: Vec::new(), user: None }
     }
     pub fn get(uri: &str) -> Self {
         Self::new(Method::GET, uri)
@@ -51,6 +53,10 @@ impl RawRequest {
             self.headers.insert(n, v);
         }
         self
+    }
+    /// `authorization: Bearer <token>`, for endpoints that take a [`User`].
+    pub fn bearer(self, token: &str) -> Self {
+        self.header("authorization", &format!("Bearer {token}"))
     }
     /// Sets a JSON body and `content-type: application/json`.
     pub fn json<T: Serialize + ?Sized>(mut self, value: &T) -> Self {
@@ -76,6 +82,13 @@ impl RawRequest {
     #[doc(hidden)]
     pub fn set_params(&mut self, params: Vec<(String, String)>) {
         self.params = params;
+    }
+    /// Whose token was checked, if the endpoint takes a [`User`].
+    pub(crate) fn user(&self) -> Option<&User> {
+        self.user.as_ref()
+    }
+    pub(crate) fn set_user(&mut self, user: Option<User>) {
+        self.user = user;
     }
 }
 
@@ -213,8 +226,11 @@ impl From<Error> for ApiError {
 // ---------------------------------------------------------------- extractors
 
 /// An endpoint argument built from the request. Implemented by [`crate::Ctx`],
-/// [`Path`], [`Query`], [`Json`], [`Request`], [`RawRequest`] and [`HeaderMap`].
+/// [`Path`], [`Query`], [`Json`], [`Request`], [`RawRequest`], [`HeaderMap`] and [`User`].
 pub trait FromRequest: Sized {
+    /// Whether a token has to be checked before.
+    #[doc(hidden)]
+    const USER: TakesUser = TakesUser::No;
     fn from_request(req: &RawRequest, ctx: &Ctx) -> Result<Self, ApiError>;
 }
 

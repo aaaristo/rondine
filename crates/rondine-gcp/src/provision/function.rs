@@ -318,6 +318,7 @@ mod tests {
     fn the_service_gets_the_bindings_contract() {
         let mut t = test_target("orders", "prod", "gcp-us");
         t.vars.insert("SUPPORT_EMAIL".into(), "help@acme.com".into());
+        t.vars.insert(rondine::sign_in::SIGN_IN_VAR.into(), "who".into());
         t.secret_refs.insert("STRIPE_KEY".into(), "projects/shared/secrets/stripe".into());
         let x = target(&t);
         let env = service_env(&x, &manifest());
@@ -338,6 +339,7 @@ mod tests {
         assert_eq!(env["RONDINE_SERVICE_ACCOUNT"], "orders-prod-gcp-us-run@acme-orders.iam.gserviceaccount.com");
         assert_eq!(env["SUPPORT_EMAIL"], "help@acme.com");
         assert_eq!(env["FOOTER"], "thanks");
+        assert_eq!(env[rondine::sign_in::SIGN_IN_VAR], "who");
         // the environment the runtime parses is exactly what the provisioner sets
         let b = crate::Bindings::from_vars(env.clone());
         assert_eq!(b.table("orders").unwrap(), "orders-prod-gcp-us-orders");

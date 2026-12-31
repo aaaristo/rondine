@@ -74,13 +74,16 @@
 mod ask;
 mod file;
 mod provider;
-mod sse;
+#[doc(hidden)]
+pub mod sse;
 pub mod testing;
 mod turn;
 
-pub use ask::{Answer, Answers, Ask, Effort, Piece, Stop, Tool, Usage};
+pub use ask::{Answer, Answers, Ask, Effort, Piece, Stop, Usage};
 pub use file::File;
 pub use turn::{Part, Role, ToolCall, Turn};
+
+pub use rondine::Tool;
 
 use rondine::hosted::ModelInfo;
 use rondine::{App, Ctx, Result};

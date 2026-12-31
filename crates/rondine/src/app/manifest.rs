@@ -52,6 +52,8 @@ pub struct EndpointInfo {
     pub name: &'static str,
     pub method: String,
     pub path: &'static str,
+    /// Whether it takes a [`User`](crate::User).
+    pub user: crate::sign_in::TakesUser,
 }
 #[derive(Debug, Clone, Serialize)]
 pub struct ChangeHandlerInfo {
@@ -92,7 +94,7 @@ impl App {
             endpoints: self
                 .endpoints
                 .iter()
-                .map(|e| EndpointInfo { name: e.name, method: e.method.to_string(), path: e.path })
+                .map(|e| EndpointInfo { name: e.name, method: e.method.to_string(), path: e.path, user: e.user })
                 .collect(),
             tables: self.tables.clone(),
             buckets: self.buckets.clone(),

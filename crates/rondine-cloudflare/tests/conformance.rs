@@ -75,7 +75,27 @@ fn telemetry_service() -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>
     (config, paths)
 }
 
-fn target(telemetry: &str) -> TargetSpec {
+/// Answers with [`rondine_conformance::outside`]; returns its origin.
+fn outside_server() -> String {
+    use std::io::{BufRead, BufReader, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let own = origin.clone();
+    std::thread::spawn(move || {
+        for s in listener.incoming() {
+            let (mut s, own) = (s.unwrap(), own.clone());
+            std::thread::spawn(move || {
+                let head: Vec<String> = BufReader::new(s.try_clone().unwrap()).lines().map_while(Result::ok).take_while(|l| !l.is_empty()).collect();
+                let Some(path) = head.first().and_then(|l| l.split(' ').nth(1)) else { return };
+                let body = rondine_conformance::outside(&own, path);
+                let _ = write!(s, "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len());
+            });
+        }
+    });
+    origin
+}
+
+fn target(telemetry: &str, outside: &str) -> TargetSpec {
     TargetSpec {
         app: "conformance".into(),
         env: "test".into(),
@@ -83,7 +103,11 @@ fn target(telemetry: &str) -> TargetSpec {
         account: None,
         suffix: None,
         leader: true,
-        vars: [(rondine::otel::OTLP_VAR.to_owned(), telemetry.to_owned())].into(),
+        vars: [
+            (rondine::otel::OTLP_VAR.to_owned(), telemetry.to_owned()),
+            (rondine::sign_in::SIGN_IN_VAR.to_owned(), rondine_conformance::sign_in_setting(outside)),
+        ]
+        .into(),
         secret_refs: Default::default(),
         allowed_origins: vec![rondine_conformance::ALLOWED_ORIGIN.into()],
         lock_data: None,
@@ -147,7 +171,7 @@ async fn conformance_in_local_workerd() {
     tokio::task::spawn_blocking(move || build::build_worker(&wd, &target_dir, &t)).await.unwrap().expect("build the test Worker");
     let mut manifest = ManifestSpec::from_manifest(&rondine_conformance::app().manifest()).unwrap();
     let (telemetry, exported) = telemetry_service();
-    let mut target = target(&telemetry);
+    let mut target = target(&telemetry, &outside_server());
     // local workerd only keeps the emails; `EMAIL_OTHER` isn't one of the app's, so the binding doesn't allow its address
     for (var, from) in [("EMAIL_RECEIPTS", "Acme <orders@acme.com>"), ("EMAIL_OTHER", "other@acme.com")] {
         manifest.vars.push(VarSpec { name: var.into(), default: Some(from.into()) });
@@ -187,10 +211,19 @@ async fn conformance_in_local_workerd() {
         "only the checks that need a controllable clock, HTTP from outside (run below), or containers may be skipped"
     );
     let passed: Vec<String> = serde_json::from_value(report["passed"].clone()).unwrap();
-    for check in ["fan_out", "change_trace", "docs_patch", "docs_patch_concurrent", "docs_get_many", "blobs_range", "fetch_outbound", "docs_versions_monotonic"] {
+    for check in ["fan_out", "change_trace", "docs_patch", "docs_patch_concurrent", "docs_get_many", "blobs_range", "fetch_outbound", "docs_versions_monotonic", "sign_in"] {
         assert!(passed.iter().any(|p| p == check), "{check} did not pass inside the Worker");
     }
-    assert_eq!(passed.len(), 31);
+    assert_eq!(passed.len(), 32);
+
+    // hostile programs in the sandbox of `rondine-sandbox`: the Worker goes on after each of them
+    let mut wrong = Vec::new();
+    for name in get_json(&http, &format!("{base}/__test/sandbox")).await.as_array().unwrap() {
+        let name = name.as_str().unwrap();
+        let end = get_json(&http, &format!("{base}/__test/sandbox?name={name}")).await;
+        wrong.extend(end["wrong"].as_str().map(str::to_owned));
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
 
     // emails go through the binding, with the shapes it expects
     let email = get_json(&http, &format!("{base}/__test/email")).await;

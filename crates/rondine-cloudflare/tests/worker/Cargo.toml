@@ -15,6 +15,7 @@ rondine = { path = "../../../rondine" }
 rondine-cloudflare = { path = "../.." }
 rondine-email = { path = "../../../rondine-email" }
 rondine-conformance = { path = "../../../rondine-conformance" }
+rondine-sandbox = { path = "../../../rondine-sandbox" }
 worker = { version = "0.10.0", features = ["d1", "queue"] }
 async-trait = "0.1.89"
 serde_json = "1.0.145"

@@ -454,6 +454,41 @@ them. Run the web app's own build first (`npm run build`). `rondine start` serve
 
 The app itself sends the files, from a private bucket, uncompressed except on Cloudflare.
 
+## User sign-in
+
+An endpoint that takes a `User` knows who is calling:
+
+```rust
+#[endpoint(GET "/my/notes")]
+async fn my_notes(ctx: Ctx, user: User) -> ApiResult<Json<Page<Note>>> {
+    let page = ctx.table::<Note>().query(Note::partition(&user.id().to_owned())).await?;
+    Ok(Json(page.map(Doc::into_inner)))
+}
+```
+
+An OpenID Connect service (Auth0, Entra ID, Keycloak, ...) keeps the accounts and passwords, shows the sign-in page
+and issues tokens. Rondine only checks them, the same way on every cloud. The deploy crate names the service for each environment:
+
+```rust
+Env::new().sign_in(oidc("https://issuer").audience("shop-api"))
+```
+
+- Clients send the token as `Authorization: Bearer <token>`. Without a valid one the answer is 401.
+- With `Option<User>`, a request without a token gets `None`. An invalid or expired token is still a 401.
+- `user.id()` never changes for a user; `user.claim::<String>("email")` reads what else the token says.
+- **What a user may do is up to your app.** Endpoints without a `User` are open to everyone.
+- Tokens must be JWTs signed with RS256 or ES256, for exactly this issuer and audience.
+- A token works until it expires, even if the user signs out before, so let the service issue short-lived ones.
+
+Without `.sign_in(..)`, a local environment has test users, and `rondine start` hands out their tokens:
+
+```sh
+curl -X POST localhost:8700/_rondine/test-token -d '{"sub":"ada","email":"ada@example.com"}'
+```
+
+In tests, use `RawRequest::get("/my/notes").bearer(&rt.test_token("ada"))`. Test users don't exist in the cloud. The
+details are in [`sign-in.md`](https://github.com/aaaristo/rondine/blob/main/docs/design/sign-in.md).
+
 ## Calling another app
 
 One Rondine app can call the endpoints of another. The caller declares it by name:
@@ -943,6 +978,86 @@ endpoint a `timeout`, or ask in a message handler or a workflow step. How many t
 `answer.usage` and in the log at the level `debug`. The code is the same with every model; the answers are not, so
 try your prompts with each one you use.
 
+## Code written by a model
+
+Add the crate `rondine-sandbox` to run Python code that a language model wrote. The code can calculate, filter, and call the tools
+that you give it. It can't reach anything else: no internet, files, secrets or data of the app.
+
+```rust
+use rondine_sandbox::prelude::*;
+
+App::new("tracker").sandbox()
+
+// in any handler
+let sandbox = ctx.sandbox().input("limit", 90).tool(list_issues, move |q: Search| search(ctx.clone(), q));
+let prompt = sandbox.describe();   // tells the model which tools, inputs and parts of Python there are
+// .. ask the model for the code ..
+match sandbox.python(&code).await? {
+    Run::Done { value, output } => ..,     // the value of the last line, and what the code printed
+    Run::Failed { error, output } => ..,   // give it to the model, which can correct its code
+    _ => ..,
+}
+```
+
+So the model can write `[i["id"] for i in list_issues(state="open") if i["age_days"] > limit]` and read one short line, instead of 500
+issues. `list_issues` is a `Tool`, the same type as in `rondine-models`.
+
+- It works the same on every target, without a service to set up. The interpreter is
+  [Monty](https://github.com/pydantic/monty), which has a subset of Python, and no packages.
+- A program gets 5 s of computing time, 32 MB of memory and 100 calls of tools; change that with `.time(d)`, `.memory(bytes)`
+  and `.calls(n)`. The time that tools take doesn't count.
+- On Cloudflare, programs with very large numbers end earlier, and so do those that sort more than 100,000 values with a `key`.
+- The clock shows when the run began and stands still.
+- The crate needs Rust 1.98.
+
+**What the code gives back, prints or passes to a tool is untrusted.** It can contain a script or instructions for a model. A tool is also a
+way out: don't combine private data with tools that reach strangers. The interpreter is the only wall around the code. An app
+that needs more can run the sandbox in a second, private app without tables, and [call](#calling-another-app) that.
+
+**To let a person approve an action,** give the code only tools that read. It returns what should happen, a
+[workflow](#durable-workflows) waits for the answer, and then the app does exactly that:
+
+```rust
+let ids: Vec<u32> = wf.step("choose", move |s| choose(s, code.clone())).await?;   // runs the code
+wf.status(&ids)?;                                                                  // what the person sees
+if wf.event::<Approved>("approved").timeout(7.days()).await?.is_some_and(|a| a.0) {
+    wf.step("close", move |s| close(s, ids.clone())).await?;
+}
+```
+
+`crates/rondine-sandbox/tests/approval.rs` has the whole example.
+
+## MCP servers
+
+Add the crate `rondine-mcp` to use the tools of [MCP](https://modelcontextprotocol.io) servers, from your code or by a
+language model:
+
+```rust
+use rondine_mcp::prelude::*;
+
+const GITHUB: McpServer = McpServer::new("github", "https://api.githubcopilot.com/mcp/").key("GITHUB_TOKEN");
+
+App::new("helper").models([ASSISTANT]).mcp([GITHUB])
+
+// one tool, called by your code
+let answer = ctx.mcp(GITHUB).call("get_issue", json!({ "number": 7 })).await?;
+
+// the tools of one or more servers, called by a model
+let tools = ctx.toolbox([GITHUB]).await?.keep(|_server, tool| tool.name.starts_with("get_"));
+let ask = tools.offer(ctx.model(ASSISTANT).user(&question));
+let (answer, turns) = ask.run(10, |call| tools.run(call)).await?;
+```
+
+- It is a client for servers with an HTTP address, in the current version of MCP and the older ones. The app signs in with its own
+  key; access for each user is [designed](docs/design/mcp.md#access-per-user), but not built.
+- The list of tools is kept in a table, for as long as the server allows. `ctx.mcp(GITHUB).refresh()` asks again.
+- With more than 30 tools, the model gets two instead: `find_tools`, a search by words, and `call_tool`.
+- An environment can have another address: `Env::new().var("MCP_GITHUB", "https://..").secret("GITHUB_TOKEN")`.
+- What a server sends is untrusted. Rondine limits its size and removes hidden characters, but text can still contain
+  instructions for the model. Give a model only the tools it needs with `keep`, and ask a person before a tool changes
+  something: `tools.wanted(&call)` says which one a call is for.
+- A call is never repeated on its own, because only you know whether that is safe.
+
 ## Email
 
 Add the crate `rondine-email` to send email:
@@ -1088,6 +1203,8 @@ Schedules use 5-field cron in UTC, and idle SSE streams get a keep-alive every 1
 | `crates/rondine-workflows` | Durable workflows, built only on what `crates/rondine` offers |
 | `crates/rondine-jobs` | Long jobs in containers of their own, with files in and files out |
 | `crates/rondine-models` | Language and embedding models, with the provider chosen per environment |
+| `crates/rondine-sandbox` | Runs Python code that a language model wrote, with the app's tools and nothing else |
+| `crates/rondine-mcp` | A client for MCP servers, whose tools an app or a language model can use |
 | `crates/rondine-email` | Email, sent by the cloud the app runs in or by Cloudflare; kept locally instead of sent |
 | `crates/rondine-local` | Local adapter: one process per region, SQLite and the filesystem, replication between local regions, chaos mode. In-memory mode for tests. |
 | `crates/rondine-conformance` | Behaviour every adapter must show. A feature joins the core only when every adapter passes. |

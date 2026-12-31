@@ -16,6 +16,8 @@
 //! - `GET /__test/email?from=..`: sends an email with that setting through the binding, which local workerd only keeps.
 //! - `GET /__test/stats?ns=..`: this isolate's queue delivery counters for `ns`.
 //!
+//! - `GET /__test/sandbox`: the names of the hostile programs of `rondine-sandbox`; with `?name=..`, runs one.
+//!
 //! `drain` waits for real deliveries: it polls the outboxes of the partitions the harness
 //! wrote to, and the isolate's queue delivery counters, until every sent message has been
 //! handled once and every change has been delivered. Queue consumers run in this isolate
@@ -38,6 +40,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use worker::{Env, Request, Response};
+
+#[path = "../../../rondine-sandbox/tests/programs/mod.rs"]
+mod programs;
 
 rondine_cloudflare::entry!(rondine_conformance::app, fetch_hook = test_routes);
 
@@ -327,6 +332,14 @@ async fn test_routes(rt: &Rc<Runtime>, req: Request, env: Env) -> worker::Result
         "/__test/stats" => {
             let s = delivery_stats(&query(&url, "ns"));
             json(&serde_json::json!({ "acked": s.acked, "retried": s.retried, "dead_lettered": s.dead_lettered }))
+        }
+        "/__test/sandbox" => {
+            let name = query(&url, "name");
+            if name.is_empty() {
+                return json(&programs::programs().into_iter().map(|p| p.0).collect());
+            }
+            let ctx = Ctx::new(Arc::new(base));
+            json(&serde_json::json!({ "wrong": programs::check(&ctx, &name).await.err() }))
         }
         _ => Ok(Hooked::Response(Response::error("no such test route", 404)?)),
     }

@@ -24,6 +24,7 @@ mod platform;
 mod queue;
 mod runtime;
 mod serve;
+mod test_users;
 
 pub use clock::Clock;
 pub use pieces::{Fate, PieceStart};
@@ -83,6 +84,9 @@ pub fn run(app: App) {
         println!(
             "rondine-local: `{name}` on http://{addr}  region={region}  peers={npeers}  leader={leader}  chaos={chaos}  data={dir}"
         );
+        if runtime.has_test_users() && runtime.manifest().endpoints.iter().any(|e| e.user != rondine::sign_in::TakesUser::No) {
+            println!("rondine-local: tokens of test users: curl -X POST http://{addr}{} -d '{{\"sub\":\"ada\"}}'", test_users::TOKEN_PATH);
+        }
         if sends_email {
             println!("rondine-local: emails are kept, not sent: http://{addr}{}", emails::PAGE);
         }

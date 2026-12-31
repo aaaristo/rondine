@@ -36,6 +36,8 @@ pub struct LocalPlatform {
     /// Answers `ctx.fetch` instead of the network (tests).
     pub(crate) fetch_handler: Option<FetchHandler>,
     pub(crate) pieces: crate::pieces::LocalPieces,
+    /// No OpenID Connect service is set up, so the one in [`crate::test_users`] is.
+    pub(crate) test_users: bool,
     /// Other apps running in this process (tests).
     pub(crate) called_apps: HashMap<String, crate::LocalRuntime>,
     /// Gets the log lines instead of the terminal (tests).
@@ -131,6 +133,9 @@ impl Platform for LocalPlatform {
         Box::pin(async move { done })
     }
     fn fetch(&self, req: FetchRequest) -> BoxFuture<'static, Result<FetchResponse>> {
+        if let Some(answer) = self.test_users.then(|| crate::test_users::answer(&req.url)).flatten() {
+            return Box::pin(async move { Ok(answer) });
+        }
         match &self.fetch_handler {
             Some(h) => h(req),
             None => rondine_fetch::fetch(req),

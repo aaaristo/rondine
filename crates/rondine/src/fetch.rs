@@ -194,6 +194,12 @@ impl Fetch {
         }
     }
 
+    /// Returns a redirect as it is.
+    pub(crate) fn no_redirects(mut self) -> Self {
+        self.req.follow_redirects = false;
+        self
+    }
+
     /// `authorization: Bearer <token>`.
     pub fn bearer(self, token: &str) -> Self {
         self.header("authorization", &format!("Bearer {token}"))

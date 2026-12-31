@@ -40,7 +40,8 @@ installing it no longer means compiling it.
 ## 2. Sandboxes
 
 Run Python code that a language model wrote, without internet and without access to the app's data. The code
-can call tools that the app hands it, and wait for days for an answer. It runs inside the app with
+can call tools that the app hands it. If a person has to approve what it proposes, the app waits for that in a
+workflow. It runs inside the app with
 [Monty](https://github.com/pydantic/monty), so it needs no service of the cloud. The
 [design](docs/design/sandboxes.md) has the details.
 
@@ -52,7 +53,8 @@ every cloud. Passwords and accounts stay with that service.
 ## 4. MCP
 
 Connect an app or an agent to MCP servers, with the app's key or a user's own access, and find the right tool
-among hundreds.
+among hundreds. The first version, with the app's key, is in the separate crate `rondine-mcp`; a user's own access is
+next. The [design](docs/design/mcp.md) has the details.
 
 ## 5. Email
 

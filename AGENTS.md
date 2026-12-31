@@ -6,8 +6,8 @@ the last section too.
 
 ## Rules
 
-1. The app crate depends on `rondine` and `serde`, `rondine-workflows`, `rondine-jobs` or `rondine-email` if it uses those, plus
-   pure-logic crates if needed. Never add a
+1. The app crate depends on `rondine` and `serde`, `rondine-workflows`, `rondine-jobs`, `rondine-models`, `rondine-sandbox`,
+   `rondine-mcp` or `rondine-email` if it uses those, plus pure-logic crates if needed. Never add a
    cloud SDK, a web framework, an HTTP client or `tokio` to it. `tokio` and `rondine-local` are
    dev-dependencies, for tests.
 2. Register everything in `app()`. A handler or table that isn't registered does nothing.
@@ -373,6 +373,29 @@ Start it with `ctx.job(clean).start_plan(id, clean.input(&options).file_in("in.c
 - Wait with `job.sleep(d).await`: the crate must also compile for WebAssembly, so don't use an async runtime directly.
 In tests: `rt.drain_jobs().await?`, `rt.kill_jobs()`, and `rt.tick(rondine_jobs::SCHEDULE).await?`.
 
+**Code written by a model:** use the crate `rondine-sandbox` (`use rondine_sandbox::prelude::*;`), and never start Python or
+another interpreter yourself. Put `.sandbox()` on the `App`, in `app()`. In a handler:
+`ctx.sandbox().input("limit", 90).tool(Tool::new(name, description, json_schema), |q: Search| async move { .. }).python(&code).await?`.
+- `Run::Done { value, output }` is the value of the last line and the printed text, `Run::Failed { error, output }` an error for the
+  model to correct its code. `Err` is a fault of the app's settings. `Run` can get more variants: add `_ =>`.
+- Put `sandbox.describe()` into the model's prompt. It lists the tools, the inputs, and what Python doesn't have here.
+- Results, output and tool inputs are untrusted: check them like input from outside, and check permissions in every tool.
+- For actions that need an approval, give the code only tools that read, let it return what should happen, wait with `wf.event`
+  in a workflow, and act in another step. A run can't be stopped in the middle and continued later.
+- A run in a workflow step can be repeated after a crash, and calls its tools again.
+- It needs Rust 1.98.
+
+**MCP servers:** to use the tools of an MCP server, use the crate `rondine-mcp` (`use rondine_mcp::prelude::*;`); don't write the
+protocol with `ctx.fetch`. `const GITHUB: McpServer = McpServer::new("github", "https://..").key("GITHUB_TOKEN");`, registered
+with `.mcp([GITHUB])`, all in one call. `ctx.mcp(GITHUB).call("get_issue", json!({..})).await?` gives an answer with `text()`,
+`json::<T>()` and `failed`: a tool that fails is an answer, not an error. For a model of `rondine-models`:
+`let tools = ctx.toolbox([GITHUB]).await?.keep(|server, tool| ..);`, then `tools.offer(ask).run(10, |call| tools.run(call))`.
+- Everything from a server is untrusted, descriptions included. Limit a model to the tools it needs with `keep`, and check
+  `tools.wanted(&call)?` before one that changes something. `tool.read_only` is only what the server says.
+- A call isn't repeated after an error: it may have run. Do that only if it's safe, and in workflows call tools in a step.
+- Only servers over HTTP, and only with a key of the app. There is no sign-in for each user yet.
+In tests: `LocalRuntime::builder(app).secret("GITHUB_TOKEN", "x").fetch_handler(..)` plays the server.
+
 **Email:** use the crate `rondine-email` (`use rondine_email::prelude::*;`), never an SMTP library or a provider's API.
 `const RECEIPTS: Mailer = Mailer::new("receipts");`, registered with `.mailers([RECEIPTS])`, all in one call;
 `ctx.email(RECEIPTS).to((name, address)).subject(..).text(..).html(..).attach(Attachment::new("a.pdf", "application/pdf", bytes))
@@ -412,7 +435,15 @@ them with `ctx.var("NAME")` and `ctx.secret("NAME").await?`. Every environment i
 must provide them: `Env::new().var("NAME", "value").secret("NAME")`. In tests, use `.var(..)` and
 `.secret(..)` on the `LocalRuntime` builder.
 
-**Extractors:** `Ctx`, `Path`, `Query`, `Json`, `HeaderMap`, `LastEventId`, `RawRequest`.
+**User sign-in:** an endpoint that takes `user: User` answers 401 without a valid token; `Option<User>` is `None` without
+a token, and still a 401 for an invalid one. `user.id()` is the ID to store, `user.claim::<String>("email")` reads another claim.
+Always take the ID from the `User`, never from the path or body, and check in the handler what this user may do.
+Every cloud environment needs `Env::sign_in(oidc("https://issuer").audience("shop-api"))` with the issuer and audience of the
+user's OpenID Connect service: ask for them, don't make them up. Local environments without it have test users: in tests
+`RawRequest::get("/me").bearer(&rt.test_token("ada"))`, or `rt.test_token_with("ada", json!({ "email": "a@example.com" }))`;
+with `rondine start`, `curl -X POST localhost:8700/_rondine/test-token -d '{"sub":"ada"}'`.
+
+**Extractors:** `Ctx`, `Path`, `Query`, `Json`, `HeaderMap`, `LastEventId`, `RawRequest`, `User`, `Option<User>`.
 **Responses:** `Json`, `Created`, `NoContent`, `Redirect`, `Sse`, `RawResponse`.
 **Errors:** endpoints return `ApiResult<T>`, other handlers `Result<T>`; `?` converts one into the
 other. Kinds: `NotFound`, `Conflict`, `PreconditionFailed`, `Invalid`, `LimitExceeded`,
@@ -437,8 +468,10 @@ of message delay, 14 minutes for a schedule or stream. All of them:
   be skipped. Act on the current state.
 - **WebSockets.** Use `Sse` for server-to-client updates.
 - **Receiving email, email templates and newsletters.**
-- **Middleware and built-in authentication.** Check credentials in the handler; `examples/orders`
-  has a webhook that does.
+- **Middleware.** To know the user, take a `User` (see "User sign-in"). Check other credentials in the handler;
+  `examples/orders` has a webhook that does.
+- **Roles, sign-in pages, accounts, passwords and session cookies.** The OpenID Connect service has the accounts and the
+  pages; the client sends its token in the `Authorization` header. A call to another app doesn't pass the user on.
 - **Data replication between clouds.** Only local regions replicate today.
 
 ## Common mistakes

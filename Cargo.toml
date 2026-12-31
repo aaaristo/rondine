@@ -16,6 +16,8 @@ members = [
     "crates/rondine-workflows",
     "crates/rondine-jobs",
     "crates/rondine-models",
+    "crates/rondine-sandbox",
+    "crates/rondine-mcp",
     "crates/rondine-email",
     "examples/chat",
     "examples/chat-deploy",
@@ -61,6 +63,9 @@ syn = { version = "2", features = ["full"] }
 quote = "1"
 proc-macro2 = "1"
 chacha20poly1305 = { version = "0.10", default-features = false, features = ["alloc"] }
+# only public keys: the advisory about `rsa` (RUSTSEC-2023-0071) is about private ones
+rsa = { version = "0.9.8", default-features = false, features = ["sha2", "u64_digit"] }
+p256 = { version = "0.14", default-features = false, features = ["ecdsa"] }
 
 # local adapter only
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "net"] }

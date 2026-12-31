@@ -83,7 +83,8 @@ impl Env {
 struct Azure {
     handler: Arc<Handler>,
     pump: Pump,
-    fetch_url: String,
+    /// Where [`outside_server`] is.
+    outside: String,
 }
 
 #[async_trait]
@@ -111,7 +112,7 @@ impl Harness for Azure {
         self.ctx().platform().queues().send(rondine::arrivals::QUEUE, event.to_string().into(), Duration::ZERO).await
     }
     fn fetch_url(&self) -> Option<String> {
-        Some(self.fetch_url.clone())
+        Some(format!("{}/hello", self.outside))
     }
     /// In process through the handler's router (the Functions host is not emulated).
     async fn http(&self, req: RawRequest) -> Option<Result<HttpTrace>> {
@@ -132,7 +133,7 @@ fn test_http() -> reqwest::Client {
     reqwest::Client::builder().tls_danger_accept_invalid_certs(true).build().unwrap()
 }
 
-async fn platform(env: &Env, app: &App, own_url: &str) -> AzurePlatform {
+async fn platform(env: &Env, app: &App, own_url: &str, outside: &str) -> AzurePlatform {
     let http = test_http();
     let prefix = random_prefix();
     let cosmos = Cosmos::new(http.clone(), &env.cosmos, CosmosAuth::key(COSMOS_KEY).unwrap());
@@ -194,23 +195,25 @@ async fn platform(env: &Env, app: &App, own_url: &str) -> AzurePlatform {
         .var_descriptors()
         .iter()
         .filter_map(|v| Some((v.name.to_owned(), v.default?.to_owned())))
-        .chain([(rondine::cors::ALLOWED_ORIGINS_VAR.to_owned(), rondine_conformance::ALLOWED_ORIGIN.to_owned())])
+        .chain([
+            (rondine::cors::ALLOWED_ORIGINS_VAR.to_owned(), rondine_conformance::ALLOWED_ORIGIN.to_owned()),
+            (rondine::sign_in::SIGN_IN_VAR.to_owned(), rondine_conformance::sign_in_setting(outside)),
+        ])
         .collect();
     AzurePlatform::with_parts(http, Bindings::from_vars(vars), credential, secrets).expect("platform").with_vars(app_vars)
 }
 
-async fn harness(env: Arc<Env>, app: App, fetch_url: String) -> Azure {
+async fn harness(env: Arc<Env>, app: App, outside: String) -> Azure {
     let (front, address) = common::Front::start(1000).await;
-    let platform = Arc::new(platform(&env, &app, &address).await);
+    let platform = Arc::new(platform(&env, &app, &address, &outside).await);
     let handler = Arc::new(Handler::new(app, platform));
     let _ = front.handler.set(handler.clone());
     let pump = Pump::new(handler.clone());
-    Azure { handler, pump, fetch_url }
+    Azure { handler, pump, outside }
 }
 
-/// A local HTTP server answering every request with `{"greeting":"hello"}`, for the outbound
-/// fetch check. Returns its URL.
-async fn hello_server() -> String {
+/// A local HTTP server that answers with [`rondine_conformance::outside`]. Returns its origin.
+async fn outside_server() -> String {
     use http_body_util::Full;
     use hyper::server::conn::http1;
     use hyper::service::service_fn;
@@ -220,16 +223,16 @@ async fn hello_server() -> String {
     tokio::spawn(async move {
         while let Ok((stream, _)) = listener.accept().await {
             tokio::spawn(async move {
-                let svc = service_fn(|_req| async {
+                let svc = service_fn(move |req: hyper::Request<hyper::body::Incoming>| async move {
                     hyper::Response::builder()
                         .header("content-type", "application/json")
-                        .body(Full::new(bytes::Bytes::from_static(br#"{"greeting":"hello"}"#)))
+                        .body(Full::new(bytes::Bytes::from(rondine_conformance::outside(&format!("http://{addr}"), req.uri().path()))))
                 });
                 let _ = http1::Builder::new().serve_connection(TokioIo::new(stream), svc).await;
             });
         }
     });
-    format!("http://{addr}/hello")
+    format!("http://{addr}")
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -239,8 +242,8 @@ async fn conformance_emulators() {
         return;
     };
     let env = Arc::new(env);
-    let url = hello_server().await;
-    let report = rondine_conformance::run(|app| harness(env.clone(), app, url.clone())).await;
+    let outside = outside_server().await;
+    let report = rondine_conformance::run(|app| harness(env.clone(), app, outside.clone())).await;
     for name in &report.passed {
         eprintln!("conformance: passed {name}");
     }
@@ -269,7 +272,7 @@ async fn emulator_details() {
     let Some(env) = Env::from_env() else { return };
     let app = rondine_conformance::app();
     let (front, address) = common::Front::start(1000).await;
-    let platform = Arc::new(platform(&env, &app, &address).await);
+    let platform = Arc::new(platform(&env, &app, &address, "http://127.0.0.1:1").await);
     let http = reqwest::Client::new();
 
     // presigned PUT then GET, with nothing but the presigned request
