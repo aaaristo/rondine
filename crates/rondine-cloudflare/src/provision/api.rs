@@ -91,7 +91,27 @@ impl Api {
         if std::env::var("CLOUDFLARE_API_TOKEN").is_ok_and(|t| !t.is_empty()) {
             return Self::from_env();
         }
-        let account = target.account()?;
+        Self::login(tools, target.account()?)
+    }
+
+    /// Like [`Api::developer`], for something that isn't a target. A login to `cf` needs the account.
+    pub fn developer_for(tools: &Tools, account: Option<&str>) -> Result<Self> {
+        if std::env::var("CLOUDFLARE_API_TOKEN").is_ok_and(|t| !t.is_empty()) {
+            return Self::from_env();
+        }
+        match account {
+            Some(account) => Self::login(tools, account),
+            None => {
+                let token = tools.wrangler_token().map_err(|e| Error::invalid(format!(
+                    "a login with cf needs to know the account: add `.cloudflare_account(\"…\")` to the target, or set CLOUDFLARE_API_TOKEN ({})", e.message()
+                )))?;
+                let tools = tools.clone();
+                Ok(Self::new(token).renewed_by(move || tools.wrangler_token()))
+            }
+        }
+    }
+
+    fn login(tools: &Tools, account: &str) -> Result<Self> {
         let mut refused = None;
         if tools.cf().exists() {
             match Temporary::shared(tools, account) {

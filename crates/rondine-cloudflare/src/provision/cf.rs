@@ -18,6 +18,9 @@ const REQUIRED: [&str; 5] = ["Account Settings Read", "Workers Scripts Write", "
 /// Only `rondine metrics`, `rondine logs` and apps with jobs need these.
 const OPTIONAL: [&str; 3] = ["Account Analytics Read", "Workers Observability Read", "Workers Containers Write"];
 
+/// For the whole zones of the account: only targets with a domain need these.
+const ON_ZONES: [&str; 1] = ["Zone Read"];
+
 const LIFETIME: Duration = Duration::from_secs(3600);
 /// A new token replaces one that is older than this, so that none expires in use.
 const REPLACE_AFTER: Duration = Duration::from_secs(50 * 60);
@@ -108,19 +111,26 @@ fn delete(tools: &Tools, account: &str, id: &str) {
 
 /// Everything the token may do, on one account.
 fn policies(account: &str, groups: &Value) -> Result<Value> {
-    let find = |name: &str| {
+    let find_on = |name: &str, scope: &str| {
         groups.as_array()?.iter().find(|g| {
-            let on_account = g["scopes"].as_array().is_some_and(|s| s.iter().any(|s| s == "com.cloudflare.api.account"));
-            g["name"] == name && on_account && g["is_selectable"] != Value::Bool(false)
+            let fits = g["scopes"].as_array().is_some_and(|s| s.iter().any(|s| s == scope));
+            g["name"] == name && fits && g["is_selectable"] != Value::Bool(false)
         })?["id"]
             .as_str()
     };
+    let find = |name: &str| find_on(name, "com.cloudflare.api.account");
     let missing: Vec<&str> = REQUIRED.into_iter().filter(|n| find(n).is_none()).collect();
     if !missing.is_empty() {
         return Err(Error::invalid(format!("your Cloudflare role cannot give a token these permissions: {}", missing.join(", "))));
     }
     let ids: Vec<Value> = REQUIRED.into_iter().chain(OPTIONAL).filter_map(find).map(|id| json!({ "id": id })).collect();
-    Ok(json!([{ "effect": "allow", "permission_groups": ids, "resources": { (format!("com.cloudflare.api.account.{account}")): "*" } }]))
+    let resource = format!("com.cloudflare.api.account.{account}");
+    let mut policies = vec![json!({ "effect": "allow", "permission_groups": ids, "resources": { (resource.as_str()): "*" } })];
+    let zones: Vec<Value> = ON_ZONES.into_iter().filter_map(|n| find_on(n, "com.cloudflare.api.account.zone")).map(|id| json!({ "id": id })).collect();
+    if !zones.is_empty() {
+        policies.push(json!({ "effect": "allow", "permission_groups": zones, "resources": { (resource): { "com.cloudflare.api.account.zone.*": "*" } } }));
+    }
+    Ok(Value::Array(policies))
 }
 
 /// Runs `cf` and parses what it prints. Errors never contain its standard output.
@@ -176,6 +186,13 @@ mod tests {
         assert_eq!(p[0]["resources"], json!({ "com.cloudflare.api.account.acc": "*" }));
         assert_eq!(p[0]["permission_groups"].as_array().unwrap().len(), REQUIRED.len());
         assert!(!p.to_string().contains("Billing"));
+        assert_eq!(p.as_array().unwrap().len(), 1);
+
+        // zones need a policy of their own
+        let zone = |name: &str| json!({ "id": format!("id of {name}"), "name": name, "scopes": ["com.cloudflare.api.account.zone"] });
+        all.extend([zone("Zone Read"), zone("DNS Write")]);
+        let p = policies("acc", &json!(all)).unwrap();
+        assert_eq!(p[1], json!({ "effect": "allow", "permission_groups": [{ "id": "id of Zone Read" }], "resources": { "com.cloudflare.api.account.acc": { "com.cloudflare.api.account.zone.*": "*" } } }));
 
         all[2] = group("D1 Write", false);
         assert!(policies("acc", &json!(all)).unwrap_err().message().contains("D1 Write"));

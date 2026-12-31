@@ -482,7 +482,54 @@ mod tests {
         }
         // what a request to the function URL carries is in its body, never at the top
         let request = json!({ "requestContext": { "http": { "method": "POST" } }, "rawPath": rondine::operate::ROUTE, "body": event.to_string() });
-        assert_eq!(http(&app, &ctx, &request).await["statusCode"], 404);
+        assert_eq!(http(&app, &ctx, super::request(&request)).await["statusCode"], 404);
+    }
+
+    #[tokio::test]
+    async fn an_app_with_a_domain_only_answers_its_front() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            for s in listener.incoming() {
+                let mut s = s.unwrap();
+                let _ = s.read(&mut [0; 8192]);
+                let body = r#"{"SecretString":"right"}"#;
+                let _ = write!(s, "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len());
+            }
+        });
+        let sdk = aws_config::SdkConfig::builder()
+            .behavior_version(aws_config::BehaviorVersion::latest())
+            .region(aws_config::Region::new("eu-west-1"))
+            .credentials_provider(aws_credential_types::provider::SharedCredentialsProvider::new(aws_credential_types::Credentials::new("a", "b", None, None, "test")))
+            .endpoint_url(endpoint)
+            .build();
+        let app = App::new("shop").var_or(rondine::front::REQUIRED_VAR, "1");
+        let mut bindings = Bindings::default();
+        bindings.secrets.insert(rondine::front::SECRET.into(), "s".into());
+        let ctx = Ctx::new(std::sync::Arc::new(crate::platform::AwsPlatform::new(&sdk, bindings).with_var_defaults(&app)));
+        let ask = |header: Option<&'static str>, call: bool| {
+            let mut e = json!({ "requestContext": { "http": { "method": "GET" } }, "rawPath": "/nothing", "headers": {} });
+            if let Some(h) = header {
+                e["headers"][rondine::front::HEADER] = json!(h);
+            }
+            if call {
+                e["rondine"] = json!("call");
+            }
+            let (app, ctx) = (&app, &ctx);
+            async move {
+                match invoke(app, ctx, &Bindings::default(), None, e).await.unwrap() {
+                    lambda_runtime::FunctionResponse::BufferedResponse(v) => v["statusCode"].as_u64().unwrap() as u16,
+                    lambda_runtime::FunctionResponse::StreamingResponse(s) => s.metadata_prelude.status_code.as_u16(),
+                }
+            }
+        };
+        assert_eq!((ask(None, false).await, ask(Some("wrong"), false).await), (403, 403));
+        assert_eq!(ask(Some("right"), false).await, 404, "it reaches the app");
+        let probe = json!({ "requestContext": { "http": { "method": "GET" } }, "rawPath": rondine::front::PROBE, "headers": { (rondine::front::HEADER): "right" } });
+        let mut probe = super::request(&probe);
+        assert_eq!(rondine::front::refuse(&ctx, &mut probe).await.unwrap().status.as_u16(), 204);
+        assert_eq!(ask(None, true).await, 404, "IAM has checked another app that calls this one");
     }
 
     #[tokio::test]

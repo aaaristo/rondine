@@ -665,14 +665,14 @@ mod tests {
             match (method, rest) {
                 ("GET", "distribution") => {
                     let one = self.distribution.as_ref().map(|c| {
-                        let comment = between(c, "<Comment>", "<");
-                        format!("<Items><DistributionSummary><Id>E1</Id><ARN>arn:dist</ARN><Status>Deployed</Status><LastModifiedTime>2026-01-01T00:00:00Z</LastModifiedTime><DomainName>d1.cloudfront.net</DomainName><Comment>{comment}</Comment></DistributionSummary></Items>")
+                        let same = between(&c.replacen("<DistributionConfig xmlns=\"http://cloudfront.amazonaws.com/doc/2020-05-31/\">", "<DistributionConfig>", 1), "<DistributionConfig>", "</DistributionConfig>").to_owned();
+                        format!("<Items><DistributionSummary><Id>E1</Id><ARN>arn:dist</ARN><Status>Deployed</Status><LastModifiedTime>2026-01-01T00:00:00Z</LastModifiedTime><DomainName>d1.cloudfront.net</DomainName><Staging>false</Staging><PriceClass>PriceClass_All</PriceClass><CacheBehaviors><Quantity>0</Quantity></CacheBehaviors><Restrictions><GeoRestriction><RestrictionType>none</RestrictionType><Quantity>0</Quantity></GeoRestriction></Restrictions><WebACLId></WebACLId>{same}</DistributionSummary></Items>")
                     });
                     (200, format!("<DistributionList><Marker></Marker><MaxItems>100</MaxItems><IsTruncated>false</IsTruncated><Quantity>1</Quantity>{}</DistributionList>", one.unwrap_or_default()))
                 }
                 ("POST", "distribution") => {
                     self.changes.push("CreateDistribution".into());
-                    self.dist_tags = between(body, "<Tags>", "</Tags>").into();
+                    self.dist_tags = between(body, "<Tags", "</Tags>").trim_start_matches(|c| c != '>').trim_start_matches('>').into();
                     let config = format!("<DistributionConfig>{}</DistributionConfig>", between(body, "<DistributionConfig>", "</DistributionConfig>"));
                     self.distribution = Some(config.clone());
                     (201, whole(&config))

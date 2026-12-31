@@ -16,6 +16,10 @@ pub const REQUIRED_VAR: &str = "RONDINE_FRONT";
 /// The domain that `rondine up` set up, as [`Setup::to_text`]. The next `up` compares it with the code.
 pub const DOMAIN_VAR: &str = "RONDINE_DOMAIN";
 
+/// Answers 204 if the request has the right header, else 404. `rondine up` asks for it at the domain, so it only
+/// requires the header once all of the way works.
+pub const PROBE: &str = "/_rondine/front";
+
 /// Compares without telling by the time it takes how much was right.
 fn same(a: &[u8], b: &[u8]) -> bool {
     a.len() == b.len() && std::hint::black_box(a.iter().zip(b).fold(0u8, |d, (x, y)| d | (x ^ y))) == 0
@@ -26,6 +30,11 @@ fn same(a: &[u8], b: &[u8]) -> bool {
 /// checked. Takes the header out of the request, so that neither the app nor the log ever sees it.
 pub async fn refuse(ctx: &Ctx, req: &mut RawRequest) -> Option<RawResponse> {
     let sent = req.headers.remove(HEADER);
+    if req.path == PROBE {
+        let want = ctx.secret(SECRET).await.unwrap_or_default();
+        let through = !want.is_empty() && sent.is_some_and(|h| same(h.as_bytes(), want.as_bytes()));
+        return Some(no_store(RawResponse::new(if through { StatusCode::NO_CONTENT } else { StatusCode::NOT_FOUND })));
+    }
     if ctx.var(REQUIRED_VAR).as_deref() != Some("1") {
         return None;
     }

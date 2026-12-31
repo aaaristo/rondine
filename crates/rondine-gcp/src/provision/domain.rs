@@ -123,8 +123,9 @@ pub async fn plan(c: &Clients, t: &TargetSpec, domain: &str) -> Result<DomainPla
     let mut steps = vec![step("domain", "mapping", domain, change)];
     let records = records(c, &x, domain, zone.as_ref().map(|z| z.1.as_str()), m.as_ref()).await?;
     if let Some((name, _)) = &zone {
-        let mut seen = Vec::new();
-        for r in records.iter().filter(|r| !std::mem::replace(&mut seen, [seen.clone(), vec![r.kind.clone()]].concat()).contains(&r.kind)) {
+        // one step for all values of a type
+        let first = |i: usize| i == 0 || records[i - 1].kind != records[i].kind;
+        for (_, r) in records.iter().enumerate().filter(|(i, _)| first(*i)) {
             let change = match &r.state {
                 RecordState::Added => Change::Create,
                 RecordState::Conflict(other) => Change::Attention(format!("has {other}, which Rondine doesn't change")),
@@ -205,4 +206,154 @@ pub async fn remove(c: &Clients, t: &TargetSpec, domain: &str, log: &(dyn Fn(Str
     super::delete(&c.rest, &format!("{}/{domain}", mappings_url(c, &x)), "delete domain mapping").await?;
     log(format!("domain mapping {domain}"));
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::spec::test_target;
+    use super::*;
+    use std::sync::{Arc, Mutex};
+
+    const DOMAIN: &str = "app.example.com";
+
+    #[derive(Default)]
+    struct Project {
+        zones: Vec<&'static str>,
+        records: Vec<Value>,
+        mapping: Option<Value>,
+        verified: bool,
+        changes: Vec<String>,
+    }
+
+    impl Project {
+        fn answer(&mut self, method: &str, path: &str, body: &Value) -> (u16, Value) {
+            let missing = (404, json!({ "error": { "code": 404, "message": "not found" } }));
+            if path.starts_with("/v1/projects/") {
+                return (200, json!({ "projectId": "acme-orders", "projectNumber": "1", "lifecycleState": "ACTIVE" }));
+            }
+            if method != "GET" {
+                self.changes.push(format!("{method} {}", path.rsplit("/acme-orders/").next().unwrap_or(path)));
+            }
+            if path.contains("/domainmappings") {
+                assert!(path.starts_with("/us-central1/apis/domains.cloudrun.com/v1/namespaces/acme-orders/"), "the API of the region: {path}");
+                return match method {
+                    "POST" if !self.verified => (403, json!({ "error": { "code": 403, "message": "Caller is not authorized to administer the domain" } })),
+                    "POST" => {
+                        let mut m = body.clone();
+                        m["status"] = json!({
+                            "conditions": [{ "type": "Ready", "status": "Unknown" }],
+                            "resourceRecords": [{ "type": "CNAME", "name": "app", "rrdata": "ghs.googlehosted.com." }]
+                        });
+                        self.mapping = Some(m.clone());
+                        (200, m)
+                    }
+                    "DELETE" => (if self.mapping.take().is_some() { 200 } else { 404 }, json!({})),
+                    _ => self.mapping.clone().map_or(missing, |m| (200, m)),
+                };
+            }
+            if path.ends_with("/managedZones") {
+                let zones: Vec<Value> = self.zones.iter().map(|z| json!({ "name": "z", "dnsName": format!("{z}."), "visibility": "public" })).collect();
+                return (200, json!({ "managedZones": zones }));
+            }
+            match method {
+                "POST" => {
+                    self.records.push(body.clone());
+                    (200, body.clone())
+                }
+                "DELETE" => {
+                    assert!(path.ends_with("/rrsets/app.example.com./CNAME"), "{path}");
+                    self.records.clear();
+                    (200, json!({}))
+                }
+                _ => (200, json!({ "rrsets": self.records })),
+            }
+        }
+    }
+
+    async fn google(project: Project) -> (Clients, Arc<Mutex<Project>>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let state = Arc::new(Mutex::new(project));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let shared = state.clone();
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let mut got = String::new();
+                let mut buf = [0u8; 8192];
+                loop {
+                    let n = socket.read(&mut buf).await.unwrap_or(0);
+                    got.push_str(&String::from_utf8_lossy(&buf[..n]));
+                    let whole = got.split_once("\r\n\r\n").is_some_and(|(head, body)| {
+                        let length = head.to_ascii_lowercase().lines().find_map(|l| l.strip_prefix("content-length:")?.trim().parse().ok()).unwrap_or(0usize);
+                        body.len() >= length
+                    });
+                    if whole || n == 0 {
+                        break;
+                    }
+                }
+                let (head, body) = got.split_once("\r\n\r\n").unwrap_or((&got, ""));
+                let mut first = head.split(' ');
+                let (method, path) = (first.next().unwrap_or_default(), first.next().unwrap_or_default().split('?').next().unwrap_or_default());
+                let (status, body) = shared.lock().unwrap().answer(method, path, &serde_json::from_str(body).unwrap_or_default());
+                let body = body.to_string();
+                let _ = socket.write_all(format!("HTTP/1.1 {status} X\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len()).as_bytes()).await;
+            }
+        });
+        let mut c = Clients::new(Arc::new(crate::rest::NoAuth));
+        c.apis.resourcemanager = base.clone();
+        c.apis.dns = base.clone();
+        c.apis.run_region = format!("{base}/{{region}}");
+        (c, state)
+    }
+
+    const POLL: Duration = Duration::from_millis(1);
+
+    #[tokio::test]
+    async fn a_zone_in_the_project_needs_nobody() {
+        let (c, state) = google(Project { zones: vec!["example.com"], verified: true, ..Default::default() }).await;
+        let t = test_target("orders", "test", "gcp-us");
+        let before = plan(&c, &t, DOMAIN).await.unwrap();
+        assert_eq!(before.steps.iter().map(|s| s.change.clone()).collect::<Vec<_>>(), [Change::Create, Change::Create]);
+        assert_eq!(before.records[0].value, None, "only Google says which one");
+        assert!(state.lock().unwrap().changes.is_empty());
+
+        let done = apply(&c, &t, DOMAIN, POLL, &|_| ()).await.unwrap();
+        assert!(!done.ready, "the certificate takes longer");
+        assert_eq!((done.records[0].value.as_deref(), &done.records[0].state), (Some("ghs.googlehosted.com"), &RecordState::Present));
+        assert_eq!(state.lock().unwrap().mapping.as_ref().unwrap()["spec"]["routeName"], "orders-test-gcp-us");
+        assert!(!plan(&c, &t, DOMAIN).await.unwrap().steps.iter().any(|s| matches!(s.change, Change::Create | Change::Update(_))));
+
+        remove(&c, &t, DOMAIN, &|_| ()).await.unwrap();
+        let s = state.lock().unwrap();
+        assert!(s.records.is_empty() && s.mapping.is_none());
+        assert!(s.changes[2].contains("rrsets") && s.changes[3].contains("domainmappings"), "DNS first: {:?}", s.changes);
+    }
+
+    #[tokio::test]
+    async fn with_dns_elsewhere_it_says_what_to_add() {
+        let (c, state) = google(Project { verified: true, ..Default::default() }).await;
+        let t = test_target("orders", "test", "gcp-us");
+        let done = apply(&c, &t, DOMAIN, POLL, &|_| ()).await.unwrap();
+        assert_eq!((done.records[0].kind.as_str(), &done.records[0].state), ("CNAME", &RecordState::AddIt));
+        assert!(!state.lock().unwrap().changes.iter().any(|c| c.contains("rrsets")));
+    }
+
+    #[tokio::test]
+    async fn what_belongs_to_others_stays() {
+        let theirs = json!({ "name": "app.example.com.", "type": "A", "rrdatas": ["192.0.2.1"] });
+        let (c, state) = google(Project { zones: vec!["example.com"], records: vec![theirs], verified: true, ..Default::default() }).await;
+        let t = test_target("orders", "test", "gcp-us");
+        let done = apply(&c, &t, DOMAIN, POLL, &|_| ()).await.unwrap();
+        assert_eq!(done.records[0].state, RecordState::Conflict("A 192.0.2.1".into()));
+        assert_eq!(state.lock().unwrap().records.len(), 1);
+        let other = test_target("orders", "prod", "gcp-us");
+        assert!(remove(&c, &other, DOMAIN, &|_| ()).await.unwrap_err().message().contains("refusing"));
+    }
+
+    #[tokio::test]
+    async fn an_unverified_domain_is_explained() {
+        let (c, _) = google(Project::default()).await;
+        let e = apply(&c, &test_target("orders", "test", "gcp-us"), DOMAIN, POLL, &|_| ()).await.unwrap_err();
+        assert!(e.message().contains("gcloud domains verify"), "{e}");
+    }
 }

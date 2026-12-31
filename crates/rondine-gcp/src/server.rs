@@ -105,7 +105,7 @@ impl Service {
             res.body = Bytes::from(answer).into();
             return res;
         }
-        if req.path.starts_with("/_rondine/") {
+        if req.path.starts_with("/_rondine/") && req.path != rondine::front::PROBE {
             return ApiError::not_found(format!("no route for {}", req.path)).into_response();
         }
         if let Some(res) = rondine::front::refuse(&self.ctx, &mut req).await {

@@ -111,6 +111,7 @@ pub(super) async fn target_ctx(app: &str, env: &Env<'_>, t: &Value, assets: Opti
                 private,
                 compute: compute.clone(),
                 callees,
+                domain: Default::default(),
             };
             let sdk = aws_sdk(app, t).await;
             TargetCtx::Aws(spec, rondine_aws::provision::Clients::new(&sdk, std::env::var("RONDINE_AWS_ENDPOINT").is_ok()))
@@ -141,6 +142,7 @@ pub(super) async fn target_ctx(app: &str, env: &Env<'_>, t: &Value, assets: Opti
                 // a deploy crate built with an older version doesn't say
                 logs: serde_json::from_value(t["logs"].clone()).unwrap_or_default(),
                 callees,
+                domain: Default::default(),
             };
             TargetCtx::Azure(spec, rondine_azure::provision::Clients::developer(tenant.as_deref()))
         }
@@ -165,6 +167,7 @@ pub(super) async fn target_ctx(app: &str, env: &Env<'_>, t: &Value, assets: Opti
                 cpu_idle: t["cpu_idle"].as_bool().unwrap_or(true),
                 startup_cpu_boost: t["startup_cpu_boost"].as_bool().unwrap_or(true),
                 callees,
+                domain: Default::default(),
             };
             TargetCtx::Gcp(spec, rondine_gcp::provision::Clients::new(gcp_token()))
         }
@@ -185,6 +188,7 @@ pub(super) async fn target_ctx(app: &str, env: &Env<'_>, t: &Value, assets: Opti
                 private,
                 callees,
                 public_url: None,
+                domain: t["domain"].as_str().map(str::to_owned),
             };
             let clients = rondine_cloudflare::provision::Clients::developer(&rondine_cloudflare::provision::Tools::for_project(&env.root), &spec).map_err(s)?;
             TargetCtx::Cloudflare(spec, clients)
@@ -271,7 +275,8 @@ impl TargetCtx {
             }
             TargetCtx::Cloudflare(t, c) => {
                 let hash = built.cloudflare.as_ref().map(|a| a.hash.as_str());
-                cf_view::plan(&rondine_cloudflare::provision::plan(c, t, &m.cloudflare, hash).await.map_err(s)?)
+                let plan = rondine_cloudflare::provision::plan(c, t, &m.cloudflare, hash).await.map_err(s)?;
+                PlanView { records: plan.records.clone(), ..cf_view::plan(&plan) }
             }
         })
     }

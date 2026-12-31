@@ -27,7 +27,7 @@ fn every_cloud_takes_a_domain() {
         .target(on_aws().domain("a.example.com"))
         .target(on_azure().domain("b.example.com"))
         .target(on_gcp().domain("c.example.com"))
-        .target(cloudflare::target("cf").account(CF).domain("d.example.com"));
+        .target(cloudflare::target("edge").account(CF).domain("d.example.com"));
     assert_eq!(one(env), Vec::<String>::new());
     let behind = Env::new()
         .target(on_azure().domain("example.com").behind_cloudflare())
@@ -62,7 +62,7 @@ fn a_domain_belongs_to_one_environment() {
 /// Open question in docs/design/custom-domains.md: a load balancer or Cloudflare?
 #[test]
 fn google_cloud_in_production_needs_a_decision() {
-    let env = |t: gcp::GcpTarget| one(Env::new().production(true).target(t));
+    let env = |t: gcp::GcpTarget| one(Env::new().production().target(t));
     assert!(env(on_gcp().domain("a.example.com"))[0].contains("doesn't recommend"));
     assert_eq!(env(on_gcp().domain("a.example.com").behind_cloudflare()), Vec::<String>::new());
     assert_eq!(env(on_gcp()), Vec::<String>::new());

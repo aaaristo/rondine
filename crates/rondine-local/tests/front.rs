@@ -47,6 +47,16 @@ async fn only_the_front_gets_in() {
 }
 
 #[tokio::test]
+async fn up_can_ask_whether_all_of_the_way_works() {
+    let status = |secret: Option<&'static str>, header: &'static str| async move {
+        let mut req = RawRequest::get(rondine::front::PROBE).header(HEADER, header);
+        refuse(runtime(None, secret).ctx(), &mut req).await.unwrap().status.as_u16()
+    };
+    assert_eq!(status(Some("right"), "right").await, 204);
+    assert_eq!((status(Some("right"), "wrong").await, status(Some(""), "").await, status(None, "").await), (404, 404, 404));
+}
+
+#[tokio::test]
 async fn an_unreadable_secret_lets_nobody_in() {
     for secret in [None, Some("")] {
         let rt = runtime(Some("1"), secret);

@@ -162,7 +162,7 @@ fn cpu_changes(service: &Value, t: &TargetSpec) -> Option<String> {
     (!changes.is_empty()).then(|| changes.join(", "))
 }
 
-fn env_of(service: &Value) -> BTreeMap<String, String> {
+pub(super) fn env_of(service: &Value) -> BTreeMap<String, String> {
     service["template"]["containers"][0]["env"]
         .as_array()
         .into_iter()
