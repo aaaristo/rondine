@@ -45,6 +45,13 @@ pub(crate) fn sheet_key(run: &Run) -> String {
 pub(crate) fn start_key(run: &Run) -> String {
     format!("start/{}/{}/{}.json", run.job, run.id, run.token)
 }
+/// Messages for a container, and its answers.
+pub(crate) fn inbox_key(run: &Run) -> String {
+    format!("inbox/{}/{}/{}.json", run.job, run.id, run.token)
+}
+pub(crate) fn outbox_key(run: &Run) -> String {
+    format!("outbox/{}/{}/{}.json", run.job, run.id, run.token)
+}
 /// The files a run keeps in the bucket `jobs`.
 pub(crate) fn files_prefix(job: &str, id: &str) -> String {
     format!("files/{job}/{id}/")
@@ -172,6 +179,11 @@ pub(crate) struct Run {
     /// The last checkpoint of this attempt that was saved.
     #[serde(default)]
     pub checkpoint: u64,
+    /// So many messages were sent to this run, and the keys of those without an answer.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub messages: u64,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub waiting: BTreeMap<u64, String>,
     /// How many attempts Rondine makes by itself, and the first of them.
     #[serde(default)]
     pub attempts: u32,
@@ -205,6 +217,10 @@ pub(crate) struct Run {
     pub sheet_at: Timestamp,
 }
 
+fn is_zero(n: &u64) -> bool {
+    *n == 0
+}
+
 impl Run {
     /// This attempt has ended, and the next one starts as soon as everything is tidied up.
     pub fn goes_on(&self) -> bool {
@@ -226,6 +242,8 @@ impl Run {
         (self.closing, self.close_tries, self.attempt_asked, self.poll_at) = (false, 0, now, now);
         self.token.clear();
         self.open.clear();
+        // they were for the container before
+        self.waiting.clear();
     }
     /// Why a run that is over did not complete, for a workflow.
     pub fn failure(&self) -> Error {
@@ -263,7 +281,7 @@ impl Run {
 pub(crate) struct Row {
     /// `<job>/<id>`.
     pub run: String,
-    /// `run`, `input`, `checkpoint`, `result` or `secrets-..`.
+    /// `run`, `input`, `checkpoint`, `result`, `secrets-..` or `message-..`.
     pub part: String,
     pub body: Body,
     /// Only in the part `secrets-..`.
@@ -369,6 +387,11 @@ pub(crate) struct Sheet {
     pub next: String,
     pub start: String,
     pub report: PresignedRequest,
+    /// Where messages come from and answers go.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inbox: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outbox: Option<PresignedRequest>,
     /// Files to read: the input, and what this run has finished.
     pub files: BTreeMap<String, String>,
     pub uploads: BTreeMap<String, Links>,
@@ -381,6 +404,34 @@ pub(crate) struct Sheet {
     /// Once the app knows the container's key.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sealed: Option<Sealed>,
+}
+
+/// A message, as the table has it.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct Letter {
+    pub no: u64,
+    /// Only the container of this attempt gets it.
+    pub attempt: u32,
+    /// Shows that a key is used again for something else.
+    pub hash: String,
+    /// Until there is an answer.
+    pub message: Option<Value>,
+    pub answer: Option<End>,
+}
+
+/// What the app asks a container.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub(crate) struct Inbox {
+    /// The answers up to this message are saved.
+    pub saved: u64,
+    /// The messages without a saved answer.
+    pub messages: BTreeMap<u64, Value>,
+}
+
+/// The answers that may not be saved yet.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub(crate) struct Outbox {
+    pub answers: BTreeMap<u64, End>,
 }
 
 /// The secrets, encrypted for one container; see [`crate::secrets`].

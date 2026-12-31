@@ -60,6 +60,11 @@
 //! settings of a starting container in your cloud account, or write to the bucket `jobs`, could be faster. Then the
 //! job gets no secrets, and the app logs an error. What the job itself logs or writes is not protected.
 //!
+//! **Messages to a running job:** `ctx.job(browse).ask(id, "step-3", &Command::Look).await?` asks a job that is running, and
+//! `job.next_message::<Command>(idle)` gets the question there. So a job can be a session, such as a browser that an agent
+//! controls: it keeps its state between the messages and ends when none has come for a while.
+//! See [`Client::ask`] and [`Job::next_message`].
+//!
 //! **Two containers for one attempt** can exist for a moment, if the app was interrupted while it started
 //! one. Only one of them can write files, checkpoints and the result; the other one stops. Requests of the job to
 //! other services can happen twice.
@@ -67,12 +72,14 @@
 mod client;
 mod follow;
 mod inside;
+mod messages;
 mod model;
 mod operate;
 mod secrets;
 
 pub use client::{Client, Info, JobCtx, JobWf, Plan};
-pub use inside::{Job, JobFile, JobWriter};
+pub use inside::{Job, JobFile, JobWriter, Received};
+pub use messages::{JobMessage, Question};
 #[doc(hidden)]
 pub use operate::{Ask, Details, File, Summary};
 pub use model::{Files, SavedError, State};
@@ -233,6 +240,6 @@ impl AppJobs for App {
 
 /// What an app with jobs needs besides `rondine::prelude`.
 pub mod prelude {
-    pub use crate::{job, jobs, AppJobs, Info, Job, JobCtx, JobFn, JobWf};
+    pub use crate::{job, jobs, AppJobs, Info, Job, JobCtx, JobFn, JobMessage, JobWf};
     pub use rondine::prelude::*;
 }

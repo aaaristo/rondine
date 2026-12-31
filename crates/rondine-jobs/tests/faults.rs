@@ -18,7 +18,7 @@ use rondine_jobs::{Files, State, SCHEDULE};
 use rondine_local::LocalRuntime;
 use rondine_workflows::prelude::*;
 use std::collections::BTreeMap;
-use std::future::Future;
+use std::future::{Future, IntoFuture};
 use std::panic::AssertUnwindSafe;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, Ordering::SeqCst};
 use std::sync::{Arc, Mutex};
@@ -32,6 +32,8 @@ enum Fault {
     DiesAfter,
     /// Somebody else completes every upload a moment earlier.
     IsLate,
+    /// Somebody else sends every message between the two reads of the first one.
+    AsksTwice,
     /// The first start seems to fail, and its container reports when its files have just been deleted.
     ReportsLate,
 }
@@ -94,6 +96,18 @@ impl Sim {
 #[async_trait]
 impl DocStore for Sim {
     async fn get(&self, table: &str, pk: &str, sk: &str) -> Result<Option<StoredDoc>> {
+        if self.0.fault == Fault::AsksTwice {
+            if sk == "run" {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            let doc = self.docs().get(table, pk, sk).await?;
+            if let (None, Some(key), Some(id)) = (&doc, sk.strip_prefix("message-"), pk.strip_prefix("talk/")) {
+                let other = self.0.inner.ctx().job(talk).ask(id, key, &Say(key.into())).wait(Duration::ZERO).await;
+                assert_eq!(other.unwrap_err().kind(), ErrorKind::Unavailable);
+            }
+            // the run is read after that
+            return Ok(doc);
+        }
         self.op("get", self.docs().get(table, pk, sk)).await
     }
     async fn write(&self, op: WriteOp) -> Result<Meta> {
@@ -311,8 +325,32 @@ async fn flow(wf: Wf, hang: bool) -> Result<String> {
     done.output.ok_or_else(|| Error::internal("no result"))
 }
 
+/// The messages that every run of `talk` got.
+static HEARD: Mutex<BTreeMap<String, Vec<String>>> = Mutex::new(BTreeMap::new());
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct Say(String);
+impl JobMessage for Say {
+    type Reply = String;
+}
+
+#[job]
+async fn talk(job: Job, _: ()) -> Result<u32> {
+    let mut count = 0;
+    while let Some(m) = job.next_message::<Say>(3.hours()).await? {
+        let text = m.message().0.clone();
+        HEARD.lock().unwrap().entry(job.id().into()).or_default().push(text.clone());
+        count += 1;
+        m.reply(Ok(format!("{text} {count}"))).await?;
+        if text == "end" {
+            break;
+        }
+    }
+    Ok(count)
+}
+
 fn world(fault: Fault, break_at: i64) -> (Sim, App, Ctx) {
-    let app = App::new("jobs").jobs(jobs![work.on_end(worked)]).workflows(workflows![flow]);
+    let app = App::new("jobs").jobs(jobs![work.on_end(worked), talk]).workflows(workflows![flow]);
     let queue: Arc<Mutex<Vec<Queued>>> = Default::default();
     // the local runtime only has the containers; their reports go to the queue of this world
     let reports = queue.clone();
@@ -495,9 +533,63 @@ async fn in_workflow(fault: Fault, break_at: i64) -> i64 {
     operations
 }
 
-async fn case(plan: &'static str, fault: Fault, break_at: i64) -> i64 {
-    if plan == "flow" { in_workflow(fault, break_at).await } else { one(plan, fault, break_at).await }
+/// Three messages, the last of which ends the job.
+async fn talking(fault: Fault, break_at: i64) -> i64 {
+    let id = format!("talk-{fault:?}-{break_at}");
+    let (sim, app, ctx) = world(fault, break_at);
+    let (client, calm) = (ctx.job(talk), sim.0.inner.ctx().job(talk));
+    let mut next_tick = START + 600_000;
+    let broken = || format!("{id}, broken: {}", sim.0.broke.lock().unwrap());
+    while !matches!(AssertUnwindSafe(client.start_once(&id, talk.input(&()))).catch_unwind().await, Ok(Ok(_))) {
+        sim.next(&app, &ctx, &mut next_tick).await;
+    }
+    const WANT: [(&str, &str); 3] = [("one", "one 1"), ("two", "two 2"), ("end", "end 3")];
+    for (text, want) in WANT {
+        let mut tries = 0..3000;
+        let answer = loop {
+            assert!(tries.next().is_some(), "{} gets no answer", broken());
+            // a function that asks can break like all others, and is started again
+            match AssertUnwindSafe(client.ask(&id, text, &Say(text.into())).wait(Duration::ZERO).into_future()).catch_unwind().await {
+                Ok(Ok(a)) => break a,
+                Ok(Err(e)) => assert_eq!(e.kind(), ErrorKind::Unavailable, "{}: {e}", broken()),
+                Err(_) => {}
+            }
+            sim.next(&app, &ctx, &mut next_tick).await;
+        };
+        assert_eq!(answer, want, "{}", broken());
+    }
+    let files = sim.0.inner.ctx().bucket::<Files>();
+    let mut left = Vec::new();
+    let mut state = State::Running;
+    for _ in 0..1000 {
+        sim.next(&app, &ctx, &mut next_tick).await;
+        left = files.list("", None).await.unwrap().items;
+        state = calm.get(&id).await.unwrap().unwrap().state;
+        if left.is_empty() && sim.0.inner.running_jobs() == 0 && state.is_ended() {
+            break;
+        }
+    }
+    let operations = break_at - sim.0.left.load(SeqCst);
+    assert!(left.is_empty(), "{}: {left:?}", broken());
+    assert_eq!(state, State::Completed, "{}", broken());
+    // later too, and nothing was delivered twice
+    for (text, want) in WANT {
+        assert_eq!(calm.ask(&id, text, &Say(text.into())).await.unwrap(), want, "{}", broken());
+    }
+    assert_eq!(HEARD.lock().unwrap()[&id], ["one", "two", "end"], "{}", broken());
+    operations
 }
+
+async fn case(plan: &'static str, fault: Fault, break_at: i64) -> i64 {
+    match plan {
+        "flow" => in_workflow(fault, break_at).await,
+        "talk" => talking(fault, break_at).await,
+        _ => one(plan, fault, break_at).await,
+    }
+}
+
+/// The more a computer has to do, the more often a run is polled. So operations are counted while no case is running.
+static QUIET: tokio::sync::RwLock<()> = tokio::sync::RwLock::const_new(());
 
 async fn all(plan: &'static str) {
     // a panic is planned here
@@ -507,11 +599,14 @@ async fn all(plan: &'static str) {
             eprintln!("{p}");
         }
     }));
+    let quiet = QUIET.write().await;
     let count = case(plan, Fault::FailsBefore, i64::MAX / 2).await;
+    drop(quiet);
     assert!((30..400).contains(&count), "{count}");
-    // a broken one leads to more operations, and some of the polls depend on timing
+    // a broken one leads to more operations
     let cases = (1..=count).flat_map(|n| FAULTS.map(|f| (f, n)));
     futures::StreamExt::for_each_concurrent(futures::stream::iter(cases), 24, |(f, n)| async move {
+        let _busy = QUIET.read().await;
         tokio::spawn(case(plan, f, n)).await.unwrap();
     })
     .await;
@@ -535,9 +630,19 @@ async fn workflow() {
     all("flow").await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn messages() {
+    all("talk").await;
+}
+
 #[tokio::test]
 async fn a_container_that_seemed_not_to_start_reports() {
     one("plain", Fault::ReportsLate, 0).await;
+}
+
+#[tokio::test]
+async fn two_send_the_same_message() {
+    talking(Fault::AsksTwice, 0).await;
 }
 
 #[tokio::test]

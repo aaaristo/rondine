@@ -2,6 +2,7 @@
 
 use crate::follow::{change, missing, poll, read};
 use crate::inside::data;
+use crate::messages::{JobMessage, Question};
 use crate::model::*;
 use crate::{JobFn, Wake};
 use rondine::blob::BlobRef;
@@ -218,6 +219,8 @@ async fn start<J: JobFn>(ctx: &Ctx, id: &str, plan: Plan<J>, caller: Option<Call
         secrets,
         key: None,
         answered: 0,
+        messages: 0,
+        waiting: BTreeMap::new(),
         checkpoint: 0,
         attempts: plan.attempts,
         first: 1,
@@ -308,16 +311,20 @@ pub(crate) async fn clean_up(ctx: &Ctx, job: &str, id: &str) -> Result<()> {
         Err(e) if e.kind() == missing("", "").kind() => {}
         done => drop(done?),
     }
-    let (files, prefix) = (ctx.bucket::<Files>(), files_prefix(job, id));
-    loop {
-        let list = files.list(&prefix, None).await?;
-        for f in &list.items {
-            files.delete(&f.key).await?;
-        }
-        if list.cursor.is_none() {
-            return Ok(());
+    let files = ctx.bucket::<Files>();
+    // messages are only there if somebody wrote them at the very end
+    for prefix in [files_prefix(job, id), format!("inbox/{job}/{id}/"), format!("outbox/{job}/{id}/")] {
+        loop {
+            let list = files.list(&prefix, None).await?;
+            for f in &list.items {
+                files.delete(&f.key).await?;
+            }
+            if list.cursor.is_none() {
+                break;
+            }
         }
     }
+    Ok(())
 }
 
 /// `wf.job(..)` in workflows.
@@ -381,6 +388,40 @@ impl<J: JobFn> Client<J> {
     /// Starts a run with files, a time limit or several attempts: `ctx.job(clean).start_plan(id, clean.input(&o).file_in(..))`.
     pub async fn start_plan(&self, id: &str, plan: Plan<J>) -> Result<()> {
         start(&self.ctx, id, plan, None).await
+    }
+
+    /// Like [`Client::start_plan`] for handlers and workflow steps that may run twice: `false` if the run already exists,
+    /// also if it has ended.
+    pub async fn start_once(&self, id: &str, plan: Plan<J>) -> Result<bool> {
+        match self.start_plan(id, plan).await {
+            Ok(()) => Ok(true),
+            Err(e) if e.kind() == ErrorKind::Conflict => {
+                // whoever saved it may have died before the message was sent. A second one does no harm
+                if let Some((run, _)) = read(&self.ctx, J::NAME, id).await?.filter(|(r, _)| r.token.is_empty() && r.attempt == 1 && !r.state.is_ended()) {
+                    poll(&self.ctx, &run, run.poll_at).await?;
+                }
+                Ok(false)
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Sends a message to a running job and waits for its answer: `ctx.job(browse).ask(id, "step-3", &Command::Look).await?`.
+    /// The job gets it with [`Job::next_message`](crate::Job::next_message), one after the other. This takes 0.3 to 1.5 seconds,
+    /// because the job has to look for new messages.
+    ///
+    /// The key names this one message of the run, with up to 100 characters of `a-z A-Z 0-9 - . _`. The same key is never
+    /// delivered twice and always gets the same answer, so a workflow step or a handler can safely repeat it. An error that
+    /// the job answers comes back as it is. Besides that:
+    ///
+    /// - `Unavailable`: no answer within 20 seconds, or the time given with [`Question::wait`]. Ask again with the same key. A
+    ///   container needs up to minutes to start.
+    /// - `Conflict`: the run has ended or is asked to stop, or another message had this key. If the container
+    ///   disappeared in the middle, nobody knows whether the message had an effect, so it is not sent again.
+    ///
+    /// A message and its answer are JSON of up to 350 KB each and are stored for 30 days: no secrets.
+    pub fn ask<M: JobMessage>(&self, id: &str, key: &str, message: &M) -> Question<M> {
+        Question::new(&self.ctx, J::NAME, id, key, message)
     }
 
     /// `None` if there is no such run.

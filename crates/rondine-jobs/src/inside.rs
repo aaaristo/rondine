@@ -1,5 +1,6 @@
 //! The job's side: what runs in the container.
 
+use crate::messages::JobMessage;
 use crate::model::*;
 use crate::secrets::Keys;
 use crate::{JobFn, MAX_DATA};
@@ -28,6 +29,11 @@ const REFRESH: Duration = Duration::from_secs(600);
 /// A report without an answer is sent again after this time.
 const RESEND: Duration = Duration::from_secs(20);
 
+/// How often a container looks for messages, and how often in the first minute after one.
+const LOOK: Duration = Duration::from_millis(500);
+const LOOK_BUSY: Duration = Duration::from_millis(200);
+const BUSY: Duration = Duration::from_secs(60);
+
 /// A running job, as its function sees it: its files, checkpoints and requests to other services. It has no
 /// access to tables, queues or buckets; the app does that before and after the job.
 #[derive(Clone)]
@@ -42,6 +48,14 @@ struct Shared {
     /// If the run has secrets.
     keys: Option<Keys>,
     talk: Mutex<Talk>,
+    letters: Mutex<Letters>,
+}
+
+#[derive(Default)]
+struct Letters {
+    /// The last message that the job got.
+    last: u64,
+    outbox: Outbox,
 }
 
 struct Talk {
@@ -157,6 +171,37 @@ impl Shared {
         }
     }
 
+    async fn put_outbox(&self, letters: &Letters) -> Result<()> {
+        let body = Bytes::from(serde_json::to_vec(&letters.outbox)?);
+        for again in [true, false] {
+            let link = self.talk.lock().await.sheet.outbox.clone().ok_or_else(|| Error::unavailable("the app gave no link for answers"))?;
+            let res = send(&*self.host, signed(&link, body.clone())?).await?;
+            if res.status.is_success() {
+                break;
+            }
+            if !again {
+                return Err(Error::unavailable(format!("the answer was refused with {}", res.status)));
+            }
+            // the link may have expired
+            self.refresh(&mut *self.talk.lock().await).await?;
+        }
+        Ok(())
+    }
+
+    /// The first answer to a message counts. `false`: it already had one.
+    async fn answer(&self, letters: &mut Letters, no: u64, answer: End) -> Result<bool> {
+        if no != letters.last || letters.outbox.answers.contains_key(&no) {
+            return Ok(false);
+        }
+        letters.outbox.answers.insert(no, answer);
+        let sent = self.put_outbox(letters).await;
+        if sent.is_err() {
+            // so that it can be tried again
+            letters.outbox.answers.remove(&no);
+        }
+        sent.map(|()| true)
+    }
+
     /// Keeps the links fresh, and returns when the app doesn't want this container any more.
     async fn keep(&self) {
         loop {
@@ -232,6 +277,58 @@ impl Job {
         Err(Error::internal(format!("the app did not send the secret `{name}`")))
     }
 
+    /// The next message that the app sends with [`Client::ask`](crate::Client::ask). `None` if there was none for the time
+    /// `idle`, or when the job should stop: tidy up and return then, because the container costs money while it waits.
+    ///
+    /// ```ignore
+    /// while let Some(m) = job.next_message::<Command>(5.minutes()).await? {
+    ///     let view = browser.run(m.message()).await;
+    ///     m.reply(view).await?;
+    /// }
+    /// ```
+    ///
+    /// Messages come one after the other, each at most once. One that gets no reply before the next call is answered with
+    /// an error. A message of another type is refused without ending the job. The next attempt of a run gets no messages of
+    /// the one before.
+    pub async fn next_message<M: JobMessage>(&self, idle: Duration) -> Result<Option<Received<M>>> {
+        let mut letters = self.shared.letters.lock().await;
+        let last = letters.last;
+        if last > 0 {
+            self.shared.answer(&mut letters, last, End::Err(SavedError::from(&Error::internal("the job did not answer this message")))).await?;
+        }
+        let mut stopping = self.shared.host.stopping();
+        let mut waited = Duration::ZERO;
+        loop {
+            let link = self.shared.talk.lock().await.sheet.inbox.clone().ok_or_else(|| Error::unavailable("the app gave no link for messages"))?;
+            // no file means no message; a link that has expired is replaced in the background long before
+            let inbox = match select(pin!(load::<Inbox>(&*self.shared.host, &link)), &mut stopping).await {
+                Either::Left((inbox, _)) => inbox?.unwrap_or_default(),
+                Either::Right(_) => return Ok(None),
+            };
+            letters.outbox.answers.retain(|no, _| *no > inbox.saved);
+            if let Some((no, value)) = inbox.messages.into_iter().find(|(no, _)| *no > letters.last) {
+                letters.last = no;
+                match serde_json::from_value(value) {
+                    Ok(message) => return Ok(Some(Received { shared: self.shared.clone(), no, message })),
+                    Err(e) => {
+                        let e = Error::invalid(format!("the job does not understand this message: {e}"));
+                        self.shared.answer(&mut letters, no, End::Err(SavedError::from(&e))).await?;
+                        waited = Duration::ZERO;
+                        continue;
+                    }
+                }
+            }
+            if waited >= idle {
+                return Ok(None);
+            }
+            let pause = if letters.last > 0 && waited < BUSY { LOOK_BUSY } else { LOOK }.min(idle - waited);
+            if let Either::Right(_) = select(self.shared.host.sleep(pause), &mut stopping).await {
+                return Ok(None);
+            }
+            waited += pause;
+        }
+    }
+
     /// The last checkpoint of this run, also of an earlier attempt.
     pub fn checkpoint<T: DeserializeOwned>(&self) -> Result<Option<T>> {
         Ok(self.shared.start.checkpoint.clone().map(serde_json::from_value).transpose()?)
@@ -267,6 +364,35 @@ impl Job {
         }
         talk.report.files.insert(name.to_owned(), Progress { part_size: 16 * MIB, sent: 0, size: None });
         Ok(JobWriter { shared: self.shared.clone(), name: name.to_owned(), part_size: 16 * MIB, buffer: Vec::new(), sent: 0, size: 0, failed: false })
+    }
+}
+
+/// A message that waits for its reply. See [`Job::next_message`].
+#[must_use = "whoever sent the message waits for a reply"]
+pub struct Received<M> {
+    shared: Arc<Shared>,
+    no: u64,
+    message: M,
+}
+
+impl<M: JobMessage> Received<M> {
+    pub fn message(&self) -> &M {
+        &self.message
+    }
+
+    /// Answers with a result or an error, such as "there is no such button"; the job goes on in both cases. An answer of more
+    /// than 350 KB reaches the app as an error: write a file and answer with its name. `Conflict` if the message
+    /// already has an answer.
+    pub async fn reply(&self, answer: Result<M::Reply>) -> Result<()> {
+        let answer = match answer.and_then(|v| data("answer", &v)) {
+            Ok(v) => End::Ok(v),
+            Err(e) => End::Err(SavedError::from(&e)),
+        };
+        let mut letters = self.shared.letters.lock().await;
+        if !self.shared.answer(&mut letters, self.no, answer).await? {
+            return Err(Error::conflict("this message already has an answer"));
+        }
+        Ok(())
     }
 }
 
@@ -546,7 +672,7 @@ pub(crate) async fn main<J: JobFn>(host: Arc<dyn JobHost>) {
     let keys = (!sheet.secrets.is_empty()).then(|| Keys::new(host.random()));
     let report = Report { key: keys.as_ref().map(Keys::public), ..Report::default() };
     let talk = Mutex::new(Talk { sheet, report, lost: false });
-    let shared = Arc::new(Shared { host: host.clone(), name: J::NAME, start, keys, talk });
+    let shared = Arc::new(Shared { host: host.clone(), name: J::NAME, start, keys, talk, letters: Mutex::default() });
     let job = Job { shared: shared.clone() };
     if shared.keys.is_some() {
         // at once, because the app accepts only the first key. If this fails, the next report has it too
