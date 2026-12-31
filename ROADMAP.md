@@ -60,8 +60,9 @@ One way to send email, with the provider chosen per environment: the cloud's own
 
 ## 6. Custom domains
 
-Your own domain and certificate for an app, using what each cloud offers. Cloudflare in front of
-another cloud will be optional.
+Your own domain and certificate for an app, using what each cloud offers, with Cloudflare in front of
+another cloud as an option. The code is there; [tests on real accounts](docs/design/custom-domains.md#to-test-on-a-real-account)
+and [a decision about production on Google Cloud](docs/design/custom-domains.md#open-google-cloud-in-production) are not.
 
 ## 7. Your own server or Kubernetes
 

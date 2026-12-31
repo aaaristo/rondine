@@ -119,7 +119,9 @@ The Worker:
 - doesn't follow redirects. Following one could [send the secret to another website](https://developers.cloudflare.com/workers/runtime-apis/fetch/);
 - calls the app without a second cache, so that Workers Cache is the only one;
 - adds `cache-control: no-store` to an answer without that header, for apps built with an older Rondine;
-- answers 404 for `/_rondine/…`, which only the clouds themselves and the `rondine` command use.
+- answers 404 for `/_rondine/…`, which only the clouds themselves and the `rondine` command use. One address passes:
+  `/_rondine/front`, where the app says whether the secret header is right;
+- sends visitors from HTTP to HTTPS.
 
 **Which account?** The one that has the zone. Rondine finds it with the Cloudflare login. A login with `cf` creates its
 token for one account and so must know it: `.cloudflare_account("…")`. That also makes Rondine refuse any other account.
@@ -135,8 +137,11 @@ token for one account and so must know it: `.cloudflare_account("…")`. That al
   distribution's settings in the AWS account can see it.
 - **The check:** in the core, the same on every cloud, in constant time. The app never sees the header.
 - **Without it:** 403. If the app can't read its own secret, it answers 503: it never lets requests in because of an error.
-- **When it starts:** only once the domain is set up. Until then, for example while a certificate waits for a DNS record,
-  the app stays reachable at the cloud's address.
+- **When it starts:** only once the domain works. `up` asks the app through the domain whether the secret is right, and
+  then deploys it again with the check on. Until then, for example while a certificate waits for a DNS record, the app
+  stays reachable at the cloud's address.
+- **When it ends:** if the domain is changed or removed, `up` first turns the check off, then removes the old front. After
+  an error in between, the next `up` goes on from there.
 
 These don't need the header, because the cloud or a token already proves who they are: queues, schedules, changes and
 uploads, the pieces of a fan-out, and `rondine` commands. On AWS and Cloudflare, calls from other Rondine apps don't
@@ -207,6 +212,8 @@ Rules:
 3. **`down` removes only a record that still points to this app.**
 4. **Otherwise, print.** `up` does what it can, prints the records and ends. After adding them, run `up` again.
 
+Changing a domain removes the old one first, so the app is only reachable at the cloud's address for some minutes.
+
 So a domain with DNS elsewhere takes two or three runs of `up`. Waiting inside `up` is no option: DNS can take hours, and
 [ACM up to 72](https://docs.aws.amazon.com/acm/latest/userguide/dns-validation.html).
 
@@ -265,15 +272,18 @@ Until then the code refuses the combination, because an error is easier to take 
 | Part | Tested by |
 |---|---|
 | `.domain`, `.behind_cloudflare`, `.cloudflare_account`, and their checks | Unit tests of the deploy crate |
-| The check of the secret header, and `no-store` | Unit tests, and the conformance suite of every adapter |
+| The check of the secret header | Tests with the request handling of AWS, Azure and Google Cloud |
+| `no-store` | The conformance suite, which every adapter runs |
 | CloudFront, ACM and Route 53 | Fake AWS APIs |
 | Azure hostname, certificate and Azure DNS | A fake Azure API |
 | Domain mapping and Cloud DNS | A fake Google API |
 | Custom Domain, and the generated Worker's setup | A fake Cloudflare API |
 | The generated Worker itself | Local `workerd` |
-| DNS records in `preview` | Unit tests of the CLI |
+| The order of `up`, also after an error at any step; DNS records in `preview` | Unit tests of the CLI |
 
 A fake API only shows that Rondine sends what this document says. It doesn't show that the cloud accepts it.
+
+The commands themselves (`preview`, `up`, `down`) have not run from start to end with a domain, not even against fakes.
 
 Not built: the load balancer on Google Cloud, changing the secret, the top of a zone on Azure, and several domains per
 target.
@@ -320,6 +330,7 @@ target.
 
 - [ ] What the app sees as the visitor's address in `x-forwarded-for`.
 - [ ] Removing and changing `.domain(..)`.
+- [ ] How long it takes until the domain works. `up` asks for 3 minutes, then says to run it again.
 
 ## Sources that couldn't be opened
 
