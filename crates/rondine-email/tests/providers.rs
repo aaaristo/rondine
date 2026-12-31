@@ -7,12 +7,15 @@ use rondine::ErrorKind;
 use rondine_email::prelude::*;
 use rondine_local::LocalRuntime;
 use serde_json::{json, Value};
-use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
-const RECEIPTS: Mailer = Mailer::new("receipts").key("EMAIL_KEY");
-const POSTMARK: &str = "postmark:Acme, Inc. <orders@acme.com>";
-const RESEND: &str = "resend:Acme, Inc. <orders@acme.com>";
+const RECEIPTS: Mailer = Mailer::new("receipts");
+/// The setting is only the sender, and the target decides.
+const SES: (&str, &str) = ("Acme, Inc. <orders@acme.com>", "aws");
+const BINDING: (&str, &str) = (SES.0, "cloudflare");
+const REST: (&str, &str) = (SES.0, "gcp");
+const ALL: [(&str, &str); 3] = [SES, BINDING, REST];
+const ACCOUNT: &str = "0123456789abcdef0123456789abcdef";
 
 /// What goes wrong with one request.
 #[derive(Clone)]
@@ -30,8 +33,6 @@ struct Server {
     faults: Vec<Fault>,
     requests: Vec<FetchRequest>,
     sent: Vec<Value>,
-    /// Resend's: the key → what was sent with it, and the answer.
-    known: HashMap<String, (Value, Value)>,
 }
 
 fn answer(status: u16, body: Value) -> FetchResponse {
@@ -67,32 +68,31 @@ impl Server {
         assert!(req.confidential && !req.follow_redirects, "the key must not follow a redirect");
         let header = |n: &str| req.headers.get(n).map(|v| v.to_str().unwrap().to_owned());
         match req.url.as_str() {
-            "https://api.postmarkapp.com/email" => {
-                if header("x-postmark-server-token").as_deref() != Some("k3y") {
-                    return Ok(answer(401, json!({ "ErrorCode": 10, "Message": "No Account or Server API tokens were supplied" })));
-                }
-                assert_eq!(header("accept").as_deref(), Some("application/json"));
+            // the adapter signs it, or gives it to the binding: without a key
+            "https://ses.test/v2/email/outbound-emails" => {
+                assert!(header("authorization").is_none());
                 self.sent.push(body);
-                Ok(answer(200, json!({ "To": "ada@example.com", "SubmittedAt": "2026-12-31T00:00:00Z", "MessageID": format!("pm-{}", self.sent.len()), "ErrorCode": 0, "Message": "OK" })))
+                Ok(answer(200, json!({ "MessageId": format!("ses-{}", self.sent.len()) })))
             }
-            "https://api.resend.com/emails" => {
+            "https://cloudflare-email.test/send" => {
+                assert!(header("authorization").is_none());
+                self.sent.push(body);
+                Ok(answer(200, json!({ "messageId": format!("<cf-{}@acme.com>", self.sent.len()) })))
+            }
+            url if url == format!("https://api.cloudflare.com/client/v4/accounts/{ACCOUNT}/email/sending/send") => {
                 if header("authorization").as_deref() != Some("Bearer k3y") {
-                    return Ok(answer(401, json!({ "statusCode": 401, "name": "validation_error", "message": "API key is invalid" })));
+                    return Ok(cloudflare(401, 10101));
                 }
-                let key = header("idempotency-key").expect("every request has one");
-                assert!((1..=256).contains(&key.len()));
-                if let Some((first, res)) = self.known.get(&key) {
-                    let same = *first == body;
-                    return Ok(if same { answer(200, res.clone()) } else { answer(409, json!({ "statusCode": 409, "name": "invalid_idempotent_request", "message": "Same idempotency key used with a different request payload." })) });
-                }
-                self.sent.push(body.clone());
-                let res = json!({ "id": format!("re-{}", self.sent.len()) });
-                self.known.insert(key, (body, res.clone()));
-                Ok(answer(200, res))
+                self.sent.push(body);
+                Ok(answer(200, json!({ "success": true, "errors": [], "messages": [], "result": { "message_id": format!("<cf-{}@acme.com>", self.sent.len()), "delivered": [], "permanent_bounces": [], "queued": ["ada@example.com"], "suppressed_recipients": [] } })))
             }
             other => panic!("unexpected address {other}"),
         }
     }
+}
+
+fn cloudflare(status: u16, code: i64) -> FetchResponse {
+    answer(status, json!({ "success": false, "errors": [{ "code": code, "message": "about ada@example.com and k3y" }], "messages": [], "result": null }))
 }
 
 type Shared = Arc<Mutex<Server>>;
@@ -104,12 +104,13 @@ fn counts(server: &Shared) -> (usize, usize) {
     (s.requests.len(), s.sent.len())
 }
 
-fn start(setting: &str, key: &str, faults: Vec<Fault>) -> (LocalRuntime, Shared, Lines) {
+fn start((setting, cloud): (&str, &'static str), key: &str, faults: Vec<Fault>) -> (LocalRuntime, Shared, Lines) {
     let server = Arc::new(Mutex::new(Server { faults, ..Default::default() }));
     let (at, lines) = (server.clone(), Lines::default());
     let log = lines.clone();
     let rt = LocalRuntime::builder(App::new("shop").mailers([RECEIPTS]).on_message(send))
         .var("EMAIL_RECEIPTS", setting)
+        .var("EMAIL_CLOUDFLARE_ACCOUNT", ACCOUNT)
         .var("RONDINE_LOG_PAYLOADS_UNTIL", "9999-12-31T00:00:00Z")
         .secret("EMAIL_KEY", key)
         .on_log(move |l| log.lock().unwrap().push(l.json()))
@@ -117,7 +118,7 @@ fn start(setting: &str, key: &str, faults: Vec<Fault>) -> (LocalRuntime, Shared,
             let done = at.lock().unwrap().take(req);
             async move { done }
         })
-        .emails_to_fetch_handler()
+        .emails_to_fetch_handler(cloud)
         .build()
         .unwrap();
     (rt, server, lines)
@@ -136,7 +137,7 @@ fn receipt(ctx: &Ctx) -> rondine_email::Draft {
 
 #[on_message]
 async fn send(ctx: Ctx, m: Send) -> Result<()> {
-    receipt(&ctx).id(m.id).send().await?;
+    receipt(&ctx).html(m.id).send().await?;
     Ok(())
 }
 
@@ -152,89 +153,9 @@ fn full(ctx: &Ctx) -> rondine_email::Draft {
 }
 
 #[tokio::test]
-async fn postmark() {
-    let (rt, server, _) = start(POSTMARK, "k3y\n", vec![]);
-    assert_eq!(full(rt.ctx()).id("order-1").send().await.unwrap().message, "pm-1");
-    assert_eq!(
-        server.lock().unwrap().sent[0],
-        json!({
-            "From": "\"Acme, Inc.\" <orders@acme.com>",
-            "To": "\"Ada\" <ada@example.com>, bob@example.com",
-            "Cc": "carl@example.com",
-            "Bcc": "\"Dora 'D'  x@evil.com \" <dora@example.com>",
-            "ReplyTo": "help@acme.com",
-            "Subject": "Your receipt",
-            "HtmlBody": "<img src=\"cid:logo\">Thank you",
-            "TextBody": "Thank you, Ada",
-            "Attachments": [
-                { "Name": "receipt.pdf", "Content": "UERG", "ContentType": "application/pdf" },
-                { "Name": "logo.png", "Content": "UE5H", "ContentType": "image/png", "ContentID": "cid:logo" },
-            ],
-        })
-    );
-}
-
-#[tokio::test]
-async fn resend() {
-    let (rt, server, _) = start(RESEND, "k3y", vec![]);
-    assert_eq!(full(rt.ctx()).id("order-1").send().await.unwrap().message, "re-1");
-    let server = server.lock().unwrap();
-    assert_eq!(server.requests[0].headers["idempotency-key"], "receipts/order-1");
-    assert_eq!(
-        server.sent[0],
-        json!({
-            "from": "\"Acme, Inc.\" <orders@acme.com>",
-            "to": ["\"Ada\" <ada@example.com>", "bob@example.com"],
-            "cc": ["carl@example.com"],
-            "bcc": ["\"Dora 'D'  x@evil.com \" <dora@example.com>"],
-            "reply_to": ["help@acme.com"],
-            "subject": "Your receipt",
-            "html": "<img src=\"cid:logo\">Thank you",
-            "text": "Thank you, Ada",
-            "attachments": [
-                { "filename": "receipt.pdf", "content": "UERG", "content_type": "application/pdf" },
-                { "filename": "logo.png", "content": "UE5H", "content_type": "image/png", "content_id": "logo" },
-            ],
-        })
-    );
-}
-
-#[tokio::test]
-async fn an_id_protects_against_sending_twice_where_the_provider_knows_it() {
-    // the handler runs twice
-    let (rt, server, _) = start(RESEND, "k3y", vec![]);
-    let first = receipt(rt.ctx()).id("order-1").send().await.unwrap();
-    assert_eq!(receipt(rt.ctx()).id("order-1").send().await.unwrap(), first);
-    receipt(rt.ctx()).id("order-2").send().await.unwrap();
-    assert_eq!(server.lock().unwrap().sent.len(), 2);
-    let other = receipt(rt.ctx()).subject("Other").id("order-1").send().await.unwrap_err();
-    assert_eq!(other.kind(), ErrorKind::Conflict);
-
-    // the answer gets lost; also without an ID, the attempts within one call have the same one
-    let (rt, server, _) = start(RESEND, "k3y", vec![Fault::AnswerLost]);
-    assert_eq!(receipt(rt.ctx()).send().await.unwrap().message, "re-1");
-    assert_eq!(counts(&server), (2, 1));
-    receipt(rt.ctx()).send().await.unwrap();
-    assert_eq!(server.lock().unwrap().sent.len(), 2, "two calls without an ID are two emails");
-
-    // during its maintenance, Postmark says that it took nothing
-    let (rt, server, _) = start(POSTMARK, "k3y", vec![Fault::Says(503, json!({ "ErrorCode": 100, "Message": "x" }))]);
-    receipt(rt.ctx()).send().await.unwrap();
-    assert_eq!(counts(&server), (2, 1));
-
-    // Postmark knows no IDs, so nothing is repeated that may have been sent
-    for fault in [Fault::AnswerLost, Fault::NoAnswer, Fault::Says(500, json!({ "ErrorCode": 101, "Message": "x" })), Fault::Says(502, json!(null))] {
-        let (rt, server, _) = start(POSTMARK, "k3y", vec![fault]);
-        let e = receipt(rt.ctx()).id("order-1").send().await.unwrap_err();
-        assert!(e.kind() == ErrorKind::Unavailable && e.message().contains("may have been sent"), "{e}");
-        assert_eq!(server.lock().unwrap().requests.len(), 1);
-    }
-}
-
-#[tokio::test]
 async fn a_busy_provider_is_asked_again() {
-    let busy = |s| Fault::Wait(s, 429, json!({ "name": "rate_limit_exceeded" }));
-    for setting in [POSTMARK, RESEND] {
+    let busy = |s| Fault::Wait(s, 429, json!({ "code": "E_RATE_LIMIT_EXCEEDED" }));
+    for setting in ALL {
         let (rt, server, _) = start(setting, "k3y", vec![busy(0), busy(0)]);
         receipt(rt.ctx()).send().await.unwrap();
         assert_eq!(counts(&server), (3, 1));
@@ -246,36 +167,104 @@ async fn a_busy_provider_is_asked_again() {
 }
 
 #[tokio::test]
-async fn refusals() {
-    use ErrorKind::*;
-    let pm = |status, code: i64| Fault::Says(status, json!({ "ErrorCode": code, "Message": "about ada@example.com and k3y" }));
-    let re = |status, name: &str| Fault::Says(status, json!({ "statusCode": status, "name": name, "message": "about ada@example.com and k3y" }));
-    let cases = [
-        (POSTMARK, pm(422, 300), Invalid), (POSTMARK, pm(422, 406), Invalid), (POSTMARK, pm(422, 411), Invalid), (POSTMARK, pm(401, 10), Internal),
-        (POSTMARK, pm(422, 403), Invalid), (POSTMARK, pm(422, 413), Internal), (POSTMARK, pm(422, 412), Internal), (POSTMARK, pm(422, 9999), Internal),
-        (POSTMARK, pm(200, 406), Invalid), (POSTMARK, pm(413, 0), LimitExceeded),
-        (RESEND, re(422, "validation_error"), Invalid), (RESEND, re(403, "validation_error"), Internal), (RESEND, re(401, "missing_api_key"), Internal),
-        (RESEND, re(429, "daily_quota_exceeded"), LimitExceeded), (RESEND, re(409, "invalid_idempotent_request"), Conflict), (RESEND, re(404, "ada@example.com"), Internal),
-    ];
-    for (setting, fault, kind) in cases {
-        let (rt, server, lines) = start(setting, "k3y", vec![fault]);
-        let e = receipt(rt.ctx()).id("order-1").send().await.unwrap_err();
-        assert_eq!(e.kind(), kind, "{e}");
-        assert!(!e.message().contains("ada@") && !e.message().contains("k3y"), "{e}");
-        assert_eq!(server.lock().unwrap().requests.len(), 1, "{e}");
-        assert!(lines.lock().unwrap().iter().all(|l| !l.contains("ada@")));
+async fn ses() {
+    let (rt, server, _) = start(SES, "", vec![]);
+    assert_eq!(full(rt.ctx()).to(("Zoë", "zoe@example.com")).send().await.unwrap().message, "ses-1");
+    let text = |t: &str| json!({ "Data": t, "Charset": "UTF-8" });
+    assert_eq!(
+        server.lock().unwrap().sent[0],
+        json!({
+            "FromEmailAddress": "\"Acme, Inc.\" <orders@acme.com>",
+            "Destination": {
+                "ToAddresses": ["\"Ada\" <ada@example.com>", "bob@example.com", "=?UTF-8?B?Wm/Dqw==?= <zoe@example.com>"],
+                "CcAddresses": ["carl@example.com"],
+                "BccAddresses": ["\"Dora 'D'  x@evil.com \" <dora@example.com>"],
+            },
+            "ReplyToAddresses": ["help@acme.com"],
+            "Content": { "Simple": {
+                "Subject": text("Your receipt"),
+                "Body": { "Html": text("<img src=\"cid:logo\">Thank you"), "Text": text("Thank you, Ada") },
+                "Attachments": [
+                    { "FileName": "receipt.pdf", "RawContent": "UERG", "ContentType": "application/pdf", "ContentDisposition": "ATTACHMENT", "ContentTransferEncoding": "BASE64" },
+                    { "FileName": "logo.png", "RawContent": "UE5H", "ContentType": "image/png", "ContentDisposition": "INLINE", "ContentTransferEncoding": "BASE64", "ContentId": "logo" },
+                ],
+            } },
+        })
+    );
+}
+
+#[tokio::test]
+async fn cloudflare_by_binding_and_api() {
+    for (by, address, reply_to, content_id) in [(BINDING, "email", "replyTo", "contentId"), (REST, "address", "reply_to", "content_id")] {
+        let (rt, server, _) = start(by, "k3y\n", vec![]);
+        assert_eq!(full(rt.ctx()).send().await.unwrap().message, "<cf-1@acme.com>");
+        assert_eq!(
+            server.lock().unwrap().sent[0],
+            json!({
+                "from": { address: "orders@acme.com", "name": "Acme, Inc." },
+                "to": [{ address: "ada@example.com", "name": "Ada" }, "bob@example.com"],
+                "cc": ["carl@example.com"],
+                "bcc": [{ address: "dora@example.com", "name": "Dora \"D\" <x@evil.com>" }],
+                reply_to: "help@acme.com",
+                "subject": "Your receipt",
+                "html": "<img src=\"cid:logo\">Thank you",
+                "text": "Thank you, Ada",
+                "attachments": [
+                    { "filename": "receipt.pdf", "content": "UERG", "type": "application/pdf", "disposition": "attachment" },
+                    { "filename": "logo.png", "content": "UE5H", "type": "image/png", "disposition": "inline", content_id: "logo" },
+                ],
+            })
+        );
     }
-    for setting in [POSTMARK, RESEND] {
-        let (rt, server, _) = start(setting, "wrong", vec![]);
-        assert_eq!(receipt(rt.ctx()).send().await.unwrap_err().kind(), Internal);
+}
+
+/// They know no IDs: only what certainly wasn't sent is repeated.
+#[tokio::test]
+async fn nothing_is_sent_twice() {
+    let aws = |status, kind: &str| Fault::Wait(0, status, json!({ "__type": format!("com.amazonaws#{kind}"), "message": "about ada@example.com" }));
+    let cf = |status, code: i64| Fault::Wait(0, status, serde_json::from_slice(&cloudflare(status, code).body).unwrap());
+    let thrown = |code: &str| Fault::Wait(0, 400, json!({ "code": code }));
+    for (by, again) in [(SES, aws(429, "TooManyRequestsException")), (REST, cf(429, 10004)), (REST, cf(409, 10206)), (BINDING, thrown("E_RATE_LIMIT_EXCEEDED"))] {
+        let (rt, server, _) = start(by, "k3y", vec![again]);
+        receipt(rt.ctx()).send().await.unwrap();
+        assert_eq!(counts(&server), (2, 1));
+    }
+    for (by, unclear) in [(SES, aws(500, "InternalFailure")), (REST, cf(500, 10002)), (BINDING, thrown("E_INTERNAL_SERVER_ERROR")), (BINDING, thrown("")), (SES, Fault::AnswerLost), (REST, Fault::AnswerLost), (BINDING, Fault::NoAnswer)] {
+        let (rt, server, _) = start(by, "k3y", vec![unclear]);
+        let e = receipt(rt.ctx()).send().await.unwrap_err();
+        assert!(e.kind() == ErrorKind::Unavailable && e.message().contains("may have been sent or not"), "{e}");
         assert_eq!(server.lock().unwrap().requests.len(), 1);
     }
 }
 
 #[tokio::test]
+async fn refusals() {
+    use ErrorKind::*;
+    let aws = |status, kind: &str| Fault::Says(status, json!({ "__type": kind, "message": "about ada@example.com" }));
+    let cf = |status, code: i64| Fault::Says(status, serde_json::from_slice(&cloudflare(status, code).body).unwrap());
+    let thrown = |code: &str| Fault::Says(400, json!({ "code": code }));
+    let bounced = Fault::Says(200, json!({ "success": true, "result": { "message_id": "x", "delivered": [], "queued": [], "permanent_bounces": ["ada@example.com"] } }));
+    let cases = [
+        (SES, aws(400, "MessageRejected"), Invalid), (SES, aws(400, "BadRequestException"), Invalid), (SES, aws(400, "MailFromDomainNotVerifiedException"), Internal),
+        (SES, aws(400, "SendingPausedException"), Internal), (SES, aws(400, "LimitExceededException"), LimitExceeded), (SES, aws(403, "AccessDeniedException"), Internal),
+        (REST, cf(400, 10001), Invalid), (REST, cf(400, 10200), LimitExceeded), (REST, cf(400, 10205), Invalid), (REST, cf(403, 10204), Internal), (REST, cf(403, 10208), Internal), (REST, cf(404, 10000), Internal),
+        (REST, bounced, Invalid),
+        (BINDING, thrown("E_VALIDATION_ERROR"), Invalid), (BINDING, thrown("TypeError"), Invalid), (BINDING, thrown("E_DAILY_LIMIT_EXCEEDED"), LimitExceeded), (BINDING, thrown("E_SENDER_NOT_VERIFIED"), Internal),
+    ];
+    for (by, fault, kind) in cases {
+        let (rt, server, _) = start(by, "k3y", vec![fault]);
+        let e = receipt(rt.ctx()).send().await.unwrap_err();
+        assert_eq!(e.kind(), kind, "{e}");
+        assert!(!e.message().contains("ada@") && !e.message().contains("k3y"), "{e}");
+        assert_eq!(server.lock().unwrap().requests.len(), 1, "{e}");
+    }
+    assert_eq!(receipt(start(REST, "wrong", vec![]).0.ctx()).send().await.unwrap_err().kind(), Internal);
+}
+
+#[tokio::test]
 async fn logs_have_no_key_address_or_contents() {
-    for setting in [POSTMARK, RESEND] {
-        let (rt, server, lines) = start(setting, "k3y", vec![Fault::Wait(0, 429, json!({ "message": "ada@example.com" })), Fault::Says(422, json!({ "ErrorCode": 300, "message": "ada@example.com", "Message": "ada@example.com" }))]);
+    for setting in ALL {
+        let (rt, server, lines) = start(setting, "k3y", vec![Fault::Wait(0, 429, json!({ "message": "ada@example.com", "code": "E_RATE_LIMIT_EXCEEDED" })), Fault::Says(422, json!({ "ErrorCode": 300, "message": "ada@example.com", "Message": "ada@example.com", "code": "ada@example.com" }))]);
         // contents of everything else are logged here
         for id in ["order-1", "order-2"] {
             rt.ctx().send(Send { id: id.into() }).await.unwrap();
@@ -283,7 +272,7 @@ async fn logs_have_no_key_address_or_contents() {
         rt.drain().await.unwrap();
         assert_eq!(server.lock().unwrap().sent.len(), 1);
         let lines = lines.lock().unwrap().join("\n");
-        for there in ["email sent", "sending the email again", "fetch POST https://api.", "contents of the message", "order-2"] {
+        for there in ["email sent", "sending the email again", "fetch POST https://", "contents of the message", "order-2"] {
             assert!(lines.contains(there), "{there}: {lines}");
         }
         for hidden in ["k3y", "ada@", "Ada", "Thank you", "Your receipt", "orders@acme.com"] {
@@ -294,13 +283,13 @@ async fn logs_have_no_key_address_or_contents() {
 
 #[tokio::test]
 async fn what_users_type_in_adds_no_recipient_and_no_header() {
-    for setting in [POSTMARK, RESEND] {
+    for setting in ALL {
         let (rt, server, _) = start(setting, "k3y", vec![]);
         let draft = || receipt(rt.ctx());
         let bad = [
             draft().to("a@example.com\r\nBcc: eve@example.com"), draft().to("a@example.com, eve@example.com"), draft().cc(("x\r\nBcc: eve@example.com", "a@example.com")),
             draft().reply_to("a@example.com\nX: y"), draft().subject("Hi\r\nBcc: eve@example.com"), draft().attach(Attachment::new("a\r\nX: y", "text/plain", "")),
-            draft().attach(Attachment::new("a", "text/plain\r\nX: y", "")), draft().id("a\r\nx: y"),
+            draft().attach(Attachment::new("a", "text/plain\r\nX: y", "")),
         ];
         for d in bad {
             assert_eq!(d.send().await.unwrap_err().kind(), ErrorKind::Invalid);
@@ -311,16 +300,29 @@ async fn what_users_type_in_adds_no_recipient_and_no_header() {
 
 #[tokio::test]
 async fn settings() {
-    let error = |setting: &'static str| async move { receipt(start(setting, "k3y", vec![]).0.ctx()).send().await.unwrap_err() };
+    let error = |setting: &'static str| async move { receipt(start((setting, "aws"), "k3y", vec![]).0.ctx()).send().await.unwrap_err() };
     assert!(error("local").await.message().contains("`EMAIL_RECEIPTS` is not set on this target"));
-    assert!(error("orders@acme.com").await.message().starts_with("`EMAIL_RECEIPTS`: "));
+    assert!(error("ses:orders@acme.com").await.message().starts_with("`EMAIL_RECEIPTS`: "));
     // a provider with a key, and no key
     let rt = LocalRuntime::builder(App::new("shop").mailers([Mailer::new("plain")]))
-        .var("EMAIL_PLAIN", RESEND)
+        .var("EMAIL_PLAIN", REST.0)
+        .var("EMAIL_CLOUDFLARE_ACCOUNT", ACCOUNT)
         .fetch_handler(|_| async { panic!("asked without a key") })
-        .emails_to_fetch_handler()
+        .emails_to_fetch_handler("gcp")
         .build()
         .unwrap();
-    assert!(rt.ctx().email(Mailer::new("plain")).to("a@example.com").subject("x").text("x").send().await.unwrap_err().message().contains("needs a key"));
-    assert!(LocalRuntime::builder(App::new("shop").mailers([RECEIPTS])).emails_to_fetch_handler().build().is_err(), "never the network");
+    assert!(rt.ctx().email(Mailer::new("plain")).to("a@example.com").subject("x").text("x").send().await.unwrap_err().message().contains("secret `EMAIL_KEY` is not set"));
+    assert!(LocalRuntime::builder(App::new("shop").mailers([RECEIPTS])).emails_to_fetch_handler("gcp").build().is_err(), "never the network");
+    // and Cloudflare without an account
+    for account in ["none", "0123456789abcdef0123456789abcde/"] {
+        let rt = LocalRuntime::builder(App::new("shop").mailers([RECEIPTS]))
+            .var("EMAIL_RECEIPTS", REST.0)
+            .var("EMAIL_CLOUDFLARE_ACCOUNT", account)
+            .secret("EMAIL_KEY", "k3y")
+            .fetch_handler(|_| async { panic!("asked without an account") })
+            .emails_to_fetch_handler("gcp")
+            .build()
+            .unwrap();
+        assert!(receipt(rt.ctx()).send().await.unwrap_err().message().contains("`EMAIL_CLOUDFLARE_ACCOUNT` is not the ID"));
+    }
 }

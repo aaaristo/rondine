@@ -76,6 +76,6 @@ pub use logs::logs;
 pub use metrics::metrics;
 pub use build::{Bundle, Tools};
 pub use rollback::rollback;
-pub use spec::{BucketSpec, IndexSpec, ManifestSpec, Names, QueueSpec, ScheduleSpec, TableSpec, TargetSpec};
+pub use spec::{BucketSpec, EmailSpec, IndexSpec, ManifestSpec, Names, QueueSpec, ScheduleSpec, TableSpec, TargetSpec, VarSpec};
 pub use secrets::{secret_set, secret_status, SecretStatus};
 pub use target::{apply, data_locked, down, operate, plan, status, Artifact, Change, Clients, Outputs, Plan, Status, Step};

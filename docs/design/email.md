@@ -1,29 +1,30 @@
 # Design: email
 
-**Status:** 2026-12-31. The API, the local page, the test support, Postmark and Resend are built, in `rondine-email`. The clouds'
-own services are a proposal, and nothing of them is built. "To check" marks what the documentation doesn't say.
+**Status:** 2026-12-31. All of it is built, in `rondine-email` and the adapters, except where it says so. Nothing was tried with a real
+provider yet: the tests use fake servers, made from the documentation, and Cloudflare's local simulator. "To check" marks what the
+documentation doesn't say.
 
 ## Summary
 
 ```rust
-const RECEIPTS: Mailer = Mailer::new("receipts").key("EMAIL_KEY");
+const RECEIPTS: Mailer = Mailer::new("receipts");
 
-ctx.email(RECEIPTS).to((name, address)).subject("Your receipt").text(text).html(html).attach(pdf).id("receipt-17").send().await?;
+ctx.email(RECEIPTS).to((name, address)).subject("Your receipt").text(text).html(html).attach(pdf).send().await?;
 ```
 
-The app says what it sends emails for. The deploy crate says who sends them, and from which address:
+The app says what it sends emails for. The deploy crate says from which address:
 
 ```rust
-Env::new().var("EMAIL_RECEIPTS", "postmark:Acme <orders@acme.com>").secret("EMAIL_KEY")
+Env::new().var("EMAIL_RECEIPTS", "Acme <orders@acme.com>")
 ```
 
-- **Postmark and Resend** work on every cloud, with a key.
-- **Amazon SES and Cloudflare** should come next, without a key on their own cloud.
+- **Amazon SES** sends on AWS, and **Cloudflare** on Cloudflare. Both know the app by its own identity, without a key.
 - **Cloudflare is also the default for clouds without a service of their own:** Azure, Google Cloud and servers. There it needs a
   Cloudflare API token.
-- **Azure's service shouldn't be built.** Microsoft [switches it off on 2028-09-30](https://learn.microsoft.com/en-us/azure/communication-services/acs-retirement-and-breaking-changes-guide),
+- **Postmark and Resend** are only compared here, as examples of providers with a key. They aren't built.
+- **Azure's service isn't built.** Microsoft [switches it off on 2028-09-30](https://learn.microsoft.com/en-us/azure/communication-services/acs-retirement-and-breaking-changes-guide),
   and new customers can't start with it since 2026-10-23.
-- **Google Cloud has no service for this.** Apps there and on Azure use Cloudflare, or another provider with a key.
+- **Google Cloud has no service for this.**
 
 ## The providers
 
@@ -67,7 +68,7 @@ Env::new().var("EMAIL_RECEIPTS", "postmark:Acme <orders@acme.com>").secret("EMAI
 | Postmark | [Only the USA](https://postmarkapp.com/eu-privacy): near Chicago, and AWS. No plans for the EU |
 | Resend | Sends from [Virginia, Ireland, São Paulo or Tokyo](https://resend.com/docs/dashboard/domains/regions), chosen per domain. The account's data, with the metadata and logs of emails, is always in the USA |
 
-**Neither provider with a key stores its data in the EU.** An app that needs that has only SES today, on AWS.
+**For an app that must keep its data in the EU,** only SES says so today, on AWS.
 
 ### Google Cloud
 
@@ -85,8 +86,22 @@ linked pages themselves, read on 2026-12-31.
 
 ## Decisions
 
-**The setting is one variable per mailer,** `EMAIL_<NAME>`, with the provider and the sender's address. Its default is `local`. The
-deploy check refuses `local` on a cloud, an unknown provider and a missing key, before anything is deployed.
+**The setting is one variable per mailer,** `EMAIL_<NAME>`, with the sender's address: `Acme <orders@acme.com>`. The target decides who
+sends, and the app's code never names a provider:
+
+| Target | Who sends | Signed in with |
+|---|---|---|
+| AWS | Amazon SES | The app's identity |
+| Cloudflare | Cloudflare, by the binding | The app's binding |
+| Azure, Google Cloud, servers and Kubernetes | Cloudflare, by its [REST API](https://developers.cloudflare.com/email-service/api/send-emails/rest-api/) | An API token, in the secret `EMAIL_KEY` |
+
+There is nothing else to choose, and the crate has no SDK of anybody. Postmark and Resend were built first and removed again: with
+Cloudflare for every cloud without its own service, they were two more companies without a need. The price is that an app outside AWS
+whose domain can't use Cloudflare's DNS can't send with this crate.
+
+If nothing is set, the value is `local`, and the deploy check refuses a cloud target: an app must not start to send as somebody
+that nobody chose. The check also refuses a wrong address, a missing key and a missing Cloudflare account, before anything is deployed.
+It asks for a key only where one is needed, so the same app needs none on AWS and Cloudflare.
 
 **A local target never sends,** whatever the setting is. The emails go to a table of the local database, the newest 1,000 are kept,
 and `/_rondine/emails` shows them. The HTML is shown in a sandbox without scripts. Tests read them with `rt.emails()?`.
@@ -101,38 +116,20 @@ name can't leave its quotes.
 **Never in a log:** the key, addresses and contents. Requests to a provider are marked as confidential, so that `log_payloads_until`
 leaves them out too, and follow no redirect, which would take the key along. What a provider answers in words is never passed on, because it can repeat an address.
 
-**Repeating.** `send()` tries three times at most, and only repeats what can't send an email twice:
+**Repeating.** Neither SES nor Cloudflare takes an ID against sending twice, so the API has none: one that nobody honours would only look safe.
+`send()` tries three times at most, and only repeats when the provider said that it sent nothing, such as for too many requests. No
+answer, or another error of the server, ends as `Unavailable`, which says that the email may have been sent.
 
-| | Resend | Postmark |
-|---|---|---|
-| Too many requests, or down for maintenance | Again | Again |
-| No answer, or another error of the server | Again, with the same ID | Not again: `Unavailable` says that it may have been sent |
-
-Without an ID of the app, Rondine makes one, but it only covers these attempts. **An app that must not send twice** gives an
-ID with `.id(..)`. Where the provider has none, it sends in a workflow step with `.at_most_once()`. That step never runs twice, so in rare
+**An app that must not send twice** sends in a workflow step with `.at_most_once()`. That step never runs twice, so in rare
 cases the email isn't sent at all, and the workflow is told.
 
-**`preview` and `up` say what a person has to do.** They can't see whether it is done, because the key stays in the cloud's
-secret store.
+**`preview` and `up` say what a person has to do.** They don't check whether it is done yet.
 
-**No check in the conformance suite:** the core has no email service that every adapter must offer. Providers with a key only use `ctx.fetch`,
-which the suite already covers.
+**No check in the conformance suite:** the core has no email service that every adapter must offer. Everything goes through `ctx.fetch`, which
+the suite covers; for SES the adapter signs the request, and for the binding it hands the request over. The test in local workerd
+sends one email through a real binding, which only keeps it there.
 
-## Next: the clouds' own services
-
-The setting would be `cloud:Acme <orders@acme.com>`. The app's code doesn't change. Who sends depends on the target:
-
-| Target | Who sends | Signed in with |
-|---|---|---|
-| AWS | Amazon SES | The app's identity |
-| Cloudflare | Cloudflare, by the binding | The app's binding |
-| Azure, Google Cloud, servers and Kubernetes | Cloudflare, by its [REST API](https://developers.cloudflare.com/email-service/api/send-emails/rest-api/) | An API token, in the secret of `.key(..)` |
-
-`cloud:` is still written down for each environment. If nothing is set, the deploy check refuses a cloud target as it does now: an app must not
-start to send through a company that nobody chose.
-
-It needs a method in `Platform`, because a Cloudflare binding can't be reached with `ctx.fetch`. Then it also gets checks in
-the conformance suite, against a fake server.
+## The clouds' own services
 
 ### Amazon SES
 
@@ -140,13 +137,15 @@ the conformance suite, against a fake server.
 
 | Who | Permission | For |
 |---|---|---|
-| The app | [`ses:SendEmail`](https://docs.aws.amazon.com/service-authorization/latest/reference/list_amazonsimpleemailservicev2.html) on `arn:aws:ses:<region>:<account>:identity/<domain>`, with the [condition](https://docs.aws.amazon.com/ses/latest/dg/control-user-access.html) `ses:FromAddress` equal to the sender's address | Sending, only as this sender |
-| Whoever runs `preview` | [`ses:GetAccount`](https://docs.aws.amazon.com/ses/latest/APIReference-V2/API_GetAccount.html) and [`ses:GetEmailIdentity`](https://docs.aws.amazon.com/ses/latest/APIReference-V2/API_GetEmailIdentity.html) | Seeing whether the region is out of the sandbox and the domain is verified |
+| The app | [`ses:SendEmail` and `ses:SendRawEmail`](https://docs.aws.amazon.com/service-authorization/latest/reference/list_amazonsimpleemailservicev2.html) on the identities and configuration sets of the account in this region, with the [condition](https://docs.aws.amazon.com/ses/latest/dg/control-user-access.html) `ses:FromAddress` equal to the sender's address | Sending, only as this sender |
+| Whoever runs `preview`, not built | [`ses:GetAccount`](https://docs.aws.amazon.com/ses/latest/APIReference-V2/API_GetAccount.html) and [`ses:GetEmailIdentity`](https://docs.aws.amazon.com/ses/latest/APIReference-V2/API_GetEmailIdentity.html) | Seeing whether the region is out of the sandbox and the domain is verified |
 
-- `preview` can say exactly what is missing here, per region, instead of a general list.
+- The condition is the limit, not the identity: whether the address, its domain or a parent domain counts depends on
+  [what is verified](https://docs.aws.amazon.com/ses/latest/dg/creating-identities.html). The role gets this only if the environment uses SES.
+- Names with other characters than ASCII are [encoded](https://docs.aws.amazon.com/ses/latest/APIReference/API_SendEmail.html), as SES asks for.
 - Rondine doesn't create the domain's identity: its DNS records are a person's work, and it must outlive an environment.
-- To check: whether attachments and a configuration set need another permission, such as `ses:SendRawEmail`.
-- There is no ID, so it behaves like Postmark: only a 429 is repeated.
+- There is no ID. Only a 429 is repeated.
+- Later, `preview` could say exactly what is missing in each region, instead of a general list.
 
 ### Cloudflare Email Sending
 
@@ -156,30 +155,29 @@ A `send_email` binding of the Worker, with `send()`.
 |---|---|---|
 | The app | The binding, with [`allowed_sender_addresses`](https://developers.cloudflare.com/email-service/configuration/send-bindings/) set to the sender's address | Sending, only as this sender |
 | Whoever runs `up` | [None more than today](https://developers.cloudflare.com/email-service/configuration/send-bindings/): a token that deploys Workers is enough | Creating the binding |
-| Whoever runs `preview` | [Email Sending Read](https://developers.cloudflare.com/fundamentals/api/reference/permissions/) | Seeing whether the domain is onboarded, as a deployment doesn't check it |
+| Whoever runs `preview`, not built | [Email Sending Read](https://developers.cloudflare.com/fundamentals/api/reference/permissions/) | Seeing whether the domain is onboarded, as a deployment doesn't check it |
 
 - It is a beta, and for transactional emails [only](https://developers.cloudflare.com/email-service/reference/faq/).
-- There is no ID: only `E_RATE_LIMIT_EXCEEDED` is repeated.
-- To check: which API call answers whether a domain is ready, and the binding's name in the upload of a Worker.
+- There is no ID: only `E_RATE_LIMIT_EXCEEDED` and `E_EMAIL_SENDING_NOT_READY` are repeated.
+- The type of the binding in a Worker's upload is `send_email`, as in [Wrangler](https://github.com/cloudflare/workers-sdk/blob/main/packages/deploy-helpers/src/deploy/helpers/create-worker-upload-form.ts).
+- What the binding throws reaches the app only as its code, because its words can repeat an address.
 
 ### Cloudflare on the other clouds
 
-`POST /accounts/<account>/email/sending/send` with `ctx.fetch`, built like Postmark and Resend. It could therefore come before the
-other two.
+`POST /accounts/<account>/email/sending/send` with `ctx.fetch`.
 
 | Who | Permission | For |
 |---|---|---|
 | The app | An API token with [Email Sending Edit](https://developers.cloudflare.com/fundamentals/api/reference/permissions/), limited to the one account. To check whether it can be limited to one domain or sender | Sending. The token can send as every domain of the account that is set up |
 
-- **The sender's domain [must use Cloudflare's DNS](https://developers.cloudflare.com/email-service/get-started/send-emails/).** An app whose domain
-  can't move there uses Postmark or Resend.
+- **The sender's domain [must use Cloudflare's DNS](https://developers.cloudflare.com/email-service/get-started/send-emails/).** That is
+  the largest limit of this default.
 - It needs a Cloudflare account with the Workers Paid plan, also for an app that runs nothing on Cloudflare. `preview` says both.
-- Besides the token, the environment has to name the Cloudflare account. The setting for that is open.
-- The deploy check asks for the token on these targets only. On AWS and Cloudflare the same mailer needs none.
-- There is no ID, so it behaves like Postmark. Only a 429 and `10206`, "no email was sent", are repeated.
+- The variable `EMAIL_CLOUDFLARE_ACCOUNT` names the account. It is part of the address, so only 32 hexadecimal digits are allowed.
+- There is no ID. Only a 429 and `10206`, "no email was sent", are repeated.
 - One more company sees the emails.
 
-### Azure Communication Services: better not
+### Azure Communication Services: not built
 
 Microsoft [ends it on 2028-09-30](https://learn.microsoft.com/en-us/azure/communication-services/acs-retirement-and-breaking-changes-guide). Until then it only gets security and critical
 fixes, and customers without an older resource can't start. Microsoft's own replacements need Microsoft 365, and one of them only sends inside

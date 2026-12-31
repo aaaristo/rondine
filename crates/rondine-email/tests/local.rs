@@ -6,7 +6,7 @@ use rondine_local::LocalRuntime;
 use std::net::SocketAddr;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-const RECEIPTS: Mailer = Mailer::new("receipts").key("EMAIL_KEY");
+const RECEIPTS: Mailer = Mailer::new("receipts");
 
 fn app() -> App {
     App::new("shop").mailers([RECEIPTS])
@@ -20,13 +20,12 @@ fn draft(ctx: &Ctx) -> rondine_email::Draft {
 #[tokio::test]
 async fn tests_can_read_the_emails() {
     let build = || LocalRuntime::builder(app()).fetch_handler(|r| async move { panic!("asked {}", r.url) });
-    let rt = build().var("EMAIL_RECEIPTS", "postmark:Acme <orders@acme.com>").build().unwrap();
-    let sent = draft(rt.ctx()).bcc("bob@example.com").attach(Attachment::new("a.csv", "text/csv", "1,2")).id("order-1").send().await.unwrap();
-    draft(rt.ctx()).id("order-1").send().await.unwrap();
+    let rt = build().var("EMAIL_RECEIPTS", "Acme <orders@acme.com>").build().unwrap();
+    let sent = draft(rt.ctx()).bcc("bob@example.com").attach(Attachment::new("a.csv", "text/csv", "1,2")).send().await.unwrap();
     draft(rt.ctx()).send().await.unwrap();
     draft(rt.ctx()).send().await.unwrap();
     let all = rt.emails().unwrap();
-    assert_eq!(all.iter().map(|k| k.repeated).collect::<Vec<_>>(), [false, true, false, false]);
+    assert_eq!(all.len(), 3);
     let first = &all[0];
     assert_eq!((&first.message, first.email.to[0].email(), first.email.bcc[0].email()), (&sent.message, "ada@example.com", "bob@example.com"));
     assert_eq!((first.email.from.as_ref().unwrap().email(), first.email.mailer.as_str()), ("orders@acme.com", "receipts"));

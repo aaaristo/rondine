@@ -96,6 +96,17 @@ pub(super) fn function_policy(t: &TargetSpec, n: &Names, m: &ManifestSpec, accou
     }
     add(&["lambda:InvokeFunction"], invoked);
     add(&["bedrock:InvokeModel", "bedrock:InvokeModelWithResponseStream"], model_arns(t, m, account));
+    let senders = m.senders(&t.vars);
+    if !senders.is_empty() {
+        // which identity counts (the address, its domain or a parent) depends on what is verified, and in the sandbox the
+        // recipient's counts too; so the sender's address is the limit
+        statements.push(json!({
+            "Effect": "Allow",
+            "Action": ["ses:SendEmail", "ses:SendRawEmail"],
+            "Resource": [format!("arn:aws:ses:{r}:{account}:identity/*"), format!("arn:aws:ses:{r}:{account}:configuration-set/*")],
+            "Condition": { "StringEquals": { "ses:FromAddress": senders } }
+        }));
+    }
     if !m.jobs.is_empty() {
         statements.extend(super::jobs::statements(r, account, n, m));
     }
@@ -180,6 +191,23 @@ mod tests {
         let invoke = policy["Statement"].as_array().unwrap().iter().find(|s| s["Action"][0] == "lambda:InvokeFunction").unwrap();
         let own = format!("arn:aws:lambda:{}:111:function:orders-prod-aws-eu", t.region);
         assert_eq!(invoke["Resource"], json!([own, format!("{own}:live")]));
+    }
+
+    #[test]
+    fn only_the_chosen_senders_are_allowed() {
+        let mut t = spec("prod");
+        let m = ManifestSpec::from_json(&json!({
+            "app": "orders", "tables": [], "buckets": [], "queues": [], "change_handlers": [], "message_handlers": [], "schedules": [],
+            "vars": [{ "name": "EMAIL_RECEIPTS", "default": "local" }, { "name": "EMAIL_ALERTS", "default": "local" }],
+            "emails": [{ "var": "EMAIL_RECEIPTS", "key": "EMAIL_KEY" }, { "var": "EMAIL_ALERTS", "key": "EMAIL_KEY" }],
+        }))
+        .unwrap();
+        assert!(!function_policy(&t, &Names::new(&t), &m, "111").contains("ses:"));
+        t.vars.insert("EMAIL_RECEIPTS".into(), "Acme <orders@acme.com>".into());
+        let policy: serde_json::Value = serde_json::from_str(&function_policy(&t, &Names::new(&t), &m, "111")).unwrap();
+        let ses = policy["Statement"].as_array().unwrap().iter().find(|s| s["Action"][0] == "ses:SendEmail").unwrap();
+        assert_eq!(ses["Condition"], json!({ "StringEquals": { "ses:FromAddress": ["orders@acme.com"] } }));
+        assert_eq!(ses["Resource"][0], format!("arn:aws:ses:{}:111:identity/*", t.region));
     }
 
     #[test]

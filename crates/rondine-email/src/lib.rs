@@ -1,12 +1,12 @@
 //! # rondine-email
 //!
-//! Email for Rondine apps. The app says what it sends emails for; every environment chooses who sends them,
-//! without a change to the code. On a local target nothing is sent.
+//! Email for Rondine apps. The app says what it sends emails for; every environment says from which address,
+//! and its cloud sends them. On a local target nothing is sent.
 //!
 //! ```ignore
 //! use rondine_email::prelude::*;
 //!
-//! const RECEIPTS: Mailer = Mailer::new("receipts").key("EMAIL_KEY");
+//! const RECEIPTS: Mailer = Mailer::new("receipts");
 //!
 //! pub fn app() -> App {
 //!     App::new("shop").mailers([RECEIPTS]).on_message(send_receipt)
@@ -19,39 +19,38 @@
 //!     .text("Thank you for your order.")
 //!     .html("<p>Thank you for your order.</p>")
 //!     .attach(Attachment::new("receipt.pdf", "application/pdf", pdf))
-//!     .id(format!("receipt-{}", order.id))
 //!     .send()
 //!     .await?;
 //! ```
 //!
-//! **Choosing a provider.** In the deploy crate, each environment sets the variable `EMAIL_<NAME>` to the provider and
-//! the sender's address, and has its own value of the key:
-//! `Env::new().var("EMAIL_RECEIPTS", "postmark:Acme <orders@acme.com>").secret("EMAIL_KEY")`.
+//! **The sender.** In the deploy crate, each environment sets the variable `EMAIL_<NAME>` to the sender's address:
+//! `Env::new().var("EMAIL_RECEIPTS", "Acme <orders@acme.com>")`. The target decides who sends:
 //!
-//! | Setting | |
-//! |---|---|
-//! | `postmark:<address>` | [Postmark](https://postmarkapp.com). The key is a server API token |
-//! | `resend:<address>` | [Resend](https://resend.com). The key is an API key; one that may only send is enough |
-//! | `local` | what a mailer has if nothing is set: only for local targets, and refused for others |
+//! | Target | Who sends | What it needs |
+//! |---|---|---|
+//! | AWS | [Amazon SES](https://aws.amazon.com/ses/) | nothing: the app has its own identity |
+//! | Cloudflare | [Cloudflare Email Sending](https://developers.cloudflare.com/email-service/) | nothing: the app has its own binding |
+//! | Azure, Google Cloud, servers | Cloudflare Email Sending | the variable `EMAIL_CLOUDFLARE_ACCOUNT`, and the secret `EMAIL_KEY` with an API token that may only send emails |
+//! | local | nobody | nothing |
+//!
+//! [`Mailer::key`] chooses another name for the secret. If no address is set, the deploy check refuses a cloud target.
 //!
 //! `rondine preview` says what a person has to do at the provider before it delivers.
 //!
 //! **Locally** nothing is ever sent, whatever the setting is, and no key is needed. `rondine start` shows the emails at
 //! `/_rondine/emails`. In tests, `rt.emails()?` has them, with every address and attachment.
 //!
-//! **Never twice.** A handler can run more than once, and an answer can get lost after the email has left. Give every email
-//! an ID that is the same for each attempt: [`Draft::id`]. Resend remembers it for 24 hours and doesn't send the email again.
-//! **Postmark has nothing like that** and ignores it. If an email must not arrive twice there, send it in a workflow, in a step
-//! with `.at_most_once()` from `rondine-workflows`:
+//! **Never twice.** A handler can run more than once, and an answer can get lost after the email has left. Neither Amazon SES nor
+//! Cloudflare takes an ID that would protect against that. If an email must not arrive twice, send it in a workflow, in a
+//! step with `.at_most_once()` from `rondine-workflows`:
 //!
 //! ```ignore
 //! wf.step("receipt", move |s| send_receipt(s, order.clone())).at_most_once().await?;
 //! ```
 //!
 //! **When sending fails**, `ErrorKind::Unavailable` means that another attempt may help, but also that the email may
-//! have been sent: only the ID makes another attempt safe. Before that, [`Draft::send`] itself has repeated a request
-//! where that can't send anything twice. `Invalid` is about this email, `LimitExceeded` about its size or a quota, `Conflict`
-//! about an ID that was used for another email, and `Internal` about the key or the provider's account.
+//! have been sent. Before that, [`Draft::send`] itself has repeated a request where the provider said that it sent nothing.
+//! `Invalid` is about this email, `LimitExceeded` about its size or a quota, and `Internal` about the key or the provider's account.
 //!
 //! **What users type in** can't add a recipient or a header: one text is one address, and an address, a name, a
 //! subject or a file name with a line break is refused. Escape it yourself in the HTML.
@@ -68,7 +67,7 @@ mod provider;
 pub use draft::{Draft, Sent};
 pub use rondine::email::{Address, Attachment, Email, MAX_EMAIL_BYTES, MAX_RECIPIENTS};
 
-use rondine::email::{EmailInfo, Setting};
+use rondine::email::{EmailInfo, Setting, ACCOUNT_VAR};
 use rondine::{App, Ctx};
 
 pub mod prelude {
@@ -79,22 +78,23 @@ pub mod prelude {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Mailer {
     pub(crate) name: &'static str,
-    pub(crate) key: Option<&'static str>,
+    pub(crate) key: &'static str,
 }
 
 impl Mailer {
     /// `name` is what the app uses it for, such as `receipts`.
     pub const fn new(name: &'static str) -> Self {
-        Mailer { name, key: None }
+        Mailer { name, key: "EMAIL_KEY" }
     }
 
-    /// The secret with the provider's key. Several mailers can share one.
+    /// Another secret than `EMAIL_KEY` for the provider's key. Only environments with a target that needs a key
+    /// have to provide it.
     pub const fn key(mut self, secret: &'static str) -> Self {
-        self.key = Some(secret);
+        self.key = secret;
         self
     }
 
-    /// The variable an environment sets to choose the provider and the sender: `EMAIL_RECEIPTS`.
+    /// The variable an environment sets to the sender's address: `EMAIL_RECEIPTS`.
     pub fn var(&self) -> String {
         format!("EMAIL_{}", self.name.replace('-', "_").to_ascii_uppercase())
     }
@@ -120,12 +120,15 @@ impl AppEmail for App {
             // an app is built once per process
             let var: &'static str = Box::leak(var.into_boxed_str());
             self = self.var_or(var, Setting::DEFAULT);
-            if let Some(key) = m.key.filter(|k| !self.secret_descriptors().iter().any(|s| s.name == *k)) {
-                self = self.secret(key);
-                keys.push(key);
+            if !self.var_descriptors().iter().any(|v| v.name == ACCOUNT_VAR) {
+                self = self.var_or(ACCOUNT_VAR, "none");
+            }
+            if !self.secret_descriptors().iter().any(|s| s.name == m.key) {
+                self = self.secret(m.key);
+                keys.push(m.key);
             }
             // a secret that the app uses for something else, too, is always needed
-            self = self.email_info(EmailInfo { var, key: m.key.filter(|k| keys.contains(k)), has_key: m.key.is_some() });
+            self = self.email_info(EmailInfo { var, key: Some(m.key).filter(|k| keys.contains(k)) });
         }
         self
     }

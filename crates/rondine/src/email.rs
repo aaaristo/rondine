@@ -18,8 +18,7 @@ pub const MAX_RECIPIENTS: usize = 50;
 pub const MAX_EMAIL_BYTES: usize = 5 * 1024 * 1024;
 /// In characters.
 pub const MAX_SUBJECT: usize = 998;
-/// Of [`Email::id`], in bytes.
-pub const MAX_ID: usize = 200;
+pub const MAX_ATTACHMENTS: usize = 32;
 
 /// Whether a text could start a new header, or hide something in one.
 fn breaks_header(text: &str) -> bool {
@@ -206,8 +205,6 @@ pub struct Email {
     pub html: Option<String>,
     pub text: Option<String>,
     pub attachments: Vec<Attachment>,
-    /// The same for every attempt to send the same email.
-    pub id: Option<String>,
 }
 
 impl fmt::Debug for Email {
@@ -248,13 +245,16 @@ impl Email {
         if [&self.html, &self.text].into_iter().flatten().all(|t| t.is_empty()) {
             return Err(Error::invalid("the email is empty: add `.text(..)`, `.html(..)` or both"));
         }
+        if self.reply_to.len() > 1 {
+            return Err(Error::invalid("the email has more than one `.reply_to(..)`, which Cloudflare doesn't take"));
+        }
+        if self.attachments.len() > MAX_ATTACHMENTS {
+            return Err(Error::limit_exceeded(format!("the email has {} attachments, the portable limit is {MAX_ATTACHMENTS}", self.attachments.len())));
+        }
         for (i, a) in self.attachments.iter().enumerate() {
             if let Some(why) = a.problem() {
                 return Err(Error::invalid(format!("attachment {} is not valid: {why}", i + 1)));
             }
-        }
-        if self.id.as_deref().is_some_and(|id| id.is_empty() || id.len() > MAX_ID || !id.chars().all(|c| c.is_ascii_graphic())) {
-            return Err(Error::invalid(format!("the email's ID must have 1 to {MAX_ID} visible ASCII characters")));
         }
         let texts: usize = [&self.html, &self.text].into_iter().flatten().map(String::len).sum();
         let size = texts + self.attachments.iter().map(|a| a.bytes.len().div_ceil(3) * 4).sum::<usize>();
@@ -265,59 +265,105 @@ impl Email {
     }
 }
 
-/// Who sends the emails of a mailer.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Provider {
-    /// Nobody: a local target keeps them.
-    Local,
-    Postmark,
-    Resend,
+/// The clouds' own services, as [`Platform::email_service`](crate::Platform::email_service) and
+/// `Fetch::service` name them.
+pub const SES: &str = "ses";
+pub const CLOUDFLARE: &str = "cloudflare-email";
+
+/// The variable with the Cloudflare account that sends for targets without a service of their own.
+pub const ACCOUNT_VAR: &str = "EMAIL_CLOUDFLARE_ACCOUNT";
+
+/// The own service of a target's provider (`aws`, as targets call it).
+pub fn own_service(provider: &str) -> Option<&'static str> {
+    match provider {
+        "aws" => Some(SES),
+        "cloudflare" => Some(CLOUDFLARE),
+        _ => None,
+    }
 }
 
-/// `provider:address`, such as `postmark:Acme <orders@acme.com>`, or `local`.
+/// Whether this can be the ID of a Cloudflare account, which becomes part of an address.
+pub fn is_account(id: &str) -> bool {
+    id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Who sends the emails of a target.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Sender {
+    Ses,
+    /// By the Worker's binding.
+    Cloudflare,
+    /// From anywhere, with an API token.
+    CloudflareApi,
+}
+
+impl Sender {
+    /// The target's own service, and Cloudflare where there is none.
+    pub fn of(own: Option<&str>) -> Self {
+        match own {
+            Some(SES) => Sender::Ses,
+            Some(CLOUDFLARE) => Sender::Cloudflare,
+            _ => Sender::CloudflareApi,
+        }
+    }
+    /// Whether it needs the mailer's key; the others know the app by its own identity.
+    pub fn needs_key(self) -> bool {
+        self == Sender::CloudflareApi
+    }
+}
+
+/// The sender's address, such as `Acme <orders@acme.com>`, or `local`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Setting {
-    pub provider: Provider,
-    /// Only `Local` can be without.
+    /// `None` for `local`: nobody sends.
     pub from: Option<Address>,
 }
 
 impl Setting {
-    /// What a mailer has until an environment chooses something else.
+    /// What a mailer has until an environment says an address.
     pub const DEFAULT: &'static str = "local";
 
     /// The error doesn't repeat the setting, because it has an address.
     pub fn parse(text: &str) -> std::result::Result<Self, String> {
         if text == Self::DEFAULT {
-            return Ok(Setting { provider: Provider::Local, from: None });
+            return Ok(Setting { from: None });
         }
-        let (name, from) = text.split_once(':').ok_or("it has to be `provider:address`, such as `postmark:Acme <orders@acme.com>`")?;
-        let provider = match name {
-            "postmark" => Provider::Postmark,
-            "resend" => Provider::Resend,
-            _ => return Err("the provider before the `:` is not `postmark` or `resend`".to_owned()),
-        };
-        let from = Address::parse(from).map_err(|e| format!("the sender's address after the `:` is not valid: {e}"))?;
-        Ok(Setting { provider, from: Some(from) })
+        let from = Address::parse(text).map_err(|e| format!("the sender's address is not valid: {e}. It has to be like `Acme <orders@acme.com>`"))?;
+        Ok(Setting { from: Some(from) })
     }
 
-    /// What a person does once before the provider delivers these emails. Rondine can't see whether it is done.
-    pub fn to_do(&self) -> Vec<String> {
-        let domain = self.from.as_ref().map_or("", Address::domain);
-        match self.provider {
-            Provider::Local => Vec::new(),
-            Provider::Postmark => vec![
-                format!("in Postmark, add the domain `{domain}` and create the DNS records it shows (DKIM and Return-Path)"),
-                "in Postmark, request approval of the account: until then it only delivers to addresses of your own domain".to_owned(),
-            ],
-            Provider::Resend => vec![format!("in Resend, add the domain `{domain}` and create the DNS records it shows (SPF and DKIM)")],
+    /// What a person does once before these emails arrive. Rondine can't see whether it is done. `region` is the target's.
+    pub fn to_do(&self, own: Option<&str>, region: &str) -> Vec<String> {
+        let Some(domain) = self.from.as_ref().map(Address::domain) else { return Vec::new() };
+        let by = Sender::of(own);
+        if by == Sender::Ses {
+            return vec![
+                format!("in Amazon SES in {region}, verify the domain `{domain}` or its parent, by creating the CNAME records it shows"),
+                format!("in Amazon SES in {region}, request production access: until then it only delivers to verified addresses, 200 emails a day"),
+            ];
         }
+        let mut all = vec![
+            format!("in Cloudflare, onboard the domain `{domain}` under Email Service > Email Sending. It has to use Cloudflare's DNS"),
+            "in Cloudflare, have the Workers Paid plan: without it, only addresses that were verified in the account get emails".to_owned(),
+        ];
+        if by.needs_key() {
+            all.push("in Cloudflare, create an API token with the permission Email Sending Edit for this account only: it is the mailer's key".to_owned());
+        }
+        all
     }
 }
 
-/// Whether a setting works without the mailer's key.
-pub(crate) fn keyless(setting: &str) -> bool {
-    setting == Setting::DEFAULT
+/// Whether a mailer with this setting works without its key on a target of this provider.
+pub fn keyless(setting: &str, provider: &str) -> bool {
+    provider == "local" || setting == Setting::DEFAULT || !Sender::of(own_service(provider)).needs_key()
+}
+
+/// The addresses in these settings: what the app's identity has to be allowed to send from.
+pub fn senders<'a>(settings: impl IntoIterator<Item = &'a str>) -> Vec<String> {
+    let mut all: Vec<String> = settings.into_iter().filter_map(|s| Some(Setting::parse(s).ok()?.from?.email().to_owned())).collect();
+    all.sort();
+    all.dedup();
+    all
 }
 
 /// A mailer the app declared.
@@ -327,8 +373,6 @@ pub struct EmailInfo {
     pub var: &'static str,
     /// The secret with the provider's key, if nothing but mailers uses it.
     pub key: Option<&'static str>,
-    /// Whether it has a key at all.
-    pub has_key: bool,
 }
 
 /// An email that a local target kept instead of sending it.
@@ -337,9 +381,6 @@ pub struct Kept {
     /// What `send()` returned.
     pub message: String,
     pub at: Timestamp,
-    /// Whether an earlier email of the same mailer has the same [`Email::id`]. A provider that knows IDs wouldn't send
-    /// this one; the others would.
-    pub repeated: bool,
     pub email: Email,
 }
 
@@ -382,7 +423,6 @@ mod tests {
             assert!(text == " " || file(text, "text/plain").check().is_err(), "{text:?}");
             assert!(file("a.txt", text).check().is_err() && file("a.txt", "text/plain\r\nx: y").check().is_err());
             assert!(Email { attachments: vec![Attachment::new("a", "image/png", "x").inline(text)], ..email() }.check().is_err());
-            assert!(Email { id: Some(text.into()), ..email() }.check().is_err());
         }
         for good in ["ada+tag@example.com", "o'neil@mail.example.co.uk", "a.b_c-d@xn--bcher-kva.example"] {
             assert!(Email { to: vec![good.into()], ..email() }.check().is_ok(), "{good}");
@@ -409,26 +449,44 @@ mod tests {
         assert_eq!(kind(file(4 * 1024 * 1024)), Err(ErrorKind::LimitExceeded));
         assert_eq!(kind(Email { text: Some(String::new()), ..email() }), Err(ErrorKind::Invalid));
         assert_eq!(kind(Email { to: vec![], ..email() }), Err(ErrorKind::Invalid));
+        assert_eq!(kind(Email { reply_to: many(2), ..email() }), Err(ErrorKind::Invalid));
+        assert_eq!(kind(Email { attachments: vec![Attachment::new("a", "text/plain", "x"); 33], ..email() }), Err(ErrorKind::LimitExceeded));
     }
 
     #[test]
     fn settings() {
-        let s = |t: &str| Setting::parse(t).unwrap();
-        assert_eq!(s("local"), Setting { provider: Provider::Local, from: None });
-        assert_eq!(s("postmark:Acme <orders@acme.com>"), Setting { provider: Provider::Postmark, from: Some(Address::named("Acme", "orders@acme.com")) });
-        assert_eq!(s("resend:orders@acme.com").from.unwrap().to_string(), "orders@acme.com");
-        assert!(s("resend:orders@mail.acme.com").to_do()[0].contains("`mail.acme.com`"));
-        for wrong in ["", "postmark", "postmark:", "orders@acme.com", "smtp:orders@acme.com", "local:", "resend:Acme", "resend:Acme <orders@acme.com", "resend:a@acme.com, b@acme.com", "resend:A\nB <a@acme.com>"] {
+        let s = |t: &str| Setting::parse(t).unwrap().from;
+        assert_eq!(s("local"), None);
+        assert_eq!(s("Acme <orders@acme.com>"), Some(Address::named("Acme", "orders@acme.com")));
+        assert_eq!(s("orders@acme.com"), Some("orders@acme.com".into()));
+        assert_eq!(s("Acme: orders <orders@acme.com>").unwrap().name(), Some("Acme: orders"));
+        for wrong in ["", "Acme", "ses:orders@acme.com", "Acme <orders@acme.com", "a@acme.com, b@acme.com", "A\nB <a@acme.com>"] {
             let e = Setting::parse(wrong).unwrap_err();
-            assert!(!e.contains("orders@acme.com\"") && !e.contains("b@acme.com"), "{e}");
+            assert!(!e.contains("ses:orders") && !e.contains("b@acme.com"), "{e}");
         }
     }
 
     #[test]
+    fn the_target_decides_who_sends() {
+        let by = |provider: &str| Sender::of(own_service(provider));
+        assert_eq!((by("aws"), by("cloudflare")), (Sender::Ses, Sender::Cloudflare));
+        for other in ["azure", "gcp", "server"] {
+            assert_eq!(by(other), Sender::CloudflareApi);
+        }
+        assert!(keyless("orders@acme.com", "aws") && keyless("orders@acme.com", "cloudflare") && keyless("orders@acme.com", "local") && keyless("local", "gcp"));
+        assert!(!keyless("orders@acme.com", "gcp"));
+        assert_eq!(senders(["A <b@acme.com>", "a@acme.com", "b@acme.com", "local"]), ["a@acme.com", "b@acme.com"]);
+        let steps = |p: &str| Setting::parse("orders@mail.acme.com").unwrap().to_do(own_service(p), "eu-west-1").join("\n");
+        assert!(steps("aws").contains("SES in eu-west-1, verify the domain `mail.acme.com`") && !steps("aws").contains("Cloudflare"));
+        assert!(!steps("cloudflare").contains("API token") && steps("gcp").contains("API token"));
+        assert!(is_account("0123456789abcdef0123456789abcdef") && !is_account("") && !is_account("0123456789abcdef0123456789abcde/"));
+    }
+
+    #[test]
     fn debug_output_is_empty_of_content() {
-        let e = Email { attachments: vec![Attachment::new("secret.txt", "text/plain", "abc")], html: Some("<b>private</b>".into()), id: Some("order-1".into()), ..email() };
+        let e = Email { attachments: vec![Attachment::new("secret.txt", "text/plain", "abc")], html: Some("<b>private</b>".into()), ..email() };
         let shown = format!("{e:?} {:?}", e.to);
-        for hidden in ["ada", "Hello", "Hi", "secret", "private", "order-1"] {
+        for hidden in ["ada", "Hello", "Hi", "secret", "private"] {
             assert!(!shown.contains(hidden), "{shown}");
         }
         assert_eq!(serde_json::from_str::<Email>(&serde_json::to_string(&e).unwrap()).unwrap(), e);

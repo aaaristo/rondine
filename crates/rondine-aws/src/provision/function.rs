@@ -508,6 +508,7 @@ mod tests {
             jobs: vec![],
             pieces: vec![],
             models: vec![],
+            emails: vec![],
         };
         let n = Names::new(&t);
         let env = function_env(&t, &n, &m, "111", &BTreeMap::new(), None);

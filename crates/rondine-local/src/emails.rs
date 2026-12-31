@@ -23,12 +23,9 @@ impl Outbox for LocalOutbox {
         email.check()?;
         let message = format!("local-{:032x}", u128::from_le_bytes(random_bytes::<16>()));
         let conn = lock(&self.db);
-        let repeated: bool = conn
-            .query_row("SELECT EXISTS (SELECT 1 FROM emails WHERE mailer = ?1 AND id = ?2)", params![email.mailer, email.id], |r| r.get(0))
-            .map_err(sql)?;
         conn.execute(
-            "INSERT INTO emails (message, sent_at, mailer, id, repeated, body) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-            params![message, self.clock.now().as_millis(), email.mailer, email.id, repeated, serde_json::to_string(&email)?],
+            "INSERT INTO emails (message, sent_at, body) VALUES (?1, ?2, ?3)",
+            params![message, self.clock.now().as_millis(), serde_json::to_string(&email)?],
         )
         .map_err(sql)?;
         conn.execute("DELETE FROM emails WHERE seq <= (SELECT MAX(seq) FROM emails) - ?1", params![KEEP]).map_err(sql)?;
@@ -36,19 +33,19 @@ impl Outbox for LocalOutbox {
     }
 }
 
-type Row = (String, i64, bool, String);
+type Row = (String, i64, String);
 
-fn kept((message, at, repeated, body): Row) -> Result<Kept> {
+fn kept((message, at, body): Row) -> Result<Kept> {
     let email = serde_json::from_str(&body).map_err(|_| Error::internal("a kept email can't be read; `rondine start --fresh` deletes the local data"))?;
-    Ok(Kept { message, at: Timestamp::from_millis(at), repeated, email })
+    Ok(Kept { message, at: Timestamp::from_millis(at), email })
 }
 
 impl LocalOutbox {
     /// Newest first.
     pub fn newest(&self, limit: u32) -> Result<Vec<Kept>> {
         let conn = lock(&self.db);
-        let mut stmt = conn.prepare("SELECT message, sent_at, repeated, body FROM emails ORDER BY seq DESC LIMIT ?1").map_err(sql)?;
-        let rows = stmt.query_map(params![limit], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))).map_err(sql)?;
+        let mut stmt = conn.prepare("SELECT message, sent_at, body FROM emails ORDER BY seq DESC LIMIT ?1").map_err(sql)?;
+        let rows = stmt.query_map(params![limit], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).map_err(sql)?;
         rows.map(|r| kept(r.map_err(sql)?)).collect()
     }
 
@@ -61,7 +58,7 @@ impl LocalOutbox {
 
     fn get(&self, message: &str) -> Result<Option<Kept>> {
         let row: Option<Row> = lock(&self.db)
-            .query_row("SELECT message, sent_at, repeated, body FROM emails WHERE message = ?1", params![message], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+            .query_row("SELECT message, sent_at, body FROM emails WHERE message = ?1", params![message], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
             .optional()
             .map_err(sql)?;
         row.map(kept).transpose()
@@ -147,14 +144,11 @@ fn people(all: &[Address]) -> String {
     all.iter().map(|a| escape(&a.to_string())).collect::<Vec<_>>().join(", ")
 }
 
-const REPEATED: &str = "sent again with the same ID";
-
 fn list(all: &[Kept]) -> String {
     let rows: String = all
         .iter()
         .map(|k| {
-            let again = if k.repeated { format!(" <span class=\"note\">({REPEATED})</span>") } else { String::new() };
-            format!("<tr><td>{}<td>{}<td><a href=\"{PAGE}/{}\">{}</a>{again}<td>{}", k.at, people(&k.email.to), k.message, escape(&k.email.subject), escape(&k.email.mailer))
+            format!("<tr><td>{}<td>{}<td><a href=\"{PAGE}/{}\">{}</a><td>{}", k.at, people(&k.email.to), k.message, escape(&k.email.subject), escape(&k.email.mailer))
         })
         .collect();
     let body = if all.is_empty() { "<p>None yet. Reload this page after the app has sent one.".to_owned() } else { format!("<table><tr><th>Time<th>To<th>Subject<th>Mailer{rows}</table>") };
@@ -164,9 +158,8 @@ fn list(all: &[Kept]) -> String {
 fn one(k: &Kept) -> String {
     let e = &k.email;
     let from = e.from.as_ref().map_or_else(|| "<span class=\"note\">set by each environment</span>".to_owned(), |a| escape(&a.to_string()));
-    let id = e.id.as_deref().map(|id| escape(id) + if k.repeated { " (sent again with the same ID)" } else { "" }).unwrap_or_default();
     let files: Vec<String> = e.attachments.iter().enumerate().map(|(i, a)| format!("<a href=\"{PAGE}/{}/{i}\">{}</a> ({}, {} bytes)", k.message, escape(a.name()), escape(a.media_type()), a.bytes().len())).collect();
-    let rows: String = [("From", from), ("To", people(&e.to)), ("Cc", people(&e.cc)), ("Bcc", people(&e.bcc)), ("Reply to", people(&e.reply_to)), ("Time", k.at.to_string()), ("Mailer", escape(&e.mailer)), ("ID", id), ("Files", files.join("<br>"))]
+    let rows: String = [("From", from), ("To", people(&e.to)), ("Cc", people(&e.cc)), ("Bcc", people(&e.bcc)), ("Reply to", people(&e.reply_to)), ("Time", k.at.to_string()), ("Mailer", escape(&e.mailer)), ("Files", files.join("<br>"))]
         .into_iter()
         .filter(|(_, v)| !v.is_empty())
         .map(|(n, v)| format!("<tr><th>{n}<td>{v}"))

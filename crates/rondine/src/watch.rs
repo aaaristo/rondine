@@ -471,6 +471,9 @@ impl Platform for Watch {
     fn outbox(&self) -> Option<Arc<dyn crate::email::Outbox>> {
         self.platform.outbox()
     }
+    fn email_service(&self) -> Option<&'static str> {
+        self.platform.email_service()
+    }
     fn region(&self) -> &str {
         self.platform.region()
     }

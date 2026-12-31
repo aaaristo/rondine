@@ -6,13 +6,14 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 readme.workspace = true
-keywords = ["email", "postmark", "resend", "serverless", "multi-cloud"]
+keywords = ["email", "ses", "cloudflare", "serverless", "multi-cloud"]
 categories = ["email", "web-programming"]
 rust-version.workspace = true
 
 [dependencies]
 rondine.workspace = true
 serde_json.workspace = true
+base64.workspace = true
 
 [dev-dependencies]
 # without a version, so that publishing doesn't need it

@@ -374,13 +374,13 @@ Start it with `ctx.job(clean).start_plan(id, clean.input(&options).file_in("in.c
 In tests: `rt.drain_jobs().await?`, `rt.kill_jobs()`, and `rt.tick(rondine_jobs::SCHEDULE).await?`.
 
 **Email:** use the crate `rondine-email` (`use rondine_email::prelude::*;`), never an SMTP library or a provider's API.
-`const RECEIPTS: Mailer = Mailer::new("receipts").key("EMAIL_KEY");`, registered with `.mailers([RECEIPTS])`, all in one call;
+`const RECEIPTS: Mailer = Mailer::new("receipts");`, registered with `.mailers([RECEIPTS])`, all in one call;
 `ctx.email(RECEIPTS).to((name, address)).subject(..).text(..).html(..).attach(Attachment::new("a.pdf", "application/pdf", bytes))
-.id("receipt-17").send().await?`. The provider and the sender's address belong in the deploy crate:
-`Env::new().var("EMAIL_RECEIPTS", "postmark:Acme <orders@acme.com>").secret("EMAIL_KEY")`, or `resend:`. A local target needs
-neither and sends nothing: see `/_rondine/emails`, and `rt.emails()?` in tests.
-- Always set `.id(..)`, the same for each attempt. Resend then doesn't send it twice; Postmark ignores it, so there use a
-  workflow step with `.at_most_once()` for an email that must not arrive twice.
+.send().await?`. The sender's address belongs in the deploy crate:
+`Env::new().var("EMAIL_RECEIPTS", "Acme <orders@acme.com>")`. AWS then sends with Amazon SES and Cloudflare with its own service, both
+without a key; Azure, Google Cloud and servers with Cloudflare too, which needs `.var("EMAIL_CLOUDFLARE_ACCOUNT", id).secret("EMAIL_KEY")`.
+A local target needs nothing and sends nothing: see `/_rondine/emails`, and `rt.emails()?` in tests.
+- An email can arrive twice if a handler runs again. For one that must not, use a workflow step with `.at_most_once()`.
 - Send from a message handler or a workflow step, not from an endpoint: a provider can take 20 seconds.
 - Escape users' input in the HTML. Don't log addresses.
 

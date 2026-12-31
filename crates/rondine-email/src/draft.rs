@@ -1,6 +1,6 @@
 use crate::provider;
 use crate::{Address, Attachment, Mailer};
-use rondine::email::{Email, Provider, Setting};
+use rondine::email::{Email, Sender, Setting};
 use rondine::{Ctx, Error, Result};
 
 /// An email being written: [`EmailCtx::email`](crate::EmailCtx::email) starts it and [`send`](Draft::send) sends it.
@@ -39,7 +39,7 @@ impl Draft {
         self.email.bcc.push(address.into());
         self
     }
-    /// Where answers go, if not to the sender.
+    /// Where answers go, if not to the sender. Only one address.
     pub fn reply_to(mut self, address: impl Into<Address>) -> Self {
         self.email.reply_to.push(address.into());
         self
@@ -63,15 +63,8 @@ impl Draft {
         self.email.attachments.push(file);
         self
     }
-    /// The same for every attempt to send this email and different for every other one, such as `receipt-17`, or `s.key()`
-    /// in a workflow step. A provider that knows IDs doesn't send it twice: Resend for 24 hours, if everything else
-    /// in the email is the same as well. Postmark ignores it (see the [crate]).
-    pub fn id(mut self, id: impl Into<String>) -> Self {
-        self.email.id = Some(id.into());
-        self
-    }
 
-    /// Hands the email to the provider of this environment, or keeps it on a local target.
+    /// Hands the email to the provider of this target, or keeps it on a local target.
     pub async fn send(self) -> Result<Sent> {
         let Draft { ctx, mailer, mut email } = self;
         let var = mailer.var();
@@ -80,10 +73,10 @@ impl Draft {
         email.from = setting.from;
         email.check()?;
         let started = ctx.now();
-        let message = match (ctx.platform().outbox(), setting.provider) {
+        let message = match (ctx.platform().outbox(), &email.from) {
             (Some(outbox), _) => outbox.keep(email)?,
-            (None, Provider::Local) => return Err(Error::internal(format!("`{var}` is not set on this target, so nobody sends the emails of `{}`", mailer.name))),
-            (None, by) => provider::send(&ctx, mailer, by, &email).await?,
+            (None, None) => return Err(Error::internal(format!("`{var}` is not set on this target, so nobody sends the emails of `{}`", mailer.name))),
+            (None, Some(_)) => provider::send(&ctx, mailer, Sender::of(ctx.platform().email_service()), &email).await?,
         };
         let ms = ctx.now().as_millis() - started.as_millis();
         rondine::debug!(ctx, "email sent", mailer = mailer.name, message = message, ms = ms);

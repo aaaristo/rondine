@@ -349,27 +349,30 @@ fn models_of_a_cloud_only_work_there() {
 #[test]
 fn every_cloud_target_has_somebody_to_send_emails() {
     use rondine::email::EmailInfo;
-    let info = |key: bool| EmailInfo { var: "EMAIL_RECEIPTS", key: key.then_some("KEY"), has_key: key };
-    let app = App::new("shop").var_or("EMAIL_RECEIPTS", "local").secret("KEY").email_info(info(true));
+    let app = App::new("shop").var_or("EMAIL_RECEIPTS", "local").var_or("EMAIL_CLOUDFLARE_ACCOUNT", "none").secret("KEY").email_info(EmailInfo { var: "EMAIL_RECEIPTS", key: Some("KEY") });
     let aws = aws::target("aws-eu").account("1").region("eu-west-1");
     let errs = |app: &App, env: Env| check(&app.manifest(), &Environments::new().env("test", env));
     let none = Vec::<String>::new();
 
     // a local target keeps them: no key, whatever is set
     assert_eq!(errs(&app, Env::new().target(local::target())), none);
-    assert_eq!(errs(&app, Env::new().target(local::target()).var("EMAIL_RECEIPTS", "postmark:orders@acme.com")), none);
+    assert_eq!(errs(&app, Env::new().target(local::target()).var("EMAIL_RECEIPTS", "orders@acme.com")), none);
 
     let missing = errs(&app, Env::new().target(&aws));
     assert!(missing.len() == 1 && missing[0].contains("target `aws-eu` has nobody to send emails"), "{missing:?}");
     let by = |s: &str| Env::new().target(&aws).var("EMAIL_RECEIPTS", s);
-    assert!(errs(&app, by("postmark:Acme <orders@acme.com>")).join("\n").contains("does not provide the secret `KEY`"));
-    assert_eq!(errs(&app, by("postmark:Acme <orders@acme.com>").secret("KEY")), none);
-    assert_eq!(errs(&app, Env::new().target(aws.clone().var("EMAIL_RECEIPTS", "resend:orders@acme.com")).secret("KEY")), none);
-    assert!(errs(&app, by("smtp:orders@acme.com").secret("KEY"))[0].contains("not `postmark` or `resend`"));
-    assert!(errs(&app, by("resend:Acme").secret("KEY"))[0].contains("has no `@`"));
+    assert!(errs(&app, by("ses:orders@acme.com"))[0].contains("the sender's address is not valid"));
+    assert!(errs(&app, by("Acme"))[0].contains("has no `@`"));
 
-    let keyless = App::new("shop").var_or("EMAIL_RECEIPTS", "local").email_info(info(false));
-    assert!(errs(&keyless, by("resend:orders@acme.com"))[0].contains("names a provider that needs a key"));
+    // the cloud's own service needs no key; Cloudflare elsewhere needs one, and an account
+    let edge = cloudflare::target("edge").account("1");
+    let gcp = gcp::target("gcp").project("p").region("us-central1");
+    assert_eq!(errs(&app, by("Acme <orders@acme.com>")), none);
+    let default = || Env::new().var("EMAIL_RECEIPTS", "Acme <orders@acme.com>");
+    assert_eq!(errs(&app, default().target(edge)), none);
+    let e = errs(&app, default().target(&gcp)).join("\n");
+    assert!(e.contains("`EMAIL_CLOUDFLARE_ACCOUNT` is not the ID of an account") && e.contains("does not provide the secret `KEY`"), "{e}");
+    assert_eq!(errs(&app, default().target(&gcp).var("EMAIL_CLOUDFLARE_ACCOUNT", "0123456789abcdef0123456789abcdef").secret("KEY")), none);
 }
 
 #[test]

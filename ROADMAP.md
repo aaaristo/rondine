@@ -56,9 +56,9 @@ among hundreds.
 
 ## 5. Email
 
-The crate `rondine-email` sends email with Postmark or Resend on every cloud. Next are Amazon SES on AWS and
-Cloudflare Email Sending on Cloudflare, both without a key. Google Cloud has no such service, and Microsoft ends Azure's in 2028, so
-Cloudflare is also the default there, with an API token. The [design](docs/design/email.md) has the details.
+The crate `rondine-email` sends email: with Amazon SES on AWS, and with Cloudflare Email Sending everywhere else.
+Next, `rondine preview` could check whether the domain is verified and SES is out of its sandbox. The
+[design](docs/design/email.md) has the details.
 
 ## 6. Custom domains
 

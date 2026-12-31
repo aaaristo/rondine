@@ -13,7 +13,7 @@
 //! wrangler on a free port with an isolated `HOME` and fresh local state, and drives it over
 //! HTTP. The process group is killed when the test ends, even on failure.
 
-use rondine_cloudflare::provision::{build, script, ManifestSpec, TargetSpec, Tools};
+use rondine_cloudflare::provision::{build, script, EmailSpec, ManifestSpec, TargetSpec, Tools, VarSpec};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -145,9 +145,16 @@ async fn conformance_in_local_workerd() {
     let (wd, t) = (worker_dir.clone(), tools.clone());
     let target_dir = root.join("target/rondine-cloudflare-worker");
     tokio::task::spawn_blocking(move || build::build_worker(&wd, &target_dir, &t)).await.unwrap().expect("build the test Worker");
-    let manifest = ManifestSpec::from_manifest(&rondine_conformance::app().manifest()).unwrap();
+    let mut manifest = ManifestSpec::from_manifest(&rondine_conformance::app().manifest()).unwrap();
     let (telemetry, exported) = telemetry_service();
-    let toml = script::wrangler_toml(&target(&telemetry), &manifest, "build/index.js", None).unwrap();
+    let mut target = target(&telemetry);
+    // local workerd only keeps the emails; `EMAIL_OTHER` isn't one of the app's, so the binding doesn't allow its address
+    for (var, from) in [("EMAIL_RECEIPTS", "Acme <orders@acme.com>"), ("EMAIL_OTHER", "other@acme.com")] {
+        manifest.vars.push(VarSpec { name: var.into(), default: Some(from.into()) });
+    }
+    manifest.emails.push(EmailSpec { var: "EMAIL_RECEIPTS".into() });
+    target.vars.insert("EMAIL_RECEIPTS".into(), "Acme <orders@acme.com>".into());
+    let toml = script::wrangler_toml(&target, &manifest, "build/index.js", None).unwrap();
     std::fs::write(worker_dir.join("wrangler.toml"), toml).unwrap();
     std::fs::write(
         worker_dir.join(".dev.vars"),
@@ -184,6 +191,12 @@ async fn conformance_in_local_workerd() {
         assert!(passed.iter().any(|p| p == check), "{check} did not pass inside the Worker");
     }
     assert_eq!(passed.len(), 31);
+
+    // emails go through the binding, with the shapes it expects
+    let email = get_json(&http, &format!("{base}/__test/email")).await;
+    assert!(email["message"].as_str().is_some_and(|m| m.contains("@acme.com")), "{email}");
+    let refused = get_json(&http, &format!("{base}/__test/email?mailer=other")).await;
+    assert!(refused["kind"] == "Unavailable" && !refused["error"].as_str().unwrap().contains("other@acme.com"), "{refused}");
 
     // the app's router answers through the core
     let res = http.get(format!("{base}/nope")).send().await.unwrap();
