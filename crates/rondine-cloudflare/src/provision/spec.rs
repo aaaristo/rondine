@@ -61,6 +61,13 @@ pub struct ModelSpec {
     pub var: String,
 }
 
+/// Something the app sends emails for.
+#[derive(Debug, Clone, Deserialize)]
+pub struct EmailSpec {
+    /// The variable with its setting.
+    pub var: String,
+}
+
 /// A handler for new files in a bucket.
 #[derive(Debug, Clone, Deserialize)]
 pub struct UploadHandlerSpec {
@@ -92,6 +99,8 @@ pub struct ManifestSpec {
     #[serde(default)]
     pub models: Vec<ModelSpec>,
     #[serde(default)]
+    pub emails: Vec<EmailSpec>,
+    #[serde(default)]
     pub jobs: Vec<JobSpec>,
     /// The pieces of its fan-outs.
     #[serde(default)]
@@ -107,6 +116,12 @@ pub struct PieceSpec {
 pub use rondine::jobs::JobSpec;
 
 impl ManifestSpec {
+    /// The addresses that this target sends emails from by its cloud's own service.
+    pub(crate) fn senders(&self, vars: &std::collections::BTreeMap<String, String>) -> Vec<String> {
+        let setting = |e: &EmailSpec| vars.get(&e.var).or(self.vars.iter().find(|v| v.name == e.var).and_then(|v| v.default.as_ref())).cloned();
+        let settings: Vec<String> = self.emails.iter().filter_map(setting).collect();
+        rondine::email::senders(settings.iter().map(String::as_str))
+    }
     pub fn from_json(v: &serde_json::Value) -> rondine::Result<Self> {
         serde_json::from_value(v.clone()).map_err(|e| rondine::Error::invalid(format!("unexpected manifest: {e}")))
     }

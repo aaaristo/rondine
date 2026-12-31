@@ -120,7 +120,7 @@ impl Link {
             headers.insert(name, value);
         }
         // not with `ctx.fetch`: that follows redirects, and would take the key along
-        let req = FetchRequest { method: Method::POST, url, headers, body: message.to_string().into(), timeout: self.server.timeout, follow_redirects: false, service: None };
+        let req = FetchRequest { method: Method::POST, url, headers, body: message.to_string().into(), timeout: self.server.timeout, follow_redirects: false, service: None, confidential: false };
         // the reason may repeat the address, and is in the log of the request
         self.ctx.platform().fetch_stream(req).await.map_err(|e| match e.kind() {
             ErrorKind::Unavailable => self.unavailable("can't be reached"),

@@ -54,6 +54,9 @@ pub(super) fn preview_or_up(rt: &tokio::runtime::Runtime, p: &Project, d: &Value
             }
             plans.push((ctx, plan, *t, extend, missing));
         }
+        for line in super::emails::to_do(&release.manifest, env) {
+            println!("{line}");
+        }
         let Command::Up { yes, .. } = cmd else {
             println!("\napply exactly this with: rondine up {} --artifact {}", env.name, release.id);
             return Ok(());

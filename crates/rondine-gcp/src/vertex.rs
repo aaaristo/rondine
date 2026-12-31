@@ -44,7 +44,7 @@ mod tests {
     fn requests_go_to_the_chosen_location() {
         let b = Bindings { project: "p".into(), location: Some("europe-west1".into()), ..Default::default() };
         let send = |url: &str, b: &Bindings| {
-            let req = FetchRequest { method: Method::POST, url: url.into(), headers: HeaderMap::new(), body: "{}".into(), timeout: Duration::from_secs(1), follow_redirects: true, service: None };
+            let req = FetchRequest { method: Method::POST, url: url.into(), headers: HeaderMap::new(), body: "{}".into(), timeout: Duration::from_secs(1), follow_redirects: true, service: None, confidential: false };
             authorized(req, b, Some("t".into()))
         };
         let own = send("/endpoints/openapi/chat/completions", &b).unwrap();

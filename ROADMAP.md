@@ -58,7 +58,9 @@ next. The [design](docs/design/mcp.md) has the details.
 
 ## 5. Email
 
-One way to send email, with the provider chosen per environment: the cloud's own service, or another one.
+The crate `rondine-email` sends email: with Amazon SES on AWS, and with Cloudflare Email Sending everywhere else.
+Next, `rondine preview` could check whether the domain is verified and SES is out of its sandbox. The
+[design](docs/design/email.md) has the details.
 
 ## 6. Custom domains
 

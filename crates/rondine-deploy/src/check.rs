@@ -191,13 +191,16 @@ pub fn check(manifest: &Manifest, envs: &Environments) -> Vec<String> {
                 errs.push(p(format!("provides secret `{s}`, which the app does not declare")));
             }
         }
-        // each model's setting on each target
+        // the setting of each model and mailer on each target
         let mut chosen = Vec::new();
+        let setting_of = |t: &Target, var: &str| {
+            let default = manifest.vars.iter().find(|v| v.name == var).and_then(|v| v.default).unwrap_or_default();
+            let from_extension = vars_of(&manifest.app, name, env, t).into_iter().find(|(_, x, _)| x == var).map(|(_, _, v)| v);
+            t.vars().get(var).or(env.vars.get(var)).cloned().or(from_extension).unwrap_or_else(|| default.to_owned())
+        };
         for m in &manifest.models {
-            let default = manifest.vars.iter().find(|v| v.name == m.var).and_then(|v| v.default).unwrap_or_default();
             for t in &env.targets {
-                let from_extension = vars_of(&manifest.app, name, env, t).into_iter().find(|(_, var, _)| var == m.var).map(|(_, _, v)| v);
-                let setting = t.vars().get(m.var).or(env.vars.get(m.var)).cloned().or(from_extension).unwrap_or_else(|| default.to_owned());
+                let setting = setting_of(t, m.var);
                 if let Some(h) = rondine::hosted::parse(&setting).filter(|h| h.provider != t.provider()) {
                     errs.push(p(format!(
                         "`{}` is `{setting}`, but target `{}` has no `{}`: it is part of {}. Choose another model with `.var(\"{}\", ..)`, on the environment or on this target",
@@ -208,10 +211,37 @@ pub fn check(manifest: &Manifest, envs: &Environments) -> Vec<String> {
                         m.var
                     )));
                 }
-                chosen.push((setting, m.key));
+                chosen.push((rondine::hosted::parse(&setting).is_none(), m.key));
             }
         }
-        let unneeded = rondine::hosted::unneeded_keys(chosen.iter().map(|(s, k)| (s.as_str(), *k)));
+        for m in &manifest.emails {
+            for t in &env.targets {
+                use rondine::email::{is_account, keyless, own_service, Sender, Setting, ACCOUNT_VAR};
+                let setting = setting_of(t, m.var);
+                match Setting::parse(&setting) {
+                    Err(e) => errs.push(p(format!("`{}` on target `{}`: {e}", m.var, t.name()))),
+                    // it keeps them, whoever would send them
+                    Ok(_) if matches!(t, Target::Local(_)) => {}
+                    Ok(s) if s.from.is_none() => errs.push(p(format!(
+                        "target `{}` has nobody to send emails. Say the sender's address, such as `.var(\"{}\", \"Acme <orders@acme.com>\")`",
+                        t.name(),
+                        m.var
+                    ))),
+                    Ok(_) if Sender::of(own_service(t.provider())) == Sender::CloudflareApi && !is_account(&setting_of(t, ACCOUNT_VAR)) => {
+                        let e = p(format!(
+                            "target `{}` sends its emails with Cloudflare, but `{ACCOUNT_VAR}` is not the ID of an account (32 characters, on the account's page). Add `.var(\"{ACCOUNT_VAR}\", ..)`",
+                            t.name()
+                        ));
+                        if !errs.contains(&e) {
+                            errs.push(e);
+                        }
+                    }
+                    Ok(_) => {}
+                }
+                chosen.push((!keyless(&setting, t.provider()), m.key));
+            }
+        }
+        let unneeded = rondine::hosted::unneeded_keys(chosen.iter().copied());
         for s in manifest.secrets.iter().filter(|s| !unneeded.contains(&s.name)) {
             if !env.secrets.contains(s.name) {
                 errs.push(p(format!("does not provide the secret `{}` (add `.secret(\"{}\")`)", s.name, s.name)));

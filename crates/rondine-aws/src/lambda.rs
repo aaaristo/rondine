@@ -421,6 +421,7 @@ mod tests {
                 timeout: std::time::Duration::from_secs(1),
                 follow_redirects: false,
                 service: None,
+                confidential: false,
             };
             let Ok(lambda_runtime::FunctionResponse::BufferedResponse(v)) = invoke(&app, &ctx, &Bindings::default(), None, call_event(&req)).await else {
                 panic!("not a buffered answer")

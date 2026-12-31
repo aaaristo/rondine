@@ -3724,6 +3724,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "rondine-email"
+version = "0.0.15"
+dependencies = [
+ "base64 0.22.1",
+ "rondine",
+ "rondine-local",
+ "serde",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
 name = "rondine-fetch"
 version = "0.0.15"
 dependencies = [

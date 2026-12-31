@@ -85,6 +85,8 @@ impl LocalRuntime {
                         Some(res) => res,
                         None => cors.apply(self.hand_out_token(&raw)),
                     }
+                } else if raw.path == crate::emails::PAGE || raw.path.starts_with(&format!("{}/", crate::emails::PAGE)) {
+                    self.platform().outbox.page(&raw)
                 } else {
                     self.call(raw).await
                 }

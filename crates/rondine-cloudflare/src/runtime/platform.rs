@@ -3,7 +3,7 @@ use super::docs::PartitionDocs;
 use super::queues::CfQueues;
 use super::send::{send, SendWrapper};
 use super::worker_err;
-use crate::bindings::{Bindings, AI_BINDING, BINDINGS_VAR};
+use crate::bindings::{Bindings, AI_BINDING, BINDINGS_VAR, EMAIL_BINDING};
 use rondine::app::VarDescriptor;
 use rondine::fetch::{FetchRequest, FetchResponse, FetchStream};
 use rondine::http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
@@ -17,6 +17,7 @@ use rondine::{BoxFuture, Error, Platform, Result, Timestamp};
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
+use wasm_bindgen::prelude::*;
 use wasm_bindgen::JsCast;
 use worker::Env;
 
@@ -26,6 +27,7 @@ pub(crate) const INTERNAL_HOST: &str = "app.rondine.internal";
 
 /// Only names the model in messages: these requests never leave through `fetch`.
 const AI_ADDRESS: &str = "https://workers-ai.internal/";
+const EMAIL_ADDRESS: &str = "https://email-sending.internal/";
 
 /// What a request goes through.
 enum Via {
@@ -34,6 +36,8 @@ enum Via {
     Worker(worker::Fetcher),
     /// The Workers AI binding. The path is the model, the body what the model gets.
     Ai(js_sys::Object),
+    /// The Email Sending binding. The body is what it gets.
+    Email(js_sys::Object),
 }
 
 /// Outbound HTTP with the runtime's `fetch`: redirects followed, the whole exchange (headers
@@ -112,6 +116,7 @@ async fn start(req: FetchRequest, signal: worker::AbortSignal, via: Via) -> Resu
         Via::Worker(s) => s.fetch_request(request()?).await,
         Via::Internet => worker::Fetch::Request(request()?).send_with_signal(&signal).await,
         Via::Ai(ai) => run_model(&ai, &req).await,
+        Via::Email(sender) => send_email(&sender, &req).await,
     }
     .map_err(failed)?;
     let status = StatusCode::from_u16(res.status_code()).map_err(|e| Error::unavailable(format!("{what}: bad status: {e}")))?;
@@ -134,6 +139,30 @@ async fn run_model(ai: &js_sys::Object, req: &FetchRequest) -> worker::Result<wo
     let run: js_sys::Function = js_sys::Reflect::get(ai, &"run".into())?.dyn_into()?;
     let answer: js_sys::Promise = run.call3(ai, &model.into(), &input, &options)?.dyn_into()?;
     let res: worker::web_sys::Response = wasm_bindgen_futures::JsFuture::from(answer).await?.dyn_into()?;
+    Ok(res.into())
+}
+
+#[wasm_bindgen]
+extern "C" {
+    /// `env.EMAIL`. It can be a stub of another service, on which only `sender.send(..)` works: `send.call(sender, ..)` would call a
+    /// method named `call` there. What it returns can be awaited, but isn't always a `Promise`.
+    type Sender;
+    #[wasm_bindgen(method, catch)]
+    fn send(this: &Sender, message: &JsValue) -> std::result::Result<JsValue, JsValue>;
+}
+
+/// `env.EMAIL.send(message)`. What it throws becomes a 400 with only its code: its words can repeat an address.
+async fn send_email(sender: &js_sys::Object, req: &FetchRequest) -> worker::Result<worker::Response> {
+    let message = js_sys::JSON::parse(&String::from_utf8_lossy(&req.body))?;
+    let sent = async { wasm_bindgen_futures::JsFuture::from(js_sys::Promise::resolve(&sender.unchecked_ref::<Sender>().send(&message)?)).await };
+    let text = |of: &JsValue, name: &str| js_sys::Reflect::get(of, &name.into()).ok().and_then(|v| v.as_string());
+    let (status, answer) = match sent.await {
+        Ok(done) => (200, serde_json::json!({ "messageId": text(&done, "messageId") })),
+        // a wrong argument has no code
+        Err(e) => (400, serde_json::json!({ "code": text(&e, "code").or_else(|| text(&e, "name").filter(|n| n == "TypeError")) })),
+    };
+    // only the runtime's own response has a stream to read
+    let res: worker::web_sys::Response = worker::Response::from_json(&answer)?.with_status(status).into();
     Ok(res.into())
 }
 
@@ -247,8 +276,12 @@ impl CloudflarePlatform {
         if req.service.is_none() {
             return Ok(Via::Internet);
         }
-        let binding = js_sys::Reflect::get(&self.env, &AI_BINDING.into()).ok().and_then(|b| b.dyn_into().ok());
-        binding.map(Via::Ai).ok_or_else(|| Error::internal(format!("the script has no `{AI_BINDING}` binding; run `rondine up`")))
+        let (name, via): (_, fn(js_sys::Object) -> Via) = match req.service {
+            Some(rondine::email::CLOUDFLARE) => (EMAIL_BINDING, Via::Email),
+            _ => (AI_BINDING, Via::Ai),
+        };
+        let binding = js_sys::Reflect::get(&self.env, &name.into()).ok().and_then(|b| b.dyn_into().ok());
+        binding.map(via).ok_or_else(|| Error::internal(format!("the script has no `{name}` binding; run `rondine up`")))
     }
 }
 
@@ -261,14 +294,17 @@ impl Platform for CloudflarePlatform {
         let via = self.via(&req);
         Box::pin(send(async move { fetch_stream(req, via?).await }))
     }
-    /// Workers AI needs no credentials: the request goes through a binding that only this script has.
+    /// These need no credentials: the request goes through a binding that only this script has.
     fn authorize(&self, service: &str, mut req: FetchRequest) -> BoxFuture<'static, Result<FetchRequest>> {
-        let done = if service == "workers-ai" {
-            req.url = format!("{AI_ADDRESS}{}", req.url.trim_start_matches('/'));
-            Ok(req)
-        } else {
-            Err(Error::internal(format!("Cloudflare has no `{service}`")))
+        let address = match service {
+            "workers-ai" => Ok(AI_ADDRESS),
+            rondine::email::CLOUDFLARE => Ok(EMAIL_ADDRESS),
+            _ => Err(Error::internal(format!("Cloudflare has no `{service}`"))),
         };
+        let done = address.map(|a| {
+            req.url = format!("{a}{}", req.url.trim_start_matches('/'));
+            req
+        });
         Box::pin(async move { done })
     }
     /// `service:<binding>`: a service binding, which only this script has.
@@ -294,6 +330,9 @@ impl Platform for CloudflarePlatform {
     }
     fn jobs(&self) -> Option<Arc<dyn rondine::jobs::JobRunner>> {
         super::jobs::Containers::new(&self.env).map(|c| Arc::new(c) as Arc<dyn rondine::jobs::JobRunner>)
+    }
+    fn email_service(&self) -> Option<&'static str> {
+        Some(rondine::email::CLOUDFLARE)
     }
     fn region(&self) -> &str {
         &self.bindings.region

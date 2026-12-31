@@ -98,21 +98,23 @@ fn local_secrets(p: &Project) -> BTreeMap<String, String> {
     std::fs::read_to_string(local_secrets_path(p)).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default()
 }
 
-/// The manifest without the keys of models that this environment doesn't use, because its cloud hosts the
-/// ones it chose. One that it provides anyway stays.
+/// The manifest without the keys of models and mailers that this environment doesn't use, because its cloud hosts the
+/// ones it chose, or because it keeps its emails. One that it provides anyway stays.
 pub(super) fn without_unneeded_keys(mut manifest: Value, env: &Env<'_>) -> Value {
     let list = |k: &str| manifest[k].as_array().cloned().unwrap_or_default();
     let (vars, provided) = (list("vars"), env.json["secrets"].as_array().cloned().unwrap_or_default());
-    let mut chosen: Vec<(String, Option<String>)> = Vec::new();
-    for m in list("models") {
+    let mut chosen: Vec<(bool, Option<String>)> = Vec::new();
+    let (models, emails) = (list("models"), list("emails"));
+    for (m, email) in models.iter().map(|m| (m, false)).chain(emails.iter().map(|m| (m, true))) {
         let var = m["var"].as_str().unwrap_or_default();
         let default = vars.iter().find(|v| v["name"] == var).and_then(|v| v["default"].as_str()).unwrap_or_default();
         for t in &env.targets {
             let setting = target_var(env, t, var).or(env.json["vars"][var].as_str()).unwrap_or(default);
-            chosen.push((setting.to_owned(), m["key"].as_str().map(str::to_owned)));
+            let keyless = if email { rondine::email::keyless(setting, t["provider"].as_str().unwrap_or_default()) } else { rondine::hosted::parse(setting).is_some() };
+            chosen.push((!keyless, m["key"].as_str().map(str::to_owned)));
         }
     }
-    let unneeded = rondine::hosted::unneeded_keys(chosen.iter().map(|(s, k)| (s.as_str(), k.as_deref())));
+    let unneeded = rondine::hosted::unneeded_keys(chosen.iter().map(|(needs, k)| (*needs, k.as_deref())));
     if let Some(secrets) = manifest["secrets"].as_array_mut() {
         secrets.retain(|s| provided.contains(&s["name"]) || !s["name"].as_str().is_some_and(|n| unneeded.contains(&n)));
     }

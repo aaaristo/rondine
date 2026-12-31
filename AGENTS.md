@@ -6,9 +6,8 @@ the last section too.
 
 ## Rules
 
-1. The app crate depends on `rondine` and `serde`, `rondine-workflows`, `rondine-jobs`, `rondine-models`, `rondine-sandbox`
-   or `rondine-mcp` if it uses those, plus pure-logic
-   crates if needed. Never add a
+1. The app crate depends on `rondine` and `serde`, `rondine-workflows`, `rondine-jobs`, `rondine-models`, `rondine-sandbox`,
+   `rondine-mcp` or `rondine-email` if it uses those, plus pure-logic crates if needed. Never add a
    cloud SDK, a web framework, an HTTP client or `tokio` to it. `tokio` and `rondine-local` are
    dev-dependencies, for tests.
 2. Register everything in `app()`. A handler or table that isn't registered does nothing.
@@ -397,6 +396,17 @@ with `.mcp([GITHUB])`, all in one call. `ctx.mcp(GITHUB).call("get_issue", json!
 - Only servers over HTTP, and only with a key of the app. There is no sign-in for each user yet.
 In tests: `LocalRuntime::builder(app).secret("GITHUB_TOKEN", "x").fetch_handler(..)` plays the server.
 
+**Email:** use the crate `rondine-email` (`use rondine_email::prelude::*;`), never an SMTP library or a provider's API.
+`const RECEIPTS: Mailer = Mailer::new("receipts");`, registered with `.mailers([RECEIPTS])`, all in one call;
+`ctx.email(RECEIPTS).to((name, address)).subject(..).text(..).html(..).attach(Attachment::new("a.pdf", "application/pdf", bytes))
+.send().await?`. The sender's address belongs in the deploy crate:
+`Env::new().var("EMAIL_RECEIPTS", "Acme <orders@acme.com>")`. AWS then sends with Amazon SES and Cloudflare with its own service, both
+without a key; Azure, Google Cloud and servers with Cloudflare too, which needs `.var("EMAIL_CLOUDFLARE_ACCOUNT", id).secret("EMAIL_KEY")`.
+A local target needs nothing and sends nothing: see `/_rondine/emails`, and `rt.emails()?` in tests.
+- An email can arrive twice if a handler runs again. For one that must not, use a workflow step with `.at_most_once()`.
+- Send from a message handler or a workflow step, not from an endpoint: a provider can take 20 seconds.
+- Escape users' input in the HTML. Don't log addresses.
+
 **Browsers (CORS):** if a website on another address calls the API, list it per environment in the
 deploy crate: `Env::new().allow_origins(["https://app.acme.com"])` (scheme, host and port only, no
 trailing `/`; `"*"` allows every website). Preflights, error responses and presigned URLs are covered:
@@ -457,6 +467,7 @@ of message delay, 14 minutes for a schedule or stream. All of them:
 - **Old values in change handlers.** You get the latest version, and quick intermediate versions can
   be skipped. Act on the current state.
 - **WebSockets.** Use `Sse` for server-to-client updates.
+- **Receiving email, email templates and newsletters.**
 - **Middleware.** To know the user, take a `User` (see "User sign-in"). Check other credentials in the handler;
   `examples/orders` has a webhook that does.
 - **Roles, sign-in pages, accounts, passwords and session cookies.** The OpenID Connect service has the accounts and the

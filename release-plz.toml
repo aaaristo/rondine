@@ -17,5 +17,5 @@ git_tag_name = "v{{ version }}"
 changelog_include = [
   "rondine-macros", "rondine-fetch", "rondine-conformance", "rondine-deploy", "rondine-local",
   "rondine-aws", "rondine-azure", "rondine-gcp", "rondine-cloudflare", "rondine-workflows", "rondine-cli",
-  "rondine-models", "rondine-jobs", "rondine-sandbox", "rondine-mcp",
+  "rondine-models", "rondine-jobs", "rondine-sandbox", "rondine-mcp", "rondine-email",
 ]
