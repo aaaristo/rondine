@@ -25,9 +25,9 @@ use crate::cosmos::{Cosmos, Scope, Written};
 use crate::util::{hex, now, sha256_hex, unhex};
 use async_trait::async_trait;
 use rondine::entity::{Hlc, IndexKey, Meta};
-use rondine::limits::{MAX_BATCH_OPS, MAX_DOC_BYTES, TOMBSTONE_TTL};
+use rondine::limits::{MAX_DOC_BYTES, TOMBSTONE_TTL};
 use rondine::store::{
-    Condition, DocStore, FieldTest, Live, PatchOp, QueryPage, QueryRequest, ReplicatedWrite, StoredDoc, WriteKind, WriteOp,
+    BatchSize, Condition, DocStore, FieldTest, Live, PatchOp, QueryPage, QueryRequest, ReplicatedWrite, StoredDoc, WriteKind, WriteOp,
 };
 use rondine::{Error, Result, SortKey, Timestamp};
 use serde_json::{json, Map, Value};
@@ -576,9 +576,6 @@ impl DocStore for CosmosDocStore {
     }
 
     async fn batch(&self, ops: Vec<WriteOp>) -> Result<Vec<Meta>> {
-        if ops.len() > MAX_BATCH_OPS {
-            return Err(Error::limit_exceeded(format!("batch has {} operations, the limit is {MAX_BATCH_OPS}", ops.len())));
-        }
         let Some(first) = ops.first() else { return Ok(Vec::new()) };
         if ops.iter().any(|o| o.table != first.table || o.pk != first.pk) {
             return Err(Error::invalid("a batch must stay within one partition of one table"));
@@ -607,6 +604,7 @@ impl DocStore for CosmosDocStore {
             let mut metas = Vec::with_capacity(ops.len());
             let mut requests = Vec::new();
             let mut positions = Vec::new(); // request index → op index
+            let mut size = BatchSize::default();
             for (i, op) in ops.iter().enumerate() {
                 let current = existing.iter().find(|e| e["id"].as_str() == Some(ids[i].as_str()));
                 let live = current.filter(|e| is_live(e, now));
@@ -622,7 +620,9 @@ impl DocStore for CosmosDocStore {
                 }
                 let live = live.filter(|_| matches!(op.kind, WriteKind::Patch { .. }));
                 let live = live.map(|e| Live { body: e.get("body").cloned().unwrap_or_else(|| json!({})), indexes: index_keys(e), expires_at: expires_at(e) });
-                let item = self.item_for(&op.resolve(live)?, &meta, now)?;
+                let op = op.resolve(live)?;
+                size.add(&op)?;
+                let item = self.item_for(&op, &meta, now)?;
                 requests.push(match current.and_then(|c| c["_etag"].as_str()) {
                     Some(etag) => json!({ "operationType": "Replace", "id": ids[i], "ifMatch": etag, "resourceBody": item }),
                     None => json!({ "operationType": "Create", "resourceBody": item }),
@@ -708,6 +708,39 @@ impl DocStore for CosmosDocStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Whatever the keys look like, a batch that the portable limit allows fits into a request of 2 MiB.
+    #[test]
+    fn the_largest_batch_fits() {
+        let trace = Some(format!("00-{}-{}-01", "a".repeat(32), "b".repeat(16)));
+        for key in ["k".to_owned(), "k".repeat(1023), "\"".repeat(1023), "/".repeat(340), "é%".repeat(100)] {
+            for indexes in [0, 1, 5] {
+                for body in [json!({}), json!({ "text": "x".repeat(15_000) }), json!({ "text": "x".repeat(390_000) })] {
+                    let index = |i| IndexKey { index: format!("by_{i}"), pk: key.clone(), sk: key.clone() };
+                    let op = WriteOp {
+                        table: "t".into(),
+                        pk: key.clone(),
+                        sk: key.clone(),
+                        kind: WriteKind::Put(body),
+                        condition: Condition::None,
+                        indexes: (0..indexes).map(index).collect(),
+                        expires_at: Some(now() + TOMBSTONE_TTL),
+                        trace: trace.clone(),
+                    };
+                    let version = Hlc { millis: now().as_millis(), counter: u32::MAX };
+                    let meta = Meta { etag: String::new(), version, origin: "a-long-region-name".into(), updated_at: now(), deleted: false, trace: trace.clone() };
+                    let WriteKind::Put(body) = &op.kind else { unreachable!() };
+                    let item = build_item(&op.pk, &op.sk, Some(body), &meta, &op.indexes, op.expires_at, now()).unwrap();
+                    let etag = "\"0000d826-0000-0700-0000-6123456789ab\"";
+                    let request = json!({ "operationType": "Replace", "id": doc_id(&op.sk), "ifMatch": etag, "resourceBody": item });
+                    let one = serde_json::to_vec(&request).unwrap().len() + 1;
+                    let mut size = BatchSize::default();
+                    let n = (0..).take_while(|_| size.add(&op).is_ok()).count();
+                    assert!(n > 0 && n * one + 2 <= 2 * 1024 * 1024, "{n} operations of {one} bytes, key {}…, {indexes} indexes", &key[..1]);
+                }
+            }
+        }
+    }
 
     #[test]
     fn ids_are_valid_and_distinct() {

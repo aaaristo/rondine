@@ -28,8 +28,11 @@ pub const MAX_RESPONSE_DEADLINE: Duration = Duration::from_secs(225);
 pub const MAX_DOC_BYTES: usize = 400 * 1024;
 /// A partition key or sort key, in bytes (Cosmos DB `id` limit is 1023).
 pub const MAX_KEY_BYTES: usize = 1023;
-/// Operations in one atomic batch.
-pub const MAX_BATCH_OPS: usize = 25;
+/// Operations in one atomic batch (DynamoDB and Cosmos DB).
+pub const MAX_BATCH_OPS: usize = 100;
+/// All documents of one atomic batch as they are stored, with their keys and index entries (Cosmos DB takes
+/// requests of 2 MiB). See [`crate::store::BatchSize`].
+pub const MAX_BATCH_BYTES: usize = 2_000_000;
 /// Items per query page.
 pub const MAX_QUERY_LIMIT: usize = 1000;
 /// Items per query page when no limit is given.

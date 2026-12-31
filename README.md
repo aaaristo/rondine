@@ -306,7 +306,7 @@ an index or the TTL can't be patched (use `update` for those).
 
 ## Several changes at once
 
-A batch changes up to 25 documents of one partition. All of its operations happen, or none.
+A batch changes up to 100 documents of one partition, 2 MB in all. All of its operations happen, or none.
 An enum puts several kinds of documents in one table, so one batch can change them together:
 
 ```rust
@@ -987,7 +987,8 @@ strictest value, and the core enforces it on every target. Your own machine has 
 | Partition or sort key | 1023 bytes | Azure Cosmos DB |
 | Changes in one patch | 8 | Azure Cosmos DB, with margin |
 | Keys in one `get_many` | 100 | AWS DynamoDB |
-| Operations in one batch | 25, within one partition | Rondine |
+| Operations in one batch | 100, within one partition | AWS DynamoDB, Azure Cosmos DB |
+| All documents of one batch | 2 MB, with their keys, their index entries and 0.5 KB of metadata each | Azure Cosmos DB |
 | Queue message | 64 KB | Azure Storage Queues |
 | Queue delivery delay | 15 minutes | AWS SQS |
 | Upload in one request, with a presigned URL | 100 MB | Cloudflare, Free and Pro plans |

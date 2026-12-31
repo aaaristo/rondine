@@ -183,7 +183,7 @@ async fn conformance_in_local_workerd() {
     for check in ["fan_out", "change_trace", "docs_patch", "docs_patch_concurrent", "docs_get_many", "blobs_range", "fetch_outbound", "docs_versions_monotonic"] {
         assert!(passed.iter().any(|p| p == check), "{check} did not pass inside the Worker");
     }
-    assert_eq!(passed.len(), 30);
+    assert_eq!(passed.len(), 31);
 
     // the app's router answers through the core
     let res = http.get(format!("{base}/nope")).send().await.unwrap();

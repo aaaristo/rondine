@@ -2,8 +2,8 @@ use crate::clock::Clock;
 use crate::db::{hex, lock, sql, unhex, Db};
 use async_trait::async_trait;
 use rondine::entity::{Hlc, Meta};
-use rondine::limits::{MAX_BATCH_OPS, TOMBSTONE_TTL};
-use rondine::store::{Condition, DocStore, Live, PatchOp, QueryPage, QueryRequest, ReplicatedWrite, StoredDoc, WriteKind, WriteOp};
+use rondine::limits::TOMBSTONE_TTL;
+use rondine::store::{BatchSize, Condition, DocStore, Live, PatchOp, QueryPage, QueryRequest, ReplicatedWrite, StoredDoc, WriteKind, WriteOp};
 use rondine::{Error, Result, SortKey, Timestamp};
 use rusqlite::types::Value as SqlValue;
 use rusqlite::{params, params_from_iter, OptionalExtension, Transaction};
@@ -370,9 +370,6 @@ impl DocStore for SqliteDocStore {
     }
 
     async fn batch(&self, ops: Vec<WriteOp>) -> Result<Vec<Meta>> {
-        if ops.len() > MAX_BATCH_OPS {
-            return Err(Error::limit_exceeded(format!("batch has {} operations, the limit is {MAX_BATCH_OPS}", ops.len())));
-        }
         if let Some(first) = ops.first() {
             if ops.iter().any(|o| o.table != first.table || o.pk != first.pk) {
                 return Err(Error::invalid("a batch must stay within one partition of one table"));
@@ -382,12 +379,14 @@ impl DocStore for SqliteDocStore {
         let mut conn = lock(&self.db);
         let tx = conn.transaction().map_err(sql)?;
         let mut metas = Vec::with_capacity(ops.len());
-        for op in &ops {
+        let mut size = BatchSize::default();
+        for mut op in ops {
             // an error drops `tx`, rolling everything back
-            metas.push(match &op.kind {
-                WriteKind::Patch { .. } => self.apply(&tx, &op.resolve(live(&tx, op, now)?)?, now)?,
-                _ => self.apply(&tx, op, now)?,
-            });
+            if matches!(op.kind, WriteKind::Patch { .. }) {
+                op = op.resolve(live(&tx, &op, now)?)?;
+            }
+            size.add(&op)?;
+            metas.push(self.apply(&tx, &op, now)?);
         }
         tx.commit().map_err(sql)?;
         Ok(metas)
