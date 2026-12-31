@@ -6,6 +6,7 @@ use crate::queue::SqliteQueue;
 use rondine::blob::BlobStore;
 use rondine::queue::QueueStore;
 use rondine::store::DocStore;
+use rondine::fan_out::{Outcome, PieceCall};
 use rondine::fetch::{FetchRequest, FetchResponse};
 use rondine::{BoxFuture, Error, Platform, Result, Timestamp};
 use std::collections::HashMap;
@@ -31,6 +32,7 @@ pub struct LocalPlatform {
     pub(crate) secrets_file: Option<PathBuf>,
     /// Answers `ctx.fetch` instead of the network (tests).
     pub(crate) fetch_handler: Option<FetchHandler>,
+    pub(crate) pieces: crate::pieces::LocalPieces,
     /// Other apps running in this process (tests).
     pub(crate) called_apps: HashMap<String, crate::LocalRuntime>,
     /// Gets the log lines instead of the terminal (tests).
@@ -130,6 +132,9 @@ impl Platform for LocalPlatform {
             }
             None => rondine_fetch::fetch_stream(req),
         }
+    }
+    fn run_piece(&self, call: PieceCall) -> BoxFuture<'static, Outcome> {
+        self.pieces.run(call)
     }
     fn call(&self, address: &str, req: FetchRequest) -> BoxFuture<'static, Result<FetchResponse>> {
         let app = address.strip_prefix("test:").and_then(|name| self.called_apps.get(name)).cloned();

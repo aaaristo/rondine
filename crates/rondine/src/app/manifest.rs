@@ -21,6 +21,8 @@ pub struct Manifest {
     pub message_handlers: Vec<MessageHandlerInfo>,
     pub upload_handlers: Vec<UploadHandlerInfo>,
     pub schedules: Vec<ScheduleInfo>,
+    /// What it runs in a fan-out.
+    pub pieces: Vec<PieceInfo>,
     pub vars: Vec<VarDescriptor>,
     pub secrets: Vec<SecretDescriptor>,
     pub jobs: Vec<crate::jobs::JobDescriptor>,
@@ -73,6 +75,13 @@ pub struct ScheduleInfo {
     pub run: RunPolicy,
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct PieceInfo {
+    pub name: &'static str,
+    /// Seconds.
+    pub timeout: u64,
+}
+
 impl App {
     pub fn manifest(&self) -> Manifest {
         Manifest {
@@ -112,6 +121,7 @@ impl App {
                     run: s.run,
                 })
                 .collect(),
+            pieces: self.pieces.iter().map(|p| PieceInfo { name: p.name, timeout: p.timeout.as_secs() }).collect(),
             vars: self.vars.clone(),
             secrets: self.secrets.clone(),
             jobs: self.jobs.iter().map(|j| j.info.clone()).collect(),

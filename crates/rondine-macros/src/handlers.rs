@@ -27,15 +27,19 @@ impl Parse for EndpointArgs {
             }
             input.parse::<Token![=]>()?;
             let secs: syn::LitInt = input.parse()?;
-            match secs.base10_parse::<u64>()? {
-                n @ 1..=225 => timeout = Some(n),
-                _ => return Err(Error::new_spanned(secs, "the timeout is 1 to 225 seconds, which is what every cloud allows")),
-            }
+            timeout = Some(timeout_secs(&secs)?);
             if !input.is_empty() {
                 return Err(input.error(expected));
             }
         }
         Ok(EndpointArgs { method, path, timeout })
+    }
+}
+
+fn timeout_secs(secs: &syn::LitInt) -> Result<u64> {
+    match secs.base10_parse::<u64>()? {
+        n @ 1..=225 => Ok(n),
+        _ => Err(Error::new_spanned(secs, "the timeout is 1 to 225 seconds, which is what every cloud allows")),
     }
 }
 
@@ -355,6 +359,37 @@ fn ok_type(func: &ItemFn, what: &str) -> Result<Type> {
     let wrong = format!("a {what} returns `Result<T>`");
     let syn::ReturnType::Type(_, ty) = &func.sig.output else { return Err(Error::new_spanned(&func.sig, &wrong)) };
     generic_of(ty, "Result").cloned().ok_or_else(|| Error::new_spanned(ty, wrong))
+}
+
+pub fn piece(attr: TokenStream, item: TokenStream) -> Result<TokenStream> {
+    let func: ItemFn = syn::parse2(item)?;
+    let tys = handler_args(&func, "piece")?;
+    two_args(&func, &tys, "piece", "input: YourInput")?;
+    let mut timeout = 25;
+    if !attr.is_empty() {
+        let nv: syn::MetaNameValue = syn::parse2(attr)?;
+        match (&nv.value, nv.path.is_ident("timeout")) {
+            (Expr::Lit(syn::ExprLit { lit: syn::Lit::Int(secs), .. }), true) => timeout = timeout_secs(secs)?,
+            _ => return Err(Error::new_spanned(nv, "expected `timeout = 60`, in seconds")),
+        }
+    }
+    let (ctx, input, output) = (&tys[0], &tys[1], ok_type(&func, "piece")?);
+    let name = &func.sig.ident;
+    let name_str = name.to_string();
+    let def = struct_and_call(&func);
+    Ok(quote! {
+        #def
+
+        impl ::rondine::fan_out::Piece for #name {
+            const NAME: &'static str = #name_str;
+            const TIMEOUT: u64 = #timeout;
+            type Input = #input;
+            type Output = #output;
+            fn run(ctx: #ctx, input: Self::Input) -> ::rondine::BoxFuture<'static, ::rondine::Result<Self::Output>> {
+                ::std::boxed::Box::pin(async move { #name::call(ctx, input).await.map_err(::std::convert::Into::into) })
+            }
+        }
+    })
 }
 
 pub fn workflow(attr: TokenStream, item: TokenStream) -> Result<TokenStream> {

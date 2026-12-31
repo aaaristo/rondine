@@ -506,6 +506,7 @@ mod tests {
             secrets: vec![SecretSpec { name: "WEBHOOK_TOKEN".into() }, SecretSpec { name: "STRIPE_KEY".into() }],
             calls: vec![],
             jobs: vec![],
+            pieces: vec![],
             models: vec![],
         };
         let n = Names::new(&t);

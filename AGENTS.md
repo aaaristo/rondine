@@ -317,6 +317,14 @@ can arrive twice: the called endpoint must be idempotent, for example by storing
 other app runs belongs in the deploy crate (`Env::callee`). `Env::private()` closes an app to
 everyone but its callers (on Azure with function keys, or `azure::target(..).app_registration("name")`). In tests use `LocalRuntime::builder(app).called_app("billing", other)`.
 
+**Many pieces at the same time:** `#[piece(timeout = 10)] async fn part(ctx: Ctx, input: In) -> Result<Out>`, registered with
+`App::piece(part)`; `ctx.fan_out(part, inputs).concurrency(32).await` gives a `Vec<Result<Out>>` in the order of the
+inputs. Use it to split work that needs more processors, memory or connections than one request has; for a few calls
+that only wait, use `futures::future::join_all`. At most 500 inputs, 32 at once (8 by default, for each fan-out and not
+for the app), 1 MiB per input and answer as JSON: put more in a bucket. Refused pieces are repeated by Rondine, failed
+ones never: only `ErrorKind::NotStarted` means that a piece certainly didn't run. No fan-out inside a piece. Memory is
+only a cache. In tests: `LocalRuntime::builder(app).on_piece(..)` and `.pieces_at_once(10)`.
+
 **Durable workflows:** for several steps that must all happen, or for waiting longer than 15 minutes, use the
 crate `rondine-workflows` (`use rondine_workflows::prelude::*;`) instead of status fields and schedules.
 `#[workflow] async fn checkout(wf: Wf, input: Order) -> Result<Receipt>`, registered with
@@ -384,7 +392,7 @@ must provide them: `Env::new().var("NAME", "value").secret("NAME")`. In tests, u
 **Responses:** `Json`, `Created`, `NoContent`, `Redirect`, `Sse`, `RawResponse`.
 **Errors:** endpoints return `ApiResult<T>`, other handlers `Result<T>`; `?` converts one into the
 other. Kinds: `NotFound`, `Conflict`, `PreconditionFailed`, `Invalid`, `LimitExceeded`,
-`Unavailable`, `Internal`.
+`Unavailable`, `Internal`, and `NotStarted` for a piece of a fan-out that never ran.
 
 ## Limits, enforced locally too
 

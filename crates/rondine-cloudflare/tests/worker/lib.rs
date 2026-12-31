@@ -120,6 +120,9 @@ impl Platform for TestPlatform {
     fn fetch_stream(&self, req: rondine::fetch::FetchRequest) -> BoxFuture<'static, Result<rondine::fetch::FetchStream>> {
         self.inner.fetch_stream(req)
     }
+    fn run_piece(&self, call: rondine::fan_out::PieceCall) -> BoxFuture<'static, rondine::fan_out::Outcome> {
+        self.inner.run_piece(call)
+    }
     fn blobs(&self) -> Arc<dyn BlobStore> {
         self.inner.blobs()
     }

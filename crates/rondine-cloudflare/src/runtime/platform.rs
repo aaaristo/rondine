@@ -174,6 +174,8 @@ pub struct CloudflarePlatform {
     blobs: Arc<R2Blobs>,
     queues: Arc<CfQueues>,
     var_defaults: Arc<HashMap<String, String>>,
+    /// Where the request comes from, such as `EU-`; empty if there is none.
+    near: String,
 }
 
 impl CloudflarePlatform {
@@ -199,12 +201,14 @@ impl CloudflarePlatform {
             env,
             bindings,
             var_defaults,
+            near: String::new(),
         }
     }
 
     /// The same platform with physical tables in another namespace (see [`Bindings::namespace`]).
     pub fn with_namespace(&self, namespace: &str) -> Self {
-        let p = Self::build(self.env.clone(), Arc::new(self.bindings.with_namespace(namespace)), self.var_defaults.clone());
+        let mut p = Self::build(self.env.clone(), Arc::new(self.bindings.with_namespace(namespace)), self.var_defaults.clone());
+        p.near.clone_from(&self.near);
         if let Some(origin) = self.blobs.fallback_origin() {
             p.blobs.set_fallback_origin(&origin);
         }
@@ -214,6 +218,12 @@ impl CloudflarePlatform {
     /// The same platform, with presigned URLs based at `url` when no `public_url` is bound.
     pub fn with_request_origin(self, url: &str) -> Self {
         self.blobs.set_fallback_origin(url);
+        self
+    }
+
+    /// The same platform, for a request from this continent.
+    pub fn with_continent(mut self, continent: Option<String>) -> Self {
+        self.near = continent.map(|c| format!("{c}-")).unwrap_or_default();
         self
     }
 
@@ -269,6 +279,9 @@ impl Platform for CloudflarePlatform {
             .and_then(|b| self.env.service(b).map_err(|e| Error::internal(format!("service binding `{b}`: {e}"))));
         req.url = format!("https://{INTERNAL_HOST}{}", req.url);
         Box::pin(send(async move { fetch(req, Via::Worker(service?)).await }))
+    }
+    fn run_piece(&self, call: rondine::fan_out::PieceCall) -> BoxFuture<'static, rondine::fan_out::Outcome> {
+        super::pieces::run(&self.env, &self.bindings.namespace, self.blobs.fallback_origin(), &self.near, self.random_u128(), call)
     }
     fn docs(&self) -> Arc<dyn DocStore> {
         self.docs.clone()

@@ -5,6 +5,7 @@
 use super::spec::{ManifestSpec, Names, TargetSpec};
 use crate::bindings::{
     bucket_binding, queue_binding, Bindings, QueueBinding, CHANGES_BINDING, DOCS_BINDING, INDEX_BINDING, JOBS_BINDING, JOB_CLASS, PARTITION_CLASS,
+    PIECES_BINDING, PIECE_CLASS,
 };
 use crate::cron::to_cloudflare_cron;
 use rondine::{Error, Result};
@@ -17,6 +18,9 @@ use std::collections::BTreeSet;
 pub const MIGRATION_TAG: &str = "rondine-v1";
 /// The one after it, for apps with jobs: it adds the class of their containers. An app keeps it from then on.
 pub const JOBS_TAG: &str = "rondine-v2-jobs";
+/// For apps with pieces of fan-outs, without jobs and with them.
+pub const PIECES_TAG: &str = "rondine-v2-pieces";
+pub const JOBS_AND_PIECES_TAG: &str = "rondine-v3-jobs-pieces";
 /// The migration `down --delete-data` applies before deleting the script: it deletes the
 /// class and with it every partition's data.
 pub const DELETED_TAG: &str = "rondine-deleted";
@@ -168,6 +172,9 @@ pub fn config_bindings(t: &TargetSpec, m: &ManifestSpec, index_db: Option<&str>,
     if !m.jobs.is_empty() {
         out.push(ScriptBinding::DurableObjectNamespace { name: JOBS_BINDING.into(), class_name: JOB_CLASS.into() });
     }
+    if !m.pieces.is_empty() {
+        out.push(ScriptBinding::DurableObjectNamespace { name: PIECES_BINDING.into(), class_name: PIECE_CLASS.into() });
+    }
     if let Some(index) = &rb.index {
         let id = index_db.ok_or_else(|| Error::internal("the D1 index database has no id yet"))?;
         out.push(ScriptBinding::D1 { name: index.clone(), database_id: id.to_owned() });
@@ -233,29 +240,53 @@ pub fn marker(t: &TargetSpec, code: &str, config: &str, locked: bool) -> ScriptB
     ScriptBinding::PlainText { name: DEPLOYMENT_VAR.into(), text: serde_json::to_string(&d).expect("marker serializes") }
 }
 
-/// The migration to send with an upload, given the script's current migration tag and whether the app has jobs.
-pub fn migrations_for(current: Option<&str>, jobs: bool) -> Result<Option<Value>> {
-    match current {
-        None | Some("") if jobs => Ok(Some(json!({ "new_tag": JOBS_TAG, "steps": [{ "new_sqlite_classes": [PARTITION_CLASS, JOB_CLASS] }] }))),
-        None | Some("") => Ok(Some(json!({ "new_tag": MIGRATION_TAG, "steps": [{ "new_sqlite_classes": [PARTITION_CLASS] }] }))),
-        Some(MIGRATION_TAG) if jobs => {
-            Ok(Some(json!({ "old_tag": MIGRATION_TAG, "new_tag": JOBS_TAG, "steps": [{ "new_sqlite_classes": [JOB_CLASS] }] })))
-        }
-        Some(MIGRATION_TAG | JOBS_TAG) => Ok(None),
-        Some(other) => Err(Error::conflict(format!(
-            "the Worker has Durable Object migration `{other}`, which rondine did not write; refusing to continue"
-        ))),
+/// The Durable Object classes a script has with a migration tag of Rondine's.
+fn classes_of(tag: &str) -> Option<Vec<&'static str>> {
+    Some(match tag {
+        MIGRATION_TAG => vec![PARTITION_CLASS],
+        JOBS_TAG => vec![PARTITION_CLASS, JOB_CLASS],
+        PIECES_TAG => vec![PARTITION_CLASS, PIECE_CLASS],
+        JOBS_AND_PIECES_TAG => vec![PARTITION_CLASS, JOB_CLASS, PIECE_CLASS],
+        _ => return None,
+    })
+}
+
+/// Whether the script has the class for jobs, now or from before.
+pub fn had_jobs(tag: Option<&str>) -> bool {
+    matches!(tag, Some(JOBS_TAG | JOBS_AND_PIECES_TAG))
+}
+
+/// The migration to send with an upload, given the script's current migration tag and whether the app has jobs
+/// and pieces of fan-outs. A class that is no longer needed stays: it holds nothing and costs nothing.
+pub fn migrations_for(current: Option<&str>, jobs: bool, pieces: bool) -> Result<Option<Value>> {
+    let current = current.filter(|t| !t.is_empty());
+    let have = match current {
+        None => Vec::new(),
+        Some(tag) => classes_of(tag).ok_or_else(|| {
+            Error::conflict(format!("the Worker has Durable Object migration `{tag}`, which rondine did not write; refusing to continue"))
+        })?,
+    };
+    let new_tag = match (jobs || have.contains(&JOB_CLASS), pieces || have.contains(&PIECE_CLASS)) {
+        (false, false) => MIGRATION_TAG,
+        (true, false) => JOBS_TAG,
+        (false, true) => PIECES_TAG,
+        (true, true) => JOBS_AND_PIECES_TAG,
+    };
+    if current == Some(new_tag) {
+        return Ok(None);
     }
+    let new: Vec<&str> = classes_of(new_tag).unwrap_or_default().into_iter().filter(|c| !have.contains(c)).collect();
+    let mut migration = json!({ "new_tag": new_tag, "steps": [{ "new_sqlite_classes": new }] });
+    if let Some(old) = current {
+        migration["old_tag"] = json!(old);
+    }
+    Ok(Some(migration))
 }
 
 /// The migration that deletes the classes of a script with the tag `current` (and every partition's data).
 /// `None` if there is nothing of Rondine's to delete.
 pub fn delete_migration(current: Option<&str>) -> Option<Value> {
-    let classes = match current {
-        Some(MIGRATION_TAG) => vec![PARTITION_CLASS],
-        Some(JOBS_TAG) => vec![PARTITION_CLASS, JOB_CLASS],
-        _ => return None,
-    };
+    let classes = classes_of(current?)?;
     Some(json!({ "old_tag": current, "new_tag": DELETED_TAG, "steps": [{ "deleted_classes": classes }] }))
 }
 
@@ -348,6 +379,10 @@ export class RondineJob {\n\
   async fetch() { return new Response(\"stopped by rondine down\", { status: 503 }); }\n\
   async alarm() {}\n\
 }\n\
+export class RondinePiece {\n\
+  constructor(state, env) {}\n\
+  async fetch() { return new Response(\"stopped by rondine down\", { status: 503 }); }\n\
+}\n\
 export default { async fetch() { return new Response(\"stopped by rondine down\", { status: 503 }); } };\n";
 
 /// A script without the partition class, uploaded with [`delete_migration`].
@@ -397,7 +432,11 @@ pub fn wrangler_toml(t: &TargetSpec, m: &ManifestSpec, main: &str, public_url: O
                 "\n[[durable_objects.bindings]]\nname = {}\nclass_name = {}\n\n[[migrations]]\ntag = {}\nnew_sqlite_classes = [{}]\n",
                 toml_str(name),
                 toml_str(class_name),
-                toml_str(if class_name == JOB_CLASS { JOBS_TAG } else { MIGRATION_TAG }),
+                toml_str(match class_name.as_str() {
+                    JOB_CLASS => JOBS_TAG,
+                    PIECE_CLASS => PIECES_TAG,
+                    _ => MIGRATION_TAG,
+                }),
                 toml_str(class_name)
             )),
             ScriptBinding::D1 { name, database_id } => s.push_str(&format!(
@@ -536,7 +575,7 @@ mod tests {
         assert!(rb.feeds_changes("orders") && !rb.feeds_changes("customers"));
         assert!(rb.runs_schedule("nightly") && rb.public_url.is_some());
 
-        let meta = metadata("index.js", &b, migrations_for(None, false).unwrap());
+        let meta = metadata("index.js", &b, migrations_for(None, false, false).unwrap());
         assert_eq!(meta["main_module"], "index.js");
         assert_eq!(meta["bindings"][1], json!({ "type": "durable_object_namespace", "name": "RONDINE_DOCS", "class_name": "RondinePartition" }));
         assert_eq!(meta["bindings"][2], json!({ "type": "d1", "name": "RONDINE_INDEX", "database_id": "db-uuid" }));
@@ -548,19 +587,31 @@ mod tests {
 
     #[test]
     fn migrations() {
-        let classes = |current, jobs| migrations_for(current, jobs).unwrap().map(|m| m["steps"][0]["new_sqlite_classes"].clone());
+        let classes = |current, jobs| migrations_for(current, jobs, false).unwrap().map(|m| m["steps"][0]["new_sqlite_classes"].clone());
         assert_eq!(classes(None, false), Some(json!([PARTITION_CLASS])));
         assert_eq!(classes(None, true), Some(json!([PARTITION_CLASS, JOB_CLASS])));
         assert_eq!(classes(Some(MIGRATION_TAG), false), None);
         assert_eq!(classes(Some(MIGRATION_TAG), true), Some(json!([JOB_CLASS])), "an app that gets its first job");
         assert_eq!(classes(Some(JOBS_TAG), true), None);
         assert_eq!(classes(Some(JOBS_TAG), false), None, "an app without jobs again");
-        assert_eq!(migrations_for(Some("v1"), false).unwrap_err().kind(), rondine::ErrorKind::Conflict);
+        assert_eq!(migrations_for(Some("v1"), false, false).unwrap_err().kind(), rondine::ErrorKind::Conflict);
         let gone = |tag| delete_migration(Some(tag)).map(|m| (m["old_tag"].clone(), m["steps"][0]["deleted_classes"].clone()));
         assert_eq!(gone(MIGRATION_TAG), Some((json!(MIGRATION_TAG), json!([PARTITION_CLASS]))));
         assert_eq!(gone(JOBS_TAG), Some((json!(JOBS_TAG), json!([PARTITION_CLASS, JOB_CLASS]))));
         assert!(delete_migration(Some(DELETED_TAG)).is_none() && delete_migration(None).is_none());
-        assert!([PARTITION_CLASS, JOB_CLASS].iter().all(|c| PARKED_SCRIPT.contains(&format!("export class {c} "))));
+        // every way to come to a new class, from every version that is deployed somewhere
+        let with_pieces = |current, jobs| migrations_for(current, jobs, true).unwrap().map(|m| (m["new_tag"].clone(), m["steps"][0]["new_sqlite_classes"].clone()));
+        assert_eq!(with_pieces(None, false), Some((json!(PIECES_TAG), json!([PARTITION_CLASS, PIECE_CLASS]))));
+        assert_eq!(with_pieces(None, true), Some((json!(JOBS_AND_PIECES_TAG), json!([PARTITION_CLASS, JOB_CLASS, PIECE_CLASS]))));
+        assert_eq!(with_pieces(Some(MIGRATION_TAG), false), Some((json!(PIECES_TAG), json!([PIECE_CLASS]))));
+        assert_eq!(with_pieces(Some(MIGRATION_TAG), true), Some((json!(JOBS_AND_PIECES_TAG), json!([JOB_CLASS, PIECE_CLASS]))));
+        assert_eq!(with_pieces(Some(JOBS_TAG), false), Some((json!(JOBS_AND_PIECES_TAG), json!([PIECE_CLASS]))), "the class for jobs stays");
+        assert_eq!(with_pieces(Some(PIECES_TAG), false), None);
+        assert_eq!(classes(Some(PIECES_TAG), true), Some(json!([JOB_CLASS])));
+        assert_eq!(classes(Some(JOBS_AND_PIECES_TAG), false), None);
+        assert_eq!(gone(JOBS_AND_PIECES_TAG), Some((json!(JOBS_AND_PIECES_TAG), json!([PARTITION_CLASS, JOB_CLASS, PIECE_CLASS]))));
+        assert!([JOBS_TAG, JOBS_AND_PIECES_TAG].iter().all(|t| had_jobs(Some(t))) && !had_jobs(Some(PIECES_TAG)) && !had_jobs(None));
+        assert!([PARTITION_CLASS, JOB_CLASS, PIECE_CLASS].iter().all(|c| PARKED_SCRIPT.contains(&format!("export class {c} "))));
     }
 
     #[test]

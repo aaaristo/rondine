@@ -48,6 +48,18 @@ where
     ensure!(hello.status == StatusCode::OK, "buffered endpoint answered {}", hello.status);
     let body: serde_json::Value = serde_json::from_slice(&hello.body()).map_err(|e| format!("buffered body: {e}"))?;
     ensure!(body["greeting"] == "hello", "buffered endpoint answered {body}");
+
+    // nobody can start a piece of a fan-out from outside
+    let input = r#"{"n":1,"work":"Double"}"#;
+    let piece = serde_json::json!({ "piece": "rn_piece", "trace": null, "until": i64::MAX, "input": input }).to_string();
+    for path in [rondine::fan_out::ROUTE, "//_rondine/piece", "/_rondine/piece/"] {
+        for (name, value) in [("x-forged", "1"), ("authorization", "Bearer a.b.c"), ("x-rondine-identity", "Bearer a.b.c"), ("x-rondine-signature", "00")] {
+            let mut req = RawRequest::post(path).header("content-type", "application/json").header(name, value);
+            req.body = piece.clone().into();
+            let t = send(req).await.map_err(e2s)?;
+            ensure!([403, 404].contains(&t.status.as_u16()), "a piece from outside got the answer {}", t.status);
+        }
+    }
     check_cors(&send).await
 }
 

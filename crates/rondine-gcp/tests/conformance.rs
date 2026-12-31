@@ -128,9 +128,30 @@ async fn harness(app: App) -> Gcp {
         signer: Arc::new(KeySigner::from_pkcs8_der("conformance@rn-test.iam.gserviceaccount.com", &common::test_key().der).unwrap()),
         secrets: Arc::new(secrets),
     };
+    // the service calls itself for the pieces of a fan-out
+    static METADATA: tokio::sync::OnceCell<String> = tokio::sync::OnceCell::const_new();
+    let metadata = METADATA
+        .get_or_init(|| async {
+            let (sent, address) = std::sync::mpsc::channel();
+            // it outlives the runtime of this test
+            std::thread::spawn(move || {
+                tokio::runtime::Runtime::new().unwrap().block_on(async {
+                    sent.send(common::metadata_server().await).unwrap();
+                    std::future::pending::<()>().await
+                })
+            });
+            let address: String = address.recv().unwrap();
+            std::env::set_var("GCE_METADATA_HOST", &address);
+            address
+        })
+        .await;
+    let (front, address) = common::Front::start(1000).await;
+    (bindings.service_url, bindings.service_account) = (Some(address), Some(common::RUNTIME.into()));
+    bindings.endpoints.google_certs = format!("http://{metadata}/certs");
     let platform = Arc::new(GcpPlatform::new(bindings, services).with_var_defaults(app.var_descriptors()));
     let bindings = platform.bindings().clone();
     let service = Service::new(Arc::new(app), platform, EventAuth::InsecureNone);
+    let _ = front.service.set(service.clone());
     let pump = Pump::new(service.clone(), subscriptions);
     let fetch_url = hello_server().await;
     Gcp { service, pump, rest, bindings, fetch_url }

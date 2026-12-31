@@ -557,6 +557,7 @@ pub(super) mod tests {
             calls: vec![],
             models: vec![],
             jobs: vec![],
+            pieces: vec![],
             app: "orders".into(),
             tables: vec![
                 TableSpec { name: "orders".into(), indexes: vec![IndexSpec { name: "by_status".into() }] },

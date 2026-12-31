@@ -180,10 +180,10 @@ async fn conformance_in_local_workerd() {
         "only the checks that need a controllable clock, HTTP from outside (run below), or containers may be skipped"
     );
     let passed: Vec<String> = serde_json::from_value(report["passed"].clone()).unwrap();
-    for check in ["change_trace", "docs_patch", "docs_patch_concurrent", "docs_get_many", "blobs_range", "fetch_outbound", "docs_versions_monotonic"] {
+    for check in ["fan_out", "change_trace", "docs_patch", "docs_patch_concurrent", "docs_get_many", "blobs_range", "fetch_outbound", "docs_versions_monotonic"] {
         assert!(passed.iter().any(|p| p == check), "{check} did not pass inside the Worker");
     }
-    assert_eq!(passed.len(), 29);
+    assert_eq!(passed.len(), 30);
 
     // the app's router answers through the core
     let res = http.get(format!("{base}/nope")).send().await.unwrap();

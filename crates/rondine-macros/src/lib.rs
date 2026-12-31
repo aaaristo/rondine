@@ -62,6 +62,13 @@ pub fn on_upload(attr: TokenStream, item: TokenStream) -> TokenStream {
     emit(handlers::on_upload(attr.into(), item.into()))
 }
 
+/// Turns an async function into a handler that `ctx.fan_out(..)` runs for many inputs at the same time. It may take
+/// 25 seconds, or `#[piece(timeout = 60)]`, at most 225. See `rondine::fan_out`.
+#[proc_macro_attribute]
+pub fn piece(attr: TokenStream, item: TokenStream) -> TokenStream {
+    emit(handlers::piece(attr.into(), item.into()))
+}
+
 /// Turns an async function into a cron job: `#[schedule(cron = "0 3 * * *", run = once_globally)]`.
 #[proc_macro_attribute]
 pub fn schedule(attr: TokenStream, item: TokenStream) -> TokenStream {

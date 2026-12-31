@@ -2,6 +2,7 @@ use crate::blobs::{Presigner, SqliteBlobStore};
 use crate::clock::Clock;
 use crate::db::{self, lock, random_bytes, sql, Db};
 use crate::docs::SqliteDocStore;
+use crate::pieces::{Fate, PieceStart};
 use crate::platform::LocalPlatform;
 use crate::queue::SqliteQueue;
 use rondine::cors::Cors;
@@ -62,6 +63,8 @@ pub struct LocalBuilder {
     fetch_handler: Option<crate::platform::FetchHandler>,
     called_apps: HashMap<String, LocalRuntime>,
     on_log: Option<crate::platform::LogHandler>,
+    on_piece: Option<crate::pieces::OnPiece>,
+    pieces_at_once: usize,
 }
 
 impl LocalBuilder {
@@ -83,6 +86,18 @@ impl LocalBuilder {
         Fut: std::future::Future<Output = Result<rondine::fetch::FetchResponse>> + Send + 'static,
     {
         self.fetch_handler = Some(Arc::new(move |req| Box::pin(handler(req))));
+        self
+    }
+    /// Decides what happens to each piece of a fan-out that is about to start: it can fail, be refused as by a busy
+    /// cloud, or start late (tests).
+    pub fn on_piece(mut self, f: impl Fn(&PieceStart) -> Fate + Send + Sync + 'static) -> Self {
+        self.on_piece = Some(Arc::new(f));
+        self
+    }
+    /// The most pieces that run at once in the whole app; more are refused, as by a cloud that allows only so many
+    /// functions (tests).
+    pub fn pieces_at_once(mut self, n: usize) -> Self {
+        self.pieces_at_once = n;
         self
     }
     /// Hands log lines to `f` instead of printing them (tests).
@@ -174,7 +189,8 @@ impl LocalBuilder {
             on_log: self.on_log.clone(),
             containers: Default::default(),
         });
-        let platform = Arc::new(LocalPlatform {
+        let platform = Arc::new_cyclic(|me| LocalPlatform {
+            pieces: crate::pieces::LocalPieces::new(self.app.clone(), me.clone(), self.pieces_at_once, self.on_piece),
             jobs,
             docs,
             blobs,
@@ -298,6 +314,8 @@ impl LocalRuntime {
             fetch_handler: None,
             called_apps: HashMap::new(),
             on_log: None,
+            on_piece: None,
+            pieces_at_once: usize::MAX,
         }
     }
 

@@ -1,7 +1,7 @@
 //! What jobs need: the app's program as a container image in Cloudflare's registry, and a container application
 //! that ties it to the Durable Objects of class [`JOB_CLASS`], each of which runs one container.
 
-use super::script::{Deployment, JOBS_TAG};
+use super::script::{had_jobs, Deployment};
 use super::spec::{ManifestSpec, Names};
 use super::target::{step, Artifact, Change, Clients, Step};
 use crate::bindings::{JOB_CLASS, JOB_IMAGE};
@@ -35,7 +35,7 @@ fn dashed(id: &str) -> String {
 /// `tag`: the migration tag of the deployed script. An app that never had jobs isn't asked about, because a
 /// sign-in without the permission for containers is enough for it.
 pub(super) async fn plan(c: &Clients, account: &str, n: &Names, m: &ManifestSpec, tag: Option<&str>, new_code: bool, steps: &mut Vec<Step>) -> Result<()> {
-    if m.jobs.is_empty() && tag != Some(JOBS_TAG) {
+    if m.jobs.is_empty() && !had_jobs(tag) {
         return Ok(());
     }
     let name = n.jobs();

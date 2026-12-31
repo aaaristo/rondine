@@ -1,11 +1,12 @@
 use crate::blob::{BlobStore, Bucket, BucketHandle};
 use crate::encrypted::Seal;
 use crate::entity::Entity;
+use crate::fan_out::{FanOut, Outcome, Piece, PieceCall, PieceDef};
 use crate::fetch::{Fetch, FetchRequest, FetchResponse, FetchStream};
 use crate::http::Method;
 use crate::error::{Error, Result};
 use crate::id::Ulid;
-use crate::limits::{MAX_MESSAGE_BYTES, MAX_MESSAGE_DELAY};
+use crate::limits::{MAX_DELIVERY_DURATION, MAX_MESSAGE_BYTES, MAX_MESSAGE_DELAY};
 use crate::log::{Level, Trace};
 use crate::otel::Otel;
 use crate::queue::{Message, QueueStore};
@@ -14,6 +15,7 @@ use crate::table::Table;
 use crate::time::Timestamp;
 use crate::watch::{Hide, Watch};
 use crate::BoxFuture;
+use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -58,6 +60,13 @@ pub trait Platform: Send + Sync + 'static {
         let e = Error::internal(format!("this target has no `{service}`"));
         Box::pin(async move { Err(e) })
     }
+    /// Runs one piece of a fan-out in another run of this app, with computing time and memory of its own as far
+    /// as the target can (see [`crate::fan_out`]). Must not repeat it, and must only say
+    /// [`Refused`](crate::fan_out::Outcome::Refused) if it has certainly not started.
+    fn run_piece(&self, call: PieceCall) -> BoxFuture<'static, Outcome> {
+        let e = Error::internal(format!("this platform cannot run the piece `{}`", call.name));
+        Box::pin(async move { Outcome::Failed(e) })
+    }
     /// Calls another app with the cloud's own identity (see [`crate::calls`]). `address` is what this
     /// adapter's provisioner wrote; `req.url` is only the path and query. Must not repeat the
     /// request by itself. Failing to reach the app is `Unavailable`.
@@ -76,18 +85,49 @@ pub struct Ctx {
     pub(crate) parent: Option<Trace>,
     pub(crate) otel: Option<Arc<Otel>>,
     pub(crate) watch: Option<Watch>,
+    /// When this work must be done, in milliseconds since 1970. Shared, because a streaming response gets more
+    /// time once it has started.
+    deadline: Arc<AtomicI64>,
+    /// Whether this is a piece of a fan-out.
+    pub(crate) in_piece: bool,
+    /// The pieces the app registered, if this work is done by one.
+    pub(crate) pieces: Option<Arc<Vec<PieceDef>>>,
 }
 
 impl Ctx {
     pub fn new(platform: Arc<dyn Platform>) -> Self {
         let trace = Trace::new(platform.random_u128());
-        Ctx { platform, trace, parent: None, otel: None, watch: None }
+        Ctx { platform, trace, parent: None, otel: None, watch: None, deadline: Arc::new(AtomicI64::new(i64::MAX)), in_piece: false, pieces: None }
     }
 
     /// The same, for one piece of work: in the trace it came with, or in a new one.
     pub(crate) fn for_work(&self, parent: Option<Trace>, otel: Option<Arc<Otel>>) -> Self {
         let random = self.platform.random_u128();
-        Ctx { platform: self.platform.clone(), trace: parent.map_or_else(|| Trace::new(random), |t| t.child(random)), parent, otel, watch: None }
+        let trace = parent.map_or_else(|| Trace::new(random), |t| t.child(random));
+        let ctx = Ctx { platform: self.platform.clone(), trace, parent, otel, watch: None, deadline: Arc::new(AtomicI64::new(i64::MAX)), ..self.clone() };
+        ctx.ends_in(MAX_DELIVERY_DURATION);
+        ctx.ends_before(self.deadline.load(Ordering::Relaxed));
+        ctx
+    }
+
+    /// This work may take `d` from now on.
+    pub(crate) fn ends_in(&self, d: Duration) {
+        self.deadline.store((self.now() + d).as_millis(), Ordering::Relaxed);
+    }
+    fn ends_before(&self, ms: i64) {
+        self.deadline.fetch_min(ms, Ordering::Relaxed);
+    }
+
+    /// The same, for an adapter that knows when its cloud stops it.
+    #[doc(hidden)]
+    pub fn until(&self, deadline: Timestamp) -> Self {
+        Ctx { deadline: Arc::new(AtomicI64::new(deadline.as_millis())), ..self.clone() }
+    }
+
+    /// How long this work can still take.
+    pub(crate) fn time_left(&self) -> Duration {
+        let left = self.deadline.load(Ordering::Relaxed).saturating_sub(self.now().as_millis());
+        Duration::from_millis(left.max(0) as u64).min(crate::limits::MAX_TICK_DURATION)
     }
 
     /// Notices everything this work does: for telemetry, and with `lines` for the log. `hide` adds the
@@ -189,6 +229,13 @@ impl Ctx {
     /// [`crate::calls`].
     pub fn app(&self, name: &str) -> crate::calls::OtherApp {
         crate::calls::OtherApp::new(self, name)
+    }
+
+    /// Runs a piece the app registered with [`App::piece`](crate::App::piece) for every input, many at the same
+    /// time, and waits for all answers: `ctx.fan_out(search_group, inputs).concurrency(32).await`. See
+    /// [`mod@crate::fan_out`].
+    pub fn fan_out<P: Piece>(&self, _piece: P, inputs: impl IntoIterator<Item = P::Input>) -> FanOut<P> {
+        FanOut::new(self, inputs.into_iter().collect())
     }
 
     pub fn platform(&self) -> &Arc<dyn Platform> {

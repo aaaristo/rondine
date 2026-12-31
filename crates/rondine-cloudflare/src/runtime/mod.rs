@@ -7,6 +7,7 @@ mod d1;
 pub mod docs;
 pub mod jobs;
 pub mod partition;
+pub mod pieces;
 pub mod platform;
 pub mod queues;
 mod rollback;
@@ -96,7 +97,7 @@ impl Runtime {
             return Response::error("the app is paused for a moment", 503);
         }
         let platform = match self.platform(env) {
-            Ok(p) => p.with_request_origin(&url.origin().ascii_serialization()),
+            Ok(p) => p.with_request_origin(&url.origin().ascii_serialization()).with_continent(req.cf().and_then(|cf| cf.continent())),
             Err(e) => {
                 worker::console_error!("rondine: {e}");
                 return Response::error("internal error", 500);

@@ -92,6 +92,31 @@ pub(super) async fn store_call_keys(c: &Clients, t: &TargetSpec, n: &Names, call
     Ok(())
 }
 
+/// The key with which the app signs its calls to itself. It is made once and never leaves the vault and the app.
+pub(super) async fn ensure_piece_key(c: &Clients, t: &TargetSpec, n: &Names, m: &ManifestSpec, log: &(dyn Fn(String) + Sync)) -> Result<()> {
+    let name = crate::platform::PIECE_SECRET;
+    if m.pieces.is_empty() {
+        return Ok(());
+    }
+    let (kv, url) = (vault_client(c), secret_url(&vault_uri(n), name));
+    // a new role assignment takes up to a few minutes to apply; never replace a key that only can't be read yet
+    let mut tries = 0;
+    let have = loop {
+        match kv.describe(&url).await {
+            Err(e) if tries < 24 && (e.message().contains("access denied") || e.message().contains("HTTP 403")) => {
+                tries += 1;
+                tokio::time::sleep(Duration::from_secs(10)).await;
+            }
+            found => break found?.is_some(),
+        }
+    };
+    if !have {
+        store_secret(c, t, name, &url, &crate::util::hex(&crate::util::random_bytes::<32>()), false).await?;
+        log("key for fan-outs".to_owned());
+    }
+    Ok(())
+}
+
 // ------------------------------------------------------------------ secrets
 
 fn vault_client(c: &Clients) -> KeyVault {

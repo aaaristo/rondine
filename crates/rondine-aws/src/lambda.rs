@@ -30,6 +30,11 @@ pub async fn invoke(app: &App, ctx: &Ctx, bindings: &Bindings, sqs: Option<&aws_
         app.flush(ctx).await;
         return Ok(lambda_runtime::FunctionResponse::BufferedResponse(res));
     }
+    if event["rondine"] == "piece" {
+        let answer = app.handle_piece(ctx, &serde_json::to_vec(&event["request"])?).await;
+        app.flush(ctx).await;
+        return Ok(lambda_runtime::FunctionResponse::BufferedResponse(serde_json::from_slice(&answer)?));
+    }
     if event["rondine"] == "operate" {
         let op = serde_json::from_value(event["operation"].clone())?;
         let answer = app.handle_operation(ctx, op).await;
@@ -221,6 +226,56 @@ pub(crate) async fn call(lambda: aws_sdk_lambda::Client, address: String, req: r
         return Err(Error::unavailable(format!("function {name} failed ({kind}): {}", String::from_utf8_lossy(text).chars().take(200).collect::<String>())));
     }
     call_response(&serde_json::from_slice(text).unwrap_or(Value::Null))
+}
+
+/// The function this program runs in: its name, and the alias if it runs as a published version.
+pub(crate) fn own_function() -> Option<(String, Option<&'static str>)> {
+    let name = std::env::var("AWS_LAMBDA_FUNCTION_NAME").ok()?;
+    let published = std::env::var("AWS_LAMBDA_FUNCTION_VERSION").is_ok_and(|v| v != "$LATEST");
+    Some((name, published.then_some(LIVE_ALIAS)))
+}
+
+/// The alias of functions that have instances which are always on.
+pub(crate) const LIVE_ALIAS: &str = "live";
+
+/// Runs a piece of a fan-out in another instance of `function`, which is this one.
+pub(crate) async fn run_piece(lambda: aws_sdk_lambda::Client, function: Option<(String, Option<&'static str>)>, call: rondine::fan_out::PieceCall) -> rondine::fan_out::Outcome {
+    use aws_sdk_lambda::error::ProvideErrorMetadata;
+    use rondine::fan_out::Outcome;
+    use rondine::Error;
+    let failed = |m: String| Outcome::Failed(Error::unavailable(m));
+    let Some((name, alias)) = function else {
+        return Outcome::Failed(Error::internal("fan-outs need AWS_LAMBDA_FUNCTION_NAME, which Lambda sets"));
+    };
+    let request: Value = match serde_json::from_slice(&call.body) {
+        Ok(v) => v,
+        Err(e) => return Outcome::Failed(e.into()),
+    };
+    let payload = aws_sdk_lambda::primitives::Blob::new(json!({ "rondine": "piece", "request": request }).to_string());
+    let out = match lambda.invoke().function_name(name).set_qualifier(alias.map(str::to_owned)).payload(payload).send().await {
+        Ok(out) => out,
+        Err(e) => {
+            let status = e.raw_response().map(|r| r.status().as_u16());
+            let code = e.code().unwrap_or_default();
+            return match (status, code) {
+                // Lambda refuses direct calls at once when too many functions are running
+                (Some(429), _) => Outcome::Refused(format!("too many functions are running ({code})")),
+                // a new permission takes a moment
+                (Some(403), "AccessDeniedException") => Outcome::Refused("the function may not invoke itself yet".into()),
+                (Some(_), _) => failed(format!("Invoke: {code}: {}", e.message().unwrap_or_default())),
+                (None, _) => failed(format!("Invoke: {e:?}")),
+            };
+        }
+    };
+    let body = out.payload().map(|p| p.as_ref()).unwrap_or_default();
+    match out.function_error() {
+        Some(_) => {
+            // such as a time-out, or no memory left
+            let why: Value = serde_json::from_slice(body).unwrap_or_default();
+            failed(format!("the function of the piece ended: {}", why["errorMessage"].as_str().unwrap_or("no reason given")))
+        }
+        None => Outcome::Answer(Bytes::copy_from_slice(body)),
+    }
 }
 
 /// `arn:aws:dynamodb:eu-west-1:123:table/orders-prod-orders/stream/2026-...` → `orders-prod-orders`.

@@ -15,6 +15,7 @@ use crate::blob::{Blob, BlobInfo, BlobList, BlobRange, BlobStore, ByteRange, Pre
 use crate::ctx::Platform;
 use crate::entity::Meta;
 use crate::error::{Error, Result};
+use crate::fan_out::{Outcome, PieceCall};
 use crate::fetch::{FetchRequest, FetchResponse, FetchStream};
 use crate::http::{Body, HeaderMap, RawRequest, RawResponse};
 use crate::log::{Level, Line, Trace, LEVEL_VAR};
@@ -446,6 +447,21 @@ impl Platform for Watch {
             let done = sent.await;
             fetched(&w, w.line(format!("call {} {to}", copy.method), "call", started), &copy, &done);
             done
+        })
+    }
+    fn run_piece(&self, call: PieceCall) -> BoxFuture<'static, Outcome> {
+        let (w, started) = (self.clone(), self.platform.now());
+        let (name, sent) = (call.name, call.body.len());
+        let run = self.platform.run_piece(call);
+        Box::pin(async move {
+            let outcome = run.await;
+            let line = w.line(format!("fan_out {name}"), "fan_out", started).field("sent_bytes", &sent);
+            match &outcome {
+                Outcome::Answer(b) => w.end(line.field("bytes", &b.len()), &Ok(())),
+                Outcome::Refused(why) => w.end(line.field("refused", &true), &Err::<(), _>(Error::unavailable(why.clone()))),
+                Outcome::Failed(e) => w.end(line, &Err::<(), _>(e.clone())),
+            }
+            outcome
         })
     }
     fn jobs(&self) -> Option<Arc<dyn crate::jobs::JobRunner>> {

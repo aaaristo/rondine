@@ -34,12 +34,16 @@ pub struct Service {
     ctx: Ctx,
     platform: Arc<GcpPlatform>,
     auth: Arc<EventAuth>,
+    /// For the calls of this service to itself.
+    own: Arc<OidcVerifier>,
 }
 
 impl Service {
     pub fn new(app: Arc<App>, platform: Arc<GcpPlatform>, auth: EventAuth) -> Self {
         let ctx = Ctx::new(platform.clone());
-        Service { app, ctx, platform, auth: Arc::new(auth) }
+        let b = platform.bindings();
+        let own = OidcVerifier::new(&b.endpoints.google_certs, b.service_url.clone().into_iter().collect(), b.service_account.clone());
+        Service { app, ctx, platform, auth: Arc::new(auth), own: Arc::new(own) }
     }
 
     /// OIDC verification configured from the bindings.
@@ -89,6 +93,17 @@ impl Service {
                     rondine::operate::refused()
                 }
             };
+        }
+        if req.path == rondine::fan_out::ROUTE && req.method == rondine::http::Method::POST && !self.app.piece_defs().is_empty() {
+            // only for its own address, not for any host the request names
+            if let Err(why) = self.own.check(req.header_str(crate::platform::OWN_TOKEN), None, &req.path).await {
+                eprintln!("rondine-gcp: rejected a piece of a fan-out: {why}");
+                return ApiError::forbidden("only the app itself starts pieces").into_response();
+            }
+            let answer = self.app.handle_piece(&self.ctx, &req.body).await;
+            let mut res = RawResponse::new(StatusCode::OK);
+            res.body = Bytes::from(answer).into();
+            return res;
         }
         if req.path.starts_with("/_rondine/") {
             return ApiError::not_found(format!("no route for {}", req.path)).into_response();

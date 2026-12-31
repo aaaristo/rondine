@@ -88,19 +88,14 @@ pub struct SavedError {
     pub kind: String,
     pub message: String,
 }
-const KINDS: [ErrorKind; 7] = [
-    ErrorKind::NotFound, ErrorKind::Conflict, ErrorKind::PreconditionFailed, ErrorKind::Invalid, ErrorKind::LimitExceeded, ErrorKind::Unavailable,
-    ErrorKind::Internal,
-];
 impl From<&Error> for SavedError {
     fn from(e: &Error) -> Self {
-        SavedError { kind: format!("{:?}", e.kind()), message: e.message().chars().take(1000).collect() }
+        SavedError { kind: e.kind().name(), message: e.message().chars().take(1000).collect() }
     }
 }
 impl From<&SavedError> for Error {
     fn from(e: &SavedError) -> Self {
-        let kind = KINDS.into_iter().find(|k| format!("{k:?}") == e.kind).unwrap_or(ErrorKind::Internal);
-        Error::new(kind, e.message.clone())
+        Error::new(ErrorKind::parse(&e.kind), e.message.clone())
     }
 }
 
@@ -193,7 +188,7 @@ impl Run {
     pub fn goes_on(&self) -> bool {
         let temporary = match self.state {
             State::Interrupted => true,
-            State::Failed => self.error.as_ref().is_some_and(|e| matches!(Error::from(e).kind(), ErrorKind::Unavailable | ErrorKind::Internal)),
+            State::Failed => self.error.as_ref().is_some_and(|e| Error::from(e).kind().is_temporary()),
             _ => false,
         };
         self.closing && temporary && self.attempt + 1 < self.first + self.attempts

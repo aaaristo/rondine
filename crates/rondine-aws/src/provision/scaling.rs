@@ -12,7 +12,7 @@ use std::time::Duration;
 const COMPUTE_TAG: &str = "rondine:compute";
 pub(super) const DEFAULT_MEMORY_MB: u32 = 512;
 /// Always-on instances only exist for a published version, which this alias names.
-pub(super) const ALIAS: &str = "live";
+pub(super) const ALIAS: &str = crate::lambda::LIVE_ALIAS;
 
 pub(super) fn compute_of(f: &aws_sdk_lambda::operation::get_function::GetFunctionOutput) -> Compute {
     Compute::from_label(f.tags.as_ref().and_then(|t| t.get(COMPUTE_TAG)).map(String::as_str))

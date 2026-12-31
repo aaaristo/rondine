@@ -18,12 +18,14 @@ mod clock;
 mod db;
 mod docs;
 mod jobs;
+mod pieces;
 mod platform;
 mod queue;
 mod runtime;
 mod serve;
 
 pub use clock::Clock;
+pub use pieces::{Fate, PieceStart};
 pub use platform::LocalPlatform;
 pub use runtime::{DeadLetter, DrainReport, LocalBuilder, LocalRuntime, Peer};
 

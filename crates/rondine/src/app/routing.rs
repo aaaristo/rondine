@@ -29,6 +29,7 @@ impl App {
         let caller = req.header_str(TRACEPARENT).and_then(Trace::parse);
         let trusted = ctx.var(crate::calls::PRIVATE_VAR).is_some_and(|v| v == "1");
         let ctx = &self.work(ctx, caller.filter(|_| trusted)).await;
+        ctx.ends_in(self.deadline(&req));
         let copy = ctx.watch.as_ref().map(|w| (w, crate::watch::Request::of(&req)));
         let (method, path, started) = (req.method.clone(), req.path.clone(), ctx.now());
         // the route, not the path: paths have customer numbers and the like in them
@@ -100,7 +101,10 @@ impl App {
                         Body::Full(ref b) if b.len() > MAX_BODY_BYTES => {
                             return ApiError::internal("response body is larger than the portable 6 MB").into_response();
                         }
-                        Body::Stream(s) => res.body = Body::Stream(crate::stream::enforce_limits(ctx, s)),
+                        Body::Stream(s) => {
+                            ctx.ends_in(crate::limits::MAX_STREAM_DURATION);
+                            res.body = Body::Stream(crate::stream::enforce_limits(ctx, s));
+                        }
                         Body::Full(_) => {}
                     }
                     return res;

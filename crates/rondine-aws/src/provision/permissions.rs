@@ -88,7 +88,13 @@ pub(super) fn function_policy(t: &TargetSpec, n: &Names, m: &ManifestSpec, accou
         m.secrets.iter().map(|s| secret_arn_pattern(r, account, &secret_id(t, n, &s.name))).collect(),
     );
     let callees = t.deployed_callees(&m.calls);
-    add(&["lambda:InvokeFunction"], callees.iter().map(|(_, c)| format!("arn:aws:lambda:{r}:{account}:function:{}", Names::new(c).function())).collect());
+    let function = |name: String| format!("arn:aws:lambda:{r}:{account}:function:{name}");
+    let mut invoked: Vec<String> = callees.iter().map(|(_, c)| function(Names::new(c).function())).collect();
+    if !m.pieces.is_empty() {
+        // itself, and the alias it has while instances are always on
+        invoked.extend([function(n.function()), function(format!("{}:{}", n.function(), super::scaling::ALIAS))]);
+    }
+    add(&["lambda:InvokeFunction"], invoked);
     add(&["bedrock:InvokeModel", "bedrock:InvokeModelWithResponseStream"], model_arns(t, m, account));
     if !m.jobs.is_empty() {
         statements.extend(super::jobs::statements(r, account, n));
@@ -164,6 +170,16 @@ mod tests {
         assert_eq!(invoke["Resource"], json!([arn("billing-prod-aws-eu"), arn("email-shared-main")]));
         let calls: Value = serde_json::from_str(&function_env(&t, &n, &m, "111", &BTreeMap::new(), None)[rondine::calls::CALLS_VAR]).unwrap();
         assert_eq!(calls, json!({ "billing": "lambda:billing-prod-aws-eu", "email": "lambda:email-shared-main", "rates": "https://rates.example.com" }));
+    }
+
+    #[test]
+    fn only_an_app_with_pieces_may_invoke_itself() {
+        let t = spec("prod");
+        let m = ManifestSpec::from_json(&json!({ "app": "orders", "tables": [], "buckets": [], "queues": [], "change_handlers": [], "message_handlers": [], "schedules": [], "pieces": [{ "name": "part", "timeout": 25 }] })).unwrap();
+        let policy: serde_json::Value = serde_json::from_str(&function_policy(&t, &Names::new(&t), &m, "111")).unwrap();
+        let invoke = policy["Statement"].as_array().unwrap().iter().find(|s| s["Action"][0] == "lambda:InvokeFunction").unwrap();
+        let own = format!("arn:aws:lambda:{}:111:function:orders-prod-aws-eu", t.region);
+        assert_eq!(invoke["Resource"], json!([own, format!("{own}:live")]));
     }
 
     #[test]

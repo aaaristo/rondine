@@ -59,5 +59,16 @@ pub const MAX_PARTS: u32 = 10_000;
 pub const MAX_UPLOAD_BYTES: u64 = MAX_PARTS as u64 * MAX_PART_BYTES;
 /// How long an upload in parts can take before the cloud deletes its parts.
 pub const UPLOAD_TTL: Duration = Duration::from_secs(7 * 24 * 3600);
+/// How long a message, a change or a new file may keep its handler busy before it counts as failed (Pub/Sub waits
+/// 10 minutes, with margin).
+pub const MAX_DELIVERY_DURATION: Duration = Duration::from_secs(9 * 60);
+/// Pieces of one fan-out that run at once when it doesn't say.
+pub const DEFAULT_CONCURRENCY: usize = 8;
+/// The most pieces of one fan-out that run at once.
+pub const MAX_CONCURRENCY: usize = 32;
+/// Inputs in one fan-out (a request may do 1000 operations on Cloudflare's Free plan, with margin for the app's own).
+pub const MAX_PIECES: usize = 500;
+/// The input and the answer of one piece, each as JSON (AWS Lambda takes 6 MB, and quotes in it count twice).
+pub const MAX_PIECE_BYTES: usize = 1024 * 1024;
 /// Longest validity of a presigned URL (S3 SigV4 limit).
 pub const MAX_PRESIGN_EXPIRY: Duration = Duration::from_secs(7 * 24 * 3600);

@@ -11,11 +11,12 @@ pub use handlers::{
     ChangeHandlerDef, EndpointDef, HandlerResult, IntoChangeHandler, IntoEndpoint, IntoMessageHandler, IntoSchedule, IntoUploadHandler,
     MessageHandlerDef, ScheduleDef, UploadHandlerDef,
 };
-pub use manifest::{ChangeHandlerInfo, EndpointInfo, Manifest, MessageHandlerInfo, ScheduleInfo, SecretDescriptor, UploadHandlerInfo, VarDescriptor};
+pub use manifest::{ChangeHandlerInfo, EndpointInfo, Manifest, MessageHandlerInfo, PieceInfo, ScheduleInfo, SecretDescriptor, UploadHandlerInfo, VarDescriptor};
 pub use routing::{parse_route, percent_decode, too_late};
 
 use crate::blob::{Bucket, BucketDescriptor};
 use crate::entity::{Entity, TableDescriptor};
+use crate::fan_out::{Piece, PieceDef};
 use crate::names::{validate_config_name, validate_resource_name};
 use crate::otel::Otel;
 use crate::queue::{Message, QueueDescriptor};
@@ -34,6 +35,7 @@ pub struct App {
     message_handlers: Vec<MessageHandlerDef>,
     upload_handlers: Vec<UploadHandlerDef>,
     schedules: Vec<ScheduleDef>,
+    pieces: Arc<Vec<PieceDef>>,
     vars: Vec<VarDescriptor>,
     secrets: Vec<SecretDescriptor>,
     jobs: Vec<crate::jobs::JobDef>,
@@ -57,6 +59,7 @@ impl App {
             message_handlers: Vec::new(),
             upload_handlers: Vec::new(),
             schedules: Vec::new(),
+            pieces: Default::default(),
             vars: Vec::new(),
             secrets: Vec::new(),
             jobs: Vec::new(),
@@ -175,6 +178,16 @@ impl App {
     pub fn schedule(mut self, schedule: impl IntoSchedule) -> Self {
         self.schedules.push(schedule.into_schedule());
         self
+    }
+
+    /// Registers a handler that [`Ctx::fan_out`](crate::Ctx::fan_out) runs for many inputs at the same time.
+    pub fn piece<P: Piece>(mut self, _piece: P) -> Self {
+        Arc::make_mut(&mut self.pieces).push(PieceDef::of::<P>());
+        self
+    }
+
+    pub fn piece_defs(&self) -> &[PieceDef] {
+        &self.pieces
     }
 
     pub fn schedules(&self) -> &[ScheduleDef] {
@@ -301,6 +314,12 @@ impl App {
             }
             if !names.insert(s.name) {
                 errs.push(format!("schedule `{}` is registered twice", s.name));
+            }
+        }
+        for (i, p) in self.pieces.iter().enumerate() {
+            errs.extend(p.check().err());
+            if self.pieces[..i].iter().any(|o| o.name == p.name) {
+                errs.push(format!("piece `{}` is registered twice", p.name));
             }
         }
         let mut config_names = std::collections::HashSet::new();
