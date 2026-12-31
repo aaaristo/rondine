@@ -1,0 +1,33 @@
+[package]
+name = "rondine-sandbox"
+description = "Runs Python code that a language model wrote, for Rondine apps: with the app's tools, and without access to anything else"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+readme.workspace = true
+keywords = ["sandbox", "python", "llm", "ai", "serverless"]
+categories = ["development-tools", "web-programming"]
+# Monty needs it
+rust-version = "1.98"
+
+[dependencies]
+rondine.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+futures.workspace = true
+monty = "=1.8.0-beta.4"
+monty-types = "=1.8.0-beta.4"
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+js-sys = "0.3"
+wasm-bindgen = "0.2"
+
+[dev-dependencies]
+# without a version, so that publishing doesn't need it
+rondine-local = { path = "../rondine-local" }
+tokio.workspace = true
+
+[[test]]
+name = "process"
+harness = false
