@@ -32,28 +32,6 @@ impl Effort {
     }
 }
 
-/// Something the model can ask the app to do.
-#[derive(Debug, Clone)]
-pub struct Tool {
-    pub(crate) name: String,
-    pub(crate) description: String,
-    pub(crate) input: Value,
-    pub(crate) strict: bool,
-}
-
-impl Tool {
-    /// `input` is the JSON Schema of what the tool gets: an object.
-    pub fn new(name: impl Into<String>, description: impl Into<String>, input: Value) -> Self {
-        Tool { name: name.into(), description: description.into(), input, strict: false }
-    }
-    /// Holds the model to the schema. Then every object in it needs `"additionalProperties": false` and
-    /// all its fields under `required`.
-    pub fn strict(mut self) -> Self {
-        self.strict = true;
-        self
-    }
-}
-
 /// A question being built by [`ModelCtx::model`](crate::ModelCtx::model): `.await` it for the whole answer, or
 /// call [`stream`](Ask::stream).
 #[derive(Clone)]
@@ -62,7 +40,7 @@ pub struct Ask {
     pub(crate) model: Model,
     pub(crate) system: Option<String>,
     pub(crate) turns: Vec<Turn>,
-    pub(crate) tools: Vec<Tool>,
+    pub(crate) tools: Vec<rondine::Tool>,
     pub(crate) schema: Option<Value>,
     pub(crate) effort: Option<Effort>,
     pub(crate) max_tokens: Option<u32>,
@@ -103,7 +81,7 @@ impl Ask {
         self
     }
     /// Lets the model ask for a tool. See [`Ask::run`].
-    pub fn tool(mut self, tool: Tool) -> Self {
+    pub fn tool(mut self, tool: rondine::Tool) -> Self {
         self.tools.push(tool);
         self
     }
