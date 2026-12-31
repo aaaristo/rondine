@@ -273,24 +273,82 @@ pull from.
 | Calls between apps | [A request to the other app's `web`](#calls-between-apps) |
 | Long jobs | [Kubernetes Jobs](#long-jobs) |
 | Secrets | Kubernetes Secrets. Keep a copy of the encryption key elsewhere |
-| `always_on` | Knative's `min-scale` on `web`. None: the app sleeps |
-| `max_instances` | `max-scale` |
-| `requests_per_instance` | `containerConcurrency` |
+| `always_on`, `max_instances`, `requests_per_instance` | Knative's own settings. [All of them](#settings) |
 | `rondine logs` | Pod logs, which end with the pod. With sleeping apps a log store is needed almost at once |
 
 Postgres also holds the queues, instead of NATS or Kafka, so there is **one stateful system to keep available**.
 
+### Settings
+
+Every default can be changed. There are three levels: the options that all clouds share, options for Kubernetes under
+Kubernetes' or Knative's own names, and `patch` for everything else.
+
+```rust
+k8s::target("ik").context("infomaniak-prod")
+    .memory_mb(1024).max_instances(30).requests_per_instance(40)       // as on the clouds
+    .cpu(0.25).cpu_limit(2.0)
+    .scale_to_zero_after(15.minutes())
+    .work(|w| w.memory_mb(2048).max_instances(5).requests_per_instance(4))
+    .patch(k8s::Part::Web, json!({ "metadata": { "annotations": { "example.com/team": "shop" } } }))
+```
+
+For an app:
+
+| Option | Default | What it sets |
+|---|---|---|
+| `memory_mb` | 512 | Memory request and limit |
+| `cpu` | 0.1 | CPU request: what a pod is sure to get, and what it takes from a node's room |
+| `cpu_limit` | none | CPU limit. Without one, a pod may use what is free on its node, also to start faster |
+| `always_on`, `max_instances` | 0, 100 | `min-scale`, `max-scale` |
+| `requests_per_instance` | 80 | `containerConcurrency` |
+| `scale_to_zero_after` | 5 minutes | `scale-to-zero-pod-retention-period`: how long the last pod stays when there is nothing to do |
+| `scale_down_delay` | 0 | `scale-down-delay`: how long to keep instances after a peak |
+| `work(..)` | as `web`, but 10 requests per instance and never `always_on` | The same options for `work` alone |
+| `storage` | the cluster's | [File storage](#file-storage) of this app |
+| `postgres` | shared | `dedicated()`, or `existing(..)` with an address and a secret |
+| `node_selector`, `tolerations` | none | Which nodes the pods may use |
+| `patch(part, ..)` | none | Any other field of `web`, `work`, or the pods of jobs |
+
+For a cluster:
+
+| Option | Default | What it sets |
+|---|---|---|
+| `zones` | those found on the nodes | Where the shared parts are spread |
+| `replicas` | 2 with several AZs, else 1 | Copies of Knative, the gateway and the dispatcher |
+| `postgres(..)` | 3 instances with several AZs, else 1 | Instances, memory, CPU, disk, storage class and Postgres's own parameters |
+| `durability` | `required` | `preferred` keeps accepting writes with no standby, and can then lose the last ones |
+| `backups` | 7 days | How long backups are kept, and where |
+| `connections_per_app` | 20 | The limit in PgBouncer |
+| `dispatcher(..)` | 1 second, 1 minute | How often it asks apps that are awake, and all apps |
+| `domain`, `certificates` | none, required | Addresses of the apps, and who issues their certificates |
+| `patch(part, ..)` | none | Any other field of a shared part |
+
+The numbers are a start, to be corrected once they are measured.
+
+Rules:
+
+- **`preview` shows every change**, and a setting that is removed goes back to its default, as on the clouds.
+- **A patch wins over Rondine's own value**, and `preview` lists it. It can't change what Rondine relies on: names, labels
+  that mark what it owns, the image, the service account and the `cluster-local` visibility of `work` and of private apps.
+- **What Rondine doesn't set, it leaves alone.** Server-side apply records who set each field, so changes by other tools
+  stay unless Rondine sets the same field. Then `preview` names the other tool.
+- **Weaker guarantees are said out loud.** With `preferred`, one Postgres instance or one replica, `preview` says what is
+  lost. An environment with `.production()` has to confirm it with `.accept_data_loss()` for the first two.
+- Some options need a Knative feature that is off by default, such as `podspec-nodeselector` and `podspec-tolerations`.
+  `rondine cluster up` turns on those that Rondine has options for. For a patch that needs another one, `preview` says which.
+
 ### Settings that Knative needs
 
-Two defaults, [timeouts](https://github.com/knative/serving/blob/main/config/core/configmaps/defaults.yaml) and
+Some defaults of Knative, for [timeouts](https://github.com/knative/serving/blob/main/config/core/configmaps/defaults.yaml) and
 [features](https://github.com/knative/serving/blob/main/config/core/configmaps/features.yaml), don't fit Rondine:
 
 | Setting | Default | Rondine |
 |---|---|---|
 | `max-revision-timeout-seconds` | 600, less than the 14 minutes of a stream or a scheduled run | 900. The activator's `terminationGracePeriodSeconds` has to grow with it |
 | `kubernetes.podspec-topologyspreadconstraints` | `disabled`, so pods can't be spread over AZs | `enabled` |
+| `kubernetes.podspec-nodeselector`, `kubernetes.podspec-tolerations` | `disabled` | `enabled`, for the options of the same names |
 
-Both belong to the whole cluster. On one that already has Knative, `cluster up` shows them and asks before changing them.
+They belong to the whole cluster. On one that already has Knative, `cluster up` shows them and asks before changing them.
 
 [Kourier](https://github.com/knative-extensions/net-kourier) is the gateway, because it is the smallest one for Knative.
 It has to let 14-minute streams through.
@@ -323,6 +381,7 @@ gateway doesn't let requests to `/_rondine/events/` in from outside.
 
 - The first request waits until a pod runs: scheduling, pulling the image if the node doesn't have it, and starting a
   small Rust program. It has to be measured. If a node has to be added first, it takes minutes, so keep room for a few pods.
+- After the last request a pod stays for 5 minutes, so that the next one is fast. `scale_to_zero_after` changes that.
 - An open SSE stream keeps an app awake.
 - A schedule wakes its app every time. One that runs every minute means that the app never sleeps.
 - An app that must answer at once, or while an AZ fails, uses `always_on(2)` or more.
@@ -455,10 +514,11 @@ files, first from `server` to `k8s`. Encrypted fields only stay readable if the 
 | 5. Postgres documents, changes, queues | Conformance passes, and concurrent writers see changes in order |
 | 6. Shared parts: `rondine cluster up`, with Knative and Postgres | It works on a new cluster and on one that has Knative, and can be repeated |
 | 7. `k8s` target | `up`, `preview`, `down` work on a real cluster, and two apps can't read each other's data |
-| 8. Dispatcher and sleeping | A sleeping app wakes for a request, a delayed message and a schedule. Killing the dispatcher loses nothing |
-| 9. Calls and long jobs, on both targets | One app calls another private one, others are refused, and a job survives a deploy of its app |
-| 10. Restore of one app | Its data goes back, and the other apps notice nothing |
-| 11. Loss of an AZ | One AZ is cut off under load: no acknowledged write lost, no change out of order |
+| 8. Settings | Every option appears in `preview`, can be removed again, and a patch can't take over what Rondine owns |
+| 9. Dispatcher and sleeping | A sleeping app wakes for a request, a delayed message and a schedule. Killing the dispatcher loses nothing |
+| 10. Calls and long jobs, on both targets | One app calls another private one, others are refused, and a job survives a deploy of its app |
+| 11. Restore of one app | Its data goes back, and the other apps notice nothing |
+| 12. Loss of an AZ | One AZ is cut off under load: no acknowledged write lost, no change out of order |
 
 Steps 1 and 2 are useful on their own. Step 5 carries the most risk, and needs only a plain Postgres.
 
@@ -466,7 +526,7 @@ Steps 1 and 2 are useful on their own. Step 5 carries the most risk, and needs o
 
 - Should `server` and `k8s` share the Postgres adapter, with SQLite only for local use? This design says no, because
   SQLite needs no second service and Litestream makes backup simple.
-- Should `rondine cluster up` always create the Postgres cluster, or also accept an existing Postgres? Managed
+- Should a whole cluster also be able to use an existing Postgres, not only a single app? Managed
   databases would remove the hardest part to operate, where a provider has them.
 - How many apps can one dispatcher and one Postgres carry? Asking every database once a minute is cheap for hundreds of
   apps, but has to be measured.
