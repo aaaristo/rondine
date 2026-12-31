@@ -230,27 +230,33 @@ async fn retire(c: &Clients, name: &str, newest: &[String]) -> Result<()> {
     Ok(())
 }
 
-/// Whether a revision belongs to the app: to its jobs without a base image, or to those with one.
-fn is_ours(arn: &str, name: &str) -> bool {
-    let family = arn.rsplit('/').next().and_then(|f| f.split(':').next()).unwrap_or_default();
+/// Whether a family belongs to the app: to its jobs without a base image, or to those with one.
+fn is_ours(family: &str, name: &str) -> bool {
     family.strip_prefix(name).is_some_and(|rest| rest.is_empty() || rest.starts_with('_'))
 }
 
 async fn revisions(c: &Clients, name: &str, status: &str) -> Result<Vec<String>> {
-    let (mut found, mut next) = (Vec::new(), Value::Null);
+    // here it is a prefix: another app's name may begin with ours
+    let mut families = list(c, "ListTaskDefinitionFamilies", json!({ "familyPrefix": name, "status": "ALL" }), "families").await?;
+    families.retain(|f| is_ours(f, name));
+    let mut found = Vec::new();
+    for family in families {
+        // and here a whole name, although it is called the same
+        found.extend(list(c, "ListTaskDefinitions", json!({ "familyPrefix": family, "status": status }), "taskDefinitionArns").await?);
+    }
+    Ok(found)
+}
+
+/// All pages of a list of texts.
+async fn list(c: &Clients, action: &'static str, mut ask: Value, field: &str) -> Result<Vec<String>> {
+    let mut found = Vec::new();
     loop {
-        let mut ask = json!({ "familyPrefix": name, "status": status });
-        if !next.is_null() {
-            ask["nextToken"] = next;
-        }
-        let page = do_ecs(c, "ListTaskDefinitions", ask).await?;
-        let arns = page["taskDefinitionArns"].as_array().into_iter().flatten().filter_map(Value::as_str);
-        // it is a prefix: another app's name may begin with ours
-        found.extend(arns.filter(|a| is_ours(a, name)).map(str::to_owned));
-        next = page["nextToken"].clone();
-        if next.is_null() {
+        let page = do_ecs(c, action, ask.clone()).await?;
+        found.extend(page[field].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_owned));
+        if page["nextToken"].is_null() {
             return Ok(found);
         }
+        ask["nextToken"] = page["nextToken"].clone();
     }
 }
 
@@ -321,7 +327,7 @@ mod tests {
         assert!(!policy.contains("aws-eu_"));
         let with_base = function_policy(&t, &Names::new(&t), &m(json!([{ "name": "shot", "size": "small", "base": "debian@sha256:a" }])), "111");
         assert!(with_base.contains(&format!("task-definition/orders-prod-aws-eu_{}:*", rondine::jobs::base_key("debian"))) && !with_base.contains("aws-eu:*"), "{with_base}");
-        let ours = |family: &str| is_ours(&format!("arn:aws:ecs:r:1:task-definition/{family}:3"), "orders-prod-aws");
+        let ours = |family: &str| is_ours(family, "orders-prod-aws");
         assert!(ours("orders-prod-aws") && ours("orders-prod-aws_0a1b2") && !ours("orders-prod-aws-eu") && !ours("orders-prod"));
     }
 
