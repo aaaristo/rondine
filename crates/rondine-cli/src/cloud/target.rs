@@ -162,6 +162,8 @@ pub(super) async fn target_ctx(app: &str, env: &Env<'_>, t: &Value, assets: Opti
                 assets,
                 private,
                 compute: compute.clone(),
+                cpu_idle: t["cpu_idle"].as_bool().unwrap_or(true),
+                startup_cpu_boost: t["startup_cpu_boost"].as_bool().unwrap_or(true),
                 callees,
             };
             TargetCtx::Gcp(spec, rondine_gcp::provision::Clients::new(gcp_token()))
@@ -388,5 +390,28 @@ impl TargetCtx {
                 matches!(rondine_cloudflare::provision::secret_status(c, t, name).await.map_err(s)?, CfS::Set)
             }
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn cpu_settings_of_google_cloud() {
+        let settings = |more: Value| async move {
+            let mut t = serde_json::json!({ "provider": "gcp", "name": "gcp", "project": "p", "region": "us-central1" });
+            t.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+            let json = serde_json::json!({ "targets": [t.clone()] });
+            let env = Env { name: "test".into(), production: false, targets: vec![&t], leader: None, json: &json, local: false, root: Default::default() };
+            match target_ctx("orders", &env, &t, None).await.unwrap() {
+                TargetCtx::Gcp(spec, _) => (spec.cpu_idle, spec.startup_cpu_boost),
+                _ => panic!("not Google Cloud"),
+            }
+        };
+        // a deploy crate with an older version of Rondine doesn't have them
+        assert_eq!(settings(serde_json::json!({})).await, (true, true));
+        assert_eq!(settings(serde_json::json!({ "cpu_idle": false, "startup_cpu_boost": true })).await, (false, true));
+        assert_eq!(settings(serde_json::json!({ "cpu_idle": true, "startup_cpu_boost": false })).await, (true, false));
     }
 }

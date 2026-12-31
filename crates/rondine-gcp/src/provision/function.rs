@@ -131,7 +131,8 @@ fn service_body(x: &Target<'_>, m: &ManifestSpec, image: &str, code: &str) -> Va
                 "image": image,
                 "env": env,
                 "ports": [{ "containerPort": 8080 }],
-                "resources": { "limits": { "cpu": cpu, "memory": memory } },
+                // with `limits` set, Cloud Run bills idle instances too unless `cpuIdle` says otherwise
+                "resources": { "limits": { "cpu": cpu, "memory": memory }, "cpuIdle": x.t.cpu_idle, "startupCpuBoost": x.t.startup_cpu_boost },
             }],
         },
     })
@@ -143,6 +144,19 @@ pub(super) async fn service_exists(c: &Clients, name: &str) -> Result<bool> {
 
 pub(super) async fn run_service(c: &Clients, x: &Target<'_>) -> Result<Option<Value>> {
     get_opt(c, &format!("{}/v2/{}", c.apis.run, x.service_name()), "get Cloud Run service").await
+}
+
+/// What changes in the CPU settings of a deployed service. Cloud Run leaves out those that are off.
+fn cpu_changes(service: &Value, t: &TargetSpec) -> Option<String> {
+    let resources = &service["template"]["containers"][0]["resources"];
+    let mut changes = Vec::new();
+    if (resources["cpuIdle"] == true) != t.cpu_idle {
+        changes.push(if t.cpu_idle { "CPU: always → only during requests" } else { "CPU: only during requests → always" });
+    }
+    if (resources["startupCpuBoost"] == true) != t.startup_cpu_boost {
+        changes.push(if t.startup_cpu_boost { "more CPU while starting: off → on" } else { "more CPU while starting: on → off" });
+    }
+    (!changes.is_empty()).then(|| changes.join(", "))
 }
 
 fn env_of(service: &Value) -> BTreeMap<String, String> {
@@ -174,8 +188,9 @@ pub(super) async fn plan_service(c: &Clients, x: &Target<'_>, m: &ManifestSpec, 
             let change = if failed {
                 Change::Update("the last revision failed; it will be redeployed".into())
             } else if artifact_hash.is_some_and(|h| Some(code_label(h)) != deployed) {
-                Change::Update(t.compute.new_code(&had))
-            } else if let Some(changes) = t.compute.changes_from(&had) {
+                let cpu = cpu_changes(s, t).map(|c| format!(", {c}")).unwrap_or_default();
+                Change::Update(t.compute.new_code(&had) + &cpu)
+            } else if let Some(changes) = [t.compute.changes_from(&had), cpu_changes(s, t)].into_iter().flatten().reduce(|a, b| format!("{a}, {b}")) {
                 Change::Update(changes)
             } else if env_of(s) != service_env(x, m) {
                 Change::Update("configuration".into())
@@ -345,5 +360,23 @@ mod tests {
         assert_eq!(body["template"]["scaling"], json!({ "minInstanceCount": 1, "maxInstanceCount": 5 }));
         assert_eq!(body["template"]["maxInstanceRequestConcurrency"], 10);
         assert_eq!(body["template"]["containers"][0]["resources"]["limits"], json!({ "cpu": "2", "memory": "8192Mi" }));
+    }
+
+    #[test]
+    fn cpu_settings_follow_the_target() {
+        let mut t = test_target("orders", "prod", "gcp-us");
+        let resources = |t: &TargetSpec| service_body(&target(t), &manifest(), "img", "f")["template"]["containers"][0]["resources"].clone();
+        let service = |resources: Value| json!({ "template": { "containers": [{ "resources": resources }] } });
+        let standard = service(resources(&t));
+        // what versions of Rondine before these settings deployed
+        let old = service(json!({ "limits": { "cpu": "1", "memory": "512Mi" } }));
+        assert_eq!(cpu_changes(&standard, &t), None);
+        assert_eq!(cpu_changes(&old, &t).unwrap(), "CPU: always → only during requests, more CPU while starting: off → on");
+
+        (t.cpu_idle, t.startup_cpu_boost) = (false, false);
+        assert_eq!((&resources(&t)["cpuIdle"], &resources(&t)["startupCpuBoost"]), (&json!(false), &json!(false)));
+        assert_eq!(cpu_changes(&old, &t), None);
+        assert_eq!(cpu_changes(&service(resources(&t)), &t), None);
+        assert_eq!(cpu_changes(&standard, &t).unwrap(), "CPU: only during requests → always, more CPU while starting: on → off");
     }
 }

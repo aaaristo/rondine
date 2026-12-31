@@ -166,6 +166,10 @@ pub struct TargetSpec {
     pub assets: Option<std::sync::Arc<rondine::assets::AssetSet>>,
     /// Memory and scaling of the function.
     pub compute: rondine::compute::Compute,
+    /// CPU only during requests, instead of for as long as an instance runs.
+    pub cpu_idle: bool,
+    /// More CPU while an instance starts.
+    pub startup_cpu_boost: bool,
     /// Only apps that declare a call to this one can reach it.
     pub private: bool,
     /// Where called apps run, if not in the environment and target with this one's names.
@@ -330,6 +334,8 @@ pub(crate) fn test_target(app: &str, env: &str, name: &str) -> TargetSpec {
         private: false,
         callees: Default::default(),
         compute: Default::default(),
+        cpu_idle: true,
+        startup_cpu_boost: true,
     }
 }
 
