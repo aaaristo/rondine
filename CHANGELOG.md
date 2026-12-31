@@ -8,7 +8,8 @@ All notable changes to this project are documented in this file. All crates shar
 
 ### Added
 
-- *(jobs)* messages to a running job ([#38](https://github.com/aaaristo/rondine/pull/38))
+- *(jobs)* messages to a running job, for sessions such as a browser that an agent controls: `ctx.job(..).ask(id, key, &message)` sends one and waits for its answer, and the job reads it with `job.next_message(idle)` and answers with `reply(..)`. The same key is never delivered twice and always gets the same answer ([#38](https://github.com/aaaristo/rondine/pull/38))
+- *(jobs)* `start_once(id, plan)` starts a run only if there isn't one with this ID ([#38](https://github.com/aaaristo/rondine/pull/38))
 
 ## [0.0.13](https://github.com/aaaristo/rondine/compare/v0.0.12...v0.0.13) - 2026-12-31
 
