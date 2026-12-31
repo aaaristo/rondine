@@ -8,6 +8,7 @@ use crate::http::{ApiError, Body, IntoResponse, Method, RawRequest, RawResponse,
 use crate::limits::MAX_BODY_BYTES;
 use crate::log::{Level, Line, Trace, TRACEPARENT};
 use crate::otel::Work;
+use crate::sign_in::TakesUser;
 use std::time::Duration;
 
 /// The message of the 504 when a request took longer than `deadline`.
@@ -96,6 +97,12 @@ impl App {
                 has_get |= e.method == Method::GET;
                 if e.method == req.method {
                     req.set_params(params);
+                    if e.user != TakesUser::No {
+                        match self.sign_in.check(ctx, &req, e.user).await {
+                            Ok(user) => req.set_user(user),
+                            Err(refused) => return *refused,
+                        }
+                    }
                     let mut res = (e.handler)(ctx.clone(), req).await;
                     match res.body {
                         Body::Full(ref b) if b.len() > MAX_BODY_BYTES => {

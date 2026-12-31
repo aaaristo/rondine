@@ -3,7 +3,7 @@ use serde_json::Value;
 use std::process::{Command, Stdio};
 
 /// The newest protocol this CLI speaks; it also understands older ones.
-const PROTOCOL: u64 = 6;
+const PROTOCOL: u64 = 7;
 
 /// Builds the deploy crate and asks it to describe the app and its environments.
 pub fn describe(p: &Project) -> Result<Value, String> {
@@ -91,6 +91,9 @@ pub fn run(p: &Project, json: bool) -> Result<(), String> {
             if !x.is_empty() {
                 println!("    extensions of {name}: {}", x.join(", "));
             }
+        }
+        if let (Some(issuer), Some(audience)) = (e["sign_in"]["issuer"].as_str(), e["sign_in"]["audience"].as_str()) {
+            println!("    sign-in: {issuer} for `{audience}`");
         }
         if let Some(l) = e["leader"].as_array().filter(|l| !l.is_empty()) {
             let l: Vec<&str> = l.iter().filter_map(Value::as_str).collect();

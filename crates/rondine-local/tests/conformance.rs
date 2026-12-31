@@ -21,6 +21,24 @@ impl Local {
     }
 }
 
+/// A server that answers with [`rondine_conformance::outside`]; returns its origin.
+async fn outside_server() -> String {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("listen");
+    let origin = format!("http://{}", listener.local_addr().expect("address"));
+    let own = origin.clone();
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            let own = own.clone();
+            let answer = hyper::service::service_fn(move |req: hyper::Request<hyper::body::Incoming>| {
+                let body = rondine_conformance::outside(&own, req.uri().path());
+                async move { Ok::<_, std::convert::Infallible>(hyper::Response::new(http_body_util::Full::new(bytes::Bytes::from(body)))) }
+            });
+            tokio::spawn(hyper::server::conn::http1::Builder::new().serve_connection(hyper_util::rt::TokioIo::new(stream), answer));
+        }
+    });
+    origin
+}
+
 /// One request over a real TCP connection, recording when each body frame arrives.
 async fn send(addr: SocketAddr, req: RawRequest) -> Result<HttpTrace> {
     let io = |e: &dyn std::fmt::Display| Error::unavailable(e.to_string());
@@ -83,6 +101,7 @@ async fn conformance_in_memory() {
                 .manual_clock(start())
                 .secret(rondine_conformance::SECRET_NAME, rondine_conformance::SECRET_VALUE)
                 .var(rondine::cors::ALLOWED_ORIGINS_VAR, rondine_conformance::ALLOWED_ORIGIN)
+                .var(rondine::sign_in::SIGN_IN_VAR, rondine_conformance::sign_in_setting(&outside_server().await))
                 .build()
                 .expect("valid app"),
         )
@@ -108,7 +127,8 @@ async fn conformance_on_disk() {
         )
         .expect("secrets file");
         async move {
-            Local::new(LocalRuntime::builder(app).data_dir(dir).secrets_file(secrets).var(rondine::cors::ALLOWED_ORIGINS_VAR, rondine_conformance::ALLOWED_ORIGIN).manual_clock(start()).build().expect("valid app"))
+            let sign_in = rondine_conformance::sign_in_setting(&outside_server().await);
+            Local::new(LocalRuntime::builder(app).data_dir(dir).secrets_file(secrets).var(rondine::cors::ALLOWED_ORIGINS_VAR, rondine_conformance::ALLOWED_ORIGIN).var(rondine::sign_in::SIGN_IN_VAR, sign_in).manual_clock(start()).build().expect("valid app"))
                 .await
         }
     })

@@ -490,6 +490,7 @@ mod tests {
         use super::super::spec::{SecretSpec, VarSpec};
         let mut t = spec("prod");
         t.vars.insert("SUPPORT_EMAIL".into(), "help@acme.com".into());
+        t.vars.insert(rondine::sign_in::SIGN_IN_VAR.into(), "who".into());
         t.secret_refs.insert("STRIPE_KEY".into(), "arn:aws:secretsmanager:eu-west-1:1:secret:stripe-AbCdEf".into());
         let m = ManifestSpec {
             app: "orders".into(),
@@ -514,6 +515,7 @@ mod tests {
         let env = function_env(&t, &n, &m, "111", &BTreeMap::new(), None);
         assert_eq!(env["SUPPORT_EMAIL"], "help@acme.com");
         assert_eq!(env["FOOTER"], "thanks");
+        assert_eq!(env[rondine::sign_in::SIGN_IN_VAR], "who");
         assert_eq!(env["RONDINE_SECRET_WEBHOOK_TOKEN"], "rondine/orders-prod-aws-eu/WEBHOOK_TOKEN");
         assert!(env["RONDINE_SECRET_STRIPE_KEY"].starts_with("arn:"));
         assert!(!env.values().any(|v| v.contains("help@acme.com") && v.starts_with("arn")), "no values leak into refs");

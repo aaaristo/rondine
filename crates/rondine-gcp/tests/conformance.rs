@@ -41,7 +41,7 @@ struct Gcp {
     pump: Pump,
     rest: Rest,
     bindings: Arc<Bindings>,
-    /// Served by [`hello_server`].
+    /// Served by [`outside_server`].
     fetch_url: String,
 }
 
@@ -153,21 +153,21 @@ async fn harness(app: App) -> Gcp {
     let service = Service::new(Arc::new(app), platform, EventAuth::InsecureNone);
     let _ = front.service.set(service.clone());
     let pump = Pump::new(service.clone(), subscriptions);
-    let fetch_url = hello_server().await;
+    let fetch_url = format!("{}/hello", outside_server().await);
     Gcp { service, pump, rest, bindings, fetch_url }
 }
 
-/// A tiny HTTP server on a free local port that answers every request with
-/// `{"greeting":"hello"}`, for `fetch_outbound`. It lives as long as the test's runtime.
-async fn hello_server() -> String {
+/// A tiny HTTP server on a free local port that answers with [`rondine_conformance::outside`]. It lives as long as the
+/// test's runtime. Returns its origin.
+async fn outside_server() -> String {
     use hyper_util::rt::TokioIo;
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind the hello server");
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind the server");
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move {
         while let Ok((stream, _)) = listener.accept().await {
             tokio::spawn(async move {
-                let svc = hyper::service::service_fn(|_req| async {
-                    let body = http_body_util::Full::new(bytes::Bytes::from_static(br#"{"greeting":"hello"}"#));
+                let svc = hyper::service::service_fn(move |req: hyper::Request<hyper::body::Incoming>| async move {
+                    let body = http_body_util::Full::new(bytes::Bytes::from(rondine_conformance::outside(&format!("http://{addr}"), req.uri().path())));
                     let res = hyper::Response::builder().header("content-type", "application/json").body(body);
                     Ok::<_, std::convert::Infallible>(res.expect("valid response"))
                 });
@@ -175,7 +175,7 @@ async fn hello_server() -> String {
             });
         }
     });
-    format!("http://{addr}/hello")
+    format!("http://{addr}")
 }
 
 /// The storage emulator has no uploads in parts, so this answers those requests of the XML API itself, as Google
@@ -287,6 +287,7 @@ async fn conformance_emulators() {
     if !enabled() {
         return;
     }
+    std::env::set_var(rondine::sign_in::SIGN_IN_VAR, rondine_conformance::sign_in_setting(&outside_server().await));
     let report = rondine_conformance::run(harness).await;
     for name in &report.passed {
         eprintln!("conformance: passed {name}");

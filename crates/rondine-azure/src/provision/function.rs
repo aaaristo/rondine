@@ -327,6 +327,7 @@ mod tests {
     fn settings_carry_the_bindings_contract() {
         let mut t = spec("prod");
         t.vars.insert("SUPPORT_EMAIL".into(), "help@acme.com".into());
+        t.vars.insert(rondine::sign_in::SIGN_IN_VAR.into(), "who".into());
         t.secret_refs.insert("STRIPE_KEY".into(), "https://corp.vault.azure.net/secrets/stripe".into());
         let m = manifest();
         let n = Names::new(&t);
@@ -335,6 +336,7 @@ mod tests {
         assert_eq!(s["APPLICATIONINSIGHTS_CONNECTION_STRING"], "InstrumentationKey=x");
         assert_eq!(s["SUPPORT_EMAIL"], "help@acme.com");
         assert_eq!(s["FOOTER"], "thanks");
+        assert_eq!(s[rondine::sign_in::SIGN_IN_VAR], "who");
         assert_eq!(s["RONDINE_SECRET_WEBHOOK_TOKEN"], "WEBHOOK-TOKEN");
         assert_eq!(s["RONDINE_SECRET_STRIPE_KEY"], "https://corp.vault.azure.net/secrets/stripe");
         assert_eq!(s["RONDINE_TABLE_ORDERS"], "orders");

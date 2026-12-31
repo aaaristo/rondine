@@ -20,7 +20,7 @@ struct Aws {
     app: Arc<App>,
     ctx: Ctx,
     pump: Pump,
-    /// `GET` answers `{"greeting":"hello"}`, for the outbound fetch check.
+    /// Served by [`outside_server`].
     hello_url: String,
 }
 
@@ -72,25 +72,25 @@ async fn function_url(app: &App, ctx: &Ctx, req: RawRequest) -> Result<HttpTrace
     Ok(HttpTrace { status: res.metadata_prelude.status_code, headers: res.metadata_prelude.headers, chunks })
 }
 
-/// A tiny HTTP server on a free local port that answers every request with
-/// `{"greeting":"hello"}`. It lives as long as the test's runtime.
-async fn hello_server() -> String {
+/// A tiny HTTP server on a free local port that answers with [`rondine_conformance::outside`]. It lives as long as the
+/// test's runtime. Returns its origin.
+async fn outside_server() -> String {
     use hyper::service::service_fn;
     use hyper_util::rt::TokioIo;
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind the hello server");
-    let addr = listener.local_addr().expect("hello server address");
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind the server");
+    let addr = listener.local_addr().expect("server address");
     tokio::spawn(async move {
         while let Ok((stream, _)) = listener.accept().await {
             tokio::spawn(async move {
-                let svc = service_fn(|_req: hyper::Request<hyper::body::Incoming>| async {
-                    let body = http_body_util::Full::new(bytes::Bytes::from_static(br#"{"greeting":"hello"}"#));
+                let svc = service_fn(move |req: hyper::Request<hyper::body::Incoming>| async move {
+                    let body = http_body_util::Full::new(bytes::Bytes::from(rondine_conformance::outside(&format!("http://{addr}"), req.uri().path())));
                     hyper::Response::builder().header("content-type", "application/json").body(body)
                 });
                 let _ = hyper::server::conn::http1::Builder::new().serve_connection(TokioIo::new(stream), svc).await;
             });
         }
     });
-    format!("http://{addr}/rn/hello")
+    format!("http://{addr}")
 }
 
 async fn sdk(endpoint: &str) -> aws_config::SdkConfig {
@@ -163,7 +163,7 @@ async fn harness(endpoint: String, app: App) -> Aws {
     let _ = lambda.app.set((app.clone(), ctx.clone()));
     let pump = Pump::new(&sdk, app.clone(), ctx.clone(), bindings);
     pump.wait_ready().await.expect("streams ready");
-    Aws { app, ctx, pump, hello_url: hello_server().await }
+    Aws { app, ctx, pump, hello_url: format!("{}/rn/hello", outside_server().await) }
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -173,6 +173,7 @@ async fn conformance_localstack() {
         eprintln!("skipping: set RONDINE_TEST_LOCALSTACK=http://localhost:4566 to run against LocalStack");
         return;
     };
+    std::env::set_var(rondine::sign_in::SIGN_IN_VAR, rondine_conformance::sign_in_setting(&outside_server().await));
     let report = rondine_conformance::run(|app| harness(endpoint.clone(), app)).await;
     for name in &report.passed {
         eprintln!("conformance: passed {name}");
