@@ -48,6 +48,7 @@ pub mod store;
 pub mod stream;
 pub mod table;
 pub mod time;
+pub mod tool;
 pub mod upload;
 pub mod watch;
 
@@ -67,6 +68,7 @@ pub use schedule::Tick;
 pub use sign_in::User;
 pub use table::{Page, PageParams};
 pub use time::{DurationExt, Timestamp};
+pub use tool::Tool;
 
 pub use rondine_macros::{endpoint, on_change, on_message, on_upload, piece, schedule, Bucket, Entity, KeyPart, Message};
 

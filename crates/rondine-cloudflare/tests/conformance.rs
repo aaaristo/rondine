@@ -209,6 +209,15 @@ async fn conformance_in_local_workerd() {
     }
     assert_eq!(passed.len(), 32);
 
+    // hostile programs in the sandbox of `rondine-sandbox`: the Worker goes on after each of them
+    let mut wrong = Vec::new();
+    for name in get_json(&http, &format!("{base}/__test/sandbox")).await.as_array().unwrap() {
+        let name = name.as_str().unwrap();
+        let end = get_json(&http, &format!("{base}/__test/sandbox?name={name}")).await;
+        wrong.extend(end["wrong"].as_str().map(str::to_owned));
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+
     // the app's router answers through the core
     let res = http.get(format!("{base}/nope")).send().await.unwrap();
     assert_eq!(res.status(), 404);

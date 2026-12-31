@@ -6,7 +6,8 @@ the last section too.
 
 ## Rules
 
-1. The app crate depends on `rondine` and `serde`, `rondine-workflows` or `rondine-jobs` if it has those, plus pure-logic
+1. The app crate depends on `rondine` and `serde`, `rondine-workflows`, `rondine-jobs`,
+   `rondine-models` or `rondine-sandbox` if it has those, plus pure-logic
    crates if needed. Never add a
    cloud SDK, a web framework, an HTTP client or `tokio` to it. `tokio` and `rondine-local` are
    dev-dependencies, for tests.
@@ -372,6 +373,18 @@ Start it with `ctx.job(clean).start_plan(id, clean.input(&options).file_in("in.c
   the same key. `Conflict`: the session is over, start another one. Don't wait for its end with `wf.job`: use steps.
 - Wait with `job.sleep(d).await`: the crate must also compile for WebAssembly, so don't use an async runtime directly.
 In tests: `rt.drain_jobs().await?`, `rt.kill_jobs()`, and `rt.tick(rondine_jobs::SCHEDULE).await?`.
+
+**Code written by a model:** use the crate `rondine-sandbox` (`use rondine_sandbox::prelude::*;`), and never start Python or
+another interpreter yourself. Put `.sandbox()` on the `App`, in `app()`. In a handler:
+`ctx.sandbox().input("limit", 90).tool(Tool::new(name, description, json_schema), |q: Search| async move { .. }).python(&code).await?`.
+- `Run::Done { value, output }` is the value of the last line and the printed text, `Run::Failed { error, output }` an error for the
+  model to correct its code. `Err` is a fault of the app's settings. `Run` can get more variants: add `_ =>`.
+- Put `sandbox.describe()` into the model's prompt. It lists the tools, the inputs, and what Python doesn't have here.
+- Results, output and tool inputs are untrusted: check them like input from outside, and check permissions in every tool.
+- For actions that need an approval, give the code only tools that read, let it return what should happen, wait with `wf.event`
+  in a workflow, and act in another step. A run can't be stopped in the middle and continued later.
+- A run in a workflow step can be repeated after a crash, and calls its tools again.
+- It needs Rust 1.98.
 
 **Browsers (CORS):** if a website on another address calls the API, list it per environment in the
 deploy crate: `Env::new().allow_origins(["https://app.acme.com"])` (scheme, host and port only, no
