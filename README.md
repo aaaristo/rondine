@@ -56,6 +56,10 @@ pub fn app() -> App {
 | Fan-out | Lambda, invoking itself | requests to itself | requests to itself | Durable Objects | tasks in one process |
 | Long jobs | ECS on Fargate | Container Apps jobs | Cloud Run jobs | Containers | in the same process |
 
+On Google Cloud, functions and Cloud Run are the same service: Google builds a
+[function](https://docs.cloud.google.com/run/docs/functions/comparison) from source code and runs it on Cloud Run. It
+doesn't offer that for Rust, so Rondine deploys the finished program to Cloud Run directly. It scales to zero like a function.
+
 ## Get started
 
 You need Rust 1.94.1 or newer.
@@ -188,6 +192,8 @@ aws::target("aws").memory_mb(1024).max_instances(20).always_on(1)
 - On Google Cloud, instances get CPU only while they work on requests, and more of it while they start.
   `.cpu_idle(false)` bills them for as long as they run instead, at a lower rate and without a fee per request, which
   can be cheaper for an app that is always busy. `.startup_cpu_boost(false)` turns the extra CPU off.
+- Except on AWS, requests that run in the same instance share its memory. If one of them uses it up, the others fail
+  too. A smaller `requests_per_instance` gives each request more room, and may need more instances.
 - An app that needs more than 128 MB doesn't fit on Cloudflare. `rondine preview` reminds you, and an
   environment with both has to say `.memory_may_differ()`.
 
