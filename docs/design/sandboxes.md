@@ -91,7 +91,15 @@ is the only wall:** there is no container around it. A fault in it could give th
 | A process of its own | On AWS, Azure, Google Cloud, servers and Kubernetes. The app starts its own program again as a worker, without its environment variables |
 | WebAssembly | On Cloudflare, where there are no processes. A fault can't leave the app's Worker, but it can reach the app's memory |
 
-The process is mainly against crashes: a stack overflow ends the worker, and the app goes on. It doesn't replace a container,
+**The process is needed from the beginning,** for three reasons that the experiment showed:
+
+- Monty counts the memory of the whole process. Next to other requests, a program would be charged for theirs.
+- A calculation that Monty can't interrupt ends when the app ends the process.
+- A paused program can't move between threads, which Rondine's handlers need. The process holds it instead.
+
+On Cloudflare a program runs without a break between two tool calls, so there the use can be measured for each stretch.
+
+The process is also against crashes: a stack overflow ends the worker, and the app goes on. It doesn't replace a container,
 as it runs as the same user and could still ask the cloud for the app's credentials.
 
 An app that needs more can put the sandbox into a second Rondine app without permissions, private and with a table of its own at
@@ -188,10 +196,9 @@ dependencies declare and found none that restricts it. Their notices have to be 
 | Step | Done when |
 |---|---|
 | **0. Experiment** | It runs in a real Worker and on Lambda; an endless loop, deep recursion and a huge list end without harm; 50 programs written by a model show how often the subset is not enough |
-| 1. Runs and tools | `python`, `tool`, limits and errors, with tests |
+| 1. Runs and tools | `python`, `tool`, limits and errors, in a worker process, with tests. The app survives a crash of the sandbox |
 | 2. Waiting | `declare`, `resume`, signed states, an example with a workflow |
-| 3. Worker process | The app survives a crash of the sandbox |
-| 4. All clouds | The conformance suite, with a hostile program, passes on real accounts |
+| 3. All clouds | The conformance suite, with a hostile program, passes on real accounts |
 
 **The experiment decides.** Its local part speaks for building it: loops can be stopped on Cloudflare too, and models get by with the
 subset. Still open are a real Worker, where one enormous calculation must not harm other requests, and Lambda.
@@ -199,5 +206,4 @@ subset. Still open are a real Worker, where one enormous calculation must not ha
 ## Open questions
 
 1. Should `Tool` move from `rondine-models` to the core, so that models, sandboxes and MCP share one type?
-2. Is a worker process worth it from the beginning, or only when somebody needs it?
-3. Should the state be kept by Rondine if the app doesn't want to? The first version says no.
+2. Should the state be kept by Rondine if the app doesn't want to? The first version says no.
