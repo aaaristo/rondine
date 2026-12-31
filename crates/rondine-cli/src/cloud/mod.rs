@@ -3,6 +3,7 @@
 //! selects targets, builds once per provider, prints plans and asks for confirmation.
 
 mod deploy;
+mod emails;
 mod env;
 mod extensions;
 mod front;

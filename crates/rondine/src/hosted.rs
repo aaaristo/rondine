@@ -32,13 +32,13 @@ pub struct ModelInfo {
     pub key: Option<&'static str>,
 }
 
-/// The secrets an environment doesn't need, because its cloud hosts all models that would use them.
-/// `models` has each model's setting and key.
-pub fn unneeded_keys<'a>(models: impl IntoIterator<Item = (&'a str, Option<&'a str>)>) -> Vec<&'a str> {
+/// The secrets an environment doesn't need, because its cloud hosts all models that would use them, or because it
+/// sends or keeps its emails itself. `uses` has each model and mailer on each target: whether it needs its key there, and the key.
+pub fn unneeded_keys<'a>(uses: impl IntoIterator<Item = (bool, Option<&'a str>)>) -> Vec<&'a str> {
     let (mut hosted, mut needed) = (Vec::new(), Vec::new());
-    for (setting, key) in models {
+    for (needs, key) in uses {
         if let Some(key) = key {
-            if parse(setting).is_some() { &mut hosted } else { &mut needed }.push(key);
+            if needs { &mut needed } else { &mut hosted }.push(key);
         }
     }
     hosted.retain(|k| !needed.contains(k));
@@ -55,7 +55,7 @@ mod tests {
         assert_eq!(parse("vertex:eu/claude-opus-5-6"), Some(Hosted { service: "vertex", provider: "gcp", model: "eu/claude-opus-5-6" }));
         assert_eq!(parse("workers-ai:@cf/a/b"), Some(Hosted { service: "workers-ai", provider: "cloudflare", model: "@cf/a/b" }));
         assert_eq!(parse("anthropic:claude-opus-5-6"), None);
-        let models = [("bedrock:a", Some("A")), ("bedrock:b", Some("SHARED")), ("openai:c", Some("SHARED")), ("bedrock:d", None)];
+        let models = [(false, Some("A")), (false, Some("SHARED")), (true, Some("SHARED")), (false, None)];
         assert_eq!(unneeded_keys(models), ["A"]);
     }
 }

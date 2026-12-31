@@ -17,6 +17,7 @@ mod client;
 mod clock;
 mod db;
 mod docs;
+mod emails;
 mod jobs;
 mod pieces;
 mod platform;
@@ -57,6 +58,7 @@ pub fn run(app: App) {
     };
     let result = rt.block_on(async move {
         let name = app.name().to_owned();
+        let sends_email = !app.manifest().emails.is_empty();
         let peers: Vec<Peer> = std::env::var("RONDINE_PEERS")
             .unwrap_or_default()
             .split(',')
@@ -84,6 +86,9 @@ pub fn run(app: App) {
         );
         if runtime.has_test_users() && runtime.manifest().endpoints.iter().any(|e| e.user != rondine::sign_in::TakesUser::No) {
             println!("rondine-local: tokens of test users: curl -X POST http://{addr}{} -d '{{\"sub\":\"ada\"}}'", test_users::TOKEN_PATH);
+        }
+        if sends_email {
+            println!("rondine-local: emails are kept, not sent: http://{addr}{}", emails::PAGE);
         }
         runtime.serve(addr).await
     });

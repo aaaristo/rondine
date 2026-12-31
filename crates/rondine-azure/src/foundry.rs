@@ -33,7 +33,7 @@ mod tests {
     #[test]
     fn requests_go_to_the_resource() {
         let send = |url: &str| {
-            let req = FetchRequest { method: Method::POST, url: url.into(), headers: HeaderMap::new(), body: "{}".into(), timeout: Duration::from_secs(1), follow_redirects: true, service: None };
+            let req = FetchRequest { method: Method::POST, url: url.into(), headers: HeaderMap::new(), body: "{}".into(), timeout: Duration::from_secs(1), follow_redirects: true, service: None, confidential: false };
             authorized(req, "t")
         };
         let gpt = send("/acme-ai/openai/v1/chat/completions").unwrap();

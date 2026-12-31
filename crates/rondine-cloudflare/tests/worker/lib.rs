@@ -13,6 +13,7 @@
 //! - `GET /__test/blob?key=..`: reads a blob back through the adapter.
 //! - `GET /__test/send?ns=..&id=..&fail=..`: sends a conformance `Ping` in namespace `ns`.
 //! - `GET /__test/seen?ns=..&kind=..&id=..`: what the conformance handlers recorded.
+//! - `GET /__test/email?from=..`: sends an email with that setting through the binding, which local workerd only keeps.
 //! - `GET /__test/stats?ns=..`: this isolate's queue delivery counters for `ns`.
 //!
 //! - `GET /__test/sandbox`: the names of the hostile programs of `rondine-sandbox`; with `?name=..`, runs one.
@@ -316,6 +317,16 @@ async fn test_routes(rt: &Rc<Runtime>, req: Request, env: Env) -> worker::Result
             match ctx.table::<rondine_conformance::Seen>().get(&key).await {
                 Ok(d) => json(&serde_json::json!({ "count": d.map(|d| d.count) })),
                 Err(e) => Ok(Hooked::Response(Response::error(e.to_string(), 500)?)),
+            }
+        }
+        "/__test/email" => {
+            use rondine_email::prelude::*;
+            let mailer = if query(&url, "mailer") == "other" { Mailer::new("other") } else { Mailer::new("receipts") };
+            let email = Ctx::new(Arc::new(base)).email(mailer).to(("Ada", "ada@example.com")).cc("bob@example.com").reply_to(("Help", "help@acme.com"));
+            let email = email.subject("Your receipt").text("Thank you").html("<img src=\"cid:logo\">").attach(Attachment::new("logo.png", "image/png", "PNG").inline("logo"));
+            match email.send().await {
+                Ok(sent) => json(&serde_json::json!({ "message": sent.message })),
+                Err(e) => json(&serde_json::json!({ "kind": format!("{:?}", e.kind()), "error": e.message() })),
             }
         }
         "/__test/stats" => {

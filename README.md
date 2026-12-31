@@ -1056,6 +1056,93 @@ if wf.event::<Approved>("approved").timeout(7.days()).await?.is_some_and(|a| a.0
 
 `crates/rondine-sandbox/tests/approval.rs` has the whole example.
 
+## MCP servers
+
+Add the crate `rondine-mcp` to use the tools of [MCP](https://modelcontextprotocol.io) servers, from your code or by a
+language model:
+
+```rust
+use rondine_mcp::prelude::*;
+
+const GITHUB: McpServer = McpServer::new("github", "https://api.githubcopilot.com/mcp/").key("GITHUB_TOKEN");
+
+App::new("helper").models([ASSISTANT]).mcp([GITHUB])
+
+// one tool, called by your code
+let answer = ctx.mcp(GITHUB).call("get_issue", json!({ "number": 7 })).await?;
+
+// the tools of one or more servers, called by a model
+let tools = ctx.toolbox([GITHUB]).await?.keep(|_server, tool| tool.name.starts_with("get_"));
+let ask = tools.offer(ctx.model(ASSISTANT).user(&question));
+let (answer, turns) = ask.run(10, |call| tools.run(call)).await?;
+```
+
+- It is a client for servers with an HTTP address, in the current version of MCP and the older ones. The app signs in with its own
+  key; access for each user is [designed](docs/design/mcp.md#access-per-user), but not built.
+- The list of tools is kept in a table, for as long as the server allows. `ctx.mcp(GITHUB).refresh()` asks again.
+- With more than 30 tools, the model gets two instead: `find_tools`, a search by words, and `call_tool`.
+- An environment can have another address: `Env::new().var("MCP_GITHUB", "https://..").secret("GITHUB_TOKEN")`.
+- What a server sends is untrusted. Rondine limits its size and removes hidden characters, but text can still contain
+  instructions for the model. Give a model only the tools it needs with `keep`, and ask a person before a tool changes
+  something: `tools.wanted(&call)` says which one a call is for.
+- A call is never repeated on its own, because only you know whether that is safe.
+
+## Email
+
+Add the crate `rondine-email` to send email:
+
+```rust
+use rondine_email::prelude::*;
+
+const RECEIPTS: Mailer = Mailer::new("receipts");
+
+App::new("shop").mailers([RECEIPTS])
+
+// in any handler
+ctx.email(RECEIPTS)
+    .to((&customer.name, &customer.email))
+    .subject("Your receipt")
+    .text("Thank you for your order.")
+    .html("<p>Thank you for your order.</p>")
+    .attach(Attachment::new("receipt.pdf", "application/pdf", pdf))
+    .send()
+    .await?;
+```
+
+**Locally nothing is ever sent.** `rondine start` shows the emails at <http://127.0.0.1:8700/_rondine/emails>, and tests read
+them with `rt.emails()?`.
+
+Every other environment sets the sender's address, and its cloud decides who sends, without a change to the app:
+
+```rust
+Env::new().var("EMAIL_RECEIPTS", "Acme <orders@acme.com>")
+```
+
+| Target | Who sends | What it needs |
+|---|---|---|
+| AWS | Amazon SES | Nothing: the app has its own identity |
+| Cloudflare | Cloudflare Email Sending | Nothing: the app has its own binding |
+| Azure, Google Cloud, servers | Cloudflare Email Sending | `.var("EMAIL_CLOUDFLARE_ACCOUNT", "<account id>")` and `.secret("EMAIL_KEY")`, an API token with Email Sending Edit |
+
+Cloudflare's service is a beta, and needs its Workers Paid plan and a domain that uses its DNS.
+
+`rondine preview` says what a person has to do first, such as adding DNS records for the domain, or leaving the sandbox of Amazon SES. The
+[design](https://github.com/aaaristo/rondine/blob/main/docs/design/email.md) compares the providers.
+
+**Against sending twice:** neither provider takes an ID that would protect against it, and a handler can run more than once. If an email
+must not arrive twice, send it in a [workflow step](#durable-workflows) with `.at_most_once()`.
+
+- An email has at most 50 recipients and 5 MB, its files as Base64. Send a link to larger files.
+- `.cc(..)`, `.bcc(..)` and `.reply_to(..)` take an address, or a name and an address; only one `.reply_to(..)`. One text is one address, so what a user
+  types in can't add a recipient or a header. Escape it yourself in the HTML.
+- `Attachment::new("logo.png", "image/png", bytes).inline("logo")` is an image for `<img src="cid:logo">` in the HTML.
+- `ErrorKind::Unavailable` means that the email may have been sent or not. Rondine has already repeated the request
+  if the provider said that it sent nothing.
+- Logs never have a key, an address or contents of an email, even while `.log_payloads_until(..)` is on.
+- `Ok` means that the provider took the email, not that it arrived. Bounces are on the provider's page.
+
+Receiving emails, templates and newsletters are not part of it.
+
 ## Extensions
 
 When an app needs something Rondine doesn't set up, add it yourself in the deploy crate. An
@@ -1146,6 +1233,8 @@ Schedules use 5-field cron in UTC, and idle SSE streams get a keep-alive every 1
 | `crates/rondine-jobs` | Long jobs in containers of their own, with files in and files out |
 | `crates/rondine-models` | Language and embedding models, with the provider chosen per environment |
 | `crates/rondine-sandbox` | Runs Python code that a language model wrote, with the app's tools and nothing else |
+| `crates/rondine-mcp` | A client for MCP servers, whose tools an app or a language model can use |
+| `crates/rondine-email` | Email, sent by the cloud the app runs in or by Cloudflare; kept locally instead of sent |
 | `crates/rondine-local` | Local adapter: one process per region, SQLite and the filesystem, replication between local regions, chaos mode. In-memory mode for tests. |
 | `crates/rondine-conformance` | Behaviour every adapter must show. A feature joins the core only when every adapter passes. |
 | `crates/rondine-deploy` | Topology in Rust: targets, bindings to existing infrastructure, replication links, leaders, extensions |

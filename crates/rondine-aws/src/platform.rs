@@ -97,6 +97,7 @@ impl Platform for AwsPlatform {
         Box::pin(async move {
             match service.as_str() {
                 "bedrock" => signer.sign(req).await,
+                rondine::email::SES => signer.sign_for("ses", "email", req).await,
                 _ => Err(Error::internal(format!("AWS has no `{service}`"))),
             }
         })
@@ -118,6 +119,9 @@ impl Platform for AwsPlatform {
     }
     fn jobs(&self) -> Option<Arc<dyn rondine::jobs::JobRunner>> {
         self.jobs.clone().map(|j| j as _)
+    }
+    fn email_service(&self) -> Option<&'static str> {
+        Some(rondine::email::SES)
     }
     fn region(&self) -> &str {
         &self.bindings.region

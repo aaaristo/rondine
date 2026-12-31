@@ -322,6 +322,7 @@ async fn probe(base: &str) -> bool {
         timeout: Duration::from_secs(10),
         follow_redirects: false,
         service: None,
+        confidential: false,
     };
     rondine_fetch::fetch(req).await.is_ok_and(|r| r.status.as_u16() == 204)
 }

@@ -53,11 +53,14 @@ every cloud. Passwords and accounts stay with that service.
 ## 4. MCP
 
 Connect an app or an agent to MCP servers, with the app's key or a user's own access, and find the right tool
-among hundreds.
+among hundreds. The first version, with the app's key, is in the separate crate `rondine-mcp`; a user's own access is
+next. The [design](docs/design/mcp.md) has the details.
 
 ## 5. Email
 
-One way to send email, with the provider chosen per environment: the cloud's own service, or another one.
+The crate `rondine-email` sends email: with Amazon SES on AWS, and with Cloudflare Email Sending everywhere else.
+Next, `rondine preview` could check whether the domain is verified and SES is out of its sandbox. The
+[design](docs/design/email.md) has the details.
 
 ## 6. Custom domains
 

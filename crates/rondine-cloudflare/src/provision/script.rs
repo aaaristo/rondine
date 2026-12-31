@@ -49,6 +49,8 @@ pub enum ScriptBinding {
     Service { name: String, service: String },
     /// Workers AI.
     Ai { name: String },
+    /// Email Sending, only from these addresses.
+    SendEmail { name: String, allowed_sender_addresses: Vec<String> },
 }
 
 impl ScriptBinding {
@@ -60,7 +62,8 @@ impl ScriptBinding {
             | ScriptBinding::R2Bucket { name, .. }
             | ScriptBinding::Queue { name, .. }
             | ScriptBinding::Service { name, .. }
-            | ScriptBinding::Ai { name } => name,
+            | ScriptBinding::Ai { name }
+            | ScriptBinding::SendEmail { name, .. } => name,
         }
     }
 }
@@ -204,6 +207,10 @@ pub fn config_bindings(t: &TargetSpec, m: &ManifestSpec, index_db: Option<&str>,
     }
     if uses_workers_ai(t, m) {
         out.push(ScriptBinding::Ai { name: crate::bindings::AI_BINDING.into() });
+    }
+    let senders = m.senders(&t.vars);
+    if !senders.is_empty() {
+        out.push(ScriptBinding::SendEmail { name: crate::bindings::EMAIL_BINDING.into(), allowed_sender_addresses: senders });
     }
     for name in rondine::log::SETTINGS {
         if let Some(value) = t.vars.get(name) {
@@ -432,6 +439,10 @@ pub fn wrangler_toml(t: &TargetSpec, m: &ManifestSpec, main: &str, public_url: O
                 s.push_str(&format!("\n[[services]]\nbinding = {}\nservice = {}\n", toml_str(name), toml_str(service)))
             }
             ScriptBinding::Ai { name } => s.push_str(&format!("\n[ai]\nbinding = {}\n", toml_str(name))),
+            ScriptBinding::SendEmail { name, allowed_sender_addresses } => {
+                let from: Vec<String> = allowed_sender_addresses.iter().map(|a| toml_str(a)).collect();
+                s.push_str(&format!("\n[[send_email]]\nname = {}\nallowed_sender_addresses = [{}]\n", toml_str(name), from.join(", ")))
+            }
             ScriptBinding::DurableObjectNamespace { name, class_name } => s.push_str(&format!(
                 "\n[[durable_objects.bindings]]\nname = {}\nclass_name = {}\n\n[[migrations]]\ntag = {}\nnew_sqlite_classes = [{}]\n",
                 toml_str(name),
@@ -537,6 +548,19 @@ mod tests {
         t.vars.insert("MODEL_ASSISTANT".into(), "workers-ai:@cf/a/b".into());
         assert!(bound(&t, &m));
         assert!(wrangler_toml(&t, &m, "x.js", None).unwrap().contains("[ai]\nbinding = \"RONDINE_AI\""));
+    }
+
+    #[test]
+    fn the_email_binding_only_allows_the_chosen_senders() {
+        let (mut t, mut m) = (sample_target(), sample_manifest());
+        m.emails.push(super::super::spec::EmailSpec { var: "EMAIL_RECEIPTS".into() });
+        m.vars.push(super::super::spec::VarSpec { name: "EMAIL_RECEIPTS".into(), default: Some("local".into()) });
+        let toml = |t: &TargetSpec| wrangler_toml(t, &m, "x.js", None).unwrap();
+        assert!(!toml(&t).contains("send_email"));
+        t.vars.insert("EMAIL_RECEIPTS".into(), "Acme <orders@acme.com>".into());
+        assert!(toml(&t).contains("[[send_email]]\nname = \"RONDINE_EMAIL\"\nallowed_sender_addresses = [\"orders@acme.com\"]"));
+        let b = serde_json::to_value(config_bindings(&t, &m, Some("db"), None).unwrap()).unwrap();
+        assert!(b.as_array().unwrap().contains(&json!({ "type": "send_email", "name": "RONDINE_EMAIL", "allowed_sender_addresses": ["orders@acme.com"] })));
     }
 
     #[test]

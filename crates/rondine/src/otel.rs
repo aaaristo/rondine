@@ -421,6 +421,7 @@ impl Otel {
                     // the key must not follow
                     follow_redirects: false,
                     service: None,
+                    confidential: false,
                 };
                 all.push(async move { (signal, platform.fetch(req).await) });
             }

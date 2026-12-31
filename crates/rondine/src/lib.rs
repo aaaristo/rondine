@@ -20,6 +20,7 @@ pub mod change;
 pub mod compute;
 pub mod cors;
 pub mod ctx;
+pub mod email;
 pub mod encrypted;
 pub mod entity;
 pub mod error;
