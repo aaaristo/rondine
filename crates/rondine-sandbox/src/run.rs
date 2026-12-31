@@ -8,7 +8,7 @@ use serde::de::DeserializeOwned;
 use serde::Serialize;
 use serde_json::{Map, Value};
 
-use crate::engine::{Command, Event, Signature, Start};
+use crate::engine::{check_depth, Command, Event, Signature, Start};
 use crate::worker;
 
 /// How a program ended.
@@ -154,7 +154,8 @@ impl Sandbox {
         }
         let mut values = Vec::new();
         for (name, value) in self.inputs {
-            values.push((name.clone(), value.map_err(|e| Error::invalid(format!("input `{name}`: {e}")))?));
+            let value = value.and_then(|v| check_depth(&v).map(|()| v)).map_err(|e| Error::invalid(format!("input `{name}`: {e}")))?;
+            values.push((name, value));
         }
         let start = Start {
             code: code.to_owned(),
@@ -189,7 +190,7 @@ impl Sandbox {
                     let Some((_, f)) = self.tools.iter().find(|(t, _)| t.name == name) else {
                         return Err(Error::internal(format!("the sandbox called `{name}`, which isn't a tool")));
                     };
-                    Command::Answer(f(Value::Object(input)).await)
+                    Command::Answer(f(Value::Object(input)).await.and_then(|v| check_depth(&v).map(|()| v)))
                 }
             };
         }

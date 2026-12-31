@@ -105,7 +105,13 @@ impl Engine {
                     };
                     return Event::Failed { error, output: self.output.take() };
                 }
-                Ok(ReplProgress::Complete { value, .. }) => return Event::Done { value: to_json(value.as_ref()), output: self.output.take() },
+                Ok(ReplProgress::Complete { value, .. }) => {
+                    let output = self.output.take();
+                    return match to_json(value.as_ref(), DEPTH) {
+                        Some(value) => Event::Done { value, output },
+                        None => Event::Failed { error: format!("ValueError: the result {TOO_DEEP}"), output },
+                    };
+                }
                 Ok(ReplProgress::FunctionCall(call)) => match self.input(&call) {
                     Ok(input) => {
                         let name = call.function_name.clone();
@@ -138,14 +144,15 @@ impl Engine {
             return Err(format!("{name}() takes {} positional arguments but {} were given", tool.inputs.len(), call.args.args().len()));
         }
         for (key, value) in tool.inputs.iter().zip(call.args.args()) {
-            input.insert(key.clone(), to_json(value));
+            input.insert(key.clone(), to_json(value, DEPTH).ok_or_else(|| format!("argument '{key}' {TOO_DEEP}"))?);
         }
         for (key, value) in call.args.kwargs() {
             let key = key.as_str().unwrap_or_default();
             if !tool.inputs.iter().any(|i| i == key) {
                 return Err(format!("{name}() got an unexpected keyword argument '{key}'"));
             }
-            if input.insert(key.to_owned(), to_json(value)).is_some() {
+            let value = to_json(value, DEPTH).ok_or_else(|| format!("argument '{key}' {TOO_DEEP}"))?;
+            if input.insert(key.to_owned(), value).is_some() {
                 return Err(format!("{name}() got multiple values for argument '{key}'"));
             }
         }
@@ -211,6 +218,23 @@ impl monty_types::PrintWriterCallback for Output {
     }
 }
 
+/// Levels of lists and dictionaries in a value that goes in or out. `serde_json` reads 128, and the messages between the processes
+/// have some of their own.
+pub(crate) const DEPTH: usize = 100;
+const TOO_DEEP: &str = "has more than 100 levels of lists and dictionaries";
+
+/// The same for a value that goes in.
+pub(crate) fn check_depth(v: &Value) -> Result<(), String> {
+    fn fits(v: &Value, depth: usize) -> bool {
+        match v {
+            Value::Array(a) => depth > 0 && a.iter().all(|v| fits(v, depth - 1)),
+            Value::Object(o) => depth > 0 && o.values().all(|v| fits(v, depth - 1)),
+            _ => true,
+        }
+    }
+    if fits(v, DEPTH) { Ok(()) } else { Err(format!("the value {TOO_DEEP}")) }
+}
+
 pub(crate) fn to_python(v: &Value) -> MontyObject {
     match v {
         Value::Null => MontyObject::none(),
@@ -227,35 +251,37 @@ pub(crate) fn to_python(v: &Value) -> MontyObject {
 }
 
 /// Lists, tuples and sets become arrays; what JSON doesn't have, such as a date or a huge number, becomes the text that
-/// Python prints.
-pub(crate) fn to_json(v: ObjectRef<'_>) -> Value {
+/// Python prints. `None` if the value has more than `depth` levels.
+pub(crate) fn to_json(v: ObjectRef<'_>, depth: usize) -> Option<Value> {
     if let Some(b) = v.as_bool() {
-        return b.into();
+        return Some(b.into());
     }
     if let Some(i) = v.as_int() {
-        return i.into();
+        return Some(i.into());
     }
     if let Some(s) = v.as_str() {
-        return s.into();
+        return Some(s.into());
     }
     if v.type_name() == "int" {
         // larger than JSON's numbers can surely be: as text, so that no digit is lost
         let text = v.to_string();
-        return text.parse::<u64>().map_or_else(|_| text.into(), Value::from);
+        return Some(text.parse::<u64>().map_or_else(|_| text.into(), Value::from));
     }
     if let Some(f) = v.as_float() {
         // JSON has no NaN and no infinity
-        return serde_json::Number::from_f64(f).map_or(Value::Null, Value::Number);
+        return Some(serde_json::Number::from_f64(f).map_or(Value::Null, Value::Number));
     }
     if let Some(pairs) = v.pairs() {
         let key = |k: ObjectRef<'_>| k.as_str().map_or_else(|| k.to_string(), str::to_owned);
-        return Value::Object(pairs.into_iter().map(|(k, v)| (key(k), to_json(v))).collect());
+        let depth = depth.checked_sub(1)?;
+        return pairs.into_iter().map(|(k, v)| Some((key(k), to_json(v, depth)?))).collect::<Option<_>>().map(Value::Object);
     }
     if let Some(items) = v.items() {
-        return Value::Array(items.into_iter().map(to_json).collect());
+        let depth = depth.checked_sub(1)?;
+        return items.into_iter().map(|v| to_json(v, depth)).collect::<Option<_>>().map(Value::Array);
     }
-    match v.type_name() {
+    Some(match v.type_name() {
         "NoneType" => Value::Null,
         _ => v.to_string().into(),
-    }
+    })
 }

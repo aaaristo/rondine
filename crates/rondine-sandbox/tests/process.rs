@@ -52,6 +52,23 @@ fn main() {
             assert!(e.contains(expected), "{code}: {e}");
         }
 
+        // nested values: up to 100 levels go in and out
+        let nested = |levels: usize| format!("a = 1\nfor i in range({levels}): a = [a]\n");
+        let run = limited().python(&(nested(100) + "echo(a) == a and echo({'k': a[0]})")).await.unwrap();
+        assert!(matches!(run, Run::Done { .. }), "{run:?}");
+        for levels in [101, 100_000] {
+            for (last, expected) in [("a", "the result has more than 100 levels"), ("echo(a)", "argument 'x' has more than 100 levels")] {
+                let e = error(&(nested(levels) + last)).await;
+                assert!(e.contains(expected), "{levels} {last}: {e}");
+            }
+        }
+        let deep = (0..101).fold(json!(1), |v, _| json!([v]));
+        let run = ctx.sandbox().input("a", &deep).python("1").await;
+        assert!(run.unwrap_err().to_string().contains("100 levels"));
+        let give = Tool::new("give", "Gives something deep", json!({ "type": "object", "properties": {} }));
+        let run = ctx.sandbox().tool(give, move |_: Value| std::future::ready(Ok(deep.clone()))).python("try: give()\nexcept RuntimeError as e: r = str(e)\nr").await.unwrap();
+        assert!(matches!(&run, Run::Done { value, .. } if value.as_str().unwrap().contains("100 levels")), "{run:?}");
+
         // one calculation that the interpreter doesn't interrupt: the app ends the process
         let began = Instant::now();
         let e = error("x = 7**30000000\ny = 3**20000000\nz = x // y\n1").await;
