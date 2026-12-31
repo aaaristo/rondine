@@ -265,7 +265,7 @@ pub async fn apply(c: &Clients, t: &TargetSpec, m: &ManifestSpec, artifact: &Art
     let has_jobs = !m.jobs.is_empty();
     let migrations = migrations_for(tag, has_jobs, !m.pieces.is_empty())?;
     // before anything changes, because it can take minutes or fail
-    let image = if has_jobs { Some(jobs::publish(c, &account, &n, artifact, log).await?) } else { None };
+    let images = if has_jobs { Some(jobs::publish(c, &account, &n, m, artifact, log).await?) } else { None };
 
     let db = if m.has_indexes() { Some(ensure_d1(c, &account, &n.index_db(), log).await?) } else { None };
     ensure_buckets(c, &account, &n, m, log).await?;
@@ -288,8 +288,8 @@ pub async fn apply(c: &Clients, t: &TargetSpec, m: &ManifestSpec, artifact: &Art
     let config = config_hash(&bindings);
     bindings.push(marker(t, &artifact.hash, &config, t.lock_data.unwrap_or(was_locked)));
     let mut meta = metadata(&artifact.main_module, &bindings, migrations);
-    if let Some(image) = &image {
-        jobs::attach(&mut meta, &n, image);
+    if let Some(images) = &images {
+        jobs::attach(&mut meta, &n, images);
     }
     upload(c, &account, &script_name, &meta, &artifact.modules).await?;
     log(format!("worker {script_name} (code {})", artifact.hash));

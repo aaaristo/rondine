@@ -8,6 +8,7 @@ mod build;
 mod cloud;
 mod describe;
 mod extension;
+mod images;
 mod init;
 mod jobs;
 mod logs;
@@ -190,7 +191,7 @@ enum Cmd {
         #[command(subcommand)]
         cmd: workflows::Cmd,
     },
-    /// List, inspect, cancel and restart the long jobs of a deployed app, and delete their files.
+    /// List, inspect, cancel and restart the long jobs of a deployed app, delete their files, and look up base images.
     Jobs {
         #[command(subcommand)]
         cmd: jobs::Cmd,
@@ -279,6 +280,7 @@ fn main() -> ExitCode {
             let (env, target, ask) = cmd.split();
             cloud_cmd(cli.deploy, cloud::Command::Operate(Box::new(ask)), env, target)
         }
+        Cmd::Jobs { cmd: jobs::Cmd::Image { image } } => images::show(&image),
         Cmd::Jobs { cmd } => {
             let (env, target, ask) = cmd.split();
             cloud_cmd(cli.deploy, cloud::Command::Operate(Box::new(ask)), env, target)

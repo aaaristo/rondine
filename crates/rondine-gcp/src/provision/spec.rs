@@ -104,11 +104,7 @@ pub struct PieceSpec {
     pub name: String,
 }
 
-/// A job, for the size of its container.
-#[derive(Debug, Clone, Deserialize)]
-pub struct JobSpec {
-    pub size: rondine::jobs::Size,
-}
+pub use rondine::jobs::JobSpec;
 
 impl ManifestSpec {
     pub fn from_json(v: &serde_json::Value) -> rondine::Result<Self> {
@@ -275,7 +271,7 @@ impl Names {
     pub fn service(&self) -> String {
         fit(&self.base, 49).trim_end_matches('-').to_owned()
     }
-    /// What the names of the Cloud Run jobs start with; the size follows.
+    /// What the names of the Cloud Run jobs start with; the [`place`](rondine::jobs::place) follows.
     pub fn jobs(&self) -> String {
         format!("{}-", self.service())
     }

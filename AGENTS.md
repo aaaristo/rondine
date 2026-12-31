@@ -357,6 +357,9 @@ Start it with `ctx.job(clean).start_plan(id, clean.input(&options).file_in("in.c
 - In a workflow use `let done = wf.job("clean", clean.input(&options).attempts(3)).await?` instead of `on_end`, then steps
   that use `done.output` and `done.file("rows.jsonl")?`, and a last step with `s.job(clean).clean_up(&id)`.
 - Delete working files with `clean_up(id)` when they are no longer needed; nothing else does.
+- For a browser, ffmpeg and the like: `#[job(base = "docker.io/<name>@sha256:<digest>")]`, a public image that Rondine puts
+  the program on; start the other program with `std::process::Command`. Get the digest from `rondine jobs image <name>:<tag>`,
+  never invent one. Locally the program has to be installed.
 - Wait with `job.sleep(d).await`: the crate must also compile for WebAssembly, so don't use an async runtime directly.
 In tests: `rt.drain_jobs().await?`, `rt.kill_jobs()`, and `rt.tick(rondine_jobs::SCHEDULE).await?`.
 

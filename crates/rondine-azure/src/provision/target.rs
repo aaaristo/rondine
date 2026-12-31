@@ -433,7 +433,7 @@ pub async fn apply(c: &Clients, t: &TargetSpec, m: &ManifestSpec, artifact: &Art
         log("app registration no longer used".to_owned());
     }
     // nothing starts these any more
-    jobs::delete(c, t, &ids, &n, &jobs::sizes(m), &inventory, log).await?;
+    jobs::delete(c, t, &ids, &n, &jobs::places(m), &inventory, log).await?;
     // the app no longer asks these
     if models::revoke_others(c, &account, &principal, &models).await? > 0 {
         log("access to models it no longer uses removed".to_owned());

@@ -434,6 +434,7 @@ pub fn job(attr: TokenStream, item: TokenStream) -> Result<TokenStream> {
     let name = &func.sig.ident;
     let mut stored = LitStr::new(&name.to_string().replace('_', "-"), name.span());
     let mut size = quote!(Small);
+    let mut base = quote!(::std::option::Option::None);
     for nv in Punctuated::<syn::MetaNameValue, Token![,]>::parse_terminated.parse2(attr)? {
         let Expr::Lit(syn::ExprLit { lit: syn::Lit::Str(s), .. }) = &nv.value else {
             return Err(Error::new_spanned(&nv.value, "expected a string"));
@@ -447,8 +448,13 @@ pub fn job(attr: TokenStream, item: TokenStream) -> Result<TokenStream> {
                 "large" => quote!(Large),
                 _ => return Err(Error::new_spanned(s, "a job is \"small\", \"medium\" or \"large\"")),
             };
+        } else if nv.path.is_ident("base") {
+            if s.value().is_empty() || s.value().contains(|c: char| c.is_whitespace() || c.is_ascii_uppercase()) {
+                return Err(Error::new_spanned(s, "expected a container image with its digest, such as \"docker.io/library/debian@sha256:...\""));
+            }
+            base = quote!(::std::option::Option::Some(#s));
         } else {
-            return Err(Error::new_spanned(&nv.path, "expected `name = \"...\"` or `size = \"...\"`"));
+            return Err(Error::new_spanned(&nv.path, "expected `name = \"...\"`, `size = \"...\"` or `base = \"...\"`"));
         }
     }
     let valid = |b: u8| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-';
@@ -463,6 +469,7 @@ pub fn job(attr: TokenStream, item: TokenStream) -> Result<TokenStream> {
         impl ::rondine_jobs::JobFn for #name {
             const NAME: &'static str = #stored;
             const SIZE: ::rondine_jobs::Size = ::rondine_jobs::Size::#size;
+            const BASE: ::std::option::Option<&'static str> = #base;
             type Input = #input;
             type Output = #output;
             fn run(job: #job, input: Self::Input) -> ::rondine::BoxFuture<'static, ::rondine::Result<Self::Output>> {

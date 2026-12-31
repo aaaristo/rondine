@@ -2,10 +2,14 @@
 //! roots are compiled in), built in memory in the OCI format and pushed with the registry HTTP API. No Docker
 //! daemon is needed for this.
 
+mod base;
+
+pub use base::{look_up, BaseImage, Found};
+
 use crate::client;
 use flate2::write::GzEncoder;
 use rondine::{Error, Result};
-use serde_json::json;
+use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::io::Write;
 
@@ -18,6 +22,8 @@ pub const CONFIG_TYPE: &str = "application/vnd.oci.image.config.v1+json";
 pub const LAYER_TYPE: &str = "application/vnd.oci.image.layer.v1.tar+gzip";
 /// Where the binary lives in the image.
 pub const ENTRYPOINT: &str = "/app";
+/// Where it lives in an image with a base, which may have an `/app` of its own.
+pub const ENTRYPOINT_ON_BASE: &str = "/.rondine/app";
 /// The unprivileged user the service runs as (distroless `nonroot`).
 pub const USER: &str = "65532:65532";
 
@@ -29,6 +35,8 @@ pub struct ContainerImage {
     pub manifest: Vec<u8>,
     /// `sha256:...` of the manifest: the image's identity.
     pub digest: String,
+    /// Where the layers below `layer` come from.
+    pub base: Option<BaseImage>,
 }
 
 fn octal(field: &mut [u8], value: u64) {
@@ -66,13 +74,69 @@ pub fn layer_tar(binary: &[u8]) -> Vec<u8> {
     t
 }
 
+/// The layer that adds the program to a base: `/.rondine/app`, and nothing else.
+fn layer_tar_on_base(binary: &[u8]) -> Vec<u8> {
+    let mut t = Vec::with_capacity(binary.len() + 3 * 512 + 1024);
+    t.extend_from_slice(&tar_header(".rondine/", 0o755, 0, b'5'));
+    t.extend_from_slice(&tar_header(ENTRYPOINT_ON_BASE.trim_start_matches('/'), 0o755, binary.len() as u64, b'0'));
+    t.extend_from_slice(binary);
+    t.resize(t.len().div_ceil(512) * 512, 0);
+    t.extend_from_slice(&[0u8; 1024]);
+    t
+}
+
+fn gzip(tar: &[u8]) -> Result<Vec<u8>> {
+    let mut gz = GzEncoder::new(Vec::new(), flate2::Compression::default());
+    gz.write_all(tar).map_err(|e| Error::internal(format!("gzip: {e}")))?;
+    gz.finish().map_err(|e| Error::internal(format!("gzip: {e}")))
+}
+
+/// Builds the image for a job: on its base, or as [`build`] does without one.
+pub async fn build_for_job(binary: &[u8], architecture: &str, base: Option<&str>) -> Result<ContainerImage> {
+    match base {
+        None => build(binary, architecture),
+        Some(b) => build_on(binary, BaseImage::find(b, architecture).await?),
+    }
+}
+
+/// Adds the program to a base image and makes it the one that starts. User, environment and folder stay the base's.
+pub fn build_on(binary: &[u8], base: BaseImage) -> Result<ContainerImage> {
+    let tar = layer_tar_on_base(binary);
+    let layer = gzip(&tar)?;
+    let mut config = base.config.clone();
+    let bad = || Error::invalid(format!("the settings of the image {} are incomplete", base.reference));
+    if !config["config"].is_object() {
+        config["config"] = json!({});
+    }
+    let own = config["config"].as_object_mut().ok_or_else(bad)?;
+    own.insert("Entrypoint".into(), json!([ENTRYPOINT_ON_BASE]));
+    // belongs to the program that would have started
+    own.remove("Cmd");
+    own.remove("Healthcheck");
+    let ids = config["rootfs"]["diff_ids"].as_array_mut().filter(|ids| ids.len() == base.layers.len()).ok_or_else(bad)?;
+    ids.push(format!("sha256:{}", sha256_hex(&tar)).into());
+    // it has to match the layers, and some images leave it out
+    if let Some(h) = config["history"].as_array_mut() {
+        h.push(json!({ "created_by": "rondine", "comment": "static binary" }));
+    }
+    let config = serde_json::to_vec(&config)?;
+    let mut layers: Vec<Value> = base.layers.iter().map(|l| json!({ "mediaType": l.media_type, "digest": l.digest, "size": l.size })).collect();
+    layers.push(json!({ "mediaType": LAYER_TYPE, "digest": format!("sha256:{}", sha256_hex(&layer)), "size": layer.len() }));
+    let manifest = serde_json::to_vec(&json!({
+        "schemaVersion": 2,
+        "mediaType": MANIFEST_TYPE,
+        "config": { "mediaType": CONFIG_TYPE, "digest": format!("sha256:{}", sha256_hex(&config)), "size": config.len() },
+        "layers": layers,
+    }))?;
+    let digest = format!("sha256:{}", sha256_hex(&manifest));
+    Ok(ContainerImage { layer, config, manifest, digest, base: Some(base) })
+}
+
 /// Builds the image for a static Linux executable. `architecture` is `amd64` or `arm64`.
 pub fn build(binary: &[u8], architecture: &str) -> Result<ContainerImage> {
     let tar = layer_tar(binary);
     let diff_id = format!("sha256:{}", sha256_hex(&tar));
-    let mut gz = GzEncoder::new(Vec::new(), flate2::Compression::default());
-    gz.write_all(&tar).map_err(|e| Error::internal(format!("gzip: {e}")))?;
-    let layer = gz.finish().map_err(|e| Error::internal(format!("gzip: {e}")))?;
+    let layer = gzip(&tar)?;
     let config = serde_json::to_vec(&json!({
         "architecture": architecture,
         "os": "linux",
@@ -87,67 +151,96 @@ pub fn build(binary: &[u8], architecture: &str) -> Result<ContainerImage> {
         "layers": [{ "mediaType": LAYER_TYPE, "digest": format!("sha256:{}", sha256_hex(&layer)), "size": layer.len() }],
     }))?;
     let digest = format!("sha256:{}", sha256_hex(&manifest));
-    Ok(ContainerImage { layer, config, manifest, digest })
+    Ok(ContainerImage { layer, config, manifest, digest, base: None })
 }
 
-/// Pushes the image (blobs, then the manifest under `tag`) to `path`, which is `<registry>/<name>`. `auth` is
-/// the `Authorization` header. Returns the pinned reference `<path>@sha256:...`. Blobs already present are skipped.
-pub async fn push(path: &str, auth: &str, image: &ContainerImage, tag: &str) -> Result<String> {
-    let (host, name) = path.split_once('/').ok_or_else(|| Error::invalid(format!("bad image path {path}")))?;
-    let base = format!("https://{host}/v2/{name}");
-    let http = client(true);
-    let fail = |what: &str, e: String| Error::unavailable(format!("container registry {host}: {what}: {e}"));
+/// Registries on this computer, as in tests, have no certificate.
+fn origin(host: &str) -> String {
+    let local = ["localhost", "127.0.0.1"].contains(&host.split(':').next().unwrap_or_default());
+    format!("{}://{host}", if local { "http" } else { "https" })
+}
 
-    for blob in [&image.layer, &image.config] {
-        let digest = format!("sha256:{}", sha256_hex(blob));
-        let head = http.head(format!("{base}/blobs/{digest}")).header("authorization", auth).send().await.map_err(|e| fail("HEAD blob", e.to_string()))?;
-        if head.status().is_success() {
-            continue;
-        }
+/// A registry that images are pushed to.
+struct Target<'a> {
+    host: &'a str,
+    /// `https://<host>/v2/<name>`
+    base: String,
+    auth: &'a str,
+}
+
+impl Target<'_> {
+    fn fail(&self, what: &str, e: impl std::fmt::Display) -> Error {
+        Error::unavailable(format!("container registry {}: {what}: {e}", self.host))
+    }
+
+    async fn has(&self, digest: &str) -> Result<bool> {
+        let head = client(true).head(format!("{}/blobs/{digest}", self.base)).header("authorization", self.auth).send().await.map_err(|e| self.fail("HEAD blob", e))?;
+        Ok(head.status().is_success())
+    }
+
+    /// Uploads a blob in one piece.
+    async fn put(&self, digest: &str, size: u64, body: reqwest::Body, limit: std::time::Duration) -> Result<()> {
+        let http = client(true);
         let start = http
-            .post(format!("{base}/blobs/uploads/"))
-            .header("authorization", auth)
+            .post(format!("{}/blobs/uploads/", self.base))
+            .header("authorization", self.auth)
             .header("content-length", "0")
             .send()
             .await
-            .map_err(|e| fail("start upload", e.to_string()))?;
+            .map_err(|e| self.fail("start upload", e))?;
         if !start.status().is_success() {
-            return Err(fail("start upload", start.status().to_string()));
+            return Err(self.fail("start upload", start.status()));
         }
-        let location = start
-            .headers()
-            .get("location")
-            .and_then(|v| v.to_str().ok())
-            .ok_or_else(|| fail("start upload", "no Location header".into()))?
-            .to_owned();
-        let location = if location.starts_with("http") { location } else { format!("https://{host}{location}") };
+        let location = start.headers().get("location").and_then(|v| v.to_str().ok()).ok_or_else(|| self.fail("start upload", "no Location header"))?;
+        let origin = origin(self.host);
+        let location = if location.starts_with("http") { location.to_owned() } else { format!("{origin}{location}") };
         let sep = if location.contains('?') { '&' } else { '?' };
         let mut put = http.put(format!("{location}{sep}digest={}", digest.replace(':', "%3A")));
         // some registries store elsewhere, with a signed link
-        if location.starts_with(&format!("https://{host}/")) {
-            put = put.header("authorization", auth);
+        if location.starts_with(&format!("{origin}/")) {
+            put = put.header("authorization", self.auth);
         }
         let put = put
             .header("content-type", "application/octet-stream")
-            .body(blob.clone())
-            .timeout(std::time::Duration::from_secs(900)) // several megabytes, maybe on a slow line
+            .header("content-length", size)
+            .body(body)
+            .timeout(limit)
             .send()
             .await
-            .map_err(|e| fail("upload", e.to_string()))?;
+            .map_err(|e| self.fail("upload", e))?;
         if !put.status().is_success() {
-            return Err(fail("upload", format!("{} {}", put.status(), put.text().await.unwrap_or_default())));
+            return Err(self.fail("upload", format!("{} {}", put.status(), put.text().await.unwrap_or_default())));
+        }
+        Ok(())
+    }
+}
+
+/// Pushes the image (blobs, then the manifest under `tag`) to `path`, which is `<registry>/<name>`. `auth` is
+/// the `Authorization` header. Returns the pinned reference `<path>@sha256:...`. Blobs already present are skipped;
+/// those of a base image go from registry to registry.
+pub async fn push(path: &str, auth: &str, image: &ContainerImage, tag: &str) -> Result<String> {
+    let (host, name) = path.split_once('/').ok_or_else(|| Error::invalid(format!("bad image path {path}")))?;
+    let to = Target { host, base: format!("{}/v2/{name}", origin(host)), auth };
+    if let Some(base) = &image.base {
+        base.copy_to(&to).await?;
+    }
+    for blob in [&image.layer, &image.config] {
+        let digest = format!("sha256:{}", sha256_hex(blob));
+        if !to.has(&digest).await? {
+            // several megabytes, maybe on a slow line
+            to.put(&digest, blob.len() as u64, blob.clone().into(), std::time::Duration::from_secs(900)).await?;
         }
     }
-    let res = http
-        .put(format!("{base}/manifests/{tag}"))
+    let res = client(true)
+        .put(format!("{}/manifests/{tag}", to.base))
         .header("authorization", auth)
         .header("content-type", MANIFEST_TYPE)
         .body(image.manifest.clone())
         .send()
         .await
-        .map_err(|e| fail("manifest", e.to_string()))?;
+        .map_err(|e| to.fail("manifest", e))?;
     if !res.status().is_success() {
-        return Err(fail("manifest", format!("{} {}", res.status(), res.text().await.unwrap_or_default())));
+        return Err(to.fail("manifest", format!("{} {}", res.status(), res.text().await.unwrap_or_default())));
     }
     Ok(format!("{path}@{}", image.digest))
 }
@@ -155,7 +248,6 @@ pub async fn push(path: &str, auth: &str, image: &ContainerImage, tag: &str) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::Value;
     use std::io::Read;
 
     #[test]

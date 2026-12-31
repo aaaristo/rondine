@@ -112,6 +112,8 @@ impl Clients {
 /// The container image to deploy.
 pub struct Artifact {
     pub image: ContainerImage,
+    /// The executable, for the images of jobs that have a base.
+    pub binary: Vec<u8>,
     /// SHA-256 of the executable; its first 40 hex digits are the `rondine-code` label.
     pub hash: String,
 }
@@ -119,7 +121,7 @@ pub struct Artifact {
 impl Artifact {
     /// Builds the image for a static linux/amd64 executable.
     pub fn from_binary(binary: &[u8]) -> Result<Self> {
-        Ok(Artifact { image: image::build(binary)?, hash: crate::rest::sha256_hex(binary) })
+        Ok(Artifact { image: image::build(binary)?, binary: binary.to_vec(), hash: crate::rest::sha256_hex(binary) })
     }
 }
 
@@ -466,7 +468,7 @@ pub async fn apply(c: &Clients, t: &TargetSpec, m: &ManifestSpec, artifact: &Art
     // before the app switches: if this stops halfway, the next `up` finishes it
     restore::set_in_use(c, &x, log).await?;
 
-    jobs::apply(c, &x, m, &image_ref, &artifact.hash, log).await?;
+    jobs::apply(c, &x, m, &image_ref, artifact, log).await?;
     // the service (before the grants and event sources that point at it)
     apply_service(c, &x, m, &image_ref, artifact, log).await?;
 
@@ -476,7 +478,7 @@ pub async fn apply(c: &Clients, t: &TargetSpec, m: &ManifestSpec, artifact: &Art
     apply_trigger(c, &x, m, log).await?;
     apply_schedules(c, &x, m, log).await?;
     // now that nothing starts them any more
-    jobs::delete(c, &x, &jobs::sizes(m), log).await?;
+    jobs::delete(c, &x, &jobs::places(m), log).await?;
     Ok(Outputs { url: Some(x.service_url()), image: Some(image_ref) })
 }
 

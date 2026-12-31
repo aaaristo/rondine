@@ -33,7 +33,13 @@ const SIGTERM: i32 = 15;
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum Ask {
-    Start { job: String, size: Size, env: BTreeMap<String, String> },
+    Start {
+        job: String,
+        size: Size,
+        #[serde(default)]
+        base: Option<String>,
+        env: BTreeMap<String, String>,
+    },
     State,
     Stop,
 }
@@ -72,7 +78,7 @@ fn text(e: &JsValue) -> String {
 }
 
 /// `{ image, instance, enableInternet, env, labels }`. The `worker` crate doesn't know the first two yet.
-fn options(container: &JsValue, job: &str, size: Size, env: &BTreeMap<String, String>) -> JsValue {
+fn options(image: JsValue, job: &str, size: Size, env: &BTreeMap<String, String>) -> JsValue {
     let instance = js_sys::Object::new();
     set(&instance, "vcpu", size.cpus());
     set(&instance, "memoryMib", size.memory_mb());
@@ -83,7 +89,7 @@ fn options(container: &JsValue, job: &str, size: Size, env: &BTreeMap<String, St
     // at most 64 bytes, and only for people who look at Cloudflare's dashboard
     set(&labels, "job", job.chars().take(64).filter(char::is_ascii).collect::<String>());
     let o = js_sys::Object::new();
-    set(&o, "image", get(&get(container, "images"), crate::bindings::JOB_IMAGE));
+    set(&o, "image", image);
     set(&o, "instance", instance);
     set(&o, "enableInternet", true);
     set(&o, "env", vars);
@@ -158,7 +164,7 @@ impl JobObject {
         });
     }
 
-    async fn start(&self, job: &str, size: Size, env: &BTreeMap<String, String>) -> worker::Result<Answer> {
+    async fn start(&self, job: &str, size: Size, base: Option<&str>, env: &BTreeMap<String, String>) -> worker::Result<Answer> {
         let storage = self.state.storage();
         if storage.get::<i64>("started").await?.is_some() {
             return Ok(Answer::Done);
@@ -166,10 +172,14 @@ impl JobObject {
         let Some(c) = self.container() else {
             return Ok(Answer::Refused { later: true, why: "no container belongs to this app yet; run `rondine up`".into() });
         };
+        let image = get(&get(&c, "images"), &crate::bindings::job_image(base));
+        if image.is_undefined() {
+            return Ok(Answer::Refused { later: true, why: "this app has no container image for the job yet; run `rondine up`".into() });
+        }
         let at = now().as_millis();
         storage.put("started", at).await?;
         storage.set_alarm(MINUTE).await?;
-        if let Err(e) = call(&c, "start", &[options(&c, job, size, env)]) {
+        if let Err(e) = call(&c, "start", &[options(image, job, size, env)]) {
             storage.delete_alarm().await?;
             storage.delete("started").await?;
             let wrong = e.is_instance_of::<js_sys::TypeError>() || e.is_instance_of::<js_sys::RangeError>();
@@ -223,7 +233,7 @@ impl JobObject {
 
     pub async fn fetch(&self, mut req: Request) -> worker::Result<Response> {
         let answer = match req.json::<Ask>().await? {
-            Ask::Start { job, size, env } => self.start(&job, size, &env).await?,
+            Ask::Start { job, size, base, env } => self.start(&job, size, base.as_deref(), &env).await?,
             Ask::State => Answer::State(self.look().await?),
             Ask::Stop => {
                 self.stop().await?;
@@ -292,7 +302,7 @@ impl JobRunner for Containers {
     async fn start(&self, mut start: JobStart) -> Result<String> {
         // for some seconds, parts of Cloudflare answer "not found" for a new Worker
         start.env.insert(MARK_VAR.to_owned(), MARK.to_owned());
-        match self.ask(&start.token, Ask::Start { job: start.job, size: start.size, env: start.env }).await? {
+        match self.ask(&start.token, Ask::Start { job: start.job, size: start.size, base: start.base, env: start.env }).await? {
             Answer::Refused { later, why } => {
                 let kind = if later { ErrorKind::Unavailable } else { ErrorKind::Invalid };
                 Err(Error::new(kind, format!("start a container: {why}")))

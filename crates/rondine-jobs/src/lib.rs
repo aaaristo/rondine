@@ -39,6 +39,14 @@
 //!
 //! **In a workflow** `wf.job("clean", clean.input(&options)).await?` runs a job and waits for it, see [`JobWf::job`].
 //!
+//! **Another program next to yours,** such as a browser or ffmpeg, comes from a public container image:
+//! `#[job(size = "medium", base = "docker.io/chromedp/headless-shell@sha256:...")]`. Rondine adds your program to it and
+//! copies it into your cloud's registry, without Docker. The job starts the other program with
+//! `std::process::Command`. It runs as the user that the image names, which often is root. Images are fixed by digest,
+//! so you have to move that for security updates; jobs of one app name the same digest of an image. The image needs
+//! a version for arm64 on AWS and for amd64 on the other clouds; the digest of a tag stands for all of them.
+//! `rondine start` and tests use the programs that are installed on your computer.
+//!
 //! **Two containers for one attempt** can exist for a moment, if the app was interrupted while it started
 //! one. Only one of them can write files, checkpoints and the result; the other one stops. Requests of the job to
 //! other services can happen twice.
@@ -85,6 +93,8 @@ pub trait JobFn: Copy + Send + Sync + 'static {
     /// Part of what is saved, so it must not change.
     const NAME: &'static str;
     const SIZE: Size;
+    /// The image that the program is added to.
+    const BASE: Option<&'static str> = None;
     type Input: Serialize + DeserializeOwned + Send + Sync + 'static;
     type Output: Serialize + DeserializeOwned + Send + 'static;
     fn run(job: Job, input: Self::Input) -> BoxFuture<'static, Result<Self::Output>>;
@@ -136,7 +146,7 @@ pub trait IntoJob {
 }
 impl<J: JobFn> IntoJob for J {
     fn into_job(self) -> Def {
-        let info = JobDescriptor { name: J::NAME, size: J::SIZE };
+        let info = JobDescriptor { name: J::NAME, size: J::SIZE, base: J::BASE };
         Def { job: JobDef { info, run: Arc::new(|host| Box::pin(inside::main::<J>(host))) }, on_end: None }
     }
 }

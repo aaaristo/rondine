@@ -6,8 +6,9 @@ use std::collections::BTreeMap;
 
 /// Version of the CLI ⇄ deploy binary protocol. 2 added allowed origins, extensions, static files, private apps and
 /// calls between apps, which an
-/// older CLI would silently leave out. 3 added the log settings and telemetry. 4 added memory and scaling.
-pub const PROTOCOL_VERSION: u32 = 4;
+/// older CLI would silently leave out. 3 added the log settings and telemetry. 4 added memory and scaling. 5 added
+/// base images for jobs.
+pub const PROTOCOL_VERSION: u32 = 5;
 
 /// What `<deploy binary> __rondine describe` prints.
 #[derive(Debug, Serialize)]

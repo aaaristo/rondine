@@ -104,11 +104,7 @@ pub struct PieceSpec {
     pub name: String,
 }
 
-/// A job, for the size of its container.
-#[derive(Debug, Clone, Deserialize)]
-pub struct JobSpec {
-    pub size: rondine::jobs::Size,
-}
+pub use rondine::jobs::JobSpec;
 
 impl ManifestSpec {
     pub fn from_json(v: &serde_json::Value) -> rondine::Result<Self> {
@@ -306,9 +302,9 @@ impl Names {
     pub fn jobs(&self) -> String {
         format!("{}-jobs", fit(&dns(&self.base), 32 - 5))
     }
-    /// The Container Apps job for one size (at most 32 characters).
-    pub fn job(&self, size: rondine::jobs::Size) -> String {
-        format!("{}{}", self.job_prefix(), size.name())
+    /// The Container Apps job for one [`place`](rondine::jobs::place) (at most 32 characters).
+    pub fn job(&self, place: &str) -> String {
+        format!("{}{place}", self.job_prefix())
     }
     pub fn job_prefix(&self) -> String {
         format!("{}-", fit(&dns(&self.base), 32 - 7))
@@ -390,7 +386,7 @@ pub(crate) mod tests {
                 assert!(valid_dns(&n.function_app(), 2, 60, true), "{}", n.function_app());
                 assert!(n.plan().len() <= 40);
                 assert!(valid_dns(&n.registry(), 5, 50, false) && valid_dns(&n.jobs(), 2, 32, true));
-                assert!(rondine::jobs::Size::ALL.iter().all(|s| valid_dns(&n.job(*s), 2, 32, true)), "{}", n.job_prefix());
+                assert!(["medium", "m0a1b2"].iter().all(|p| valid_dns(&n.job(p), 2, 32, true)), "{}", n.job_prefix());
                 assert!(valid_dns(&n.logs(), 4, 63, true), "{}", n.logs());
             }
         }

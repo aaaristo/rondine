@@ -64,6 +64,11 @@ pub enum Cmd {
         #[arg(long)]
         yes: bool,
     },
+    /// Show the digest of a public container image, for `#[job(base = "...")]`.
+    Image {
+        /// Such as `docker.io/library/debian:stable-slim`.
+        image: String,
+    },
 }
 
 pub struct Asked {
@@ -75,6 +80,7 @@ impl Cmd {
     /// The environment, the target and the question.
     pub fn split(self) -> (Option<String>, Option<String>, Asked) {
         let (which, question, ask) = match self {
+            Cmd::Image { .. } => unreachable!("answered without an app"),
             Cmd::List { env, target, job, running, limit } => return (env, target, Asked { ask: Ask::List { job, running, limit }, question: None }),
             Cmd::Show { which: w, contents } => {
                 let ask = Ask::Show { job: w.job.clone(), id: w.id.clone(), contents };

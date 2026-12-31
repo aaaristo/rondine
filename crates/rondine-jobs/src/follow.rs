@@ -8,7 +8,7 @@ use crate::model::*;
 use crate::{Def, Wake, LINKS, PARTS_AHEAD};
 use futures::{StreamExt, TryStreamExt};
 use rondine::blob::{BlobRef, BlobStore, PresignMethod};
-use rondine::jobs::{ContainerState, JobRunner, JobStart, JOB_VAR, LINK_VAR};
+use rondine::jobs::{base_key, ContainerState, JobRunner, JobStart, JOB_VAR, LINK_VAR};
 use rondine::key::SortKey;
 use rondine::limits::{MAX_PARTS, UPDATE_RETRIES};
 use rondine::upload::UploadAt;
@@ -115,7 +115,7 @@ pub(crate) async fn follow(defs: &[Def], ctx: &Ctx, job: &str, id: &str, poll_at
             };
             run.poll_at = at;
         }
-        let done = if run.handle.is_none() { begin(ctx, run, doc).await? } else { look(ctx, run, doc, chain).await? };
+        let done = if run.handle.is_none() { begin(defs, ctx, run, doc).await? } else { look(ctx, run, doc, chain).await? };
         match done {
             Next::Done => return Ok(()),
             Next::Again => {}
@@ -164,7 +164,7 @@ fn cancelled(run: &Run) -> (State, Option<SavedError>) {
 }
 
 /// There is no container yet.
-async fn begin(ctx: &Ctx, mut run: Run, doc: Doc<Row>) -> Result<Next> {
+async fn begin(defs: &[Def], ctx: &Ctx, mut run: Run, doc: Doc<Row>) -> Result<Next> {
     let now = ctx.now();
     if let Some(since) = run.starting {
         if now.millis_since(since) < STARTING.as_millis() as i64 {
@@ -192,7 +192,7 @@ async fn begin(ctx: &Ctx, mut run: Run, doc: Doc<Row>) -> Result<Next> {
     if !save(ctx, &run, &doc, &[]).await? {
         return Ok(Next::Again);
     }
-    let handle = match launch(ctx, &run).await {
+    let handle = match launch(defs, ctx, &run).await {
         Ok(h) => h,
         Err(e) => {
             rondine::warn!(ctx, "a job could not be started", job = run.job, run = run.id, error = e.to_string());
@@ -238,7 +238,7 @@ async fn begin(ctx: &Ctx, mut run: Run, doc: Doc<Row>) -> Result<Next> {
     }
 }
 
-async fn launch(ctx: &Ctx, run: &Run) -> Result<String> {
+async fn launch(defs: &[Def], ctx: &Ctx, run: &Run) -> Result<String> {
     let runner = runner(ctx)?;
     let table = ctx.table::<Row>();
     let input = table.get(&key(&run.job, &run.id, "input")).await?.and_then(|d| d.into_inner().into_data()).unwrap_or_default();
@@ -246,7 +246,8 @@ async fn launch(ctx: &Ctx, run: &Run) -> Result<String> {
     put_json(ctx, &start_key(run), &Start { id: run.id.clone(), attempt: run.attempt, input, checkpoint }).await?;
     let link = write_sheet(ctx, run).await?;
     let env = [(JOB_VAR.to_owned(), run.job.clone()), (LINK_VAR.to_owned(), link)].into();
-    runner.start(JobStart { job: run.job.clone(), token: run.token.clone(), size: run.size, env }).await
+    let base = defs.iter().find(|d| d.job.info.name == run.job).and_then(|d| d.job.info.base).map(base_key);
+    runner.start(JobStart { job: run.job.clone(), token: run.token.clone(), size: run.size, base, env }).await
 }
 
 /// There is a container: is it still there, and what does it say?

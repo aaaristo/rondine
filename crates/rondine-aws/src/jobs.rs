@@ -22,9 +22,14 @@ const MAX_OVERRIDES: usize = 8192;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Place {
     pub cluster: String,
-    /// The family of the task definition; its newest revision is used.
+    /// The family of the task definition; its newest revision is used. See [`family`].
     pub task: String,
     pub subnets: Vec<String>,
+}
+
+/// The task definition for jobs whose image has a base.
+pub(crate) fn family(task: &str, base: Option<&str>) -> String {
+    base.map_or_else(|| task.to_owned(), |key| format!("{task}_{key}"))
 }
 
 /// A failed request to a service that speaks JSON.
@@ -95,7 +100,7 @@ fn run_task(place: &Place, s: &JobStart) -> Result<Value> {
     }
     Ok(json!({
         "cluster": place.cluster,
-        "taskDefinition": place.task,
+        "taskDefinition": family(&place.task, s.base.as_deref()),
         "launchType": "FARGATE",
         "clientToken": s.token,
         // there is no NAT gateway to pay for, so the task needs an address of its own to reach the bucket
@@ -159,7 +164,7 @@ mod tests {
     use rondine::ErrorKind;
 
     fn start(link: String) -> JobStart {
-        JobStart { job: "clean".into(), token: "t1".into(), size: rondine::jobs::Size::Medium, env: [("RONDINE_JOB_LINK".to_owned(), link)].into() }
+        JobStart { job: "clean".into(), token: "t1".into(), size: rondine::jobs::Size::Medium, base: None, env: [("RONDINE_JOB_LINK".to_owned(), link)].into() }
     }
 
     #[test]
@@ -168,6 +173,8 @@ mod tests {
         let r = run_task(&place, &start("https://x".into())).unwrap();
         assert_eq!((&r["overrides"]["cpu"], &r["overrides"]["memory"], &r["clientToken"]), (&json!("2048"), &json!("4096"), &json!("t1")));
         assert_eq!(r["overrides"]["containerOverrides"][0]["environment"], json!([{ "name": "RONDINE_JOB_LINK", "value": "https://x" }]));
+        assert_eq!(r["taskDefinition"], "f");
+        assert_eq!(run_task(&place, &JobStart { base: Some("0a1b2".into()), ..start("https://x".into()) }).unwrap()["taskDefinition"], "f_0a1b2");
         assert_eq!(run_task(&place, &start("x".repeat(9000))).unwrap_err().kind(), ErrorKind::LimitExceeded);
 
         assert_eq!(started(Ok(json!({ "tasks": [{ "taskArn": "arn" }], "failures": [] }))).unwrap(), "arn");

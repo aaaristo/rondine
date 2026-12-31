@@ -97,7 +97,7 @@ pub(super) fn function_policy(t: &TargetSpec, n: &Names, m: &ManifestSpec, accou
     add(&["lambda:InvokeFunction"], invoked);
     add(&["bedrock:InvokeModel", "bedrock:InvokeModelWithResponseStream"], model_arns(t, m, account));
     if !m.jobs.is_empty() {
-        statements.extend(super::jobs::statements(r, account, n));
+        statements.extend(super::jobs::statements(r, account, n, m));
     }
     json!({ "Version": "2012-10-17", "Statement": statements }).to_string()
 }
