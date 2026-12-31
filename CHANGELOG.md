@@ -8,36 +8,21 @@ All notable changes to this project are documented in this file. All crates shar
 
 ### Added
 
-- run a handler for many inputs at the same time, with ctx.fan_out ([#32](https://github.com/aaaristo/rondine/pull/32))
-- long jobs in containers, with the new crate rondine-jobs ([#29](https://github.com/aaaristo/rondine/pull/29))
-- run a handler for every new file in a bucket, with #[on_upload] ([#28](https://github.com/aaaristo/rondine/pull/28))
-- upload large files in parts, and go on after an interruption ([#27](https://github.com/aaaristo/rondine/pull/27))
-- atomic patches and deletes in a batch, several kinds of documents in one table, encrypted fields ([#25](https://github.com/aaaristo/rondine/pull/25))
-- *(models)* images, PDFs and text files as input ([#23](https://github.com/aaaristo/rondine/pull/23))
-- *(models)* language and embedding models, with a key or hosted by each cloud ([#21](https://github.com/aaaristo/rondine/pull/21))
-- *(workflows)* steps that run at most once, and a limit for parallel work ([#19](https://github.com/aaaristo/rondine/pull/19))
-- rondine workflows commands, memory and scaling per target, and longer requests ([#11](https://github.com/aaaristo/rondine/pull/11))
-- *(cloudflare)* rondine login signs in with cf, Cloudflare's new CLI ([#9](https://github.com/aaaristo/rondine/pull/9))
-- durable workflows, and Cloudflare deployments with a Wrangler login ([#8](https://github.com/aaaristo/rondine/pull/8))
-- rondine logs and metrics, and OpenTelemetry export ([#7](https://github.com/aaaristo/rondine/pull/7))
-- protect production data, CORS, static files, extensions and calls between apps ([#6](https://github.com/aaaristo/rondine/pull/6))
-- *(cli)* build once and deploy saved releases ([#3](https://github.com/aaaristo/rondine/pull/3))
+- long jobs: work that runs in a container of its own for up to hours, with several attempts, checkpoints and `on_end`, in the new crate `rondine-jobs` ([#29](https://github.com/aaaristo/rondine/pull/29))
+- *(cli)* `rondine jobs` lists, shows, restarts, cancels and cleans up runs, and `rondine logs --run <id>` shows the log of one ([#29](https://github.com/aaaristo/rondine/pull/29))
+- *(workflows)* `wf.job(..)` runs a job in a workflow and waits for it ([#29](https://github.com/aaaristo/rondine/pull/29))
+- `ctx.fan_out(piece, inputs)` runs one of the app's own handlers for many inputs at the same time, on every cloud ([#32](https://github.com/aaaristo/rondine/pull/32))
+
+### Changed
+
+- a request that a busy cloud service refuses (HTTP 429) is tried up to 6 times within about 3 seconds, on every cloud; `ctx.fetch` still never repeats a request ([#33](https://github.com/aaaristo/rondine/pull/33))
+- *(local)* a scheduled run that fails is tried again, up to 4 times in all ([#31](https://github.com/aaaristo/rondine/pull/31))
 
 ### Fixed
 
-- ask a busy cloud service again, with exponential backoff, on every cloud ([#33](https://github.com/aaaristo/rondine/pull/33))
-- *(local)* lose no scheduled run in a crash, and count attempts first ([#31](https://github.com/aaaristo/rondine/pull/31))
-- deploy to real AWS accounts, including with aws login ([#2](https://github.com/aaaristo/rondine/pull/2))
-
-### Other
-
-- add static files and prebuilt downloads to the roadmap
-- Google Cloud works on a real account
-- Azure works on a real account
-- Cloudflare works on a real account
-- explain portable limits with a diagram
-- Install from crates.io; absolute links in the README
-- one Rust backend for AWS, Azure, Google Cloud, Cloudflare and local
+- *(local)* a crash no longer loses a scheduled run, and a slow one no longer holds up changes and other schedules ([#31](https://github.com/aaaristo/rondine/pull/31))
+- *(local)* a message that ends the process goes to the dead letters after its last attempt, instead of coming back forever ([#31](https://github.com/aaaristo/rondine/pull/31))
+- *(azure)* `down --delete-data` no longer stops at one resource that takes long to delete ([#29](https://github.com/aaaristo/rondine/pull/29))
 
 ## [0.0.11](https://github.com/aaaristo/rondine/compare/v0.0.10...v0.0.11) - 2026-12-30
 
