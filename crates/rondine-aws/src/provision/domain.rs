@@ -163,7 +163,7 @@ async fn distribution(c: &Clients, t: &TargetSpec, n: &Names) -> Result<Option<D
     loop {
         let out = c.cloudfront.list_distributions().set_marker(marker).send().await.map_err(err("ListDistributions"))?;
         let Some(list) = out.distribution_list() else { return Ok(None) };
-        for d in list.items().iter().filter(|d| d.comment() == comment(n)) {
+        if let Some(d) = list.items().iter().find(|d| d.comment() == comment(n)) {
             let tags = c.cloudfront.list_tags_for_resource().resource(d.arn()).send().await.map_err(err("ListTagsForResource"))?;
             let tags: HashMap<String, String> =
                 tags.tags().into_iter().flat_map(|t| t.items()).map(|t| (t.key().to_owned(), t.value().unwrap_or_default().to_owned())).collect();

@@ -1,6 +1,5 @@
 //! An app with a domain behind Cloudflare: only the front gets in.
 
-#[allow(dead_code)]
 mod common;
 
 use rondine::front::{HEADER, REQUIRED_VAR, SECRET};
