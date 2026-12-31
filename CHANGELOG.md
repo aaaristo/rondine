@@ -8,12 +8,19 @@ All notable changes to this project are documented in this file. All crates shar
 
 ### Added
 
-- base images and secrets for jobs, and a result for each operation with wf.all(..).each() ([#37](https://github.com/aaaristo/rondine/pull/37))
-- *(gcp)* CPU settings for Cloud Run, with request-based billing by default ([#34](https://github.com/aaaristo/rondine/pull/34))
+- *(jobs)* jobs that run other programs, such as a browser: `#[job(base = "image@sha256:...")]` puts the app's program on a public container image, without Docker. `rondine jobs image <name>` shows the digest to use ([#37](https://github.com/aaaristo/rondine/pull/37))
+- *(jobs)* secrets for a job: `app_secret(..)` passes on one of the app, `secret(..)` and `secret_from(..)` any other value, and `job.secret(..)` reads it. They are encrypted for the one container that runs the attempt ([#37](https://github.com/aaaristo/rondine/pull/37))
+- *(workflows)* `wf.all(..).each()` waits for all operations and returns a result for each ([#37](https://github.com/aaaristo/rondine/pull/37))
+- *(gcp)* `.cpu_idle(false)` and `.startup_cpu_boost(false)` on a target change when instances get CPU ([#34](https://github.com/aaaristo/rondine/pull/34))
 
-### Other
+### Changed
 
-- why Cloud Run on Google Cloud, and what requests in one instance share
+- *(gcp)* instances get CPU only while they work on requests, which also ends the charge for idle time, and more of it while they start. The next `rondine up` changes services that are already deployed ([#34](https://github.com/aaaristo/rondine/pull/34))
+
+### Fixed
+
+- *(gcp)* the first deployment with jobs waits until their new service account is visible, instead of failing ([#37](https://github.com/aaaristo/rondine/pull/37))
+- *(jobs)* the report of a container that seemed not to have started no longer stays in the bucket ([#37](https://github.com/aaaristo/rondine/pull/37))
 
 ## [0.0.12](https://github.com/aaaristo/rondine/compare/v0.0.11...v0.0.12) - 2026-12-31
 
