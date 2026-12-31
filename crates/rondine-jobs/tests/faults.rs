@@ -32,6 +32,8 @@ enum Fault {
     DiesAfter,
     /// Somebody else completes every upload a moment earlier.
     IsLate,
+    /// Somebody else sends every message between the two reads of the first one.
+    AsksTwice,
     /// The first start seems to fail, and its container reports when its files have just been deleted.
     ReportsLate,
 }
@@ -94,6 +96,18 @@ impl Sim {
 #[async_trait]
 impl DocStore for Sim {
     async fn get(&self, table: &str, pk: &str, sk: &str) -> Result<Option<StoredDoc>> {
+        if self.0.fault == Fault::AsksTwice {
+            if sk == "run" {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            let doc = self.docs().get(table, pk, sk).await?;
+            if let (None, Some(key), Some(id)) = (&doc, sk.strip_prefix("message-"), pk.strip_prefix("talk/")) {
+                let other = self.0.inner.ctx().job(talk).ask(id, key, &Say(key.into())).wait(Duration::ZERO).await;
+                assert_eq!(other.unwrap_err().kind(), ErrorKind::Unavailable);
+            }
+            // the run is read after that
+            return Ok(doc);
+        }
         self.op("get", self.docs().get(table, pk, sk)).await
     }
     async fn write(&self, op: WriteOp) -> Result<Meta> {
@@ -618,6 +632,11 @@ async fn messages() {
 #[tokio::test]
 async fn a_container_that_seemed_not_to_start_reports() {
     one("plain", Fault::ReportsLate, 0).await;
+}
+
+#[tokio::test]
+async fn two_send_the_same_message() {
+    talking(Fault::AsksTwice, 0).await;
 }
 
 #[tokio::test]

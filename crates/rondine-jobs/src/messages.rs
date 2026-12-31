@@ -7,6 +7,7 @@
 
 use crate::follow::{get_json, missing, put_json, read, save};
 use crate::model::*;
+use futures::future::{try_join, try_join_all};
 use rondine::limits::UPDATE_RETRIES;
 use rondine::{BoxFuture, Ctx, Doc, Error, ErrorKind, Result, Timestamp};
 use serde::{de::DeserializeOwned, Serialize};
@@ -32,7 +33,7 @@ pub trait JobMessage: Serialize + DeserializeOwned + Send + 'static {
 /// How long [`Question`] waits unless told otherwise. Requests of browsers often may not take more than 30 seconds.
 const WAIT: Duration = Duration::from_secs(20);
 /// How often the app looks for an answer.
-const LOOK: Duration = Duration::from_millis(400);
+const LOOK: Duration = Duration::from_millis(250);
 /// How often it looks after the run meanwhile, and whether its container is there.
 const CHECK: Duration = Duration::from_secs(3);
 const CHECK_START: Duration = Duration::from_secs(1);
@@ -91,17 +92,17 @@ fn over(run: &Run) -> Error {
     Error::conflict(format!("{} has ended", run.name()))
 }
 
-/// Gives the message its number, unless it has one.
-async fn register(ctx: &Ctx, job: &str, id: &str, name: &str, message: Value) -> Result<Letter> {
+/// Gives the message its number, unless it has one. Also returns the run as it was saved with a new message.
+async fn register(ctx: &Ctx, job: &str, id: &str, name: &str, message: Value) -> Result<(Letter, Option<Run>)> {
     let hash = Sha256::digest(serde_json::to_vec(&message)?).iter().map(|b| format!("{b:02x}")).collect::<String>();
     for _ in 0..UPDATE_RETRIES {
-        // before the message, so that nobody can send it in between without changing the run
-        let run = read(ctx, job, id).await?;
-        if let Some(l) = letter(ctx, job, id, name).await? {
+        // somebody else may send the same message in between; then it can't be inserted below
+        let (run, there) = try_join(read(ctx, job, id), letter(ctx, job, id, name)).await?;
+        if let Some(l) = there {
             if l.hash != hash {
                 return Err(Error::conflict(format!("{job}/{id} already got another message with the key `{name}`")));
             }
-            return Ok(l);
+            return Ok((l, None));
         }
         let Some((mut run, doc)) = run else { return Err(missing(job, id)) };
         if run.is_over() {
@@ -119,25 +120,25 @@ async fn register(ctx: &Ctx, job: &str, id: &str, name: &str, message: Value) ->
         run.messages += 1;
         run.waiting.insert(run.messages, name.to_owned());
         let l = Letter { no: run.messages, attempt: run.attempt, hash: hash.clone(), message: Some(message.clone()), answer: None };
-        if save(ctx, &run, &doc, &[row(&run, name, &l, ctx.now())?]).await? {
-            return Ok(l);
+        let replaced = Doc::new(run.row(), doc.meta().clone());
+        let batch = ctx.table::<Row>().batch(partition(job, id)).replace(&replaced).insert(&row(&run, name, &l, ctx.now())?);
+        match batch.commit().await {
+            Ok(_) => return Ok((l, Some(run))),
+            Err(e) if matches!(e.kind(), ErrorKind::PreconditionFailed | ErrorKind::Conflict) => {}
+            Err(e) => return Err(e),
         }
     }
     Err(Error::unavailable(format!("{job}/{id}: too many changes at the same time")))
 }
 
-/// Writes the inbox, unless the message is already there. Somebody else may have written an older version at the same time.
-async fn publish(ctx: &Ctx, run: &Run, no: u64) -> Result<()> {
-    let there = get_json::<Inbox>(ctx, &inbox_key(run)).await?;
-    if there.is_some_and(|i| i.messages.contains_key(&no)) {
-        return Ok(());
-    }
+/// Writes the inbox. `mine`: a message that doesn't have to be read again.
+async fn publish(ctx: &Ctx, run: &Run, mine: &Letter) -> Result<()> {
     let mut inbox = Inbox { saved: run.waiting.keys().next().map_or(run.messages, |first| first - 1), messages: Default::default() };
-    for (no, name) in &run.waiting {
-        if let Some(m) = letter(ctx, &run.job, &run.id, name).await?.and_then(|l| l.message) {
-            inbox.messages.insert(*no, m);
-        }
-    }
+    let messages = try_join_all(run.waiting.iter().map(|(no, name)| async move {
+        let message = if *no == mine.no { mine.message.clone() } else { letter(ctx, &run.job, &run.id, name).await?.and_then(|l| l.message) };
+        Ok::<_, Error>(message.map(|m| (*no, m)))
+    }));
+    inbox.messages.extend(messages.await?.into_iter().flatten());
     put_json(ctx, &inbox_key(run), &inbox).await
 }
 
@@ -149,11 +150,12 @@ pub(crate) async fn take_answers(ctx: &Ctx, mut current: Option<(Run, Doc<Row>)>
         if run.token != token {
             return Ok(());
         }
+        let new: Vec<_> = outbox.answers.iter().filter_map(|(no, answer)| Some((run.waiting.remove(no)?, answer))).collect();
+        let letters = try_join_all(new.iter().map(|(name, _)| letter(ctx, &run.job, &run.id, name))).await?;
         let mut rows = Vec::new();
-        for (no, answer) in &outbox.answers {
-            let Some(name) = run.waiting.remove(no) else { continue };
-            if let Some(l) = letter(ctx, &run.job, &run.id, &name).await?.filter(|l| l.answer.is_none()) {
-                rows.push(row(&run, &name, &Letter { message: None, answer: Some(answer.clone()), ..l }, ctx.now())?);
+        for ((name, answer), l) in new.iter().zip(letters) {
+            if let Some(l) = l.filter(|l| l.answer.is_none()) {
+                rows.push(row(&run, name, &Letter { message: None, answer: Some((*answer).clone()), ..l }, ctx.now())?);
             }
         }
         if run.state.is_ended() {
@@ -181,7 +183,7 @@ async fn ask(ctx: &Ctx, job: &str, id: &str, name: &str, message: Value, wait: D
     check_name("run ID", id, 200)?;
     check_name("key of a message", name, 100)?;
     let begun = ctx.now();
-    let letter = register(ctx, job, id, name, message).await?;
+    let (letter, mut fresh) = register(ctx, job, id, name, message).await?;
     if let Some(a) = letter.answer {
         return open(a);
     }
@@ -191,12 +193,21 @@ async fn ask(ctx: &Ctx, job: &str, id: &str, name: &str, message: Value, wait: D
     loop {
         if checked.is_none_or(|t| slept - t >= if place.is_some() { CHECK } else { CHECK_START }) {
             checked = Some(slept);
-            let Some((run, _)) = read(ctx, job, id).await? else { return Err(missing(job, id)) };
+            let known = fresh.take();
+            let new = known.is_some();
+            let run = match known {
+                Some(r) => r,
+                None => read(ctx, job, id).await?.ok_or_else(|| missing(job, id))?.0,
+            };
             if run.attempt != letter.attempt || run.state.is_ended() {
                 return last_look(ctx, &run, name, &letter).await;
             }
             if run.handle.is_some() {
-                publish(ctx, &run, letter.no).await?;
+                // somebody else may have written an older inbox at the same time
+                let there = !new && get_json::<Inbox>(ctx, &inbox_key(&run)).await?.is_some_and(|i| i.messages.contains_key(&letter.no));
+                if !there {
+                    publish(ctx, &run, &letter).await?;
+                }
                 place = Some(run);
             }
         }

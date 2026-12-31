@@ -29,8 +29,10 @@ const REFRESH: Duration = Duration::from_secs(600);
 /// A report without an answer is sent again after this time.
 const RESEND: Duration = Duration::from_secs(20);
 
-/// How often a container looks for messages.
+/// How often a container looks for messages, and how often in the first minute after one.
 const LOOK: Duration = Duration::from_millis(500);
+const LOOK_BUSY: Duration = Duration::from_millis(200);
+const BUSY: Duration = Duration::from_secs(60);
 
 /// A running job, as its function sees it: its files, checkpoints and requests to other services. It has no
 /// access to tables, queues or buckets; the app does that before and after the job.
@@ -319,7 +321,7 @@ impl Job {
             if waited >= idle {
                 return Ok(None);
             }
-            let pause = LOOK.min(idle - waited);
+            let pause = if letters.last > 0 && waited < BUSY { LOOK_BUSY } else { LOOK }.min(idle - waited);
             if let Either::Right(_) = select(self.shared.host.sleep(pause), &mut stopping).await {
                 return Ok(None);
             }
