@@ -17,6 +17,7 @@ mod client;
 mod clock;
 mod db;
 mod docs;
+mod emails;
 mod jobs;
 mod pieces;
 mod platform;
@@ -56,6 +57,7 @@ pub fn run(app: App) {
     };
     let result = rt.block_on(async move {
         let name = app.name().to_owned();
+        let sends_email = !app.manifest().emails.is_empty();
         let peers: Vec<Peer> = std::env::var("RONDINE_PEERS")
             .unwrap_or_default()
             .split(',')
@@ -81,6 +83,9 @@ pub fn run(app: App) {
         println!(
             "rondine-local: `{name}` on http://{addr}  region={region}  peers={npeers}  leader={leader}  chaos={chaos}  data={dir}"
         );
+        if sends_email {
+            println!("rondine-local: emails are kept, not sent: http://{addr}{}", emails::PAGE);
+        }
         runtime.serve(addr).await
     });
     if let Err(e) = result {

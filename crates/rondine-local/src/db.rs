@@ -58,6 +58,11 @@ CREATE TABLE IF NOT EXISTS upload_parts (
     upload TEXT NOT NULL REFERENCES uploads (id), number INTEGER NOT NULL, etag TEXT NOT NULL, data BLOB NOT NULL,
     PRIMARY KEY (upload, number)
 );
+CREATE TABLE IF NOT EXISTS emails (
+    seq INTEGER PRIMARY KEY AUTOINCREMENT, message TEXT NOT NULL UNIQUE, sent_at INTEGER NOT NULL,
+    mailer TEXT NOT NULL, id TEXT, repeated INTEGER NOT NULL, body TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS emails_id ON emails (mailer, id);
 CREATE TABLE IF NOT EXISTS settings (k TEXT PRIMARY KEY, v BLOB NOT NULL);
 "#;
 

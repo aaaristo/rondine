@@ -28,6 +28,10 @@ pub trait Platform: Send + Sync + 'static {
     fn jobs(&self) -> Option<Arc<dyn crate::jobs::JobRunner>> {
         None
     }
+    /// Where emails go instead of to a provider: only a local target has this.
+    fn outbox(&self) -> Option<Arc<dyn crate::email::Outbox>> {
+        None
+    }
     /// Region name, used as the origin of writes for replication.
     fn region(&self) -> &str;
     /// Target name from the topology (`aws-eu`, `local`, ...).

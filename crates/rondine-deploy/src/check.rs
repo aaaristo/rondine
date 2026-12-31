@@ -173,13 +173,16 @@ pub fn check(manifest: &Manifest, envs: &Environments) -> Vec<String> {
                 errs.push(p(format!("provides secret `{s}`, which the app does not declare")));
             }
         }
-        // each model's setting on each target
+        // the setting of each model and mailer on each target
         let mut chosen = Vec::new();
+        let setting_of = |t: &Target, var: &str| {
+            let default = manifest.vars.iter().find(|v| v.name == var).and_then(|v| v.default).unwrap_or_default();
+            let from_extension = vars_of(&manifest.app, name, env, t).into_iter().find(|(_, x, _)| x == var).map(|(_, _, v)| v);
+            t.vars().get(var).or(env.vars.get(var)).cloned().or(from_extension).unwrap_or_else(|| default.to_owned())
+        };
         for m in &manifest.models {
-            let default = manifest.vars.iter().find(|v| v.name == m.var).and_then(|v| v.default).unwrap_or_default();
             for t in &env.targets {
-                let from_extension = vars_of(&manifest.app, name, env, t).into_iter().find(|(_, var, _)| var == m.var).map(|(_, _, v)| v);
-                let setting = t.vars().get(m.var).or(env.vars.get(m.var)).cloned().or(from_extension).unwrap_or_else(|| default.to_owned());
+                let setting = setting_of(t, m.var);
                 if let Some(h) = rondine::hosted::parse(&setting).filter(|h| h.provider != t.provider()) {
                     errs.push(p(format!(
                         "`{}` is `{setting}`, but target `{}` has no `{}`: it is part of {}. Choose another model with `.var(\"{}\", ..)`, on the environment or on this target",
@@ -189,6 +192,32 @@ pub fn check(manifest: &Manifest, envs: &Environments) -> Vec<String> {
                         h.provider.to_uppercase(),
                         m.var
                     )));
+                }
+                chosen.push((setting, m.key));
+            }
+        }
+        for m in &manifest.emails {
+            for t in &env.targets {
+                use rondine::email::{Provider, Setting};
+                let setting = setting_of(t, m.var);
+                match Setting::parse(&setting) {
+                    Err(e) => errs.push(p(format!("`{}` on target `{}`: {e}", m.var, t.name()))),
+                    // it keeps them, whoever would send them, and so needs no key
+                    Ok(_) if matches!(t, Target::Local(_)) => {
+                        chosen.push((Setting::DEFAULT.to_owned(), m.key));
+                        continue;
+                    }
+                    Ok(s) if s.provider == Provider::Local => errs.push(p(format!(
+                        "target `{}` has nobody to send emails. Choose a provider and the sender's address, such as `.var(\"{}\", \"postmark:Acme <orders@acme.com>\")`",
+                        t.name(),
+                        m.var
+                    ))),
+                    Ok(_) if !m.has_key => errs.push(p(format!(
+                        "`{}` on target `{}` names a provider that needs a key: add `.key(\"EMAIL_KEY\")` to the mailer in the app, and the secret to the environment",
+                        m.var,
+                        t.name()
+                    ))),
+                    Ok(_) => {}
                 }
                 chosen.push((setting, m.key));
             }

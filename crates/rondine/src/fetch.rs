@@ -56,6 +56,8 @@ pub struct FetchRequest {
     /// The service of the target's own cloud this goes to (see [`crate::hosted`]). Only the core sets it, so
     /// an address from a user can't lead there.
     pub service: Option<&'static str>,
+    /// Nothing of its contents is logged, even while contents are.
+    pub confidential: bool,
 }
 
 /// A response to [`Ctx::fetch`](crate::Ctx::fetch), fully buffered.
@@ -173,7 +175,7 @@ pub struct Fetch {
 
 impl Fetch {
     pub(crate) fn new(platform: Arc<dyn Platform>, method: Method, url: impl Into<String>) -> Self {
-        let req = FetchRequest { method, url: url.into(), headers: HeaderMap::new(), body: Bytes::new(), timeout: DEFAULT_FETCH_TIMEOUT, follow_redirects: true, service: None };
+        let req = FetchRequest { method, url: url.into(), headers: HeaderMap::new(), body: Bytes::new(), timeout: DEFAULT_FETCH_TIMEOUT, follow_redirects: true, service: None, confidential: false };
         Fetch { platform, req, error: None, service: None }
     }
 
@@ -202,6 +204,14 @@ impl Fetch {
     #[doc(hidden)]
     pub fn service(mut self, name: &'static str) -> Self {
         self.service = Some(name);
+        self
+    }
+
+    /// Keeps the URL's path, the headers, the body and the answer out of the logs, even in an environment that logs
+    /// contents for a while. A redirect isn't followed, because it would take a key in a header along.
+    pub fn confidential(mut self) -> Self {
+        self.req.confidential = true;
+        self.req.follow_redirects = false;
         self
     }
 

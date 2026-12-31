@@ -56,7 +56,9 @@ among hundreds.
 
 ## 5. Email
 
-One way to send email, with the provider chosen per environment: the cloud's own service, or another one.
+The crate `rondine-email` sends email with Postmark or Resend on every cloud. Next are Amazon SES and Cloudflare Email
+Sending, each on its own cloud and without a key. Google Cloud has no such service, and Microsoft ends Azure's in 2028. The
+[design](docs/design/email.md) has the details.
 
 ## 6. Custom domains
 

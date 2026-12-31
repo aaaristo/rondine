@@ -381,6 +381,7 @@ impl Drop for Arriving {
 }
 
 fn fetched(w: &Watch, line: Line, req: &FetchRequest, done: &Result<FetchResponse>) {
+    let w = &if req.confidential { Watch { hide: None, ..w.clone() } } else { w.clone() };
     let kind = |h: &HeaderMap| h.get("content-type").and_then(|v| v.to_str().ok()).map(str::to_owned);
     let mut line = line.field("sent_bytes", &req.body.len());
     line = w.contents(line, "url", |h| fit(if req.url.starts_with('/') { h.after_scheme(&req.url) } else { h.text(&req.url) }.into()));
@@ -466,6 +467,9 @@ impl Platform for Watch {
     }
     fn jobs(&self) -> Option<Arc<dyn crate::jobs::JobRunner>> {
         self.platform.jobs()
+    }
+    fn outbox(&self) -> Option<Arc<dyn crate::email::Outbox>> {
+        self.platform.outbox()
     }
     fn region(&self) -> &str {
         self.platform.region()

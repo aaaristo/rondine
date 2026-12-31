@@ -32,13 +32,13 @@ pub struct ModelInfo {
     pub key: Option<&'static str>,
 }
 
-/// The secrets an environment doesn't need, because its cloud hosts all models that would use them.
-/// `models` has each model's setting and key.
+/// The secrets an environment doesn't need, because its cloud hosts all models that would use them, or because it
+/// keeps its emails. `models` has the setting and key of each model and mailer.
 pub fn unneeded_keys<'a>(models: impl IntoIterator<Item = (&'a str, Option<&'a str>)>) -> Vec<&'a str> {
     let (mut hosted, mut needed) = (Vec::new(), Vec::new());
     for (setting, key) in models {
         if let Some(key) = key {
-            if parse(setting).is_some() { &mut hosted } else { &mut needed }.push(key);
+            if parse(setting).is_some() || crate::email::keyless(setting) { &mut hosted } else { &mut needed }.push(key);
         }
     }
     hosted.retain(|k| !needed.contains(k));

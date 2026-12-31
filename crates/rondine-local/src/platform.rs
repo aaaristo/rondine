@@ -20,6 +20,9 @@ pub struct LocalPlatform {
     pub(crate) blobs: Arc<SqliteBlobStore>,
     pub(crate) queues: Arc<SqliteQueue>,
     pub(crate) jobs: Arc<crate::jobs::LocalJobs>,
+    /// Whether the fetch handler plays the email provider (tests).
+    pub(crate) emails_by_provider: bool,
+    pub(crate) outbox: Arc<crate::emails::LocalOutbox>,
     pub(crate) region: String,
     pub(crate) clock: Clock,
     /// Defaults the app declared with `.var_or(..)`.
@@ -57,6 +60,12 @@ impl Platform for LocalPlatform {
     }
     fn jobs(&self) -> Option<Arc<dyn rondine::jobs::JobRunner>> {
         Some(self.jobs.clone())
+    }
+    fn outbox(&self) -> Option<Arc<dyn rondine::email::Outbox>> {
+        if self.emails_by_provider {
+            return None;
+        }
+        Some(self.outbox.clone())
     }
     fn region(&self) -> &str {
         &self.region

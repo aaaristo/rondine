@@ -29,6 +29,8 @@ pub struct Manifest {
     /// Other apps this one calls.
     pub calls: Vec<&'static str>,
     pub models: Vec<crate::hosted::ModelInfo>,
+    /// What it sends emails with.
+    pub emails: Vec<crate::email::EmailInfo>,
 }
 
 /// A configuration variable the app reads with `ctx.var(..)`.
@@ -127,6 +129,7 @@ impl App {
             jobs: self.jobs.iter().map(|j| j.info.clone()).collect(),
             calls: self.calls.clone(),
             models: self.models.clone(),
+            emails: self.emails.clone(),
         }
     }
 }

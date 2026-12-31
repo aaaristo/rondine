@@ -33,6 +33,7 @@ fn busy_request(ms: u64) -> FetchRequest {
         timeout: Duration::from_millis(ms),
         follow_redirects: false,
         service: None,
+        confidential: false,
     }
 }
 

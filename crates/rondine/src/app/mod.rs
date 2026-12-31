@@ -41,6 +41,7 @@ pub struct App {
     jobs: Vec<crate::jobs::JobDef>,
     calls: Vec<&'static str>,
     models: Vec<crate::hosted::ModelInfo>,
+    emails: Vec<crate::email::EmailInfo>,
     assets: crate::assets::Assets,
     sensitive: Vec<&'static str>,
     pub(crate) operations: Vec<(&'static str, crate::operate::Handler)>,
@@ -65,6 +66,7 @@ impl App {
             jobs: Vec::new(),
             calls: Vec::new(),
             models: Vec::new(),
+            emails: Vec::new(),
             assets: Default::default(),
             sensitive: Vec::new(),
             operations: Vec::new(),
@@ -221,6 +223,13 @@ impl App {
     #[doc(hidden)]
     pub fn model_info(mut self, model: crate::hosted::ModelInfo) -> Self {
         self.models.push(model);
+        self
+    }
+
+    /// Notes that a declared variable chooses who sends emails. `rondine-email` does this for apps.
+    #[doc(hidden)]
+    pub fn email_info(mut self, email: crate::email::EmailInfo) -> Self {
+        self.emails.push(email);
         self
     }
 

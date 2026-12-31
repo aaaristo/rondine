@@ -61,6 +61,7 @@ pub struct LocalBuilder {
     secrets_file: Option<PathBuf>,
     vars: HashMap<String, String>,
     fetch_handler: Option<crate::platform::FetchHandler>,
+    emails_by_provider: bool,
     called_apps: HashMap<String, LocalRuntime>,
     on_log: Option<crate::platform::LogHandler>,
     on_piece: Option<crate::pieces::OnPiece>,
@@ -86,6 +87,13 @@ impl LocalBuilder {
         Fut: std::future::Future<Output = Result<rondine::fetch::FetchResponse>> + Send + 'static,
     {
         self.fetch_handler = Some(Arc::new(move |req| Box::pin(handler(req))));
+        self
+    }
+    /// Gives emails to the provider that the app's settings name, as in the cloud, instead of keeping them: to try what the
+    /// app does when a provider refuses one. Needs a [`fetch_handler`](Self::fetch_handler), which plays the provider;
+    /// there is no way to send an email from here (tests).
+    pub fn emails_to_fetch_handler(mut self) -> Self {
+        self.emails_by_provider = true;
         self
     }
     /// Decides what happens to each piece of a fan-out that is about to start: it can fail, be refused as by a busy
@@ -161,6 +169,9 @@ impl LocalBuilder {
             let json = serde_json::to_string(&addresses).map_err(|e| Error::internal(e.to_string()))?;
             self.vars.insert(rondine::calls::CALLS_VAR.to_owned(), json);
         }
+        if self.emails_by_provider && self.fetch_handler.is_none() {
+            return Err(Error::invalid("`emails_to_fetch_handler` needs a `fetch_handler`, because a local target never sends an email"));
+        }
         self.app
             .validate()
             .map_err(|errs| Error::invalid(format!("app `{}` is invalid:\n  - {}", self.app.name(), errs.join("\n  - "))))?;
@@ -195,6 +206,8 @@ impl LocalBuilder {
             docs,
             blobs,
             queues,
+            emails_by_provider: self.emails_by_provider,
+            outbox: Arc::new(crate::emails::LocalOutbox { db: db.clone(), clock: self.clock.clone() }),
             region: self.region,
             clock: self.clock,
             var_defaults,
@@ -312,6 +325,7 @@ impl LocalRuntime {
             secrets_file: None,
             vars: HashMap::new(),
             fetch_handler: None,
+            emails_by_provider: false,
             called_apps: HashMap::new(),
             on_log: None,
             on_piece: None,
@@ -405,6 +419,12 @@ impl LocalRuntime {
     /// many there were. The app notices when it looks after its jobs next: [`LocalRuntime::advance`] the clock.
     pub fn kill_jobs(&self) -> usize {
         self.inner.platform.jobs.kill_all()
+    }
+
+    /// The emails the app has sent, oldest first (tests). Nothing leaves this computer; `rondine start` shows them at
+    /// `/_rondine/emails`. The newest 1000 are kept.
+    pub fn emails(&self) -> Result<Vec<rondine::email::Kept>> {
+        self.inner.platform.outbox.all()
     }
 
     /// Runs a schedule now, regardless of its cron expression.

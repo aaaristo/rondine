@@ -347,6 +347,32 @@ fn models_of_a_cloud_only_work_there() {
 }
 
 #[test]
+fn every_cloud_target_has_somebody_to_send_emails() {
+    use rondine::email::EmailInfo;
+    let info = |key: bool| EmailInfo { var: "EMAIL_RECEIPTS", key: key.then_some("KEY"), has_key: key };
+    let app = App::new("shop").var_or("EMAIL_RECEIPTS", "local").secret("KEY").email_info(info(true));
+    let aws = aws::target("aws-eu").account("1").region("eu-west-1");
+    let errs = |app: &App, env: Env| check(&app.manifest(), &Environments::new().env("test", env));
+    let none = Vec::<String>::new();
+
+    // a local target keeps them: no key, whatever is set
+    assert_eq!(errs(&app, Env::new().target(local::target())), none);
+    assert_eq!(errs(&app, Env::new().target(local::target()).var("EMAIL_RECEIPTS", "postmark:orders@acme.com")), none);
+
+    let missing = errs(&app, Env::new().target(&aws));
+    assert!(missing.len() == 1 && missing[0].contains("target `aws-eu` has nobody to send emails"), "{missing:?}");
+    let by = |s: &str| Env::new().target(&aws).var("EMAIL_RECEIPTS", s);
+    assert!(errs(&app, by("postmark:Acme <orders@acme.com>")).join("\n").contains("does not provide the secret `KEY`"));
+    assert_eq!(errs(&app, by("postmark:Acme <orders@acme.com>").secret("KEY")), none);
+    assert_eq!(errs(&app, Env::new().target(aws.clone().var("EMAIL_RECEIPTS", "resend:orders@acme.com")).secret("KEY")), none);
+    assert!(errs(&app, by("smtp:orders@acme.com").secret("KEY"))[0].contains("not `postmark` or `resend`"));
+    assert!(errs(&app, by("resend:Acme").secret("KEY"))[0].contains("has no `@`"));
+
+    let keyless = App::new("shop").var_or("EMAIL_RECEIPTS", "local").email_info(info(false));
+    assert!(errs(&keyless, by("resend:orders@acme.com"))[0].contains("names a provider that needs a key"));
+}
+
+#[test]
 fn base_images_of_jobs() {
     use rondine::jobs::{JobDef, JobDescriptor, Size};
     let job = |name, base| JobDef { info: JobDescriptor { name, size: Size::Small, base }, run: std::sync::Arc::new(|_| Box::pin(async {})) };

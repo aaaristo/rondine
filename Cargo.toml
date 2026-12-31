@@ -16,6 +16,7 @@ members = [
     "crates/rondine-workflows",
     "crates/rondine-jobs",
     "crates/rondine-models",
+    "crates/rondine-email",
     "examples/chat",
     "examples/chat-deploy",
     "examples/orders",

@@ -78,6 +78,8 @@ impl LocalRuntime {
                     }
                 } else if raw.path.starts_with(REPLICATE_PREFIX) {
                     self.handle_replicate(raw).await
+                } else if raw.path == crate::emails::PAGE || raw.path.starts_with(&format!("{}/", crate::emails::PAGE)) {
+                    self.platform().outbox.page(&raw)
                 } else {
                     self.call(raw).await
                 }

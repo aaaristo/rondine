@@ -6,8 +6,8 @@ the last section too.
 
 ## Rules
 
-1. The app crate depends on `rondine` and `serde`, `rondine-workflows` or `rondine-jobs` if it has those, plus pure-logic
-   crates if needed. Never add a
+1. The app crate depends on `rondine` and `serde`, `rondine-workflows`, `rondine-jobs` or `rondine-email` if it uses those, plus
+   pure-logic crates if needed. Never add a
    cloud SDK, a web framework, an HTTP client or `tokio` to it. `tokio` and `rondine-local` are
    dev-dependencies, for tests.
 2. Register everything in `app()`. A handler or table that isn't registered does nothing.
@@ -373,6 +373,17 @@ Start it with `ctx.job(clean).start_plan(id, clean.input(&options).file_in("in.c
 - Wait with `job.sleep(d).await`: the crate must also compile for WebAssembly, so don't use an async runtime directly.
 In tests: `rt.drain_jobs().await?`, `rt.kill_jobs()`, and `rt.tick(rondine_jobs::SCHEDULE).await?`.
 
+**Email:** use the crate `rondine-email` (`use rondine_email::prelude::*;`), never an SMTP library or a provider's API.
+`const RECEIPTS: Mailer = Mailer::new("receipts").key("EMAIL_KEY");`, registered with `.mailers([RECEIPTS])`, all in one call;
+`ctx.email(RECEIPTS).to((name, address)).subject(..).text(..).html(..).attach(Attachment::new("a.pdf", "application/pdf", bytes))
+.id("receipt-17").send().await?`. The provider and the sender's address belong in the deploy crate:
+`Env::new().var("EMAIL_RECEIPTS", "postmark:Acme <orders@acme.com>").secret("EMAIL_KEY")`, or `resend:`. A local target needs
+neither and sends nothing: see `/_rondine/emails`, and `rt.emails()?` in tests.
+- Always set `.id(..)`, the same for each attempt. Resend then doesn't send it twice; Postmark ignores it, so there use a
+  workflow step with `.at_most_once()` for an email that must not arrive twice.
+- Send from a message handler or a workflow step, not from an endpoint: a provider can take 20 seconds.
+- Escape users' input in the HTML. Don't log addresses.
+
 **Browsers (CORS):** if a website on another address calls the API, list it per environment in the
 deploy crate: `Env::new().allow_origins(["https://app.acme.com"])` (scheme, host and port only, no
 trailing `/`; `"*"` allows every website). Preflights, error responses and presigned URLs are covered:
@@ -425,6 +436,7 @@ of message delay, 14 minutes for a schedule or stream. All of them:
 - **Old values in change handlers.** You get the latest version, and quick intermediate versions can
   be skipped. Act on the current state.
 - **WebSockets.** Use `Sse` for server-to-client updates.
+- **Receiving email, email templates and newsletters.**
 - **Middleware and built-in authentication.** Check credentials in the handler; `examples/orders`
   has a webhook that does.
 - **Data replication between clouds.** Only local regions replicate today.

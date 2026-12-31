@@ -98,13 +98,13 @@ fn local_secrets(p: &Project) -> BTreeMap<String, String> {
     std::fs::read_to_string(local_secrets_path(p)).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default()
 }
 
-/// The manifest without the keys of models that this environment doesn't use, because its cloud hosts the
-/// ones it chose. One that it provides anyway stays.
+/// The manifest without the keys of models and mailers that this environment doesn't use, because its cloud hosts the
+/// ones it chose, or because it keeps its emails. One that it provides anyway stays.
 pub(super) fn without_unneeded_keys(mut manifest: Value, env: &Env<'_>) -> Value {
     let list = |k: &str| manifest[k].as_array().cloned().unwrap_or_default();
     let (vars, provided) = (list("vars"), env.json["secrets"].as_array().cloned().unwrap_or_default());
     let mut chosen: Vec<(String, Option<String>)> = Vec::new();
-    for m in list("models") {
+    for m in list("models").into_iter().chain(list("emails")) {
         let var = m["var"].as_str().unwrap_or_default();
         let default = vars.iter().find(|v| v["name"] == var).and_then(|v| v["default"].as_str()).unwrap_or_default();
         for t in &env.targets {

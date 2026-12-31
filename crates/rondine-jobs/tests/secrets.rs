@@ -173,6 +173,7 @@ async fn impostor(host: Arc<dyn JobHost>) {
         timeout: Duration::from_secs(5),
         follow_redirects: false,
         service: None,
+        confidential: false,
     };
     let link = host.env(LINK_VAR).unwrap();
     let sheet = async |url: &str| -> Value { serde_json::from_slice(&host.send(request("GET", url, vec![])).await.unwrap().body).unwrap() };
