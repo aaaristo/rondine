@@ -8,6 +8,9 @@ their documentation on that day, and nothing has been tested. "To check" marks w
 The new crate `rondine-sandbox` runs Python code that a language model wrote. The code gets files, returns output and
 files, and can call the tools that the app hands it. It has no internet, no secrets and no access to the app's data.
 
+**Rondine gives the building blocks, the app builds the agent.** Which tools a run gets, who has to approve what, and what
+happens next is up to the app.
+
 Rondine builds no isolation of its own. It uses the service that each cloud offers for this, and makes them behave alike.
 
 **Tools go through the app.** The code asks, the app decides, runs the tool with its own keys and hands back the result.
@@ -70,7 +73,8 @@ So 500 issues are filtered in code, and the model reads one number.
 inside one instance, and the next run may reach another one, so memory can't be promised everywhere.
 
 Rondine saves the folder in a private bucket after each run and restores it if the sandbox is gone. A sandbox that is
-still there is only a faster start. The files are deleted a day after the last run, or by `.delete()`.
+still there is only a faster start. The files are deleted a day after the last run, or by `.delete()`. `.keep(..)` sets
+another time, for example 30 days when somebody has to answer in between.
 
 Two runs with the same name at the same time would mix their files, so the second one gets a clear error.
 
@@ -104,10 +108,28 @@ no network, only a process that stays alive between two requests.
 - **The runner isn't trusted.** The code can change it, as both run in the same sandbox. So every message is treated as
   hostile: the app checks the tool's name, the input against its schema, sizes and the number of calls.
 - **Only the tools of this run** can be called, and by default at most 100 times.
-- **A tool that changes something must say so:** `.tool_that_acts(..)`. A run may be stopped halfway, and what its tools
-  have done stays done. A run is never repeated by itself.
-- **Tools that need a person's approval aren't possible in the first version.** A run lasts minutes, and people take hours.
-  Such a tool belongs outside the sandbox, as a direct call of the model.
+- **A run is never repeated by itself.** It may be stopped halfway, and what its tools have done stays done.
+
+### Tools that the app answers later
+
+A run lasts minutes. Some answers take longer: a person has to approve, or a long job has to finish. For these the app
+declares a tool without a function. Calling it ends the run, and the app gets the request:
+
+```rust
+let run = ctx.sandbox(ANALYSIS, &conversation).declare(send_invoice).keep(days(30)).python(&code).await?;
+
+if let Some(call) = run.pending {
+    // call.name and call.input: save them, ask somebody, start a job, or refuse
+}
+```
+
+The app does with it what it wants. In a workflow, for example, it runs the sandbox as a step, waits for an event without
+compute cost, runs the tool as another step, and starts a new run with the answer.
+
+- **The code doesn't go on in the middle.** Its variables are gone, its files are still there. Usually the model gets the
+  answer and writes the next piece of code.
+- **The request can't change afterwards.** The app holds a copy, so a person approves exactly what is then done.
+- The runner ends the process, so the code can't catch the end of the run and go on.
 
 ### What tools can still give away
 
@@ -229,17 +251,17 @@ DNS is checked on the other side too: a name server of ours must not see the que
 | Step | Done when |
 |---|---|
 | **0. Experiment** | On all four clouds: a run, one tool call, the hostile program. Times and costs are written down |
-| 1. Core and local | Runs, files, limits and tools work with Docker; the conformance suite exists |
+| 1. Core and local | Runs, files, limits and both kinds of tools work with Docker; the conformance suite exists |
 | 2. AWS and Azure | Conformance passes on real accounts |
 | 3. Cloudflare and Google Cloud | The same, with an image for Python |
-| 4. Models | A model with a sandbox as its tool, `describe()`, and an example app |
-| Later | Tools of MCP servers, longer runs as steps of a workflow, approvals |
+| 4. Models | `describe()`, and an example app in which a model uses a sandbox, with an approval in a workflow |
+| Later | Tools of MCP servers, longer runs |
 
 **What the experiment decides**
 
 - If code gets out on a cloud and we can't stop it, that cloud is left out, and `rondine check` says so. A
   weaker promise there would be worse than none.
-- If the runner can't stay alive between two requests on a cloud, tools need another way there: collect the calls, end the
+- If the runner can't stay alive between two requests on a cloud, tools with a function need another way there: collect the calls, end the
   process, and run the code again with the answers. That only works for code that does the same each time.
 - If Google Cloud's preview isn't ready, the others start without it.
 
