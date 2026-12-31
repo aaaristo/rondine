@@ -52,7 +52,8 @@ every cloud. Passwords and accounts stay with that service.
 ## 4. MCP
 
 Connect an app or an agent to MCP servers, with the app's key or a user's own access, and find the right tool
-among hundreds.
+among hundreds. The first version, with the app's key, is in the separate crate `rondine-mcp`; a user's own access is
+next. The [design](docs/design/mcp.md) has the details.
 
 ## 5. Email
 

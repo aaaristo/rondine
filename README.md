@@ -943,6 +943,37 @@ endpoint a `timeout`, or ask in a message handler or a workflow step. How many t
 `answer.usage` and in the log at the level `debug`. The code is the same with every model; the answers are not, so
 try your prompts with each one you use.
 
+## MCP servers
+
+Add the crate `rondine-mcp` to use the tools of [MCP](https://modelcontextprotocol.io) servers, from your code or by a
+language model:
+
+```rust
+use rondine_mcp::prelude::*;
+
+const GITHUB: McpServer = McpServer::new("github", "https://api.githubcopilot.com/mcp/").key("GITHUB_TOKEN");
+
+App::new("helper").models([ASSISTANT]).mcp([GITHUB])
+
+// one tool, called by your code
+let answer = ctx.mcp(GITHUB).call("get_issue", json!({ "number": 7 })).await?;
+
+// the tools of one or more servers, called by a model
+let tools = ctx.toolbox([GITHUB]).await?.keep(|_server, tool| tool.name.starts_with("get_"));
+let ask = tools.offer(ctx.model(ASSISTANT).user(&question));
+let (answer, turns) = ask.run(10, |call| tools.run(call)).await?;
+```
+
+- It is a client for servers with an HTTP address, in the current version of MCP and the older ones. The app signs in with its own
+  key; access for each user is [designed](docs/design/mcp.md#access-per-user), but not built.
+- The list of tools is kept in a table, for as long as the server allows. `ctx.mcp(GITHUB).refresh()` asks again.
+- With more than 30 tools, the model gets two instead: `find_tools`, a search by words, and `call_tool`.
+- An environment can have another address: `Env::new().var("MCP_GITHUB", "https://..").secret("GITHUB_TOKEN")`.
+- What a server sends is untrusted. Rondine limits its size and removes hidden characters, but text can still contain
+  instructions for the model. Give a model only the tools it needs with `keep`, and ask a person before a tool changes
+  something: `tools.wanted(&call)` says which one a call is for.
+- A call is never repeated on its own, because only you know whether that is safe.
+
 ## Extensions
 
 When an app needs something Rondine doesn't set up, add it yourself in the deploy crate. An
@@ -1032,6 +1063,7 @@ Schedules use 5-field cron in UTC, and idle SSE streams get a keep-alive every 1
 | `crates/rondine-workflows` | Durable workflows, built only on what `crates/rondine` offers |
 | `crates/rondine-jobs` | Long jobs in containers of their own, with files in and files out |
 | `crates/rondine-models` | Language and embedding models, with the provider chosen per environment |
+| `crates/rondine-mcp` | A client for MCP servers, whose tools an app or a language model can use |
 | `crates/rondine-local` | Local adapter: one process per region, SQLite and the filesystem, replication between local regions, chaos mode. In-memory mode for tests. |
 | `crates/rondine-conformance` | Behaviour every adapter must show. A feature joins the core only when every adapter passes. |
 | `crates/rondine-deploy` | Topology in Rust: targets, bindings to existing infrastructure, replication links, leaders, extensions |

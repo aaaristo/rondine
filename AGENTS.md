@@ -6,7 +6,7 @@ the last section too.
 
 ## Rules
 
-1. The app crate depends on `rondine` and `serde`, `rondine-workflows` or `rondine-jobs` if it has those, plus pure-logic
+1. The app crate depends on `rondine` and `serde`, `rondine-workflows`, `rondine-jobs`, `rondine-models` or `rondine-mcp` if it has those, plus pure-logic
    crates if needed. Never add a
    cloud SDK, a web framework, an HTTP client or `tokio` to it. `tokio` and `rondine-local` are
    dev-dependencies, for tests.
@@ -372,6 +372,17 @@ Start it with `ctx.job(clean).start_plan(id, clean.input(&options).file_in("in.c
   the same key. `Conflict`: the session is over, start another one. Don't wait for its end with `wf.job`: use steps.
 - Wait with `job.sleep(d).await`: the crate must also compile for WebAssembly, so don't use an async runtime directly.
 In tests: `rt.drain_jobs().await?`, `rt.kill_jobs()`, and `rt.tick(rondine_jobs::SCHEDULE).await?`.
+
+**MCP servers:** to use the tools of an MCP server, use the crate `rondine-mcp` (`use rondine_mcp::prelude::*;`); don't write the
+protocol with `ctx.fetch`. `const GITHUB: McpServer = McpServer::new("github", "https://..").key("GITHUB_TOKEN");`, registered
+with `.mcp([GITHUB])`, all in one call. `ctx.mcp(GITHUB).call("get_issue", json!({..})).await?` gives an answer with `text()`,
+`json::<T>()` and `failed`: a tool that fails is an answer, not an error. For a model of `rondine-models`:
+`let tools = ctx.toolbox([GITHUB]).await?.keep(|server, tool| ..);`, then `tools.offer(ask).run(10, |call| tools.run(call))`.
+- Everything from a server is untrusted, descriptions included. Limit a model to the tools it needs with `keep`, and check
+  `tools.wanted(&call)?` before one that changes something. `tool.read_only` is only what the server says.
+- A call isn't repeated after an error: it may have run. Do that only if it's safe, and in workflows call tools in a step.
+- Only servers over HTTP, and only with a key of the app. There is no sign-in for each user yet.
+In tests: `LocalRuntime::builder(app).secret("GITHUB_TOKEN", "x").fetch_handler(..)` plays the server.
 
 **Browsers (CORS):** if a website on another address calls the API, list it per environment in the
 deploy crate: `Env::new().allow_origins(["https://app.acme.com"])` (scheme, host and port only, no

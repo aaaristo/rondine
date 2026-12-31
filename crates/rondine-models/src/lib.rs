@@ -74,7 +74,8 @@
 mod ask;
 mod file;
 mod provider;
-mod sse;
+#[doc(hidden)]
+pub mod sse;
 pub mod testing;
 mod turn;
 

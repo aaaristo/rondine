@@ -3154,6 +3154,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "rondine-mcp"
+version = "0.0.15"
+dependencies = [
+ "base64 0.22.1",
+ "futures",
+ "rondine",
+ "rondine-local",
+ "rondine-models",
+ "serde",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
 name = "rondine-models"
 version = "0.0.15"
 dependencies = [
