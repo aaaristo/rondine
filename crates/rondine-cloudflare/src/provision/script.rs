@@ -82,6 +82,9 @@ pub struct Deployment {
     /// The data lock: `down` refuses to delete data. Survives a plain `down`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub locked: bool,
+    /// The Custom Domain, so that the next deployment can remove it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub domain: Option<String>,
 }
 
 impl Deployment {
@@ -243,7 +246,8 @@ pub fn config_hash(bindings: &[ScriptBinding]) -> String {
 
 /// The marker binding for a deployment.
 pub fn marker(t: &TargetSpec, code: &str, config: &str, locked: bool) -> ScriptBinding {
-    let d = Deployment { app: t.app.clone(), env: t.env.clone(), target: t.target.clone(), code: code.to_owned(), config: config.to_owned(), locked };
+    let domain = t.domain.clone().filter(|_| !["parked", "deleted"].contains(&code));
+    let d = Deployment { app: t.app.clone(), env: t.env.clone(), target: t.target.clone(), code: code.to_owned(), config: config.to_owned(), locked, domain };
     ScriptBinding::PlainText { name: DEPLOYMENT_VAR.into(), text: serde_json::to_string(&d).expect("marker serializes") }
 }
 

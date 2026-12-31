@@ -27,7 +27,7 @@ impl Drop for Wrangler {
     fn drop(&mut self) {
         // wrangler leads its own process group (workerd and esbuild included)
         let group = format!("-{}", self.child.id());
-        let _ = Command::new("kill").args(["-TERM", &group]).status();
+        let _ = Command::new("kill").args(["-TERM", "--", &group]).status();
         let deadline = Instant::now() + Duration::from_secs(5);
         while Instant::now() < deadline {
             if let Ok(Some(_)) = self.child.try_wait() {
@@ -35,7 +35,7 @@ impl Drop for Wrangler {
             }
             std::thread::sleep(Duration::from_millis(100));
         }
-        let _ = Command::new("kill").args(["-KILL", &group]).status();
+        let _ = Command::new("kill").args(["-KILL", "--", &group]).status();
         let _ = self.child.wait();
     }
 }
@@ -116,13 +116,18 @@ fn target(telemetry: &str, outside: &str) -> TargetSpec {
         private: false,
         callees: Default::default(),
         public_url: None,
+        domain: None,
     }
 }
 
 fn start(worker_dir: &Path, tools: &Tools, state: &Path, port: u16, log: &Path) -> Wrangler {
     use std::os::unix::process::CommandExt;
     let log = std::fs::File::create(log).unwrap();
+    // installs it the first time, and the tests of this file run at once
+    static INSTALLING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let installing = INSTALLING.lock().unwrap_or_else(|p| p.into_inner());
     let mut cmd = tools.wrangler_command().expect("wrangler");
+    drop(installing);
     cmd.args(["dev", "--local", "--test-scheduled", "--ip", "127.0.0.1", "--port", &port.to_string(), "--persist-to"])
         .arg(state)
         .current_dir(worker_dir)
@@ -339,4 +344,133 @@ async fn conformance_in_local_workerd() {
     tokio::time::sleep(Duration::from_secs(25)).await; // longer than the next retry delay would be
     let broken = get_json(&http, &seen(&ns, "attempt", "broken")).await;
     assert_eq!(broken["count"], 3, "no attempt after max_attempts");
+}
+
+/// An app somewhere else: writes down the head and body of each request.
+fn origin() -> (u16, std::sync::Arc<std::sync::Mutex<Vec<(String, String)>>>) {
+    use std::io::{BufRead, BufReader, Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let seen: std::sync::Arc<std::sync::Mutex<Vec<(String, String)>>> = Default::default();
+    let to = seen.clone();
+    std::thread::spawn(move || {
+        for s in listener.incoming() {
+            let (mut s, to) = (s.unwrap(), to.clone());
+            std::thread::spawn(move || {
+                let mut r = BufReader::new(s.try_clone().unwrap());
+                let head: Vec<String> = r.by_ref().lines().map_while(Result::ok).take_while(|l| !l.is_empty()).collect();
+                let Some(path) = head.first().and_then(|l| l.split(' ').nth(1)).map(str::to_owned) else { return };
+                let head = head.join("\n").to_lowercase();
+                let length = head.lines().find_map(|l| l.strip_prefix("content-length: ")).map_or(0, |l| l.parse().unwrap());
+                let mut body = vec![0; length];
+                r.read_exact(&mut body).unwrap();
+                to.lock().unwrap().push((head, String::from_utf8(body).unwrap()));
+                let answer = |s: &mut std::net::TcpStream, head: &str, body: &str| {
+                    let _ = write!(s, "HTTP/1.1 {head}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len());
+                };
+                match path.as_str() {
+                    "/moved" => answer(&mut s, "302 Found\r\nlocation: https://elsewhere.example/\r\nset-cookie: a=1\r\nset-cookie: b=2", ""),
+                    "/kept" => answer(&mut s, "200 OK\r\ncache-control: public, max-age=60", "kept"),
+                    "/broken" => answer(&mut s, "500 Internal Server Error", "broken"),
+                    "/_rondine/front" => answer(&mut s, "204 No Content\r\ncache-control: no-store", ""),
+                    "/stream" => {
+                        let _ = write!(s, "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ntransfer-encoding: chunked\r\n\r\n");
+                        for n in 0..3 {
+                            let event = format!("data: {n}\n\n");
+                            let _ = write!(s, "{:x}\r\n{event}\r\n", event.len());
+                            let _ = s.flush();
+                            std::thread::sleep(Duration::from_millis(500));
+                        }
+                        let _ = write!(s, "0\r\n\r\n");
+                    }
+                    _ => answer(&mut s, "201 Created", "hello"),
+                }
+            });
+        }
+    });
+    (port, seen)
+}
+
+/// The Worker that `.behind_cloudflare()` generates.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_front_in_local_workerd() {
+    if std::env::var("RONDINE_TEST_CLOUDFLARE").as_deref() != Ok("1") {
+        eprintln!("skipped: set RONDINE_TEST_CLOUDFLARE=1 to run the conformance suite in local workerd");
+        return;
+    }
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..").canonicalize().unwrap();
+    let dir = root.join("target/rondine-cloudflare-front");
+    std::fs::create_dir_all(&dir).unwrap();
+    let (origin, seen) = origin();
+    std::fs::write(dir.join("front.js"), rondine_cloudflare::provision::front::WORKER).unwrap();
+    let toml = format!(
+        "name = \"front\"\nmain = \"front.js\"\ncompatibility_date = \"{}\"\n[vars]\nORIGIN = \"http://127.0.0.1:{origin}\"\nDOMAIN = \"app.example.com\"\nSECRET = \"right\"\n",
+        script::COMPATIBILITY_DATE
+    );
+    std::fs::write(dir.join("wrangler.toml"), toml).unwrap();
+    let port = free_port();
+    let _wrangler = start(&dir, &Tools::for_project(&root), &dir.join("state"), port, &dir.join("wrangler.log"));
+    let base = format!("http://127.0.0.1:{port}");
+    let http = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()).build().unwrap();
+    wait_for("wrangler dev to listen", Duration::from_secs(120), async || http.get(format!("{base}/ready")).send().await.is_ok()).await;
+    let last = || seen.lock().unwrap().last().cloned().unwrap();
+    let cache = |r: &reqwest::Response| r.headers().get("cache-control").map(|v| v.to_str().unwrap().to_owned());
+
+    // method, path, query, headers and body arrive; what the visitor claims about the front does not
+    let res = http
+        .post(format!("{base}/orders/a%2Fb?x=1&y=%20"))
+        .header("x-rondine-front", "guess")
+        .header("x-forwarded-host", "evil.example")
+        .header("authorization", "Bearer t")
+        .body("{\"n\":1}")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!((res.status().as_u16(), cache(&res).as_deref()), (201, Some("no-store")));
+    assert_eq!(res.text().await.unwrap(), "hello");
+    let (head, body) = last();
+    assert!(head.starts_with("post /orders/a%2fb?x=1&y=%20 "), "{head}");
+    for line in ["x-rondine-front: right", "x-forwarded-host: app.example.com", "x-forwarded-proto: https", "authorization: bearer t"] {
+        assert!(head.lines().any(|l| l == line), "{line} in {head}");
+    }
+    assert!(head.lines().any(|l| l == format!("host: 127.0.0.1:{origin}")) && !head.contains("guess") && !head.contains("evil"), "{head}");
+    assert_eq!(body, "{\"n\":1}");
+
+    // a redirect goes to the visitor: following it would take the secret along
+    let res = http.get(format!("{base}/moved")).send().await.unwrap();
+    assert_eq!((res.status().as_u16(), res.headers()["location"].to_str().unwrap()), (302, "https://elsewhere.example/"));
+    assert_eq!(res.headers().get_all("set-cookie").iter().count(), 2);
+    // a path that looks like another host stays a path
+    let res = http.get(format!("{base}//elsewhere.example/x")).send().await.unwrap();
+    assert_eq!(res.status(), 201);
+    assert!(last().0.starts_with("get //elsewhere.example/x "));
+
+    // the app decides about caches; errors pass as they are
+    assert_eq!(cache(&http.get(format!("{base}/kept")).send().await.unwrap()).as_deref(), Some("public, max-age=60"));
+    let res = http.get(format!("{base}/broken")).send().await.unwrap();
+    assert_eq!((res.status().as_u16(), cache(&res).as_deref()), (500, Some("no-store")));
+
+    // Rondine's own addresses are closed, but for the question whether all of this works
+    let before = seen.lock().unwrap().len();
+    assert_eq!(http.post(format!("{base}/_rondine/operate")).send().await.unwrap().status(), 404);
+    assert_eq!(seen.lock().unwrap().len(), before);
+    assert_eq!(http.get(format!("{base}/_rondine/front")).send().await.unwrap().status(), 204);
+
+    // events arrive one by one
+    let started = Instant::now();
+    let mut res = http.get(format!("{base}/stream")).send().await.unwrap();
+    let mut at = Vec::new();
+    let mut text = String::new();
+    while let Some(chunk) = res.chunk().await.unwrap() {
+        at.push(started.elapsed());
+        text.push_str(std::str::from_utf8(&chunk).unwrap());
+    }
+    assert_eq!(text, "data: 0\n\ndata: 1\n\ndata: 2\n\n");
+    assert!(at.len() >= 3 && *at.last().unwrap() - at[0] > Duration::from_millis(700), "{at:?}");
+
+    // plain HTTP goes to HTTPS
+    let res = http.get(format!("{base}/a?b=1")).header("host", "app.example.com").send().await.unwrap();
+    assert_eq!(res.status(), 308);
+    // wrangler's proxy writes its own scheme into addresses of the host it stands for
+    assert!(res.headers()["location"].to_str().unwrap().ends_with("://app.example.com/a?b=1"));
 }

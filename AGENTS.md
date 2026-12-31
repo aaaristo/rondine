@@ -458,6 +458,10 @@ exponential backoff. `ctx.fetch` doesn't: repeat it yourself, in a queue handler
 of message delay, 14 minutes for a schedule or stream. All of them:
 [`limits.rs`](https://github.com/aaaristo/rondine/blob/main/crates/rondine/src/limits.rs).
 
+An answer without `cache-control` gets `no-store`. With `.domain("app.example.com")` on a target, a CDN may keep what
+the app allows, for everyone: use `private` for an answer that depends on a cookie. On AWS with a domain, an answer must
+start within 120 s.
+
 ## What doesn't exist, so don't invent it
 
 - **Filters, scans, joins, aggregates and full-text search.** Every query needs a partition key, on
@@ -472,6 +476,7 @@ of message delay, 14 minutes for a schedule or stream. All of them:
   `examples/orders` has a webhook that does.
 - **Roles, sign-in pages, accounts, passwords and session cookies.** The OpenID Connect service has the accounts and the
   pages; the client sends its token in the `Authorization` header. A call to another app doesn't pass the user on.
+- **One domain for several clouds, buying domains, WAF rules.** `.domain(..)` is for one target.
 - **Data replication between clouds.** Only local regions replicate today.
 
 ## Common mistakes

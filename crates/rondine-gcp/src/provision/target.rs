@@ -70,6 +70,9 @@ pub struct Apis {
     pub eventarc: String,
     pub artifactregistry: String,
     pub logging: String,
+    pub dns: String,
+    /// For domain mappings, which only the API of the region has; `{region}` is replaced.
+    pub run_region: String,
     pub monitoring: String,
 }
 
@@ -90,6 +93,8 @@ impl Default for Apis {
             eventarc: g("eventarc"),
             artifactregistry: g("artifactregistry"),
             logging: g("logging"),
+            dns: g("dns"),
+            run_region: "https://{region}-run.googleapis.com".to_owned(),
             monitoring: g("monitoring"),
         }
     }

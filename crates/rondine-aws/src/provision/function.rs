@@ -53,6 +53,7 @@ pub(super) fn function_env(
     if let Some(v) = rondine::calls::addresses(&m.calls, &t.callees, |app, at| format!("lambda:{}", Names::new(&t.callee(app, at)).function())) {
         env.insert(rondine::calls::CALLS_VAR.to_owned(), v);
     }
+    env.extend(rondine::front::vars(&t.domain).into_iter().map(|(k, v)| (k.to_owned(), v)));
     if let Some(a) = &t.assets {
         env.insert(rondine::assets::ASSETS_VAR.to_owned(), a.id.clone());
     }

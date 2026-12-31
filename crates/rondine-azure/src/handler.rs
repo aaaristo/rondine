@@ -235,7 +235,7 @@ impl Handler {
     }
 
     /// Routes one request from the Functions host: a trigger invocation or a forwarded HTTP request.
-    pub async fn route(&self, req: RawRequest) -> RawResponse {
+    pub async fn route(&self, mut req: RawRequest) -> RawResponse {
         if let Some(function) = invoked(&req.method, &req.path, &req.headers) {
             let payload: Value = match serde_json::from_slice(&req.body) {
                 Ok(v) => v,
@@ -272,13 +272,16 @@ impl Handler {
                 }
             };
         }
+        if let Some(res) = rondine::front::refuse(&self.ctx, &mut req).await {
+            return res;
+        }
         // the function timeout is long enough for streams, so the deadline (until the
         // response starts) is enforced here, a little longer than the app's own code should take
         let deadline = self.app.deadline(&req);
         let cors = rondine::cors::Cors::new(&self.ctx, &req.headers);
         match tokio::time::timeout(deadline + std::time::Duration::from_secs(5), self.app.handle_http(&self.ctx, req)).await {
             Ok(res) => res,
-            Err(_) => cors.apply(ApiError::new(StatusCode::GATEWAY_TIMEOUT, rondine::app::too_late(deadline)).into_response()),
+            Err(_) => rondine::front::no_store(cors.apply(ApiError::new(StatusCode::GATEWAY_TIMEOUT, rondine::app::too_late(deadline)).into_response())),
         }
     }
 

@@ -1,7 +1,8 @@
 //! `rondine preview`, `up`, `repoint` and `down`.
 
 use super::env::Env;
-use super::plan::{add_extension_steps, confirm, missing_keys, print_plan};
+use super::front::{self, Domain};
+use super::plan::{add_extension_steps, confirm, missing_keys, missing_secrets, print_plan};
 use super::release::{build_release, check_release, load_built, Manifests};
 use super::secrets::{encryption_keys, key_values, store_keys, with_telemetry};
 use super::target::{compute_of, target_ctx, TargetCtx};
@@ -11,6 +12,25 @@ use crate::project::Project;
 use crate::release;
 use serde_json::Value;
 use std::collections::BTreeSet;
+
+/// A target with its part of the preview.
+struct Planned<'a> {
+    ctx: TargetCtx,
+    manifests: Manifests,
+    domain: Domain,
+    /// Something of the app changes.
+    changes: bool,
+    t: &'a Value,
+    extend: bool,
+    /// The encryption keys to create.
+    missing: Vec<String>,
+}
+
+impl Planned<'_> {
+    fn has_work(&self) -> bool {
+        self.changes || self.extend || !self.missing.is_empty() || self.domain.has_work()
+    }
+}
 
 /// `preview`, and `up` or `repoint`, which go on after the plan.
 pub(super) fn preview_or_up(rt: &tokio::runtime::Runtime, p: &Project, d: &Value, app: &str, env: &Env<'_>, cmd: &Command, artifact: &Option<String>) -> Result<(), String> {
@@ -23,7 +43,7 @@ pub(super) fn preview_or_up(rt: &tokio::runtime::Runtime, p: &Project, d: &Value
     };
     check_release(&release, app, env)?;
     // code and resources always come from the same release
-    let manifests = Manifests::from_json(&with_telemetry(release.manifest.clone(), env))?;
+    let manifest = with_telemetry(release.manifest.clone(), env);
     let built = load_built(&release, &dir, env)?;
     println!("rondine: release {}", release.id);
     let keys = encryption_keys(&release.manifest, env);
@@ -38,12 +58,16 @@ pub(super) fn preview_or_up(rt: &tokio::runtime::Runtime, p: &Project, d: &Value
         }
         let mut plans = Vec::new();
         for t in &env.targets {
+            let manifests = Manifests::from_json(&front::with_secret(manifest.clone(), t))?;
             let mut ctx = target_ctx(app, env, t, built.assets.clone()).await?;
             ctx.use_data(&manifests, data.as_deref()).await?;
+            let mut domain = Domain::read(&mut ctx, env, t).await?;
             let mut plan = ctx.plan(&manifests, &built).await?;
             let steps = ctx.extensions(p, app, env, t, &manifests, Phase::Plan).await?;
             let extend = add_extension_steps(&mut plan, &steps);
             let missing = missing_keys(&mut plan, &keys);
+            missing_secrets(&mut plan, &[rondine::front::SECRET.to_owned()], "proves that a request came through the front");
+            domain.plan(&ctx, &mut plan).await?;
             let one_more = rondine::encrypted::key_name(keys.len() as u32 + 1);
             if !keys.is_empty() && ctx.secret_is_set(&one_more).await? {
                 return Err(format!("{} has the encryption key `{one_more}`; without `.encryption_keys({})`, the app couldn't read the values that use it", ctx.target(), keys.len() + 1));
@@ -52,7 +76,10 @@ pub(super) fn preview_or_up(rt: &tokio::runtime::Runtime, p: &Project, d: &Value
             for n in compute_of(t).notes(t["provider"].as_str().unwrap_or_default()) {
                 println!("  note: {n}");
             }
-            plans.push((ctx, plan, *t, extend, missing));
+            for n in front::notes(&release.manifest, t) {
+                println!("  note: {n}");
+            }
+            plans.push(Planned { ctx, manifests, domain, changes: plan.changes, t, extend, missing });
         }
         for line in super::emails::to_do(&release.manifest, env) {
             println!("{line}");
@@ -61,15 +88,15 @@ pub(super) fn preview_or_up(rt: &tokio::runtime::Runtime, p: &Project, d: &Value
             println!("\napply exactly this with: rondine up {} --artifact {}", env.name, release.id);
             return Ok(());
         };
-        if !plans.iter().any(|(_, p, _, extend, missing)| p.changes || *extend || !missing.is_empty()) {
+        if !plans.iter().any(Planned::has_work) {
             println!("\nenvironment `{}` is up to date", env.name);
             return Ok(());
         }
-        let missing: BTreeSet<String> = plans.iter().flat_map(|p| p.4.iter().cloned()).collect();
+        let missing: BTreeSet<String> = plans.iter().flat_map(|p| p.missing.iter().cloned()).collect();
         let values = key_values(app, env, &missing).await?;
         if !missing.is_empty() {
             // a key that only Cloudflare has can't be read again, so if something fails, it is not there first
-            plans.sort_by_key(|p| matches!(p.0, TargetCtx::Cloudflare(..)));
+            plans.sort_by_key(|p| matches!(p.ctx, TargetCtx::Cloudflare(..)));
         }
         let (prompt, expected) = if env.production {
             (format!("\n`{}` is a production environment. Type its name to apply:", env.name), env.name.clone())
@@ -82,26 +109,28 @@ pub(super) fn preview_or_up(rt: &tokio::runtime::Runtime, p: &Project, d: &Value
         if !yes && !confirm(&prompt, &expected) {
             return Err("cancelled".to_owned());
         }
-        for (ctx, plan, t, extend, missing) in &plans {
-            if !plan.changes && !extend && missing.is_empty() {
+        for p in &plans {
+            p.domain.check()?;
+        }
+        for planned in &mut plans {
+            if !planned.has_work() {
                 continue;
             }
+            let Planned { ctx, manifests, domain, changes, t, missing, .. } = planned;
             println!("\napplying {}:", ctx.target());
             // before the new version, if there is a place for them already
             let early = !missing.is_empty() && ctx.status().await?.deployed;
             if early {
                 store_keys(ctx, missing, &values).await?;
             }
-            if plan.changes {
-                if let Some(url) = ctx.apply(&manifests, &built, &log).await? {
-                    println!("  {} is live at {url}", ctx.target());
-                }
+            if *changes || domain.has_work() {
+                front::apply(ctx, manifests, &built, domain, *changes, &env.name).await?;
             }
             if !early {
                 store_keys(ctx, missing, &values).await?;
             }
             // also when only the app changed: an extension may depend on it
-            ctx.extensions(p, app, env, t, &manifests, Phase::Apply).await?;
+            ctx.extensions(p, app, env, t, manifests, Phase::Apply).await?;
         }
         Ok(())
     })
@@ -109,7 +138,7 @@ pub(super) fn preview_or_up(rt: &tokio::runtime::Runtime, p: &Project, d: &Value
 
 pub(super) fn down(rt: &tokio::runtime::Runtime, p: &Project, manifest: &Value, app: &str, env: &Env<'_>, yes: bool, delete_data: bool) -> Result<(), String> {
     rt.block_on(async {
-        let manifests = Manifests::from_json(manifest)?;
+        let manifests = |t: &Value| Manifests::from_json(&front::with_secret(manifest.clone(), t));
         let what = if delete_data {
             "the app, its triggers, its extensions AND ALL DATA (tables, buckets, queues, secrets)"
         } else {
@@ -119,7 +148,7 @@ pub(super) fn down(rt: &tokio::runtime::Runtime, p: &Project, manifest: &Value, 
         if delete_data {
             let mut locked = env.lock_data() == Some(true);
             for t in &env.targets {
-                locked = locked || target_ctx(app, env, t, None).await?.data_locked(&manifests).await?;
+                locked = locked || target_ctx(app, env, t, None).await?.data_locked(&manifests(t)?).await?;
             }
             if locked {
                 return Err(format!(
@@ -138,10 +167,12 @@ pub(super) fn down(rt: &tokio::runtime::Runtime, p: &Project, manifest: &Value, 
         }
         for t in &env.targets {
             let mut ctx = target_ctx(app, env, t, None).await?;
+            let manifests = manifests(t)?;
             // a copy that is incomplete must not stop `down`
             let _ = ctx.use_data(&manifests, None).await;
             println!("{}:", ctx.target());
             ctx.extensions(p, app, env, t, &manifests, Phase::Down { delete_data }).await?;
+            front::take_down(&ctx, env).await?;
             ctx.down(&manifests, delete_data, &log).await?;
         }
         Ok(())

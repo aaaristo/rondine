@@ -384,7 +384,6 @@ pub async fn serve(blobs: &R2Blobs, mut req: Request) -> worker::Result<Response
                 ("content-disposition", meta.content_disposition),
                 ("content-encoding", meta.content_encoding),
                 ("content-language", meta.content_language),
-                ("cache-control", meta.cache_control),
             ] {
                 if let Some(v) = value {
                     headers.set(name, &v)?;

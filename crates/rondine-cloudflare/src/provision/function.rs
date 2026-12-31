@@ -51,7 +51,7 @@ pub(super) async fn workers_dev_enabled(c: &Clients, account: &str, script: &str
 
 /// The public URL presigned blob URLs use.
 pub(super) fn public_url(t: &TargetSpec, script: &str, subdomain: Option<&str>) -> Option<String> {
-    t.public_url.clone().or_else(|| subdomain.map(|s| workers_dev_url(script, s)))
+    t.public_url.clone().or_else(|| t.domain.as_ref().map(|d| format!("https://{d}"))).or_else(|| subdomain.map(|s| workers_dev_url(script, s)))
 }
 
 /// The bindings the account reports, in the shape rondine uploads (to compare).

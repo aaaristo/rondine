@@ -178,6 +178,9 @@ pub struct TargetSpec {
     pub logs: Logs,
     /// Where called apps run, if not in the environment and target with this one's names.
     pub callees: std::collections::BTreeMap<String, rondine::calls::Callee>,
+    /// The app's own domain as the deployed app is told about it, and whether it requires the secret header
+    /// (see [`rondine::front`]).
+    pub domain: rondine::front::Deployed,
 }
 
 pub(crate) fn hash(s: &str, chars: usize) -> String {
@@ -358,6 +361,7 @@ pub(crate) mod tests {
             app_registration: None,
             logs: Logs::Managed,
             callees: Default::default(),
+            domain: Default::default(),
             compute: Default::default(),
         }
     }

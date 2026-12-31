@@ -88,7 +88,18 @@ impl Runtime {
     }
 
     /// The `fetch` event: presigned blob requests, then the app's endpoints, with a deadline.
-    pub async fn fetch(&self, mut req: Request, env: Env) -> worker::Result<Response> {
+    pub async fn fetch(&self, req: Request, env: Env) -> worker::Result<Response> {
+        let res = self.answer(req, env).await?;
+        // Workers Cache keeps answers without this header for hours
+        if res.headers().has("cache-control")? || res.headers().has("expires")? {
+            return Ok(res);
+        }
+        let headers = res.headers().clone();
+        headers.set("cache-control", "no-store")?;
+        Ok(res.with_headers(headers))
+    }
+
+    async fn answer(&self, mut req: Request, env: Env) -> worker::Result<Response> {
         let url = req.url()?;
         if let Some(key) = rollback::key(&env) {
             if url.path() == crate::rollback::ROUTE && rollback::allowed(&req, &key) {
@@ -206,6 +217,8 @@ impl Runtime {
         let res = with_cors(&cors, blobs::serve(platform.r2(), req).await?)?;
         let headers = res.headers().clone();
         headers.set(MARK, "1")?;
+        // a cache would answer after the URL has expired
+        headers.set("cache-control", "private, no-store")?;
         Ok(res.with_headers(headers))
     }
 

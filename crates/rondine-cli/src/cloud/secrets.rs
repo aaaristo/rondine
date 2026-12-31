@@ -137,6 +137,13 @@ pub(super) fn with_telemetry(manifest: Value, env: &Env<'_>) -> Value {
     manifest
 }
 
+/// 32 random bytes, for a secret that `up` creates.
+pub(super) fn random_secret() -> Result<String, String> {
+    let mut random = [0u8; 32];
+    getrandom::getrandom(&mut random).map_err(|e| format!("no randomness for a secret: {e}"))?;
+    Ok(random.iter().map(|b| format!("{b:02x}")).collect())
+}
+
 fn check_secret(declared: &[String], env: &Env<'_>, name: &str) -> Result<(), String> {
     if !declared.iter().any(|d| d == name) {
         return Err(format!("the app does not declare a secret named `{name}`"));
@@ -273,10 +280,10 @@ mod tests {
 
         let step = |logical: &str, marker, text: &str| StepView { kind: "secret".into(), logical: logical.into(), physical: String::new(), marker, text: text.into() };
         let steps = vec![step(&two[0], " ", "no change"), step(&two[1], "!", "attention: no value yet: x"), step("OTHER", "!", "attention: no value yet: x")];
-        let mut plan = PlanView { account: String::new(), steps, changes: false };
+        let mut plan = PlanView { account: String::new(), steps, changes: false, records: vec![] };
         assert_eq!(missing_keys(&mut plan, &two), [two[1].clone()]);
         // Google Cloud: the secret itself doesn't exist yet either
-        let mut fresh = PlanView { account: String::new(), steps: vec![step(&two[0], "+", "create"), step("OTHER", "+", "create")], changes: true };
+        let mut fresh = PlanView { account: String::new(), steps: vec![step(&two[0], "+", "create"), step("OTHER", "+", "create")], changes: true, records: vec![] };
         assert_eq!(missing_keys(&mut fresh, &two), [two[0].clone()]);
         assert_eq!(plan.steps.iter().map(|s| s.marker).collect::<Vec<_>>(), [" ", "+", "!"]);
         // a referenced secret that doesn't exist is somebody else's to create

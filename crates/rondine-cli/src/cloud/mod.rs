@@ -6,6 +6,7 @@ mod deploy;
 mod emails;
 mod env;
 mod extensions;
+mod front;
 mod login;
 mod observe;
 mod plan;

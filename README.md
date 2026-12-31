@@ -199,6 +199,35 @@ aws::target("aws").memory_mb(1024).max_instances(20).always_on(1)
 
 `rondine preview` shows what changes. A setting you remove goes back to the default.
 
+### Your own domain
+
+```rust
+aws::target("aws").account("123456789012").region("eu-west-1").domain("app.example.com")
+gcp::target("gcp").project("my-project").region("europe-west1").domain("app.example.com").behind_cloudflare()
+```
+
+**This is new and not yet tested on real accounts.** The
+[design](https://github.com/aaaristo/rondine/blob/main/docs/design/custom-domains.md) lists what still has to be tested,
+and the prices.
+
+| Target | What `.domain(..)` sets up | CDN |
+|---|---|---|
+| AWS | CloudFront | Yes |
+| Azure | The hostname and a free certificate on the function app; subdomains only | No |
+| Google Cloud | A domain mapping, which Google doesn't recommend for production, so there it is an error | No |
+| Azure or Google Cloud, with `.behind_cloudflare()` | A small generated Worker in your Cloudflare account, which has the domain | Yes |
+| Cloudflare | A Custom Domain on the app's Worker | Yes |
+
+- **DNS:** `rondine preview` prints the records. If the zone is in the same account, `rondine up` adds them and never
+  replaces one that is there. Otherwise add them yourself and run `rondine up` again, until it says that the domain works.
+- **Caching:** the CDN keeps only what the app allows with a `cache-control` header. Answers without one get `no-store`.
+  Cookies don't matter to the CDN, so an answer that depends on one needs `private`.
+- **The cloud's own address** stops working for visitors once the domain works, if there is a CDN on AWS, Azure or Google
+  Cloud. The CDN adds a secret header, and the app refuses requests without it. On Azure and Google Cloud that includes
+  calls from your other Rondine apps: let them use the domain, with `callee_url`.
+- **On AWS** an answer must start within 120 seconds, also for endpoints with a longer `timeout`.
+- **Cloudflare login:** Rondine finds the account by the zone. If you use `cf`, add `.cloudflare_account("…")`.
+
 ### Production data
 
 Mark an environment with `Env::new().production()` and Rondine protects its data:

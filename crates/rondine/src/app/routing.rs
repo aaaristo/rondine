@@ -81,7 +81,7 @@ impl App {
                 }
             }
         }
-        cors.apply(self.route_http(ctx, req).await)
+        cors.apply(crate::front::no_store(self.route_http(ctx, req).await))
     }
 
     async fn route_http(&self, ctx: &Ctx, mut req: RawRequest) -> RawResponse {

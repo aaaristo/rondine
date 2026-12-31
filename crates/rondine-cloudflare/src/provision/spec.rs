@@ -150,7 +150,7 @@ impl ManifestSpec {
 }
 
 /// One Cloudflare target in one environment.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct TargetSpec {
     pub app: String,
     pub env: String,
@@ -181,6 +181,8 @@ pub struct TargetSpec {
     /// Base URL of presigned blob URLs when the script is served on a custom domain;
     /// default: its workers.dev URL.
     pub public_url: Option<String>,
+    /// The Custom Domain of the Worker. Its zone must be in the same account.
+    pub domain: Option<String>,
 }
 
 impl TargetSpec {
@@ -288,6 +290,7 @@ pub(crate) fn sample_target() -> TargetSpec {
         private: false,
         callees: Default::default(),
         public_url: None,
+        domain: None,
     }
 }
 

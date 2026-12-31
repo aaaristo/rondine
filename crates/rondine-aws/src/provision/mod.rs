@@ -12,6 +12,7 @@ use rondine::{Error, Result};
 mod cron;
 mod backup;
 mod buckets;
+pub mod domain;
 mod function;
 mod jobs;
 mod lock;

@@ -71,6 +71,9 @@ pub fn app_settings(t: &TargetSpec, n: &Names, m: &ManifestSpec, access: &BTreeM
     }) {
         set(rondine::calls::CALLS_VAR, v);
     }
+    for (k, v) in rondine::front::vars(&t.domain) {
+        set(k, v);
+    }
     if let Some(a) = &t.assets {
         set(rondine::assets::ASSETS_VAR, a.id.clone());
     }

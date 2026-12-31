@@ -19,6 +19,11 @@ pub(super) fn status(rt: &tokio::runtime::Runtime, app: &str, env: &Env<'_>) -> 
                 println!("  deployed   {}", st.last_modified.unwrap_or_default());
                 println!("  code       {}", st.code.unwrap_or_default());
                 println!("  url        {}", st.url.unwrap_or_default());
+                let front = super::front::deployed(&ctx).await?;
+                if let Some(setup) = front.setup {
+                    let open = if front.required { "; the url above refuses everyone else" } else { "" };
+                    println!("  domain     https://{}{open}", setup.domain);
+                }
             } else {
                 println!("  not deployed");
             }

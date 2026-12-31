@@ -6,6 +6,7 @@ use super::api::{Api, Part};
 use super::jobs;
 use super::buckets::{delete_buckets, ensure_buckets, plan_buckets};
 use super::build::Bundle;
+use super::domain::{attach, detach, plan_domain, zone_for};
 use super::function::{account_subdomain, public_url, reported_config, schedules, script, upload, workers_dev_enabled};
 use super::queues::{delete_consumers, ensure_consumers, plan_consumers, queue_id, queues};
 use super::script::{
@@ -84,6 +85,8 @@ pub struct Step {
 pub struct Plan {
     pub account: String,
     pub steps: Vec<Step>,
+    /// The DNS record of the Custom Domain, which Cloudflare makes.
+    pub records: Vec<rondine::front::Record>,
 }
 
 impl Plan {
@@ -237,7 +240,9 @@ pub async fn plan(c: &Clients, t: &TargetSpec, m: &ManifestSpec, artifact_hash: 
             steps.push(step("route", "workers.dev", &workers_dev_url(&script_name, sub), if enabled { Change::Keep } else { Change::Create }));
         }
     }
-    Ok(Plan { account, steps })
+    let old = state.as_ref().and_then(|s| s.deployment.as_deref()).and_then(Deployment::parse).and_then(|d| d.domain);
+    let records = plan_domain(c, &account, &script_name, t.domain.as_deref(), old.as_deref(), &mut steps).await?;
+    Ok(Plan { account, steps, records })
 }
 
 // ------------------------------------------------------------------ apply
@@ -261,6 +266,10 @@ pub async fn apply(c: &Clients, t: &TargetSpec, m: &ManifestSpec, artifact: &Art
             return Err(Error::invalid(format!("this app calls `{app}`, which is not deployed in env `{}`, target `{}`; deploy it first", at.env, at.target)));
         }
     }
+    let zone = match &t.domain {
+        Some(d) => Some(zone_for(c, Some(&account), d).await?),
+        None => None,
+    };
     let tag = state.as_ref().and_then(|s| s.migration_tag.as_deref());
     let has_jobs = !m.jobs.is_empty();
     let migrations = migrations_for(tag, has_jobs, !m.pieces.is_empty())?;
@@ -282,12 +291,20 @@ pub async fn apply(c: &Clients, t: &TargetSpec, m: &ManifestSpec, artifact: &Art
         }
     }
 
+    // while the marker still says that it is ours
+    if let Some(old) = before.as_ref().and_then(|d| d.domain.as_deref()).filter(|old| t.domain.as_deref() != Some(*old)) {
+        detach(c, &account, &script_name, old, log).await?;
+    }
+
     let subdomain = account_subdomain(c, &account).await?;
     let url = public_url(t, &script_name, subdomain.as_deref());
     let mut bindings = config_bindings(t, m, db.as_deref(), url.clone())?;
     let config = config_hash(&bindings);
     bindings.push(marker(t, &artifact.hash, &config, t.lock_data.unwrap_or(was_locked)));
     let mut meta = metadata(&artifact.main_module, &bindings, migrations);
+    if t.domain.is_some() {
+        meta["cache_options"] = json!({ "enabled": true });
+    }
     if let Some(images) = &images {
         jobs::attach(&mut meta, &n, images);
     }
@@ -317,6 +334,9 @@ pub async fn apply(c: &Clients, t: &TargetSpec, m: &ManifestSpec, artifact: &Art
         }
         None => log("attention: the account has no workers.dev subdomain; the Worker has no public URL yet".into()),
     }
+    if let (Some(d), Some(z)) = (&t.domain, &zone) {
+        attach(c, z, &script_name, d, log).await?;
+    }
     Ok(Outputs { url })
 }
 
@@ -343,7 +363,9 @@ pub async fn operate(c: &Clients, t: &TargetSpec, op: &rondine::operate::Operati
     if !st.deployed {
         return Err(Error::invalid("nothing is deployed here; run `rondine up` first"));
     }
-    let url = st.url.ok_or_else(|| Error::invalid("the Worker has no address; turn on workers.dev for the account"))?;
+    // the domain may not work yet
+    let own = account_subdomain(c, &st.account).await?.map(|sub| workers_dev_url(&Names::new(t).script(), &sub));
+    let url = own.or(st.url).ok_or_else(|| Error::invalid("the Worker has no address; turn on workers.dev for the account"))?;
     let db = find_d1(c, &st.account, &Names::new(t).index_db()).await?.ok_or_else(|| Error::invalid("the app has no database with indexes"))?;
     let key = random_hex(32);
     let hash: String = sha2::Sha256::digest(key.as_bytes()).iter().map(|b| format!("{b:02x}")).collect();
@@ -395,6 +417,9 @@ pub async fn down(c: &Clients, t: &TargetSpec, m: &ManifestSpec, delete_data: bo
         let deployed = check_owner(t, &script_name, s.deployment.as_deref())?;
         if delete_data {
             check_unlocked(t, deployed.locked)?;
+        }
+        if let Some(d) = &deployed.domain {
+            detach(c, &account, &script_name, d, log).await?;
         }
         delete_consumers(c, &account, &script_name, &have_queues, &all_queues, log).await?;
         c.api.put(&format!("/accounts/{account}/workers/scripts/{script_name}/schedules"), &json!([])).await?;

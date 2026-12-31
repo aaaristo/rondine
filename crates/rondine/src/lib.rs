@@ -26,6 +26,7 @@ pub mod entity;
 pub mod error;
 pub mod fan_out;
 pub mod fetch;
+pub mod front;
 pub mod hosted;
 pub mod http;
 pub mod id;

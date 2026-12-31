@@ -349,7 +349,7 @@ where
         let inner = self.stream.map(|item| item.into_event().map(|e| e.encode())).boxed();
         RawResponse::new(StatusCode::OK)
             .with_header("content-type", "text/event-stream")
-            .with_header("cache-control", "no-cache")
+            .with_header("cache-control", "no-store")
             // nginx and some proxies buffer responses unless told not to
             .with_header("x-accel-buffering", "no")
             .with_body(Body::Stream(BodyStream { inner, keep_alive: Some(Bytes::from_static(b":\n\n")) }))

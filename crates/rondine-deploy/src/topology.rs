@@ -69,6 +69,26 @@ impl Target {
         }
     }
 
+    /// The app's own domain on this target.
+    pub fn domain(&self) -> Option<&str> {
+        match self {
+            Target::Aws(t) => t.domain.as_deref(),
+            Target::Azure(t) => t.domain.as_deref(),
+            Target::Gcp(t) => t.domain.as_deref(),
+            Target::Cloudflare(t) => t.domain.as_deref(),
+            Target::Local(_) => None,
+        }
+    }
+
+    /// Whether a generated Worker on Cloudflare has the domain, and the account if the target names it.
+    pub fn behind_cloudflare(&self) -> (bool, Option<&str>) {
+        match self {
+            Target::Azure(t) => (t.behind_cloudflare, t.cloudflare_account.as_deref()),
+            Target::Gcp(t) => (t.behind_cloudflare, t.cloudflare_account.as_deref()),
+            _ => (false, None),
+        }
+    }
+
     pub(crate) fn bindings(&self) -> &[crate::providers::Binding] {
         match self {
             Target::Aws(t) => &t.bindings,

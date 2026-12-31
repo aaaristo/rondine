@@ -49,6 +49,13 @@ where
     let body: serde_json::Value = serde_json::from_slice(&hello.body()).map_err(|e| format!("buffered body: {e}"))?;
     ensure!(body["greeting"] == "hello", "buffered endpoint answered {body}");
 
+    // a CDN in front keeps nothing that the app didn't allow, and some keep `no-cache`
+    let missing = send(RawRequest::get("/rn/missing")).await.map_err(e2s)?;
+    for (what, t) in [("a stream", &t), ("an answer", &hello), ("an error", &missing)] {
+        let caching = t.headers.get("cache-control").and_then(|v| v.to_str().ok()).unwrap_or_default();
+        ensure!(caching == "no-store", "{what} has `cache-control: {caching}`");
+    }
+
     // nobody can start a piece of a fan-out from outside
     let input = r#"{"n":1,"work":"Double"}"#;
     let piece = serde_json::json!({ "piece": "rn_piece", "trace": null, "until": i64::MAX, "input": input }).to_string();
