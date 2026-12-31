@@ -751,6 +751,7 @@ ctx.job(clean).start_plan("import-2026-12", clean.input(&options).file_in("expor
 and uses what it writes. So half-finished work never reaches the tables, and a second try does the same work.
 
 - Another program next to yours, such as a browser: see [Other programs](#other-programs-in-a-job).
+- Questions to a job while it runs: see [Messages](#messages-to-a-running-job).
 - Sizes: `small` (1 processor, 2 GB, the default), `medium` (2 and 4 GB) and `large` (4 and 8 GB).
 - An output file appears when it is finished: in the place given with `.file_out(name, &file)`, or else in the
   bucket `jobs` until `ctx.job(clean).clean_up(id)` deletes it.
@@ -826,6 +827,45 @@ ctx.job(sign_in).start_plan(id, plan).await?;
 - What the job does with a secret is up to you: don't log it, and don't put it into a checkpoint, a result or a file.
 - Who can read the settings of a starting container in your cloud account, or write to the bucket `jobs`, could ask in
   its place. If they are faster than the container, they get the secrets; the job then fails and the app logs an error.
+
+### Messages to a running job
+
+A job can be a session that keeps its state and does what it is told, such as a browser that an agent controls:
+
+```rust
+#[derive(Serialize, Deserialize)]
+enum Command { Look, Click(u32), Close }
+impl JobMessage for Command {
+    type Reply = View;
+}
+
+#[job(size = "medium", base = "docker.io/chromedp/headless-shell@sha256:4e0b...")]
+async fn browse(job: Job, page: Page) -> Result<()> {
+    let mut browser = Browser::open(&page).await?;
+    // ends when nothing has come for 5 minutes
+    while let Some(m) = job.next_message::<Command>(5.minutes()).await? {
+        m.reply(browser.run(m.message()).await).await?;
+    }
+    Ok(())
+}
+
+// in any handler or workflow step
+ctx.job(browse).start_once("session-7", browse.input(&page)).await?;
+let view = ctx.job(browse).ask("session-7", "step-1", &Command::Look).await?;
+```
+
+- The key, here `step-1`, names one message of the run. The same key is never delivered twice and always gets the same
+  answer, so a workflow step or a handler can repeat it safely.
+- An error in `reply` reaches whoever asked, and the job goes on.
+- An answer takes about a second longer than the work itself, because the job looks for messages twice a second. So send
+  several small steps in one message. This isn't for live video or a mouse.
+- `ask` waits 20 seconds, or what you set with `.wait(d)`, and is `Unavailable` then. Ask again with the same key to go on
+  waiting. The first answer takes longer, because the container has to start.
+- If the container disappears, the open page and everything else in its memory is gone. `ask` is a `Conflict` then, and
+  the message isn't sent again, because it may have had an effect.
+- A container costs money while it waits, so choose a short idle time and close sessions that are done.
+- Messages and answers are JSON of up to 350 KB and are stored for 30 days: no secrets. For a screenshot, write
+  a file with `job.create(name)`, `finish()` it and answer with its name; the app finds it in `get(id)` under `files`.
 
 In a workflow, one line runs a job and waits for it, for hours if needed, while the workflow itself doesn't run:
 

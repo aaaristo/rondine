@@ -5,6 +5,7 @@
 //! writes, and whatever follows from a saved state can be done twice.
 
 use crate::model::*;
+use crate::messages::take_answers;
 use crate::{secrets, Def, Wake, LINKS, PARTS_AHEAD};
 use futures::{StreamExt, TryStreamExt};
 use rondine::blob::{BlobRef, BlobStore, PresignMethod};
@@ -42,7 +43,7 @@ pub(crate) async fn read(ctx: &Ctx, job: &str, id: &str) -> Result<Option<(Run, 
 }
 
 /// Saves the run and what belongs to it, if nobody else changed it. `false`: read it again.
-async fn save(ctx: &Ctx, run: &Run, doc: &Doc<Row>, extra: &[Row]) -> Result<bool> {
+pub(crate) async fn save(ctx: &Ctx, run: &Run, doc: &Doc<Row>, extra: &[Row]) -> Result<bool> {
     let mut batch = ctx.table::<Row>().batch(partition(&run.job, &run.id)).replace(&Doc::new(run.row(), doc.meta().clone()));
     for r in extra {
         batch = batch.put(r);
@@ -447,10 +448,10 @@ async fn complete_parts(blobs: &dyn BlobStore, upload: &UploadRef, count: u32, s
     blobs.complete_upload(at(upload), &parts).await
 }
 
-async fn put_json<T: Serialize>(ctx: &Ctx, key: &str, value: &T) -> Result<()> {
+pub(crate) async fn put_json<T: Serialize>(ctx: &Ctx, key: &str, value: &T) -> Result<()> {
     ctx.bucket::<Files>().put(key, serde_json::to_vec(value)?).content_type("application/json").await.map(drop)
 }
-async fn get_json<T: serde::de::DeserializeOwned>(ctx: &Ctx, key: &str) -> Result<Option<T>> {
+pub(crate) async fn get_json<T: serde::de::DeserializeOwned>(ctx: &Ctx, key: &str) -> Result<Option<T>> {
     Ok(ctx.bucket::<Files>().try_get(key).await?.map(|b| serde_json::from_slice(&b.bytes)).transpose()?)
 }
 
@@ -479,6 +480,8 @@ async fn write_sheet(ctx: &Ctx, run: &Run) -> Result<String> {
         next: get(ours(sheet_key(run))).await?,
         start: get(ours(start_key(run))).await?,
         report: blobs.presign(Files::NAME, &report_key(run), PresignMethod::Put, LINKS).await?,
+        inbox: Some(get(ours(inbox_key(run))).await?),
+        outbox: Some(blobs.presign(Files::NAME, &outbox_key(run), PresignMethod::Put, LINKS).await?),
         files,
         uploads,
         done: run.done.iter().filter(|(_, d)| d.attempt == run.attempt).map(|(n, _)| n.clone()).collect(),
@@ -499,12 +502,22 @@ async fn forget(ctx: &Ctx, run: &Run) -> Result<()> {
     for key in [sheet_key(run), start_key(run), report_key(run)] {
         files.delete(&key).await?;
     }
+    if run.messages > 0 {
+        files.delete(&inbox_key(run)).await?;
+        files.delete(&outbox_key(run)).await?;
+    }
     Ok(())
 }
 
 /// What follows from the end of a run. May happen more than once.
 async fn close(defs: &[Def], ctx: &Ctx, mut run: Run, doc: Doc<Row>) -> Result<()> {
     let blobs = ctx.platform().blobs();
+    if !run.waiting.is_empty() {
+        // somebody may still ask for the last answers
+        if let Some(out) = get_json::<Outbox>(ctx, &outbox_key(&run)).await? {
+            take_answers(ctx, Some((run.clone(), doc.clone())), &run.token, &out).await?;
+        }
+    }
     forget(ctx, &run).await?;
     for open in run.open.values() {
         match blobs.abort_upload(at(&open.upload)).await {

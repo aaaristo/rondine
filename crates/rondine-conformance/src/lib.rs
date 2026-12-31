@@ -141,7 +141,7 @@ pub fn app() -> App {
         .schedule(yearly)
         .piece(rn_piece)
         .workflows(workflows![rn_flow, rn_child])
-        .jobs(rondine_jobs::jobs![rn_job])
+        .jobs(rondine_jobs::jobs![rn_job, rn_talk])
 }
 
 // -------------------------------------------------------------------- the suite

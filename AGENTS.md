@@ -365,6 +365,11 @@ Start it with `ctx.job(clean).start_plan(id, clean.input(&options).file_in("in.c
   secret of the app, `.secret("login", value)` any other one, which needs `#[job(secrets)]`; read both with
   `job.secret("login").await?`. In a workflow use `.secret_from("login", |ctx| async move { .. })`, never the result of a step.
   After the end, only `ctx.job(clean).again_with(id, plan)` starts such a run again.
+- To talk to a running job (a session, such as a browser for an agent): `impl JobMessage for Command { type Reply = View; }`, in
+  the job `while let Some(m) = job.next_message::<Command>(5.minutes()).await? { m.reply(run(m.message()).await).await?; }`, in
+  the app `ctx.job(browse).start_once(id, browse.input(&x)).await?` and `ctx.job(browse).ask(id, "step-1", &command).await?`.
+  Use a new key for every message and the same one to repeat it; it takes effect at most once. `Unavailable`: ask again with
+  the same key. `Conflict`: the session is over, start another one. Don't wait for its end with `wf.job`: use steps.
 - Wait with `job.sleep(d).await`: the crate must also compile for WebAssembly, so don't use an async runtime directly.
 In tests: `rt.drain_jobs().await?`, `rt.kill_jobs()`, and `rt.tick(rondine_jobs::SCHEDULE).await?`.
 
