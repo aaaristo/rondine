@@ -4,10 +4,10 @@ use crate::encrypted::{check_fields, to_table_value};
 use crate::entity::{Doc, Entity, IndexKey, Meta};
 use crate::error::{Error, ErrorKind, Result};
 use crate::key::{IndexPartition, Key, Partition, SortKey};
-use crate::limits::{DEFAULT_QUERY_LIMIT, MAX_BATCH_OPS, MAX_DOC_BYTES, MAX_GET_MANY, MAX_PATCH_OPS, MAX_QUERY_LIMIT, UPDATE_RETRIES};
+use crate::limits::{DEFAULT_QUERY_LIMIT, MAX_DOC_BYTES, MAX_GET_MANY, MAX_PATCH_OPS, MAX_QUERY_LIMIT, UPDATE_RETRIES};
 use crate::patch::{CanPatch, Cond, Counter, Field, FieldTest};
 use crate::names::validate_key_value;
-use crate::store::{Condition, DocStore, PatchOp, QueryRequest, StoredDoc, WriteKind, WriteOp};
+use crate::store::{BatchSize, Condition, DocStore, PatchOp, QueryRequest, StoredDoc, WriteKind, WriteOp};
 use crate::BoxFuture;
 use futures::stream::{self, BoxStream, StreamExt};
 use serde::{Deserialize, Serialize};
@@ -487,7 +487,8 @@ impl<T: Entity> IntoFuture for Query<T> {
     }
 }
 
-/// Atomic writes within one partition, at most [`MAX_BATCH_OPS`] operations: all of them happen, or none.
+/// Atomic writes within one partition: all of them happen, or none. At most [`MAX_BATCH_OPS`](crate::limits::MAX_BATCH_OPS) operations, and
+/// [`MAX_BATCH_BYTES`](crate::limits::MAX_BATCH_BYTES) for all documents together.
 /// Each document can be in it once.
 pub struct Batch<T> {
     store: Arc<dyn DocStore>,
@@ -557,13 +558,8 @@ impl<T: Entity> Batch<T> {
         if let Some(e) = self.error {
             return Err(e);
         }
-        if self.ops.len() > MAX_BATCH_OPS {
-            return Err(Error::limit_exceeded(format!(
-                "{}: batch has {} operations, the portable limit is {MAX_BATCH_OPS}",
-                T::TABLE,
-                self.ops.len()
-            )));
-        }
+        let mut size = BatchSize::default();
+        self.ops.iter().try_for_each(|op| size.add(op))?;
         if let Some(twice) = self.ops.iter().enumerate().find(|(i, op)| self.ops[..*i].iter().any(|o| o.sk == op.sk)) {
             return Err(Error::invalid(format!("{}: the batch writes `{}/{}` twice, put all its changes in one operation", T::TABLE, twice.1.pk, twice.1.sk)));
         }

@@ -9,9 +9,9 @@ use aws_sdk_dynamodb::types::{
 };
 use aws_sdk_dynamodb::Client;
 use rondine::entity::{Hlc, Meta};
-use rondine::limits::{MAX_BATCH_OPS, MAX_DOC_BYTES, MAX_GET_MANY, TOMBSTONE_TTL};
+use rondine::limits::{MAX_DOC_BYTES, MAX_GET_MANY, TOMBSTONE_TTL};
 use rondine::store::{
-    Condition, DocStore, FieldCondition, FieldTest, Live, PatchOp, QueryPage, QueryRequest, ReplicatedWrite, StoredDoc, WriteKind,
+    BatchSize, Condition, DocStore, FieldCondition, FieldTest, Live, PatchOp, QueryPage, QueryRequest, ReplicatedWrite, StoredDoc, WriteKind,
     WriteOp,
 };
 use serde_json::Value;
@@ -679,9 +679,6 @@ impl DocStore for DynamoDocStore {
     }
 
     async fn batch(&self, ops: Vec<WriteOp>) -> Result<Vec<Meta>> {
-        if ops.len() > MAX_BATCH_OPS {
-            return Err(Error::limit_exceeded(format!("batch has {} operations, the limit is {MAX_BATCH_OPS}", ops.len())));
-        }
         if let Some(first) = ops.first() {
             if ops.iter().any(|o| o.table != first.table || o.pk != first.pk) {
                 return Err(Error::invalid("a batch must stay within one partition of one table"));
@@ -697,7 +694,9 @@ impl DocStore for DynamoDocStore {
             .await?;
             let mut metas = Vec::with_capacity(ops.len());
             let mut items = Vec::with_capacity(ops.len());
+            let mut size = BatchSize::default();
             for op in &ops {
+                size.add(op)?;
                 let meta = self.next_meta(now, matches!(op.kind, WriteKind::Delete), &op.trace);
                 let c = guarded(condition(&op.condition, now), &meta.version);
                 let put = Put::builder()

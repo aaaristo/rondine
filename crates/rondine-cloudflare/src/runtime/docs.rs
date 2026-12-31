@@ -13,7 +13,7 @@ use crate::wire::{
 };
 use async_trait::async_trait;
 use rondine::entity::Meta;
-use rondine::limits::{MAX_BATCH_OPS, MAX_GET_MANY, MAX_QUERY_LIMIT};
+use rondine::limits::{MAX_GET_MANY, MAX_QUERY_LIMIT};
 use rondine::store::{DocStore, PatchOp, QueryPage, QueryRequest, ReplicatedWrite, StoredDoc, WriteKind, WriteOp};
 use rondine::{Error, Result};
 use serde::Deserialize;
@@ -228,9 +228,6 @@ impl DocStore for PartitionDocs {
     }
 
     async fn batch(&self, ops: Vec<WriteOp>) -> Result<Vec<Meta>> {
-        if ops.len() > MAX_BATCH_OPS {
-            return Err(Error::limit_exceeded(format!("batch has {} operations, the limit is {MAX_BATCH_OPS}", ops.len())));
-        }
         let Some(first) = ops.first() else { return Ok(Vec::new()) };
         if ops.iter().any(|o| o.table != first.table || o.pk != first.pk) {
             return Err(Error::invalid("a batch must stay within one partition of one table"));

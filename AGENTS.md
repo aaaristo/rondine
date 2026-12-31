@@ -259,7 +259,7 @@ Key parts: `String`, `Ulid`, `Timestamp`, `bool`, `u32`, `u64`, `i32`, `i64`, an
 | `patch(&key)` | `.when(..)`, `.set(field, &v)`, `.add(field, n)`, `.or_insert(&v)`; up to 8 changes |
 | `delete(&key)` | |
 | `query(partition or index)` | `.sort_key(..)`, `.desc()`, `.limit(n)`, `.cursor(c)`, `.page(p)`; `.await` for one page, `.stream()` for all |
-| `batch(T::partition(&pk))` | `.insert`, `.put`, `.replace`, `.patch(&key, \|p\| p.add(..))`, `.delete`, `.delete_unchanged(&doc)`, then `.commit()`; atomic, one partition, up to 25 |
+| `batch(T::partition(&pk))` | `.insert`, `.put`, `.replace`, `.patch(&key, \|p\| p.add(..))`, `.delete`, `.delete_unchanged(&doc)`, then `.commit()`; atomic, one partition, up to 100 documents and 2 MB in all (a patch counts with its whole document) |
 
 Sort key conditions: `SortKey::{eq, lt, le, gt, ge, between, begins_with}`.
 
