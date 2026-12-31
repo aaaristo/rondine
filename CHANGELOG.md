@@ -4,6 +4,17 @@ All notable changes to this project are documented in this file. All crates shar
 
 ## [Unreleased]
 
+## [0.0.13](https://github.com/aaaristo/rondine/compare/v0.0.12...v0.0.13) - 2026-12-31
+
+### Added
+
+- base images and secrets for jobs, and a result for each operation with wf.all(..).each() ([#37](https://github.com/aaaristo/rondine/pull/37))
+- *(gcp)* CPU settings for Cloud Run, with request-based billing by default ([#34](https://github.com/aaaristo/rondine/pull/34))
+
+### Other
+
+- why Cloud Run on Google Cloud, and what requests in one instance share
+
 ## [0.0.12](https://github.com/aaaristo/rondine/compare/v0.0.11...v0.0.12) - 2026-12-31
 
 ### Added
