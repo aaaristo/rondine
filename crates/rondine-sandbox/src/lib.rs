@@ -25,6 +25,7 @@
 //! match run {
 //!     Run::Done { value, output } => ..,
 //!     Run::Failed { error, output } => ..,   // give it to the model, which can correct its code
+//!     _ => ..,
 //! }
 //! ```
 //!

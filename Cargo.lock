@@ -3841,6 +3841,7 @@ dependencies = [
  "monty-types",
  "rondine",
  "rondine-local",
+ "rondine-workflows",
  "serde",
  "serde_json",
  "tokio",

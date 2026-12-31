@@ -6,6 +6,8 @@ use rondine::App;
 use rondine_sandbox::prelude::*;
 use serde_json::{json, Value};
 
+mod programs;
+
 fn app() -> App {
     App::new("boxed").sandbox()
 }
@@ -81,6 +83,13 @@ fn main() {
         for r in runs {
             assert_eq!(r.unwrap(), Run::Done { value: json!(40000), output: String::new() });
         }
+
+        // hostile programs
+        use futures::StreamExt;
+        let names = programs::programs().into_iter().map(|p| p.0);
+        let results: Vec<_> = futures::stream::iter(names).map(|n| programs::check(&ctx, n)).buffer_unordered(4).collect().await;
+        let wrong: Vec<String> = results.into_iter().filter_map(std::result::Result::err).collect();
+        assert!(wrong.is_empty(), "{wrong:#?}");
 
         // no process is left
         let me = std::process::id().to_string();

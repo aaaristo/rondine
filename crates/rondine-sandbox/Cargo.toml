@@ -26,6 +26,7 @@ wasm-bindgen = "0.2"
 [dev-dependencies]
 # without a version, so that publishing doesn't need it
 rondine-local = { path = "../rondine-local" }
+rondine-workflows = { path = "../rondine-workflows" }
 tokio.workspace = true
 
 [[test]]
