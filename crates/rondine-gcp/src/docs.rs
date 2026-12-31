@@ -32,9 +32,9 @@ use crate::rest::ApiError;
 use async_trait::async_trait;
 use base64::Engine;
 use rondine::entity::{Hlc, IndexKey, Meta};
-use rondine::limits::{MAX_BATCH_OPS, MAX_DOC_BYTES, TOMBSTONE_TTL};
+use rondine::limits::{MAX_DOC_BYTES, TOMBSTONE_TTL};
 use rondine::store::{
-    Condition, DocStore, Live, PatchOp, QueryPage, QueryRequest, ReplicatedWrite, StoredDoc, WriteKind, WriteOp,
+    BatchSize, Condition, DocStore, Live, PatchOp, QueryPage, QueryRequest, ReplicatedWrite, StoredDoc, WriteKind, WriteOp,
 };
 use rondine::{Error, Result, SortKey, Timestamp};
 use serde_json::{json, Value};
@@ -314,7 +314,7 @@ impl FirestoreDocs {
     }
 
     /// `None` when the op changes nothing (deleting a document that is not there).
-    fn prepare(&self, op: &WriteOp, name: &str, current: Option<&FsDoc>, seq: usize, now: Timestamp) -> Result<Option<Prepared>> {
+    fn prepare(&self, op: &WriteOp, name: &str, current: Option<&FsDoc>, seq: usize, now: Timestamp, size: &mut BatchSize) -> Result<Option<Prepared>> {
         if let Some(c) = current {
             if let Ok(m) = meta_of(&c.fields) {
                 self.observe(m.version); // per-document versions stay monotonic across instances
@@ -335,6 +335,7 @@ impl FirestoreDocs {
             Ok::<_, Error>(Live { body, indexes: index_keys(&d.fields), expires_at: get_int(&d.fields, EXP_MS).map(Timestamp::from_millis) })
         });
         let op = &op.resolve(live.transpose()?)?;
+        size.add(op)?;
         let meta = self.next_meta(now, deleting, &op.trace);
         let fields = match &op.kind {
             WriteKind::Patch { .. } => return Err(Error::internal("a patch has to be resolved first")),
@@ -450,7 +451,7 @@ impl DocStore for FirestoreDocs {
         loop {
             let now = now();
             let current = self.fs.batch_get(std::slice::from_ref(&name)).await.map_err(fs_err)?.remove(&name);
-            let Some(p) = self.prepare(&op, &name, current.as_ref(), 0, now)? else {
+            let Some(p) = self.prepare(&op, &name, current.as_ref(), 0, now, &mut BatchSize::default())? else {
                 return Ok(self.next_meta(now, true, &op.trace)); // nothing to delete
             };
             match self.fs.commit(p.writes).await {
@@ -463,9 +464,6 @@ impl DocStore for FirestoreDocs {
     }
 
     async fn batch(&self, ops: Vec<WriteOp>) -> Result<Vec<Meta>> {
-        if ops.len() > MAX_BATCH_OPS {
-            return Err(Error::limit_exceeded(format!("batch has {} operations, the limit is {MAX_BATCH_OPS}", ops.len())));
-        }
         let Some(first) = ops.first() else { return Ok(Vec::new()) };
         if ops.iter().any(|o| o.table != first.table || o.pk != first.pk) {
             return Err(Error::invalid("a batch must stay within one partition of one table"));
@@ -482,9 +480,10 @@ impl DocStore for FirestoreDocs {
             let now = now();
             let current = self.fs.batch_get(&names).await.map_err(fs_err)?;
             let mut writes = Vec::new();
+            let mut size = BatchSize::default();
             let mut metas = Vec::with_capacity(ops.len());
             for (seq, (op, name)) in ops.iter().zip(&names).enumerate() {
-                match self.prepare(op, name, current.get(name), seq, now)? {
+                match self.prepare(op, name, current.get(name), seq, now, &mut size)? {
                     Some(p) => {
                         writes.extend(p.writes);
                         metas.push(p.meta);

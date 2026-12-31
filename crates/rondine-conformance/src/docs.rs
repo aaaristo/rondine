@@ -130,11 +130,39 @@ pub(super) async fn docs_batch(h: Arc<dyn Harness>) -> R {
     ensure!(t.get(&Item::key(&g, &"c".into())).await.map_err(e2s)?.is_none(), "a failed batch was partly applied");
 
     kind(t.batch(Item::partition(&g)).put(&Item::new("other", "x", "red", 1)).commit().await, ErrorKind::Invalid)?;
-    let mut big = t.batch(Item::partition(&g));
-    for i in 0..26 {
-        big = big.put(&Item::new("g", &format!("n{i:02}"), "red", i));
-    }
-    kind(big.commit().await, ErrorKind::LimitExceeded)?;
+    Ok(Outcome::Passed)
+}
+
+/// As many operations and bytes as a batch can have, and one more.
+pub(super) async fn docs_batch_limits(h: Arc<dyn Harness>) -> R {
+    let t = h.ctx().table::<Item>();
+    let many = |g: &str, n: usize| {
+        let g = g.to_owned();
+        (0..n as i64).fold(t.batch(Item::partition(&g)), |b, i| b.put(&Item::new(&g, &format!("{i:03}"), &g, i)))
+    };
+    let max = rondine::limits::MAX_BATCH_OPS;
+    kind(many("bl-more", max + 1).commit().await, ErrorKind::LimitExceeded)?;
+    let metas = many("bl-many", max).commit().await.map_err(e2s)?;
+    ensure!(metas.len() == max, "{} versions for {max} operations", metas.len());
+    let stored = t.query(Item::partition(&"bl-many".into())).limit(max + 1).await.map_err(e2s)?.items.len();
+    ensure!(stored == max, "{stored} of {max} documents were stored");
+    // the index has them all when the batch is done, as after a single write
+    let indexed = t.query(Item::by_color(&"bl-many".into())).limit(max + 1).await.map_err(e2s)?.items.len();
+    ensure!(indexed == max, "the index has {indexed} of {max} documents");
+
+    let g = "bl-big".to_owned();
+    let big = |id: usize| Item { note: "x".repeat(395_000), ..Item::new(&g, &format!("{id}"), "bl-big", 1) };
+    let bigs = |ids: std::ops::Range<usize>| ids.fold(t.batch(Item::partition(&g)), |b, i| b.put(&big(i)));
+    kind(bigs(0..6).commit().await, ErrorKind::LimitExceeded)?;
+    ensure!(t.query(Item::partition(&g)).await.map_err(e2s)?.items.is_empty(), "a batch that is too large was partly applied");
+    bigs(0..5).commit().await.map_err(e2s)?;
+    t.put(&big(5)).await.map_err(e2s)?;
+    // small patches, but each document is written as a whole
+    let patches = |n: usize| (0..n).fold(t.batch(Item::partition(&g)), |b, i| b.patch(&big(i).key(), |p| p.add(rondine::field!(Item::count), 1)));
+    kind(patches(6).commit().await, ErrorKind::LimitExceeded)?;
+    patches(5).commit().await.map_err(e2s)?;
+    let counts: Vec<i64> = t.query(Item::partition(&g)).await.map_err(e2s)?.items.iter().map(|d| d.count).collect();
+    ensure!(counts == [1, 1, 1, 1, 1, 0], "after the patches: {counts:?}");
     Ok(Outcome::Passed)
 }
 

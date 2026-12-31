@@ -46,8 +46,8 @@ use crate::wire::{
 };
 use crate::rollback::{Job, ObjectAnswer, ObjectStep, Plan, HISTORY_DAYS, PAUSED};
 use rondine::entity::{Hlc, IndexKey, Meta};
-use rondine::limits::{MAX_DOC_BYTES, TOMBSTONE_TTL};
-use rondine::store::ReplicatedWrite;
+use rondine::limits::{MAX_BATCH_OPS, MAX_DOC_BYTES, TOMBSTONE_TTL};
+use rondine::store::{BatchSize, ReplicatedWrite};
 use rondine::{Error, Result, Timestamp};
 use serde::de::DeserializeOwned;
 use serde::Deserialize;
@@ -145,11 +145,15 @@ fn holds(c: &WireCondition, current: Option<&DocRow>, now: i64) -> bool {
     }
 }
 
+/// Index updates in one round.
+const FLUSH: usize = 50;
+
 /// What a committed write still has to do outside the transaction.
 #[derive(Default)]
 struct Effects {
     outbox: bool,
     index: bool,
+    size: BatchSize,
 }
 
 /// A document version to store.
@@ -263,6 +267,7 @@ impl Partition {
 
     /// Stores one version, with its outbox entry and index update. Inside a transaction.
     fn store(&self, id: &PartitionId, feeds: bool, old: Option<&DocRow>, v: Version<'_>, fx: &mut Effects) -> Result<()> {
+        fx.size.add_doc(&id.table, &id.pk, v.sk, v.body, v.indexes)?;
         let had_index = old.is_some_and(|o| o.ix != 0);
         let ix = had_index || !v.indexes.is_empty();
         let body = v.body.map(serde_json::to_string).transpose()?;
@@ -416,17 +421,18 @@ impl Partition {
 
     // ------------------------------------------------------------ side effects
 
-    /// Applies pending index updates to D1 in one batch; failures stay for the alarm.
-    async fn flush_index(&self) -> Result<()> {
+    /// Applies up to [`FLUSH`] pending index updates to D1 in one batch; failures stay for the alarm. Returns
+    /// whether there may be more.
+    async fn flush_index(&self) -> Result<bool> {
         #[derive(Deserialize)]
         struct Pending {
             sk: String,
             ver: String,
             upd: String,
         }
-        let pending: Vec<Pending> = self.rows("SELECT sk, ver, upd FROM index_sync LIMIT 50", vec![])?;
+        let pending: Vec<Pending> = self.rows(&format!("SELECT sk, ver, upd FROM index_sync LIMIT {FLUSH}"), vec![])?;
         if pending.is_empty() {
-            return Ok(());
+            return Ok(false);
         }
         let binding = self.bindings()?.index.ok_or_else(|| Error::internal("documents have index entries but the script has no D1 binding"))?;
         let mut stmts: Vec<Stmt> = Vec::new();
@@ -440,7 +446,7 @@ impl Partition {
             // a newer version queued meanwhile stays
             self.exec("DELETE FROM index_sync WHERE sk = ? AND ver = ?", vec![p.sk.as_str().into(), p.ver.as_str().into()])?;
         }
-        Ok(())
+        Ok(pending.len() == FLUSH)
     }
 
     /// Sends a change-feed wake-up for this partition.
@@ -486,8 +492,16 @@ impl Partition {
             }
         }
         if fx.index {
-            if let Err(e) = self.flush_index().await {
-                worker::console_warn!("rondine: index update failed, the alarm retries: {e}");
+            // a batch can change more documents than one round takes; other writes may add some meanwhile
+            for _ in 0..=MAX_BATCH_OPS / FLUSH {
+                match self.flush_index().await {
+                    Ok(true) => {}
+                    Ok(false) => break,
+                    Err(e) => {
+                        worker::console_warn!("rondine: index update failed, the alarm retries: {e}");
+                        break;
+                    }
+                }
             }
         }
         if let Err(e) = self.reschedule().await {

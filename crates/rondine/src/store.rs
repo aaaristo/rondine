@@ -4,7 +4,7 @@
 use crate::entity::{IndexKey, Meta};
 use serde::{Deserialize, Serialize};
 use crate::error::{Error, Result};
-use crate::limits::MAX_DOC_BYTES;
+use crate::limits::{MAX_BATCH_BYTES, MAX_BATCH_OPS, MAX_DOC_BYTES};
 pub use crate::patch::{FieldCondition, FieldTest, PatchOp};
 use crate::key::SortKey;
 use crate::time::Timestamp;
@@ -82,6 +82,54 @@ impl WriteOp {
     }
 }
 
+/// Adds up what a batch writes, for [`MAX_BATCH_OPS`] and [`MAX_BATCH_BYTES`]. The core counts what it knows; the
+/// final size of patched and of encrypted documents is only known to the adapter, so it counts all of them again.
+///
+/// The size is that of the largest form a target stores, Cosmos DB's, so a batch fits everywhere or nowhere.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct BatchSize {
+    ops: usize,
+    bytes: usize,
+}
+
+impl BatchSize {
+    /// Metadata, field names and what surrounds a write in the request.
+    const WRITE: usize = 512;
+    const INDEX: usize = 64;
+
+    /// Adds one write. A patch that isn't resolved yet counts without its document.
+    pub fn add(&mut self, op: &WriteOp) -> Result<()> {
+        match &op.kind {
+            WriteKind::Put(body) => self.add_doc(&op.table, &op.pk, &op.sk, Some(body), &op.indexes),
+            WriteKind::Delete | WriteKind::Patch { .. } => self.add_doc(&op.table, &op.pk, &op.sk, None, &[]),
+        }
+    }
+
+    pub fn add_doc(&mut self, table: &str, pk: &str, sk: &str, body: Option<&Value>, indexes: &[IndexKey]) -> Result<()> {
+        let json = |s: &str| serde_json::to_string(s).map(|s| s.len());
+        let (pk, sk) = (json(pk)?, json(sk)?);
+        // the sort key is there a second time as the ID, in which some characters take three bytes
+        self.bytes += Self::WRITE + pk + sk + (3 * sk).min(1023);
+        if let Some(body) = body {
+            self.bytes += serde_json::to_vec(body)?.len();
+        }
+        for i in indexes {
+            // its sort key is there a second time, with the document's keys
+            self.bytes += Self::INDEX + json(&i.index)? + json(&i.pk)? + 2 * json(&i.sk)? + pk + sk;
+        }
+        self.ops += 1;
+        if self.ops > MAX_BATCH_OPS {
+            return Err(Error::limit_exceeded(format!("{table}: a batch has at most {MAX_BATCH_OPS} operations")));
+        }
+        if self.bytes > MAX_BATCH_BYTES {
+            return Err(Error::limit_exceeded(format!(
+                "{table}: the documents of one batch have at most {MAX_BATCH_BYTES} bytes together, with their keys and index entries"
+            )));
+        }
+        Ok(())
+    }
+}
+
 /// A write replicated from another region, applied with last-writer-wins.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ReplicatedWrite {
@@ -121,7 +169,7 @@ pub struct QueryPage {
 ///   every changed document (deletes included). Intermediate versions of the same document may
 ///   be skipped when it changes quickly (Cosmos DB's change feed works this way).
 /// - A change carries the [`Meta::trace`] of the write that made that version.
-/// - `batch` is atomic, only touches one partition and writes each document once.
+/// - `batch` is atomic, only touches one partition, writes each document once and keeps to [`BatchSize`].
 /// - `apply_replicated` applies a write only if its `(version, origin)` is newer than the
 ///   stored one, keeps the write's origin (so it is never relayed again) and appends a change.
 ///   It also advances the local clock past the remote version.

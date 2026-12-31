@@ -187,6 +187,7 @@ checks![
     docs_query_partition,
     docs_query_index,
     docs_batch,
+    docs_batch_limits,
     docs_batch_patch,
     docs_transfers,
     docs_kinds,
