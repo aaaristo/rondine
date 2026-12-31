@@ -131,7 +131,8 @@ fn service_body(x: &Target<'_>, m: &ManifestSpec, image: &str, code: &str) -> Va
                 "image": image,
                 "env": env,
                 "ports": [{ "containerPort": 8080 }],
-                "resources": { "limits": { "cpu": cpu, "memory": memory } },
+                // with `limits` set, Cloud Run bills idle instances too unless `cpuIdle` says otherwise
+                "resources": { "limits": { "cpu": cpu, "memory": memory }, "cpuIdle": true, "startupCpuBoost": true },
             }],
         },
     })
@@ -143,6 +144,17 @@ pub(super) async fn service_exists(c: &Clients, name: &str) -> Result<bool> {
 
 pub(super) async fn run_service(c: &Clients, x: &Target<'_>) -> Result<Option<Value>> {
     get_opt(c, &format!("{}/v2/{}", c.apis.run, x.service_name()), "get Cloud Run service").await
+}
+
+/// What differs from the CPU settings of [`service_body`]; services of older versions of Rondine have neither.
+fn cpu_changes(service: &Value) -> Option<String> {
+    let resources = &service["template"]["containers"][0]["resources"];
+    let changes: Vec<&str> = [("cpuIdle", "CPU only during requests, so idle time is not billed as active"), ("startupCpuBoost", "more CPU while starting")]
+        .into_iter()
+        .filter(|(k, _)| resources[k] != true)
+        .map(|(_, change)| change)
+        .collect();
+    (!changes.is_empty()).then(|| changes.join(", "))
 }
 
 fn env_of(service: &Value) -> BTreeMap<String, String> {
@@ -176,6 +188,8 @@ pub(super) async fn plan_service(c: &Clients, x: &Target<'_>, m: &ManifestSpec, 
             } else if artifact_hash.is_some_and(|h| Some(code_label(h)) != deployed) {
                 Change::Update(t.compute.new_code(&had))
             } else if let Some(changes) = t.compute.changes_from(&had) {
+                Change::Update(changes)
+            } else if let Some(changes) = cpu_changes(s) {
                 Change::Update(changes)
             } else if env_of(s) != service_env(x, m) {
                 Change::Update("configuration".into())
@@ -337,6 +351,7 @@ mod tests {
         assert!(!body.to_string().contains("help@acme.co") || env_of(&body)["SUPPORT_EMAIL"] == "help@acme.com");
         assert_eq!(env_of(&body), env);
         assert_eq!(body["template"]["containers"][0]["resources"]["limits"], json!({ "cpu": "1", "memory": "512Mi" }));
+        assert_eq!(cpu_changes(&body), None);
 
         t.compute = Compute { memory_mb: Some(8192), max_instances: Some(5), requests_per_instance: Some(10), always_on: Some(1) };
         let x = target(&t);
@@ -345,5 +360,15 @@ mod tests {
         assert_eq!(body["template"]["scaling"], json!({ "minInstanceCount": 1, "maxInstanceCount": 5 }));
         assert_eq!(body["template"]["maxInstanceRequestConcurrency"], 10);
         assert_eq!(body["template"]["containers"][0]["resources"]["limits"], json!({ "cpu": "2", "memory": "8192Mi" }));
+        assert_eq!(cpu_changes(&body), None);
+    }
+
+    #[test]
+    fn older_services_stop_paying_for_idle_cpu() {
+        let service = |resources: Value| json!({ "template": { "containers": [{ "resources": resources }] } });
+        let old = cpu_changes(&service(json!({ "limits": { "cpu": "1", "memory": "512Mi" } }))).unwrap();
+        assert!(old.contains("only during requests") && old.contains("while starting"), "{old}");
+        assert_eq!(cpu_changes(&service(json!({ "cpuIdle": true }))).unwrap(), "more CPU while starting");
+        assert_eq!(cpu_changes(&service(json!({ "cpuIdle": true, "startupCpuBoost": true }))), None);
     }
 }
