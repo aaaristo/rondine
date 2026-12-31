@@ -266,10 +266,11 @@ impl<P: Piece> FanOut<P> {
             let (states, inputs) = (&states, &Mutex::new(self.inputs.into_iter().enumerate()));
             let set = |i: usize, s| lock(states)[i] = s;
             let slots = (0..self.concurrency.min(count)).map(|_| async move {
-                loop {
+                // the pieces of other slots may have ended because the time is up: then nothing new starts
+                while ctx.now() < until {
                     let Some((i, input)) = lock(inputs).next() else { return };
                     let done = match pack::<P>(ctx, input, until) {
-                        Ok(call) => start::<P>(ctx, call, |s| set(i, s)).await,
+                        Ok(call) => start::<P>(ctx, call, until, |s| set(i, s)).await,
                         Err(e) => Err(e),
                     };
                     set(i, State::Done(done));
@@ -298,7 +299,7 @@ fn pack<P: Piece>(ctx: &Ctx, input: P::Input, until: Timestamp) -> Result<PieceC
 }
 
 /// Starts one piece, again and again while the cloud refuses it, and waits for its answer.
-async fn start<P: Piece>(ctx: &Ctx, call: PieceCall, set: impl Fn(State<P::Output>)) -> Result<P::Output> {
+async fn start<P: Piece>(ctx: &Ctx, call: PieceCall, until: Timestamp, set: impl Fn(State<P::Output>)) -> Result<P::Output> {
     let longest = Duration::from_secs(P::TIMEOUT) + START;
     let mut pause = FIRST_PAUSE;
     loop {
@@ -311,9 +312,12 @@ async fn start<P: Piece>(ctx: &Ctx, call: PieceCall, set: impl Fn(State<P::Outpu
             Outcome::Answer(body) => return read(&body),
             Outcome::Failed(e) => return Err(e),
             Outcome::Refused(why) => {
-                set(State::Waiting(Some(why)));
+                set(State::Waiting(Some(why.clone())));
                 ctx.sleep(crate::pauses::jitter(pause, ctx.platform().random_u128())).await;
                 pause = (pause * 2).min(LONGEST_PAUSE);
+                if ctx.now() >= until {
+                    return State::Waiting(Some(why)).end();
+                }
             }
         }
     }
