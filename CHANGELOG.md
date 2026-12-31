@@ -4,6 +4,20 @@ All notable changes to this project are documented in this file. All crates shar
 
 ## [Unreleased]
 
+## [0.0.15](https://github.com/aaaristo/rondine/compare/v0.0.14...v0.0.15) - 2026-12-31
+
+### Added
+
+- a batch can have up to 100 operations instead of 25 ([#40](https://github.com/aaaristo/rondine/pull/40))
+
+### Changed
+
+- **breaking:** all documents of one batch can have at most 2 MB together, with their keys, index entries and metadata. A larger batch is `LimitExceeded` on every target; before, it could work on some clouds and fail on Azure ([#40](https://github.com/aaaristo/rondine/pull/40))
+
+### Fixed
+
+- *(cloudflare)* a write applies all of its index changes right away, not only the first 50 ([#40](https://github.com/aaaristo/rondine/pull/40))
+
 ## [0.0.14](https://github.com/aaaristo/rondine/compare/v0.0.13...v0.0.14) - 2026-12-31
 
 ### Added
