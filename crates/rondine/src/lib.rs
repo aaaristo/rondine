@@ -43,6 +43,7 @@ pub mod queue;
 pub mod resource;
 pub mod restore;
 pub mod schedule;
+pub mod sign_in;
 pub mod store;
 pub mod stream;
 pub mod table;
@@ -63,6 +64,7 @@ pub use key::{Key, KeyPart, Partition, SortKey};
 pub use queue::Message;
 pub use resource::{Resource, ResourceKind};
 pub use schedule::Tick;
+pub use sign_in::User;
 pub use table::{Page, PageParams};
 pub use time::{DurationExt, Timestamp};
 
@@ -91,6 +93,7 @@ pub mod prelude {
     pub use crate::id::Ulid;
     pub use crate::key::{Key, Partition, SortKey};
     pub use crate::schedule::Tick;
+    pub use crate::sign_in::User;
     pub use crate::table::{Page, PageParams};
     pub use crate::time::{DurationExt, Timestamp};
     pub use crate::{debug, error, info, warn};

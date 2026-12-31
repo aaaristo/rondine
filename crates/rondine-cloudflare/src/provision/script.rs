@@ -583,6 +583,11 @@ mod tests {
         assert_eq!(meta["migrations"]["steps"][0]["new_sqlite_classes"][0], "RondinePartition");
         assert_eq!(meta["keep_bindings"][0], "secret_text");
         assert!(config_bindings(&t, &m, None, None).is_err(), "indexes need the D1 id");
+
+        let who = (rondine::sign_in::SIGN_IN_VAR.to_owned(), "who".to_owned());
+        let t = TargetSpec { vars: [who.clone()].into(), ..t };
+        let b = config_bindings(&t, &m, Some("db-uuid"), None).unwrap();
+        assert!(b.contains(&ScriptBinding::PlainText { name: who.0, text: who.1 }), "who signs users in reaches the Worker");
     }
 
     #[test]

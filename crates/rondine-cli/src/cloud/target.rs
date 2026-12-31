@@ -78,6 +78,9 @@ pub(super) async fn target_ctx(app: &str, env: &Env<'_>, t: &Value, assets: Opti
     if env.json["telemetry"].is_object() {
         vars.insert(rondine::otel::OTLP_VAR.to_owned(), env.json["telemetry"].to_string());
     }
+    if env.json["sign_in"].is_object() {
+        vars.insert(rondine::sign_in::SIGN_IN_VAR.to_owned(), env.json["sign_in"].to_string());
+    }
     if let Some(n) = env.json["encryption_keys"].as_u64().filter(|n| *n > 1) {
         vars.insert(rondine::encrypted::KEYS_VAR.to_owned(), n.to_string());
     }
