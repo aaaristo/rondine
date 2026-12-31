@@ -4,6 +4,26 @@ All notable changes to this project are documented in this file. All crates shar
 
 ## [Unreleased]
 
+## [0.0.12](https://github.com/aaaristo/rondine/compare/v0.0.11...v0.0.12) - 2026-12-31
+
+### Added
+
+- long jobs: work that runs in a container of its own for up to hours, with several attempts, checkpoints and `on_end`, in the new crate `rondine-jobs` ([#29](https://github.com/aaaristo/rondine/pull/29))
+- *(cli)* `rondine jobs` lists, shows, restarts, cancels and cleans up runs, and `rondine logs --run <id>` shows the log of one ([#29](https://github.com/aaaristo/rondine/pull/29))
+- *(workflows)* `wf.job(..)` runs a job in a workflow and waits for it ([#29](https://github.com/aaaristo/rondine/pull/29))
+- `ctx.fan_out(piece, inputs)` runs one of the app's own handlers for many inputs at the same time, on every cloud ([#32](https://github.com/aaaristo/rondine/pull/32))
+
+### Changed
+
+- a request that a busy cloud service refuses (HTTP 429) is tried up to 6 times within about 3 seconds, on every cloud; `ctx.fetch` still never repeats a request ([#33](https://github.com/aaaristo/rondine/pull/33))
+- *(local)* a scheduled run that fails is tried again, up to 4 times in all ([#31](https://github.com/aaaristo/rondine/pull/31))
+
+### Fixed
+
+- *(local)* a crash no longer loses a scheduled run, and a slow one no longer holds up changes and other schedules ([#31](https://github.com/aaaristo/rondine/pull/31))
+- *(local)* a message that ends the process goes to the dead letters after its last attempt, instead of coming back forever ([#31](https://github.com/aaaristo/rondine/pull/31))
+- *(azure)* `down --delete-data` no longer stops at one resource that takes long to delete ([#29](https://github.com/aaaristo/rondine/pull/29))
+
 ## [0.0.11](https://github.com/aaaristo/rondine/compare/v0.0.10...v0.0.11) - 2026-12-30
 
 ### Added
