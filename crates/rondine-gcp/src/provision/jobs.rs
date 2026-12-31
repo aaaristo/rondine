@@ -112,7 +112,7 @@ pub(super) async fn apply(c: &Clients, x: &Target<'_>, m: &ManifestSpec, image: 
                     break;
                 }
                 // the new service account is not visible everywhere yet
-                Err(e) if attempt < 20 && ["does not exist", "not found"].iter().any(|t| e.message().contains(t)) => {
+                Err(e) if attempt < 20 && ["does not exist", "may not exist", "not found"].iter().any(|t| e.message().contains(t)) => {
                     attempt += 1;
                     tokio::time::sleep(std::time::Duration::from_secs(3)).await;
                 }
