@@ -345,3 +345,16 @@ fn models_of_a_cloud_only_work_there() {
     assert!(errs(other()).join("\n").contains("does not provide the secret `KEY`"));
     assert_eq!(errs(other().secret("KEY")), Vec::<String>::new());
 }
+
+/// The `rondine` command reads these names.
+#[test]
+fn cpu_settings_of_google_cloud() {
+    let settings = |t: gcp::GcpTarget| {
+        let v = serde_json::to_value(Env::new().target(t)).unwrap();
+        (v["targets"][0]["cpu_idle"].clone(), v["targets"][0]["startup_cpu_boost"].clone())
+    };
+    let t = gcp::target("gcp").project("p").region("us-central1");
+    assert_eq!(settings(t.clone()), (true.into(), true.into()));
+    assert_eq!(settings(t.clone().cpu_idle(false)), (false.into(), true.into()));
+    assert_eq!(settings(t.startup_cpu_boost(false)), (true.into(), false.into()));
+}
