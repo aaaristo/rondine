@@ -170,9 +170,7 @@ async fn begin(defs: &[Def], ctx: &Ctx, mut run: Run, doc: Doc<Row>) -> Result<N
         if now.millis_since(since) < STARTING.as_millis() as i64 {
             return Ok(if save(ctx, &run, &doc, &[]).await? { Next::Done } else { Next::Again });
         }
-        // that container may exist; without its sheet it ends by itself
-        forget(ctx, &run).await?;
-        (run.starting, run.token) = (None, String::new());
+        run.starting = None;
     }
     if run.cancel.is_some() {
         let (state, error) = cancelled(&run);
@@ -184,6 +182,9 @@ async fn begin(defs: &[Def], ctx: &Ctx, mut run: Run, doc: Doc<Row>) -> Result<N
         return save_end(ctx, run, &doc, State::Interrupted, Some(error), &[]).await;
     }
 
+    // the last container may exist all the same; without its sheet it ends by itself. After a failed start its files are
+    // already deleted, but it may have reported since then, and with the new token nobody would find that
+    forget(ctx, &run).await?;
     // from here on nobody else starts one
     run.token = ctx.ulid().to_string().to_ascii_lowercase();
     run.starting = Some(now);

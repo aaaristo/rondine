@@ -20,7 +20,7 @@ use rondine_workflows::prelude::*;
 use std::collections::BTreeMap;
 use std::future::Future;
 use std::panic::AssertUnwindSafe;
-use std::sync::atomic::{AtomicI64, AtomicU32, Ordering::SeqCst};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, Ordering::SeqCst};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -32,6 +32,8 @@ enum Fault {
     DiesAfter,
     /// Somebody else completes every upload a moment earlier.
     IsLate,
+    /// The first start seems to fail, and its container reports when its files have just been deleted.
+    ReportsLate,
 }
 const FAULTS: [Fault; 4] = [Fault::FailsBefore, Fault::AnswerIsLost, Fault::DiesBefore, Fault::DiesAfter];
 const START: i64 = 1_800_000_000_000;
@@ -52,6 +54,9 @@ struct World {
     fault: Fault,
     broke: Mutex<String>,
     containers: AtomicU32,
+    /// Whether a report comes after the next deletion of one.
+    late: AtomicBool,
+    failed: AtomicBool,
 }
 
 #[derive(Clone)]
@@ -138,7 +143,11 @@ impl BlobStore for Sim {
         self.op("get_range", self.blobs().get_range(bucket, key, range)).await
     }
     async fn delete(&self, bucket: &str, key: &str) -> Result<()> {
-        self.op("delete", self.blobs().delete(bucket, key)).await
+        self.op("delete", self.blobs().delete(bucket, key)).await?;
+        if self.0.fault == Fault::ReportsLate && key.starts_with("report/") && self.0.late.swap(false, SeqCst) {
+            self.blobs().put(bucket, key, "{}".into(), None).await?;
+        }
+        Ok(())
     }
     async fn list(&self, bucket: &str, prefix: &str, cursor: Option<String>, limit: usize) -> Result<BlobList> {
         self.op("list", self.blobs().list(bucket, prefix, cursor, limit)).await
@@ -175,6 +184,10 @@ impl BlobStore for Sim {
 #[async_trait]
 impl JobRunner for Sim {
     async fn start(&self, start: JobStart) -> Result<String> {
+        if self.0.fault == Fault::ReportsLate && !self.0.failed.swap(true, SeqCst) {
+            self.0.late.store(true, SeqCst);
+            return Err(Error::unavailable("planned"));
+        }
         self.op("start", async {
             self.0.containers.fetch_add(1, SeqCst);
             self.runner().start(start).await
@@ -313,7 +326,7 @@ fn world(fault: Fault, break_at: i64) -> (Sim, App, Ctx) {
         inner = inner.job(JobDef { info: d.info.clone(), run: Arc::new(move |host| run(Arc::new(Fast(host)))) });
     }
     let inner = LocalRuntime::builder(inner).in_memory().secret("APP", "of the app").on_log(|_| ()).build().unwrap();
-    let sim = Sim(Arc::new(World { inner, now: AtomicI64::new(START), queue, left: AtomicI64::new(break_at), fault, broke: Mutex::default(), containers: AtomicU32::new(0) }));
+    let sim = Sim(Arc::new(World { inner, now: AtomicI64::new(START), queue, left: AtomicI64::new(break_at), fault, broke: Mutex::default(), containers: AtomicU32::new(0), late: AtomicBool::new(false), failed: AtomicBool::new(false) }));
     let ctx = Ctx::new(Arc::new(sim.clone()));
     (sim, app, ctx)
 }
@@ -520,6 +533,11 @@ async fn cancel() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn workflow() {
     all("flow").await;
+}
+
+#[tokio::test]
+async fn a_container_that_seemed_not_to_start_reports() {
+    one("plain", Fault::ReportsLate, 0).await;
 }
 
 #[tokio::test]
