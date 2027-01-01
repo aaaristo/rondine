@@ -1,8 +1,10 @@
 //! The list of tools: what is taken from a server, and how it is kept.
 
 use crate::wire::Era;
-use crate::{clean, header, McpServer, MAX_DESCRIPTION_BYTES, MAX_LIST_BYTES, MAX_SCHEMA_BYTES, MAX_TOOLS};
+use crate::server::Spec;
+use crate::{clean, header, MAX_DESCRIPTION_BYTES, MAX_LIST_BYTES, MAX_SCHEMA_BYTES, MAX_TOOLS};
 use futures::TryStreamExt;
+use sha2::{Digest, Sha256};
 use rondine::{Ctx, Entity, Result, Timestamp, Ulid};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -54,7 +56,7 @@ pub(crate) struct Collected {
 }
 
 impl Collected {
-    pub fn add(&mut self, ctx: &Ctx, server: &McpServer, page: &mut Value) {
+    pub fn add(&mut self, ctx: &Ctx, server: &Spec, page: &mut Value) {
         for v in page["tools"].as_array_mut().into_iter().flatten() {
             match McpTool::read(v) {
                 Ok(t) if self.tools.iter().any(|o| o.name == t.name) => {}
@@ -101,16 +103,20 @@ pub struct Saved {
     /// Parts of another list don't fit to this one.
     list: Ulid,
     parts: u32,
-    /// The address it came from: an environment may change it.
+    /// A hash of the address it came from: an environment may change it, and some have a key in them.
     url: String,
     era: Era,
     tools: Vec<McpTool>,
     expires: Timestamp,
 }
 
-pub(crate) async fn load(ctx: &Ctx, server: &McpServer, url: &str) -> Result<Option<List>> {
-    let rows: Vec<Saved> = ctx.table::<Saved>().query(Saved::partition(&server.name.to_owned())).stream().map_ok(|d| d.into_inner()).try_collect().await?;
-    let Some(first) = rows.first().filter(|f| f.part == 0 && f.url == url && f.expires > ctx.now()) else { return Ok(None) };
+fn hash(url: &str) -> String {
+    Sha256::digest(url).iter().map(|b| format!("{b:02x}")).collect()
+}
+
+pub(crate) async fn load(ctx: &Ctx, server: &Spec, url: &str) -> Result<Option<List>> {
+    let rows: Vec<Saved> = ctx.table::<Saved>().query(Saved::partition(&server.partition())).stream().map_ok(|d| d.into_inner()).try_collect().await?;
+    let Some(first) = rows.first().filter(|f| f.part == 0 && f.url == hash(url) && f.expires > ctx.now()) else { return Ok(None) };
     let (list, parts, era) = (first.list, first.parts, first.era);
     // a shorter list leaves parts of the last one behind
     let rows: Vec<Saved> = rows.into_iter().filter(|r| r.list == list).collect();
@@ -120,7 +126,7 @@ pub(crate) async fn load(ctx: &Ctx, server: &McpServer, url: &str) -> Result<Opt
     Ok(Some(List { tools: rows.into_iter().flat_map(|r| r.tools).collect(), era, kept: true }))
 }
 
-pub(crate) async fn save(ctx: &Ctx, server: &McpServer, url: &str, list: &List, expires: Timestamp) -> Result<()> {
+pub(crate) async fn save(ctx: &Ctx, server: &Spec, url: &str, list: &List, expires: Timestamp) -> Result<()> {
     let (mut parts, mut bytes) = (vec![Vec::new()], 0);
     for t in &list.tools {
         bytes += size(t);
@@ -132,13 +138,13 @@ pub(crate) async fn save(ctx: &Ctx, server: &McpServer, url: &str, list: &List, 
     }
     let (id, count) = (ctx.ulid(), parts.len() as u32);
     for (part, tools) in parts.into_iter().enumerate() {
-        let row = Saved { server: server.name.to_owned(), part: part as u32, list: id, parts: count, url: url.to_owned(), era: list.era, tools, expires };
+        let row = Saved { server: server.partition(), part: part as u32, list: id, parts: count, url: hash(url), era: list.era, tools, expires };
         ctx.table::<Saved>().put(&row).await?;
     }
     Ok(())
 }
 
 /// The next handler asks the server again.
-pub(crate) async fn forget(ctx: &Ctx, server: &McpServer) -> Result<()> {
-    ctx.table::<Saved>().delete(&Saved::key(&server.name.to_owned(), &0)).await.map(drop)
+pub(crate) async fn forget(ctx: &Ctx, server: &Spec) -> Result<()> {
+    ctx.table::<Saved>().delete(&Saved::key(&server.partition(), &0)).await.map(drop)
 }

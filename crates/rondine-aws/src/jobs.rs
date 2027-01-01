@@ -48,7 +48,7 @@ impl Refused {
 }
 
 pub(crate) async fn post(signer: &Signer, service: &str, host: &str, headers: HeaderMap, body: String) -> Result<FetchResponse> {
-    let req = FetchRequest { method: Method::POST, url: "/".into(), headers, body: body.into(), timeout: Duration::from_secs(20), follow_redirects: false, service: None, confidential: false };
+    let req = FetchRequest { method: Method::POST, url: "/".into(), headers, body: body.into(), timeout: Duration::from_secs(20), follow_redirects: false, service: None, confidential: false, public_only: false };
     rondine_fetch::fetch(signer.sign_for(service, host, req).await?).await
 }
 

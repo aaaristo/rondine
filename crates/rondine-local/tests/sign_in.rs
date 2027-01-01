@@ -75,7 +75,7 @@ async fn tokens_over_http() {
 /// With a real service there are no test users, not even for tokens made elsewhere.
 #[tokio::test]
 async fn a_real_service_replaces_them() {
-    let setting = serde_json::to_string(&Config { issuer: "https://issuer.example.com".into(), audience: "shop".into() }).unwrap();
+    let setting = serde_json::to_string(&Config { issuer: "https://issuer.example.com".into(), audience: "shop".into(), exchange: None }).unwrap();
     let asked = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let count = asked.clone();
     let rt = LocalRuntime::builder(app("shop"))

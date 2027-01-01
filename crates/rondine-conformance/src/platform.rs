@@ -44,5 +44,10 @@ pub(super) async fn fetch_outbound(h: Arc<dyn Harness>) -> R {
     drop(ctx.fetch(Method::GET, &url).stream().await.map_err(e2s)?);
     kind(ctx.fetch(Method::GET, "ftp://example.com").await, ErrorKind::Invalid)?;
     kind(ctx.fetch(Method::GET, &url).timeout(rondine::limits::MAX_FETCH_TIMEOUT + Duration::from_secs(1)).await, ErrorKind::Invalid)?;
+    // an address from a user doesn't get into the app's own network; the harness's server is there
+    for private in [url.as_str(), "https://127.0.0.1/", "https://169.254.169.254/latest/meta-data/", "https://[::1]/", "https://0x7f.1/", "https://metadata.google.internal/", "https://localhost/"] {
+        kind(ctx.fetch(Method::GET, private).public_only().await, ErrorKind::Invalid).map_err(|e| format!("{private}: {e}"))?;
+        kind(ctx.fetch(Method::GET, private).public_only().stream().await.map(|r| r.status), ErrorKind::Invalid).map_err(|e| format!("{private}, streamed: {e}"))?;
+    }
     Ok(Outcome::Passed)
 }
