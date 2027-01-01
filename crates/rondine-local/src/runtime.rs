@@ -179,6 +179,7 @@ impl LocalBuilder {
             .validate()
             .map_err(|errs| Error::invalid(format!("app `{}` is invalid:\n  - {}", self.app.name(), errs.join("\n  - "))))?;
         let db = db::open(self.data_dir.as_ref().map(|d| d.join("db.sqlite")).as_deref())?;
+        let data_dir = self.data_dir.clone();
         let secret = load_or_create_secret(&db)?;
         let docs = Arc::new(SqliteDocStore::new(db.clone(), self.clock.clone(), self.region.clone()));
         let blobs = Arc::new(SqliteBlobStore::new(
@@ -245,6 +246,7 @@ impl LocalBuilder {
                 peers: self.peers,
                 token: self.token,
                 chaos: self.chaos,
+                data_dir,
             }),
         })
     }
@@ -264,6 +266,17 @@ fn load_or_create_secret(db: &Db) -> Result<Vec<u8>> {
     Ok(s)
 }
 
+use rondine::operate::{LOCAL_ADDRESS_FILE as ADDRESS_FILE, LOCAL_TICKETS_DIR as TICKETS_DIR};
+
+/// For the loops of `rondine export` and `rondine import` in tests: `rondine::transfer::export(&rt, ..)`.
+#[async_trait::async_trait]
+impl rondine::transfer::Target for LocalRuntime {
+    async fn ask(&self, ask: rondine::transfer::Ask) -> Result<serde_json::Value> {
+        let input = serde_json::to_value(ask).map_err(|e| Error::internal(e.to_string()))?;
+        self.operate(rondine::operate::Operation { name: rondine::transfer::OPERATION.into(), input }).await
+    }
+}
+
 struct Inner {
     app: App,
     ctx: Ctx,
@@ -276,6 +289,8 @@ struct Inner {
     peers: Vec<Peer>,
     token: Option<String>,
     chaos: bool,
+    /// Where the data is, if it is on disk.
+    data_dir: Option<PathBuf>,
 }
 
 /// True with probability `p`.
@@ -374,7 +389,27 @@ impl LocalRuntime {
     }
 
     pub(crate) fn set_base_url(&self, url: String) {
+        // where `rondine export` and `import` find the app
+        if let Some(dir) = &self.inner.data_dir {
+            let _ = std::fs::write(dir.join(ADDRESS_FILE), &url);
+        }
         self.inner.platform.blobs.presigner.set_base_url(url);
+    }
+
+    /// Does what the `rondine` command asks a deployed app (see [`rondine::operate`]), such as a step of an export.
+    pub async fn operate(&self, op: rondine::operate::Operation) -> Result<serde_json::Value> {
+        self.inner.app.handle_operation(&self.inner.ctx, op).await.into_result()
+    }
+
+    /// Whether a request to [`rondine::operate::ROUTE`] has the key of a ticket. Whoever can write into the data
+    /// folder may operate the app: the command puts a [`rondine::operate::Ticket`] into `operate/`, under the
+    /// hash of its key.
+    pub(crate) fn may_operate(&self, key: &str) -> bool {
+        use sha2::{Digest, Sha256};
+        let hash = crate::db::hex(&Sha256::digest(key.as_bytes()));
+        let Some(dir) = &self.inner.data_dir else { return false };
+        let ticket = std::fs::read(dir.join(TICKETS_DIR).join(&hash)).ok().and_then(|t| serde_json::from_slice::<rondine::operate::Ticket>(&t).ok());
+        ticket.is_some_and(|t| t.allows(&hash, self.now()))
     }
 
     /// A token of the test user `id`, for endpoints that take a `User`; it is valid for an hour:

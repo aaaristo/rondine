@@ -145,7 +145,7 @@ pub struct Manifest {
     pub files: BTreeMap<String, FilesState>,
     /// Fingerprints of the encryption keys, by number; empty if no table has encrypted fields.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub keys: BTreeMap<u32, String>,
+    pub keys: BTreeMap<String, String>,
 }
 
 impl Manifest {
@@ -263,7 +263,7 @@ pub enum Ask {
     /// The files of a bucket below a prefix. Answer: [`Listing`].
     Files { bucket: String, prefix: String, cursor: Option<String>, limit: usize, presign: bool },
     /// Whether this app can take an import: the same encryption keys, and the tables and buckets. Answer: [`Checked`].
-    Check { keys: BTreeMap<u32, String>, tables: Option<Vec<String>>, buckets: Option<Vec<String>> },
+    Check { keys: BTreeMap<String, String>, tables: Option<Vec<String>>, buckets: Option<Vec<String>> },
     /// Writes the lines of one file from `from_line` on. Answer: [`PartDone`].
     ImportPart {
         table: String,
@@ -329,12 +329,21 @@ pub struct FilesDone {
     pub resume: Option<Resume>,
 }
 
+fn pretty<T: Serialize>(value: &T) -> Result<Vec<u8>> {
+    Ok(serde_json::to_vec_pretty(value)?)
+}
+
 fn answer<T: Serialize>(value: T) -> Result<Value> {
     Ok(serde_json::to_value(value)?)
 }
 
 /// Does one step. [`App::handle_operation`] calls it, after the adapter checked who asks.
-pub(crate) async fn handle(app: &App, ctx: &Ctx, input: Value) -> Result<Value> {
+pub(crate) fn handle<'a>(app: &'a App, ctx: &'a Ctx, input: Value) -> futures::future::BoxFuture<'a, Result<Value>> {
+    // boxed with one lifetime: the compiler can't show that the steps are `Send` for every lifetime of their arguments
+    Box::pin(step(app, ctx, input))
+}
+
+async fn step(app: &App, ctx: &Ctx, input: Value) -> Result<Value> {
     let ask: Ask = serde_json::from_value(input).map_err(|e| Error::invalid(format!("not a step of an export or import: {e}")))?;
     let w = Work { app, ctx, blobs: ctx.platform().blobs() };
     match ask {
@@ -400,12 +409,20 @@ impl Work<'_> {
     }
 
     async fn json<T: DeserializeOwned>(&self, bucket: &str, key: &str) -> Result<Option<T>> {
-        let Some(blob) = self.blobs.get(bucket, key).await? else { return Ok(None) };
-        serde_json::from_slice(&blob.bytes).map(Some).map_err(|e| Error::invalid(format!("{bucket}/{key} is not what an export has there: {e}")))
+        // the parsing is outside of the future, which is `Send` for every lifetime only then
+        fn parse<T: DeserializeOwned>(bucket: &str, key: &str, bytes: Option<Bytes>) -> Result<Option<T>> {
+            let Some(bytes) = bytes else { return Ok(None) };
+            serde_json::from_slice(&bytes).map(Some).map_err(|e| Error::invalid(format!("{bucket}/{key} is not what an export has there: {e}")))
+        }
+        parse(bucket, key, self.bytes(bucket, key).await?)
     }
 
-    async fn put_json<T: Serialize>(&self, bucket: &str, key: &str, value: &T) -> Result<()> {
-        self.blobs.put(bucket, key, serde_json::to_vec_pretty(value)?.into(), Some("application/json".into())).await.map(|_| ())
+    async fn bytes(&self, bucket: &str, key: &str) -> Result<Option<Bytes>> {
+        Ok(self.blobs.get(bucket, key).await?.map(|b| b.bytes))
+    }
+
+    async fn put_json(&self, bucket: &str, key: &str, value: Result<Vec<u8>>) -> Result<()> {
+        self.blobs.put(bucket, key, value?.into(), Some("application/json".into())).await.map(|_| ())
     }
 
     async fn manifest(&self, bucket: &str, name: &str) -> Result<Option<Manifest>> {
@@ -485,7 +502,7 @@ impl Work<'_> {
         let mut keys = BTreeMap::new();
         let encrypted: Vec<&'static str> = tables.iter().filter_map(|t| self.table(t).ok()).flat_map(|t| t.encrypted.iter().copied()).collect();
         if !encrypted.is_empty() {
-            keys = Seal::new(self.ctx.platform().clone(), &["-"]).fingerprints().await?;
+            keys = self.fingerprints().await?;
         }
         let m = Manifest {
             format: FORMAT,
@@ -499,7 +516,7 @@ impl Work<'_> {
             buckets,
             keys,
         };
-        self.put_json(bucket, &manifest_key(name), &m).await?;
+        self.put_json(bucket, &manifest_key(name), pretty(&m)).await?;
         Ok(m)
     }
 
@@ -540,7 +557,7 @@ impl Work<'_> {
             state.docs += count;
             state.cursor = cursor;
             state.done = end;
-            self.put_json(bucket, &state_key, &state).await?;
+            self.put_json(bucket, &state_key, pretty(&state)).await?;
             if pages >= step.pages || self.ctx.now() >= deadline {
                 break;
             }
@@ -577,7 +594,7 @@ impl Work<'_> {
             state.bytes += files.iter().map(|f| f.size).sum::<u64>();
             state.cursor = page.cursor;
             state.done = state.cursor.is_none();
-            self.put_json(bucket, &state_key, &state).await?;
+            self.put_json(bucket, &state_key, pretty(&state)).await?;
             if self.ctx.now() >= deadline || step.pages == 1 {
                 break;
             }
@@ -591,7 +608,7 @@ impl Work<'_> {
         if m.finished_at.is_none() && m.tables.values().all(|t| t.done) && m.files.values().all(|f| f.done) {
             m.finished_at = Some(self.ctx.now());
         }
-        self.put_json(bucket, &manifest_key(name), &m).await?;
+        self.put_json(bucket, &manifest_key(name), pretty(&m)).await?;
         Ok(m)
     }
 
@@ -608,7 +625,13 @@ impl Work<'_> {
         Ok(Listing { items, cursor: page.cursor })
     }
 
-    async fn check(&self, keys: BTreeMap<u32, String>, tables: Option<Vec<String>>, buckets: Option<Vec<String>>) -> Result<Checked> {
+    /// By the number of the key, as text: a number can't be the key of a map in every JSON this passes through.
+    async fn fingerprints(&self) -> Result<BTreeMap<String, String>> {
+        let prints = Seal::new(self.ctx.platform().clone(), &["-"]).fingerprints().await?;
+        Ok(prints.into_iter().map(|(n, print)| (n.to_string(), print)).collect())
+    }
+
+    async fn check(&self, keys: BTreeMap<String, String>, tables: Option<Vec<String>>, buckets: Option<Vec<String>>) -> Result<Checked> {
         for t in tables.iter().flatten() {
             self.table(t)?;
         }
@@ -616,8 +639,8 @@ impl Work<'_> {
             self.bucket(b)?;
         }
         if !keys.is_empty() {
-            let own = Seal::new(self.ctx.platform().clone(), &["-"]).fingerprints().await?;
-            let other: Vec<String> = keys.iter().filter(|(n, print)| own.get(n) != Some(print)).map(|(n, _)| n.to_string()).collect();
+            let own = self.fingerprints().await?;
+            let other: Vec<String> = keys.iter().filter(|(n, print)| own.get(*n) != Some(*print)).map(|(n, _)| n.clone()).collect();
             if !other.is_empty() {
                 return Err(Error::precondition_failed(format!(
                     "the encryption key{} {} of this target {} not the one the export was made with, so its encrypted fields could never be read here; copy the keys with `--copy-keys`",
@@ -700,25 +723,23 @@ impl Work<'_> {
         let docs = self.ctx.platform().docs();
         let deadline = self.ctx.now() + Duration::from_secs(step.seconds);
         let mut done = PartDone::default();
-        let mut lines = text.lines().enumerate().skip(from_line).filter(|(_, l)| !l.trim().is_empty()).peekable();
+        // collected first: an iterator with a closure in it can't be held over an `await`
+        let lines: Vec<(usize, &str)> = text.lines().enumerate().skip(from_line).filter(|(_, l)| !l.trim().is_empty()).collect();
         let mut taken = 0;
-        while lines.peek().is_some() {
-            let batch: Vec<(usize, &str)> = lines.by_ref().take(step.writes.max(1)).collect();
-            taken += batch.len();
-            let writes = batch.iter().map(|(n, line)| {
-                let (seal, docs) = (&seal, &docs);
-                async move {
-                    let write = self.to_write(desc, seal, line, begun).await.map_err(|e| Error::new(e.kind(), format!("line {}: {}", n + 1, e.message())))?;
-                    docs.apply_replicated(write).await
-                }
-            });
+        for batch in lines.chunks(step.writes.max(1)) {
+            let mut writes = Vec::with_capacity(batch.len());
+            for (n, line) in batch {
+                let write = self.to_write(desc, &seal, line, begun).await.map_err(|e| Error::new(e.kind(), format!("line {}: {}", n + 1, e.message())))?;
+                writes.push(docs.apply_replicated(write));
+            }
             for applied in futures::future::join_all(writes).await {
                 match applied? {
                     true => done.applied += 1,
                     false => done.unchanged += 1,
                 }
             }
-            if let Some((next, _)) = lines.peek() {
+            taken += batch.len();
+            if let Some((next, _)) = lines.get(taken) {
                 if taken >= step.lines || self.ctx.now() >= deadline {
                     done.next_line = Some(*next);
                     break;
@@ -836,8 +857,10 @@ pub trait Target: Send + Sync {
 }
 
 async fn ask<T: DeserializeOwned>(target: &dyn Target, ask: Ask) -> Result<T> {
-    let answer = target.ask(ask).await?;
-    serde_json::from_value(answer).map_err(|e| Error::unavailable(format!("the app answered something else than this version of Rondine expects: {e}")))
+    fn parse<T: DeserializeOwned>(answer: Value) -> Result<T> {
+        serde_json::from_value(answer).map_err(|e| Error::unavailable(format!("the app answered something else than this version of Rondine expects: {e}")))
+    }
+    parse(target.ask(ask).await?)
 }
 
 #[derive(Debug, Clone, Default)]
@@ -906,6 +929,12 @@ pub struct Progress {
     pub parts: BTreeSet<String>,
     /// Per bucket: the cursor after the last page of files that is done; `None` inside: the bucket is done.
     pub files: BTreeMap<String, Option<String>>,
+    /// Per file of documents that is begun: the line it goes on at.
+    #[serde(default)]
+    pub lines: BTreeMap<String, usize>,
+    /// Per bucket: where the page of files goes on that is begun.
+    #[serde(default)]
+    pub resume: BTreeMap<String, Resume>,
 }
 
 /// Where [`Progress`] is kept.
@@ -1005,16 +1034,20 @@ pub async fn import(dest: &dyn Target, source: Option<&dyn Target>, o: &ImportOp
                         (Some(url), Some(_)) => Source::Url(url.clone()),
                         _ => Source::Own { bucket: o.bucket.clone(), key: part.key.clone() },
                     };
-                    let mut from_line = 0;
+                    let mut from_line = state.lock().unwrap_or_else(|p| p.into_inner()).0.lines.get(&part.key).copied().unwrap_or(0);
                     loop {
                         let step = Ask::ImportPart { table: table.clone(), source: from.clone(), from_line, begun, step: o.step };
                         let done: PartDone = ask(dest, step).await.map_err(|e| Error::new(e.kind(), format!("{}: {}", part.key, e.message())))?;
                         update(&mut |p, s| {
                             s.applied += done.applied;
                             s.unchanged += done.unchanged;
-                            if done.next_line.is_none() {
-                                p.parts.insert(part.key.clone());
-                            }
+                            match done.next_line {
+                                Some(next) => p.lines.insert(part.key.clone(), next),
+                                None => {
+                                    p.parts.insert(part.key.clone());
+                                    p.lines.remove(&part.key)
+                                }
+                            };
                         });
                         match done.next_line {
                             Some(next) => from_line = next,
@@ -1059,14 +1092,32 @@ pub async fn import(dest: &dyn Target, source: Option<&dyn Target>, o: &ImportOp
                         },
                     })
                     .collect();
-                let mut resume = None;
+                // where this page was cut off, if it was: the listing is in the same order each time
+                let mut resume = state.lock().unwrap_or_else(|p| p.into_inner()).0.resume.get(bucket).cloned().filter(|r| r.index < files.len());
                 loop {
+                    let going = resume.as_ref().is_some_and(|r| !r.upload.is_empty());
                     let step = Ask::ImportFiles { bucket: bucket.clone(), files: files.clone(), all: o.all_files, resume, step: o.step };
-                    let done: FilesDone = ask(dest, step).await?;
-                    update(&mut |_, s| {
+                    let done: FilesDone = match ask(dest, step).await {
+                        Ok(done) => done,
+                        // The upload is gone: it was completed by a step whose answer was lost, or it is too old.
+                        // The page begins again, and a file that arrived is skipped by its size.
+                        Err(e) if going && e.kind() == ErrorKind::NotFound => {
+                            update(&mut |p, _| {
+                                p.resume.remove(bucket);
+                            });
+                            resume = None;
+                            continue;
+                        }
+                        Err(e) => return Err(e),
+                    };
+                    update(&mut |p, s| {
                         s.files += done.copied;
                         s.files_skipped += done.skipped;
                         s.bytes += done.bytes;
+                        match &done.resume {
+                            Some(r) => p.resume.insert(bucket.clone(), r.clone()),
+                            None => p.resume.remove(bucket),
+                        };
                     });
                     resume = done.resume;
                     if resume.is_none() {

@@ -23,6 +23,12 @@ pub const KEY_HEADER: &str = "rondine-operate-key";
 /// How long a ticket is valid.
 const VALID_MS: i64 = 120_000;
 
+/// A local target, in its data folder: the address that `rondine start` serves the app at.
+pub const LOCAL_ADDRESS_FILE: &str = "address";
+/// A local target, in its data folder: the folder with the [`Ticket`]s of commands, each in a file named by its hash.
+/// Who can write there may operate the app.
+pub const LOCAL_TICKETS_DIR: &str = "operate";
+
 /// One request: `name` says which part of the app it is for.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Operation {

@@ -219,7 +219,7 @@ async fn conformance_in_local_workerd() {
     for check in ["fan_out", "change_trace", "docs_patch", "docs_patch_concurrent", "docs_get_many", "blobs_range", "fetch_outbound", "docs_versions_monotonic", "sign_in", "on_behalf_of", "mcp_server"] {
         assert!(passed.iter().any(|p| p == check), "{check} did not pass inside the Worker");
     }
-    assert_eq!(passed.len(), 34);
+    assert_eq!(passed.len(), 35);
 
     // hostile programs in the sandbox of `rondine-sandbox`: the Worker goes on after each of them
     let mut wrong = Vec::new();
