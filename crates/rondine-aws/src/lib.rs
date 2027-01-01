@@ -18,7 +18,6 @@
 
 mod arrivals;
 mod attr;
-mod blobs;
 mod bindings;
 mod docs;
 pub mod lambda;

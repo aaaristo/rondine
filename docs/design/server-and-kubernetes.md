@@ -68,21 +68,23 @@ k8s::target("aks").storage(azure_blob("account"))
 k8s::target("onprem").storage(in_cluster())               // for your own hardware
 ```
 
-**`rondine-s3`** is a new crate, extracted from `rondine-aws/src/blobs.rs`. That module is private and tied to the
-AWS `Bindings`. `AzureBlobStore` can be extracted the same way.
+**`rondine-s3`** is a crate of its own, which `rondine-aws` uses too. It also has the settings of buckets: CORS,
+deleting unfinished uploads, keeping deleted files. `AzureBlobStore` can be extracted from `rondine-azure` the same way.
 
-Outside AWS, set both `request_checksum_calculation` and `response_checksum_validation` to `WhenRequired`. The
-SDK's default checksums are refused by some compatible stores. Today only the client for uploads in parts does this
-for requests.
+Outside AWS, both `request_checksum_calculation` and `response_checksum_validation` are `WhenRequired`. The
+SDK's default checksums are refused by some compatible stores.
 
-"S3-compatible" varies, so `rondine preview` tests the real bucket instead of trusting a list of providers:
+"S3-compatible" varies, so `rondine preview` tests the storage instead of trusting a list of providers
+(`rondine_s3::check`). It does so in a new bucket, which it deletes again: the test changes the settings of the bucket
+and leaves files there, and before the first `up` the app's own buckets don't exist. So the key must be allowed to
+create buckets.
 
 | Rondine needs | Likely gap | If it is missing |
 |---|---|---|
 | Presigned GET and PUT | Rare | Refuse |
 | Uploads in parts, with presigned parts | Rare | Refuse |
 | CORS rules | Sometimes | Warn: browsers can't use presigned links |
-| Deleting unfinished uploads after 7 days | Sometimes | A cleanup job in the app |
+| Deleting unfinished uploads after 7 days | Sometimes | The app aborts them (`S3BlobStore::abort_unfinished`) |
 | Keeping deleted files (`.backups()`) | Sometimes | Refuse in production, warn otherwise |
 | Events for `#[on_upload]` | Often | Poll the bucket's listing |
 
@@ -663,7 +665,7 @@ files, first from `server` to `k8s`. Encrypted fields only stay readable if the 
 |---|---|
 | 1. Fix the local runtime: attempts, schedules, growth, purging, partitions | Done in 0.0.12 |
 | 2. Graceful shutdown | Done: a server stopped under load fails no request within the time limit |
-| 3. `rondine-s3` | The conformance checks for files pass on AWS and two other providers |
+| 3. `rondine-s3` | The conformance checks for files pass on LocalStack, SeaweedFS and RustFS in CI (done), then once on AWS and two other providers (not done: needs accounts) |
 | 4. Postgres documents, changes, queues | Conformance passes, and concurrent writers see changes in order |
 | 5. Shared parts: `rondine cluster up`, with Knative and Postgres, and `--local` | It works on a new cluster and on one that has Knative, and can be repeated. Each row of the table for `zones` gives the stated copies |
 | 6. Creating clusters with their storage: Infomaniak and DigitalOcean | Against fake APIs in CI, then once on real accounts: created, changed, found again without a state file, and deleted with nothing left that costs money |

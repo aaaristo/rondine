@@ -239,7 +239,7 @@ impl Report {
         }
         if !self.failed.is_empty() {
             let list: Vec<String> = self.failed.iter().map(|(n, e)| format!("  - {n}: {e}")).collect();
-            panic!("{} of {} conformance checks failed:\n{}", self.failed.len(), CHECKS.len(), list.join("\n"));
+            panic!("{} of {} conformance checks failed:\n{}", self.failed.len(), self.passed.len() + self.skipped.len() + self.failed.len(), list.join("\n"));
         }
     }
 }
@@ -251,8 +251,18 @@ where
     F: Fn(App) -> Fut,
     Fut: Future<Output = H>,
 {
+    run_only("", make).await
+}
+
+/// Runs the checks whose names start with `prefix`, such as `blobs_`: for a part that several adapters share.
+pub async fn run_only<H, F, Fut>(prefix: &str, make: F) -> Report
+where
+    H: Harness + 'static,
+    F: Fn(App) -> Fut,
+    Fut: Future<Output = H>,
+{
     let mut report = Report::default();
-    for (name, check) in CHECKS {
+    for (name, check) in CHECKS.iter().filter(|(name, _)| name.starts_with(prefix)) {
         let h: Arc<dyn Harness> = Arc::new(make(app()).await);
         match check(h).await {
             Ok(Outcome::Passed) => report.passed.push(name),

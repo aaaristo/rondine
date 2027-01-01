@@ -62,7 +62,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        cloud: [aws, azure, gcp, cloudflare]
+        cloud: [aws, azure, gcp, cloudflare, s3]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with: { persist-credentials: false }
@@ -77,6 +77,19 @@ jobs:
           docker run -d -p 4566:4566 -e KINESIS_SHARD_LIMIT=1000 localstack/localstack:3.8
           echo "RONDINE_TEST_LOCALSTACK=http://localhost:4566" >> "$GITHUB_ENV"
           echo "WAIT_FOR=http://localhost:4566/_localstack/health" >> "$GITHUB_ENV"
+
+      - name: Start servers that speak the protocol of S3
+        if: matrix.cloud == 's3'
+        run: |
+          # every bucket takes some volumes, and each check creates its own buckets
+          docker run -d -p 8333:8333 -e AWS_ACCESS_KEY_ID=rondine -e AWS_SECRET_ACCESS_KEY=rondine-secret \
+            chrislusf/seaweedfs:4.60 server -s3 -dir=/data -volume.max=500 -master.volumeSizeLimitMB=64
+          docker run -d -p 9000:9000 -e RUSTFS_ACCESS_KEY=rondine -e RUSTFS_SECRET_KEY=rondine-secret rustfs/rustfs:1.1.0
+          {
+            echo "RONDINE_TEST_SEAWEEDFS=http://localhost:8333"
+            echo "RONDINE_TEST_RUSTFS=http://localhost:9000"
+            echo "WAIT_FOR=http://localhost:8333/ http://localhost:9000/"
+          } >> "$GITHUB_ENV"
 
       - name: Start the Azure emulators
         if: matrix.cloud == 'azure'

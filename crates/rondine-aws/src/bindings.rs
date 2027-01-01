@@ -98,3 +98,9 @@ impl Bindings {
             .map(|(k, _)| k.to_lowercase().replace('_', "-"))
     }
 }
+
+impl rondine_s3::BucketNames for Bindings {
+    fn bucket(&self, logical: &str) -> rondine::Result<&str> {
+        Bindings::bucket(self, logical)
+    }
+}

@@ -1,11 +1,11 @@
 use crate::bindings::Bindings;
-use crate::blobs::S3BlobStore;
 use crate::docs::{now, DynamoDocStore};
 use crate::queue::SqsQueue;
 use rondine::blob::BlobStore;
 use rondine::queue::QueueStore;
 use rondine::store::DocStore;
 use rondine::{BoxFuture, Error, Platform, Result, Timestamp};
+use rondine_s3::S3BlobStore;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
