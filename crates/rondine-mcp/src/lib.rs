@@ -26,6 +26,9 @@
 //! `MCP_<NAME>`, here `.var("MCP_GITHUB", "https://..")`, and has its own value of the secret. The key belongs in
 //! the secret, never in the address, which is not confidential.
 //!
+//! **Servers added while the app runs.** If customers bring their own, the address and the key are data: see
+//! [`AddedServer`].
+//!
 //! **The list of tools** is kept in the table `mcp-tools`, for as long as the server allows: see
 //! [`McpServer::keep_tools`].
 //!
@@ -48,22 +51,22 @@ mod client;
 mod header;
 mod list;
 mod search;
+mod server;
 mod toolbox;
 mod wire;
 
 pub use answer::{Content, ToolAnswer};
 pub use client::Client;
 pub use list::McpTool;
+pub use server::{AddedServer, Server};
 pub use toolbox::{Toolbox, Wanted};
 
-use rondine::http::HeaderName;
-use rondine::limits::MAX_FETCH_TIMEOUT;
 use rondine::{App, Ctx, Error, Result};
 use std::future::Future;
 use std::time::Duration;
 
 pub mod prelude {
-    pub use crate::{AppMcp, McpCtx, McpServer, McpTool, ToolAnswer, Toolbox};
+    pub use crate::{AddedServer, AppMcp, McpCtx, McpServer, McpTool, Server, ToolAnswer, Toolbox};
 }
 
 /// The largest response of a server.
@@ -118,7 +121,7 @@ impl McpServer {
     }
 
     /// The longest time for one request, until its answer is complete. 60 seconds if not set, and at most
-    /// [`MAX_FETCH_TIMEOUT`].
+    /// [`MAX_FETCH_TIMEOUT`](rondine::limits::MAX_FETCH_TIMEOUT).
     pub const fn timeout(mut self, d: Duration) -> Self {
         self.timeout = d;
         self
@@ -137,19 +140,7 @@ impl McpServer {
     }
 
     fn check(&self) -> Result<()> {
-        let ok = self.name.len() <= 24 && self.name.starts_with(|c: char| c.is_ascii_lowercase()) && self.name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-');
-        if !ok {
-            return Err(Error::invalid("the name must be up to 24 characters of [a-z0-9-] and start with a letter"));
-        }
-        if let Some((Some(header), _)) = self.key {
-            let h = HeaderName::from_bytes(header.as_bytes()).map_err(|_| Error::invalid(format!("`{header}` is not a header")))?;
-            if h.as_str().starts_with("mcp-") || ["accept", "content-type", "host", "content-length"].contains(&h.as_str()) {
-                return Err(Error::invalid(format!("the key can't be in the header `{header}`")));
-            }
-        }
-        if self.timeout.is_zero() || self.timeout > MAX_FETCH_TIMEOUT {
-            return Err(Error::invalid(format!("the timeout must be between 1 ms and {} s", MAX_FETCH_TIMEOUT.as_secs())));
-        }
+        server::check_parts(self.name, self.key.and_then(|(h, _)| h), self.timeout)?;
         check_url(self.url)
     }
 }
@@ -177,7 +168,7 @@ pub(crate) fn check_url(url: &str) -> Result<()> {
 /// `App::new("helper").mcp([GITHUB])`.
 pub trait AppMcp {
     /// Registers all MCP servers of the app, in one call. Declares a variable for each one and their secrets, and
-    /// adds the table `mcp-tools`.
+    /// adds the table `mcp-tools`. An app that only has servers of [`AddedServer`] passes `[]`.
     ///
     /// # Panics
     /// If a server is not valid, or two have the same name.
@@ -202,19 +193,20 @@ impl AppMcp for App {
     }
 }
 
-/// `ctx.mcp(GITHUB)` and `ctx.toolbox([GITHUB])`.
+/// `ctx.mcp(GITHUB)` and `ctx.toolbox([GITHUB])`. Both take constants and [`AddedServer`]s.
 pub trait McpCtx {
     /// The tools of one server, for the app itself. Nothing is sent yet.
-    fn mcp(&self, server: McpServer) -> Client;
-    /// The tools of these servers, for a language model. Fails if one of them can't be reached.
-    fn toolbox(&self, servers: impl IntoIterator<Item = McpServer>) -> impl Future<Output = Result<Toolbox>> + Send;
+    fn mcp(&self, server: impl Into<Server>) -> Client;
+    /// The tools of these servers, for a language model. Fails if one of them can't be reached, or if two different
+    /// ones have the same name.
+    fn toolbox<S: Into<Server>>(&self, servers: impl IntoIterator<Item = S>) -> impl Future<Output = Result<Toolbox>> + Send;
 }
 
 impl McpCtx for Ctx {
-    fn mcp(&self, server: McpServer) -> Client {
-        Client::new(self.clone(), server)
+    fn mcp(&self, server: impl Into<Server>) -> Client {
+        Client::new(self.clone(), server.into())
     }
-    fn toolbox(&self, servers: impl IntoIterator<Item = McpServer>) -> impl Future<Output = Result<Toolbox>> + Send {
+    fn toolbox<S: Into<Server>>(&self, servers: impl IntoIterator<Item = S>) -> impl Future<Output = Result<Toolbox>> + Send {
         let clients: Vec<Client> = servers.into_iter().map(|s| self.mcp(s)).collect();
         Toolbox::new(clients)
     }

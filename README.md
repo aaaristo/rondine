@@ -464,7 +464,8 @@ dead-letter queue. A few things to know:
 - `table.get_many(&keys)`: up to 100 documents in one call, in order.
 - `bucket.head(key)`, `bucket.get_range(key, 0..4096)`, `bucket.get_last(key, 1024)`; presigned
   GETs honour `Range` too.
-- `ctx.fetch(Method::POST, url).json(&body).await?`: outbound HTTP that also works on Workers.
+- `ctx.fetch(Method::POST, url).json(&body).await?`: outbound HTTP that also works on Workers. Add `.public_only()` if
+  a user entered the address, so that it can't lead into the cloud's own network.
   In tests, `LocalRuntime::builder(app).fetch_handler(..)` answers instead of the network.
 - `Env::new().allow_origins(["https://app.acme.com"])` in the deploy crate: lets a website call the
   API from a browser (CORS) and use presigned URLs, on every target.
@@ -1089,6 +1090,10 @@ let (answer, turns) = ask.run(10, |call| tools.run(call)).await?;
 - It is a client for servers with an HTTP address, in the current version of MCP and the older ones. The app signs in with its own
   key; access for each user is [designed](docs/design/mcp.md#access-per-user), but not built.
 - The list of tools is kept in a table, for as long as the server allows. `ctx.mcp(GITHUB).refresh()` asks again.
+- If your customers bring their own servers, the address and the key are data:
+  `ctx.mcp(AddedServer::new(&c.customer, &c.name, &c.url).key(&c.key))`, with the key in an
+  [encrypted field](#encrypted-fields). Such an address must use HTTPS and be on the public internet, also after its name
+  is resolved. On Cloudflare that last check isn't possible.
 - With more than 30 tools, the model gets two instead: `find_tools`, a search by words, and `call_tool`.
 - An environment can have another address: `Env::new().var("MCP_GITHUB", "https://..").secret("GITHUB_TOKEN")`.
 - What a server sends is untrusted. Rondine limits its size and removes hidden characters, but text can still contain

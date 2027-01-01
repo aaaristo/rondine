@@ -34,6 +34,7 @@ fn busy_request(ms: u64) -> FetchRequest {
         follow_redirects: false,
         service: None,
         confidential: false,
+        public_only: false,
     }
 }
 

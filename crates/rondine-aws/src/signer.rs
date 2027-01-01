@@ -80,7 +80,7 @@ mod tests {
     #[test]
     fn requests_are_signed() {
         let headers = HeaderMap::from_iter([(rondine::http::header::CONTENT_TYPE, HeaderValue::from_static("application/json"))]);
-        let req = FetchRequest { method: Method::POST, url: "/openai/v1/chat/completions".into(), headers, body: "{}".into(), timeout: Duration::from_secs(1), follow_redirects: true, service: None, confidential: false };
+        let req = FetchRequest { method: Method::POST, url: "/openai/v1/chat/completions".into(), headers, body: "{}".into(), timeout: Duration::from_secs(1), follow_redirects: true, service: None, confidential: false, public_only: false };
         let credentials = aws_credential_types::Credentials::new("AKID", "secret", Some("session".into()), None, "test");
         let at = |s| signed(req.clone(), ("bedrock", "https://bedrock-runtime.eu-north-1.amazonaws.com"), "eu-north-1", credentials.clone(), SystemTime::UNIX_EPOCH + Duration::from_secs(s)).unwrap();
         let first = at(1_800_000_000);

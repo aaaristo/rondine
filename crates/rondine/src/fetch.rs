@@ -58,6 +58,16 @@ pub struct FetchRequest {
     pub service: Option<&'static str>,
     /// Nothing of its contents is logged, even while contents are.
     pub confidential: bool,
+    /// The address comes from a user, so it must be on the public internet, also after its name is resolved. Redirects
+    /// aren't followed then. Adapters call [`FetchRequest::check_address`] first.
+    pub public_only: bool,
+}
+
+impl FetchRequest {
+    /// Refuses an address that isn't allowed, as far as that can be seen without resolving its name.
+    pub fn check_address(&self) -> Result<()> {
+        if self.public_only { crate::public_address::check_url(&self.url) } else { Ok(()) }
+    }
 }
 
 /// A response to [`Ctx::fetch`](crate::Ctx::fetch), fully buffered.
@@ -175,7 +185,7 @@ pub struct Fetch {
 
 impl Fetch {
     pub(crate) fn new(platform: Arc<dyn Platform>, method: Method, url: impl Into<String>) -> Self {
-        let req = FetchRequest { method, url: url.into(), headers: HeaderMap::new(), body: Bytes::new(), timeout: DEFAULT_FETCH_TIMEOUT, follow_redirects: true, service: None, confidential: false };
+        let req = FetchRequest { method, url: url.into(), headers: HeaderMap::new(), body: Bytes::new(), timeout: DEFAULT_FETCH_TIMEOUT, follow_redirects: true, service: None, confidential: false, public_only: false };
         Fetch { platform, req, error: None, service: None }
     }
 
@@ -217,6 +227,16 @@ impl Fetch {
     /// contents for a while. A redirect isn't followed, because it would take a key in a header along.
     pub fn confidential(mut self) -> Self {
         self.req.confidential = true;
+        self.req.follow_redirects = false;
+        self
+    }
+
+    /// For an address that a user entered, such as a webhook: it has to start with `https://` and be on the public
+    /// internet. Anything else is `Invalid`, so that nobody can reach into the cloud's own network. Redirects aren't followed.
+    ///
+    /// What the name leads to is checked too, except on Cloudflare, where a Worker can't see it.
+    pub fn public_only(mut self) -> Self {
+        self.req.public_only = true;
         self.req.follow_redirects = false;
         self
     }

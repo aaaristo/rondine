@@ -342,6 +342,7 @@ mod tests {
             follow_redirects: false,
             service: None,
             confidential: false,
+            public_only: false,
         };
         let by_key = format!("key:rondine-call-billing@{}", called_app("x-functions-key: k-new").await);
         assert_eq!(p.call(&by_key, req()).await.unwrap().status, 200);
