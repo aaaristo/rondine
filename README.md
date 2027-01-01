@@ -5,7 +5,9 @@
 
 # Rondine
 
-**Write a backend once in Rust. Run it on AWS, Azure, Google Cloud, Cloudflare or your laptop.**
+**Backends your agent can build once, and any cloud can run.**
+
+Write a backend once in Rust. Run it on AWS, Azure, Google Cloud, Cloudflare or your laptop.
 
 Serverless is simple until you need to know how each cloud does it. Rondine gives you one set of building blocks
 with the same behaviour and the same limits everywhere, so you learn it once. Where clouds really differ, it tells
@@ -210,7 +212,7 @@ aws::target("aws").account("123456789012").region("eu-west-1").domain("app.examp
 gcp::target("gcp").project("my-project").region("europe-west1").domain("app.example.com").behind_cloudflare()
 ```
 
-**This is new.** It was tested on real accounts on Azure, Google Cloud and Cloudflare, but not yet on AWS. The
+**This is new.** It was tested on real accounts on all four clouds. The
 [design](https://github.com/aaaristo/rondine/blob/main/docs/design/custom-domains.md) lists what still has to be tested,
 and the prices.
 
@@ -231,6 +233,8 @@ and the prices.
   calls from your other Rondine apps: let them use the domain, with `callee_url`.
 - **Slow answers:** an answer must start within 120 seconds on AWS, and within 100 on Cloudflare or behind it, also for
   endpoints with a longer `timeout`. Send a stream, or start a job.
+- **AWS login:** ACM refuses a certificate to credentials from `aws login`, even for an administrator. To set up a domain, use
+  a profile with a role that you assume.
 - **Cloudflare login:** Rondine finds the account by the zone. If you use `cf`, add `.cloudflare_account("…")`.
 
 ### Production data
