@@ -194,7 +194,7 @@ pub mod tests {
 
     #[test]
     fn calls_inside_the_project_are_connected() {
-        let d = json!({ "protocol": 9, "errors": [], "apps": [
+        let d = json!({ "protocol": 10, "errors": [], "apps": [
             app("shop", &["billing", "mail", "payroll"], json!({ "mail": { "env": "prod" } })), app("billing", &[], json!({})), app("mail", &["shop"], json!({})),
         ] });
         let p = project(&["shop", "billing", "mail"]);

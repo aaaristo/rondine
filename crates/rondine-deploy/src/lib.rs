@@ -34,7 +34,7 @@ pub mod providers;
 mod topology;
 
 pub use check::check;
-pub use describe::{describe, describe_project, Answer, AppDescribe, Describe, ProjectDescribe, PROJECT_PROTOCOL_VERSION, PROTOCOL_VERSION};
+pub use describe::{describe, describe_project, Answer, AppDescribe, Describe, ProjectDescribe, PROTOCOL_VERSION};
 pub use extension::{Extension, ExtensionCtx, ExtensionResult, Place, Step};
 pub use project::{AppSettings, Project, ProjectApp, Settings};
 pub use providers::{aws, azure, cloudflare, gcp, local};

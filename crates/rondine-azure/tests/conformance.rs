@@ -89,6 +89,9 @@ struct Azure {
 
 #[async_trait]
 impl Harness for Azure {
+    fn cloud(&self) -> Option<rondine::app::Cloud> {
+        Some(rondine::app::Cloud::Azure)
+    }
     fn ctx(&self) -> Ctx {
         self.handler.ctx.clone()
     }
@@ -194,7 +197,7 @@ async fn platform(env: &Env, app: &App, own_url: &str, outside: &str) -> AzurePl
     let app_vars = app
         .var_descriptors()
         .iter()
-        .filter_map(|v| Some((v.name.to_owned(), v.default?.to_owned())))
+        .filter_map(|v| Some((v.name.to_owned(), v.default_on(Some(rondine::app::Cloud::Azure))?.to_owned())))
         .chain([
             (rondine::cors::ALLOWED_ORIGINS_VAR.to_owned(), rondine_conformance::ALLOWED_ORIGIN.to_owned()),
             (rondine::sign_in::SIGN_IN_VAR.to_owned(), rondine_conformance::sign_in_setting(outside)),

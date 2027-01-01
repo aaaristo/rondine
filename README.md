@@ -646,6 +646,17 @@ An app can differ from the environments. The narrowest setting wins:
 Variables and secrets of an environment go to the apps that declare them. Domains and `.assets(..)` belong to one app, so they are set on
 the app. `.always_on(1)` on a target counts for each app. If the crate isn't named like the app, add `.package("acme-billing")`.
 
+An app that you publish for other projects can bring defaults for single clouds, so that nobody else has to know their limits:
+
+```rust
+use rondine::app::Cloud;
+
+App::new("search").var_or("GROUP_MB", "300").var_on(Cloud::Cloudflare, "GROUP_MB", "32")
+```
+
+What an environment, a target or `.set_var(..)` says wins. Local targets and tests use `var_or`. `rondine describe` shows the value on each
+target and where it comes from. In your own project, set such differences in the deploy crate: `cloudflare::target(..).var("GROUP_MB", "32")`.
+
 If shop calls billing [on behalf of a user](#on-behalf-of-a-user), each app needs its own audience: `shop::app().sign_in(oidc(..).audience("shop-api").exchange(..))`
 and `billing::app().private().sign_in(oidc(..).audience("billing-api"))`. Use `.in_env(..)` to leave out `dev`, which has test users.
 

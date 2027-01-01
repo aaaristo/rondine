@@ -19,6 +19,8 @@ pub(super) async fn config_and_secrets(h: Arc<dyn Harness>) -> R {
     let ctx = h.ctx();
     let greeting = ctx.var("RN_GREETING");
     ensure!(greeting.as_deref() == Some("hello"), "variable default not applied: {greeting:?}");
+    let (cloud, expected) = (ctx.var("RN_CLOUD"), h.cloud().map_or("none", |c| c.name()));
+    ensure!(cloud.as_deref() == Some(expected), "the default for the cloud isn't applied: {cloud:?} instead of {expected}");
     let token = ctx.secret(SECRET_NAME).await.map_err(e2s)?;
     ensure!(token == SECRET_VALUE, "secret has the wrong value");
     // a missing secret is a misconfiguration: an internal error (a 500 for clients), not a 404

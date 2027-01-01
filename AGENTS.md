@@ -15,7 +15,8 @@ the last section too.
    `ctx.secret()`. Don't use the system clock, random numbers, threads, environment variables, the
    filesystem or global state: they break tests or some targets.
 4. Message, change, upload and schedule handlers can run more than once. Make them idempotent.
-5. Where the app runs belongs in the deploy crate. Provider names never appear in the app crate.
+5. Where the app runs belongs in the deploy crate. Provider names never appear in the app crate (one exception: `.var_on(..)`, see
+   Configuration).
 6. Never put a secret value in code. Declare its name with `.secret("NAME")`.
 7. Don't run `rondine up`, `rondine down` or `rondine secret set` unless the user asks: they change
    real cloud accounts. `rondine down --delete-data` destroys data.
@@ -458,7 +459,8 @@ writes a large file with `ctx.bucket::<Exports>().writer(key)`, `write(..)` and 
 **Configuration:** `.var("NAME")`, `.var_or("NAME", "default")` and `.secret("NAME")` on `App`; read
 them with `ctx.var("NAME")` and `ctx.secret("NAME").await?`. Every environment in the deploy crate
 must provide them: `Env::new().var("NAME", "value").secret("NAME")`. In tests, use `.var(..)` and
-`.secret(..)` on the `LocalRuntime` builder.
+`.secret(..)` on the `LocalRuntime` builder. Only in an app that is published for other projects to deploy:
+`.var_or("GROUP_MB", "300").var_on(rondine::app::Cloud::Cloudflare, "GROUP_MB", "32")` gives one cloud another default.
 
 **User sign-in:** an endpoint that takes `user: User` answers 401 without a valid token; `Option<User>` is `None` without
 a token, and still a 401 for an invalid one. `user.id()` is the ID to store, `user.claim::<String>("email")` reads another claim.

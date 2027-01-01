@@ -47,6 +47,9 @@ struct Gcp {
 
 #[async_trait]
 impl Harness for Gcp {
+    fn cloud(&self) -> Option<rondine::app::Cloud> {
+        Some(rondine::app::Cloud::Gcp)
+    }
     fn ctx(&self) -> Ctx {
         self.service.ctx().clone()
     }

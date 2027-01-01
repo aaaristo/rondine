@@ -85,7 +85,7 @@ fn fake_release(p: &TestProject) -> String {
     let out = p.run(&["describe", "--json"]);
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     let d: Value = serde_json::from_slice(&out.stdout).unwrap();
-    assert_eq!(d["protocol"], 9);
+    assert_eq!(d["protocol"], 10);
     let pretty = |v: &Value| serde_json::to_string_pretty(v).unwrap();
     let mut ids = serde_json::Map::new();
     let mut files = Vec::new();

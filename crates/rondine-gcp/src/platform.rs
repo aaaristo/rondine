@@ -79,7 +79,7 @@ impl GcpPlatform {
     /// declared variable, so this matters for tests and hand-made deployments).
     pub fn with_var_defaults(mut self, vars: &[VarDescriptor]) -> Self {
         for v in vars {
-            if let Some(d) = v.default {
+            if let Some(d) = v.default_on(Some(rondine::app::Cloud::Gcp)) {
                 self.var_defaults.insert(v.name.to_owned(), d.to_owned());
             }
         }
