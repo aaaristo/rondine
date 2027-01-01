@@ -1,10 +1,11 @@
 //! SQS queues and their dead-letter queues.
 
+use super::leftovers::Leftovers;
 use super::spec::{ManifestSpec, Names, TargetSpec};
 use super::target::{check_owner, step, Change, Clients, Step};
 use super::{err, Tags, QUEUE_VISIBILITY_SECS};
 use rondine::{Error, Result};
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, HashMap};
 
 /// An SQS queue plus its dead-letter queue (`<name>-dlq`), redriving after `max_attempts`.
 /// Returns the queue URL.
@@ -106,27 +107,13 @@ pub(super) async fn plan(c: &Clients, t: &TargetSpec, m: &ManifestSpec, n: &Name
     Ok(queue_urls)
 }
 
-pub(super) async fn plan_orphans(c: &Clients, m: &ManifestSpec, n: &Names, prefix: &str, steps: &mut Vec<Step>) -> Result<()> {
-    let declared_queues: BTreeSet<String> =
-        m.queues.iter().flat_map(|q| [n.queue(&q.name), format!("{}-dlq", n.queue(&q.name))]).collect();
-    let listed = c.sqs.list_queues().queue_name_prefix(prefix).send().await.map_err(err("ListQueues"))?;
-    for url in listed.queue_urls() {
-        let name = url.rsplit('/').next().unwrap_or_default();
-        if !declared_queues.contains(name) {
-            steps.push(step("queue", "no longer declared", name, Change::Orphan));
-        }
-    }
-    Ok(())
-}
-
-pub(super) async fn delete(c: &Clients, t: &TargetSpec, m: &ManifestSpec, n: &Names, log: &(dyn Fn(String) + Sync)) -> Result<()> {
-    for q in &m.queues {
-        for name in [n.queue(&q.name), format!("{}-dlq", n.queue(&q.name))] {
-            if let Some(url) = existing_queue_url(c, &name).await? {
-                check_owner("queue", &name, &queue_tags(c, &url).await?, t)?;
-                c.sqs.delete_queue().queue_url(url).send().await.map_err(err("DeleteQueue"))?;
-                log(format!("queue {name} (messages deleted)"));
-            }
+pub(super) async fn delete(c: &Clients, t: &TargetSpec, m: &ManifestSpec, n: &Names, left: &Leftovers, log: &(dyn Fn(String) + Sync)) -> Result<()> {
+    let declared = m.queues.iter().flat_map(|q| [n.queue(&q.name), format!("{}-dlq", n.queue(&q.name))]);
+    for name in declared.chain(left.of("queue")) {
+        if let Some(url) = existing_queue_url(c, &name).await? {
+            check_owner("queue", &name, &queue_tags(c, &url).await?, t)?;
+            c.sqs.delete_queue().queue_url(url).send().await.map_err(err("DeleteQueue"))?;
+            log(format!("queue {name} (messages deleted)"));
         }
     }
     Ok(())

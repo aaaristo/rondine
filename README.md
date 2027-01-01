@@ -150,9 +150,10 @@ Then run `rondine login test`, `rondine preview test` and `rondine up test`.
 
 Deploying reads the target account and applies only the differences. There is no state
 file: deterministic names and `rondine:*` tags on every resource are the state. The
-binaries are compiled for Linux in a container (arm64 for Lambda, amd64 for Azure
-Functions and Cloud Run), so Docker is needed for `preview` and `up`; Cloudflare Workers
-are built natively to WASM with tools installed under `.rondine/tools`, and need Docker only for long jobs. Sign-in uses
+binaries are compiled for Linux (arm64 for Lambda, amd64 for Azure Functions and Cloud Run) on your computer, without
+Docker. For this, `rondine` installs a Rust version of its own choice with `rustup`, and downloads Zig, which compiles
+and links C and C++, into your cache folder. Cloudflare Workers are built to WASM with tools installed under
+`.rondine/tools`. Sign-in uses
 each provider's own tool (`aws login` or `aws sso login`, `az login`, `gcloud auth login`, `cf auth login`).
 
 For Cloudflare, `rondine login` installs its CLI `cf` under `.rondine/tools`. Each command then has `cf` create an
@@ -160,6 +161,10 @@ API token for the target's account, with only the permissions Rondine needs, and
 after an hour in any case. When you sign in to `cf`, turn on the permission to create account API tokens; your role
 must be Super Administrator or have the API Token Provisioning capability. Without that, or with Node.js older than 22.19, Rondine uses a Wrangler login, which can't read stored
 logs for `rondine logs`. In CI, set `CLOUDFLARE_API_TOKEN`, which always comes first.
+
+Some variables for special cases: `RONDINE_BUILD_RUST=1.101.0` takes another Rust version, `RONDINE_CACHE_DIR` another
+folder for Zig. `RONDINE_BUILD=docker` builds in a container, for dependencies that need tools or libraries your computer
+doesn't have; `RONDINE_BUILD_IMAGE` names your own image for it. Docker is also used where Rust isn't from `rustup`.
 
 ### Build once, deploy the same release everywhere
 
@@ -238,6 +243,12 @@ and the prices.
 - **AWS login:** ACM refuses a certificate to credentials from `aws login`, even for an administrator. To set up a domain, use
   a profile with a role that you assume.
 - **Cloudflare login:** Rondine finds the account by the zone. If you use `cf`, add `.cloudflare_account("…")`.
+
+### Deleting the data
+
+`rondine down <env> --delete-data` also deletes tables, buckets, queues and secrets that an earlier version of the app
+declared, and names them before it asks. On Cloudflare, and for collections in a Firestore database that apps share, a
+name alone doesn't prove whose data it is: there it only lists them, and you delete them yourself.
 
 ### Production data
 
@@ -649,6 +660,10 @@ An app can differ from the environments. The narrowest setting wins:
 Variables and secrets of an environment go to the apps that declare them. Domains and `.assets(..)` belong to one app, so they are set on
 the app. `.always_on(1)` on a target counts for each app. If the crate isn't named like the app, add `.package("acme-billing")`.
 
+An app can also come from crates.io or git, as a normal dependency of the deploy crate: `cargo add gheppio` and
+`.app(gheppio::app().private())`. It has to use the same version of Rondine as your project. Read whether it checks who calls it:
+with `.private()` only your other apps can.
+
 An app that you publish for other projects can bring defaults for single clouds, so that nobody else has to know their limits:
 
 ```rust
@@ -757,10 +772,14 @@ sends them to one you already have, and `.no_logs()` keeps none.
 
 | | Logs are kept | Change it with |
 |---|---|---|
-| AWS | forever | `aws::target("aws").keep_logs(30.days())` |
-| Azure | 90 days | `azure::target("azure-eu").keep_logs(30.days())` |
-| Google Cloud | 30 days | the `_Default` log bucket, for the whole project |
+| AWS | 7 days | `aws::target("aws").keep_logs(30.days())` |
+| Azure | 7 days | `azure::target("azure-eu").keep_logs(30.days())` |
+| Google Cloud | 7 days, all logs of the project | `gcp::target("gcp").keep_logs(30.days())` |
 | Cloudflare | up to 7 days | |
+
+Until 0.0.17, AWS kept logs forever, Azure for 90 days and Google Cloud for 30. The next `rondine up` shortens that, which deletes older
+logs; set `.keep_logs(..)` first if you need them. Google Cloud has one period for the whole project, so this also
+applies to the logs of other programs there. Without `.keep_logs(..)`, Rondine changes it only if it is Google's own 30 days.
 
 `rondine down` leaves the logs on AWS and Azure; `--delete-data` deletes them too.
 
@@ -1242,7 +1261,9 @@ let (answer, turns) = ask.run(10, |call| tools.run(call)).await?;
 - An environment can have another address: `Env::new().var("MCP_GITHUB", "https://..").secret("GITHUB_TOKEN")`.
 - What a server sends is untrusted. Rondine limits its size and removes hidden characters, but text can still contain
   instructions for the model. Give a model only the tools it needs with `keep`, and ask a person before a tool changes
-  something: `tools.wanted(&call)` says which one a call is for.
+  something: `tools.wanted(&call)` says which one a call is for. If the server changes a tool after that, `tools.run` is a
+  `Conflict` instead of running the new one. Without a model, `call_exactly(&tool, input)` does the same with a tool that
+  you got from `tools()`; `call("name", input)` takes the tool as it is now.
 - A call is never repeated on its own, because only you know whether that is safe.
 - In tests, play the server with `rondine_mcp::testing`:
   `.fetch_handler_at("https://desk.example/mcp", server([tool("get_ticket", |input| Ok(json!({ "id": input["id"] })))]))`. An `Err` is a
@@ -1355,18 +1376,18 @@ When an app needs something Rondine doesn't set up, add it yourself in the deplo
 extension is part of `rondine preview`, `up` and `down`:
 
 ```rust
-impl Extension for LogRetention {
-    fn name(&self) -> &str { "log-retention" }
+impl Extension for ErrorAlarm {
+    fn name(&self) -> &str { "error-alarm" }
     fn plan(&self, cx: &ExtensionCtx) -> ExtensionResult<Vec<Step>> { /* what would change */ }
     fn apply(&self, cx: &ExtensionCtx) -> ExtensionResult<()> { /* create or update it */ }
     fn down(&self, cx: &ExtensionCtx, delete_data: bool) -> ExtensionResult<()> { /* remove it */ }
 }
 
-aws::target("aws").account("..").region("eu-north-1").extension(LogRetention::days(30))
+aws::target("aws").account("..").region("eu-north-1").extension(ErrorAlarm::over(5))
 ```
 
 `cx` knows the real names (`cx.table::<Order>()?`, `cx.function()?`) and runs `aws`, `az` or `gcloud`
-for the right account and region: `cx.cloud(&["logs", "describe-log-groups"])?`. `fn vars` gives the
+for the right account and region: `cx.cloud(&["cloudwatch", "describe-alarms"])?`. `fn vars` gives the
 app values it reads with `ctx.var(..)`. The complete example is in
 [`extensions.rs`](https://github.com/aaaristo/rondine/blob/main/examples/orders-deploy/src/extensions.rs).
 

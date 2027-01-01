@@ -170,7 +170,7 @@ pub mod tests {
     use crate::project::{Package, Source};
 
     pub fn project(packages: &[&str]) -> Project {
-        let packages: Vec<Package> = packages.iter().map(|n| Package { name: n.to_string(), dir: format!("/w/{n}").into() }).collect();
+        let packages: Vec<Package> = packages.iter().map(|n| Package { name: n.to_string(), dir: format!("/w/{n}").into(), ..Default::default() }).collect();
         Project::for_tests("/w".into(), packages, Source::Registry("1".into()))
     }
 

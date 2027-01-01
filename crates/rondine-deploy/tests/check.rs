@@ -239,6 +239,8 @@ fn logs_are_kept_as_long_as_the_cloud_can() {
     assert_eq!(errs(30, |t| t), "");
     let bad = errs(31, |t| t);
     assert!(bad.contains("keeps logs for 31 days, but target `aws-eu` (aws) offers [1, 3,") && !bad.contains("azure-eu"), "{bad}");
+    let gcp = Env::new().target(gcp::target("gcp-us").project("p").region("us-central1").keep_logs(std::time::Duration::from_secs(0)));
+    assert!(check(&app.manifest(), &Environments::new().env("prod", gcp)).join("\n").contains("offers 1 to 3650 days"));
     assert!(errs(3, |t| t).contains("target `azure-eu` (azure) offers 4 to 730 days"));
     assert!(errs(30, |t| t.no_logs()).contains("`keep_logs` only works with"));
 }
