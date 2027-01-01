@@ -405,10 +405,15 @@ models, ask the user.
   `answer.tool_calls()` are the calls; answer all of them in one `Turn::results([call.result("..")])`, after the turn of the answer.
 - An answer can take minutes, longer than a handler may: use `.stream()`, an endpoint with a `timeout`, or a step of a workflow.
 - What a model writes is untrusted, as is everything it read. Check its choices in code before something changes.
-- Tests never need a model or a key: `LocalRuntime::builder(app()).secret("MODEL_KEY", "test").fetch_handler(testing::answers([Say::text("Hello!")]))`
-  with `use rondine_models::testing::{self, Say}`; `Say::tool("find_order", json!({..}))` is a wish for a tool. The answers come in order, whatever
-  was asked. If that isn't enough, write a handler that looks at `req.body` and returns `testing::answers([say])(req)`; it can also
-  answer other addresses, such as an MCP server.
+- If the app lets somebody choose a model, such as an admin for each role, don't write a list of models into the code:
+  `const TEAM: ModelList = ModelList::new("team", "").key("MODEL_KEY");` with `.model_list(TEAM)`. The environment fills it:
+  `.var("MODELS_TEAM", "strong = bedrock:<model>, open = openai:<model>@https://.. (OTHER_KEY)")`. Show `ctx.models(TEAM).list().await?`, store
+  `name()`, and use `ctx.model(ctx.models(TEAM).get(&name).await?)`, which is a `NotFound` once a deployment has taken the model out.
+- Tests never need a model or a key: `LocalRuntime::builder(app()).secret("MODEL_KEY", "test").fetch_handler(testing::model(|q| ..))` with
+  `use rondine_models::testing::{self, Say};`. `q` has `text()`, `results()` of tools, `system`, `turns`, `tools`, `schema` and `model`; return `Say::text("..")`,
+  `Say::json(&value)` or `Say::tool("find_order", json!({..}))`, with `.usage(input, output)` if tokens matter. Other addresses, such as an MCP
+  server or a webhook, get a handler each: `.fetch_handler_at("https://api.acme.com/", ..)`.
+- To try the app without a key: `.var("MODEL_ASSISTANT", "fake:any")` on the local environment. A line `/find_order {"id": 7}` in the question calls the tool.
 - Texts to vectors: `ctx.embed(MODEL, &texts)`. Vectors of different models can't be compared.
 
 **Code written by a model:** use the crate `rondine-sandbox` (`use rondine_sandbox::prelude::*;`), and never start Python or
