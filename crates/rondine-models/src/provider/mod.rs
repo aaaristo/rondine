@@ -3,10 +3,10 @@
 mod anthropic;
 mod openai;
 
-use crate::ask::{setting, Answer, Answers, Ask, Piece, Stop, Usage};
+use crate::ask::{Answer, Answers, Ask, Piece, Stop, Usage};
 use crate::sse::Reader;
 use crate::turn::{Part, Role, Turn};
-use crate::Model;
+use crate::AnyModel;
 use futures::StreamExt;
 use rondine::fetch::FetchStream;
 use rondine::http::{Method, StatusCode};
@@ -98,7 +98,7 @@ impl Setting {
         rest.split(['/', ':']).next().unwrap_or_default()
     }
 
-    fn name(&self) -> String {
+    pub(crate) fn name(&self) -> String {
         format!("{}:{}", self.service.unwrap_or(self.provider()), self.model)
     }
 }
@@ -139,7 +139,7 @@ struct Progress {
 }
 
 pub(crate) async fn stream(ask: Ask) -> Result<Answers> {
-    let setting = setting(&ask.ctx, ask.model)?;
+    let setting = ask.model.setting(&ask.ctx)?;
     if !ask.turns.last().is_some_and(|t| t.role == Role::User) {
         return Err(Error::invalid("a question to a model has to end with something the user says"));
     }
@@ -160,7 +160,7 @@ pub(crate) async fn stream(ask: Ask) -> Result<Answers> {
         body[name] = value.clone();
     }
     let started = ask.ctx.now();
-    let res = send(&ask.ctx, ask.model, &setting, path, &body, ask.pause).await?;
+    let res = send(&ask.ctx, &ask.model, &setting, path, &body, ask.pause).await?;
     let state = State { ctx: ask.ctx, model: setting.name(), res, reader: Reader::default(), assemble, progress: Progress::default(), ready: VecDeque::new(), over: false, started };
     Ok(futures::stream::unfold(state, |mut s| async move { s.next().await.map(|p| (p, s)) }).boxed())
 }
@@ -256,8 +256,8 @@ fn reason(e: &Value) -> String {
 }
 
 /// Sends the request until its answer starts, and turns an error status into an error.
-async fn send(ctx: &Ctx, model: Model, setting: &Setting, path: &str, body: &Value, pause: Duration) -> Result<FetchStream> {
-    let key = match model.key.filter(|_| setting.service.is_none()) {
+async fn send(ctx: &Ctx, model: &AnyModel, setting: &Setting, path: &str, body: &Value, pause: Duration) -> Result<FetchStream> {
+    let key = match model.key().filter(|_| setting.service.is_none()) {
         Some(name) => Some(ctx.secret(name).await?),
         None => None,
     };
@@ -325,8 +325,8 @@ fn one_by_one(setting: &Setting) -> Option<(String, &'static str)> {
     }
 }
 
-pub(crate) async fn embed(ctx: &Ctx, model: Model, texts: Vec<String>) -> Result<Vec<Vec<f32>>> {
-    let setting = setting(ctx, model)?;
+pub(crate) async fn embed(ctx: &Ctx, model: AnyModel, texts: Vec<String>) -> Result<Vec<Vec<f32>>> {
+    let setting = model.setting(ctx)?;
     if texts.is_empty() {
         return Ok(Vec::new());
     }
@@ -341,7 +341,7 @@ pub(crate) async fn embed(ctx: &Ctx, model: Model, texts: Vec<String>) -> Result
         if !known {
             return Err(Error::internal(format!("{}: on Bedrock, Rondine can only use Amazon's Titan text embedding models, not `{}`", model.var(), setting.model)));
         }
-        let setting = &Setting { base: url, ..setting };
+        let (setting, model) = (&Setting { base: url, ..setting }, &model);
         let each = texts.into_iter().map(|text| async move {
             let body = if field == "content" { serde_json::json!({ "instances": [{ "content": text }] }) } else { serde_json::json!({ "inputText": text }) };
             let res = send(ctx, model, setting, "", &body, Duration::from_secs(60)).await?.collect().await?;
@@ -352,11 +352,11 @@ pub(crate) async fn embed(ctx: &Ctx, model: Model, texts: Vec<String>) -> Result
     }
     if setting.service == Some("workers-ai") {
         let body = serde_json::json!({ "text": texts });
-        let res = send(ctx, model, &setting, "", &body, Duration::from_secs(60)).await?.collect().await?;
+        let res = send(ctx, &model, &setting, "", &body, Duration::from_secs(60)).await?.collect().await?;
         return openai::plain_vectors(&res.body, texts.len()).map_err(|why| Error::unavailable(format!("{}: {why}", setting.name())));
     }
     let body = serde_json::json!({ "model": setting.model, "input": texts, "encoding_format": "float" });
-    let res = send(ctx, model, &setting, "/embeddings", &body, Duration::from_secs(60)).await?.collect().await?;
+    let res = send(ctx, &model, &setting, "/embeddings", &body, Duration::from_secs(60)).await?.collect().await?;
     openai::vectors(&res.body, texts.len()).map_err(|why| Error::unavailable(format!("{}: {why}", setting.name())))
 }
 

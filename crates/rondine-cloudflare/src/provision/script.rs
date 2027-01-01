@@ -234,7 +234,7 @@ fn uses_workers_ai(t: &TargetSpec, m: &ManifestSpec) -> bool {
     m.models.iter().any(|model| {
         let default = m.vars.iter().find(|v| v.name == model.var).and_then(|v| v.default.as_ref());
         let setting = t.vars.get(&model.var).or(default);
-        setting.and_then(|s| rondine::hosted::parse(s)).is_some_and(|h| h.service == "workers-ai")
+        setting.is_some_and(|s| rondine::hosted::chosen(s).any(|h| h.service == "workers-ai"))
     })
 }
 
