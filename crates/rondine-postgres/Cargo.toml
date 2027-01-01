@@ -1,0 +1,32 @@
+[package]
+name = "rondine-postgres"
+description = "Documents, change feed, queues and schedules for rondine in PostgreSQL"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+readme.workspace = true
+keywords = ["postgres", "queue", "outbox", "serverless"]
+categories = ["database"]
+rust-version.workspace = true
+
+[dependencies]
+rondine.workspace = true
+rondine-fetch = { workspace = true, features = ["server"] }
+async-trait.workspace = true
+bytes.workspace = true
+deadpool-postgres = { version = "0.15", features = ["rt_tokio_1"] }
+futures.workspace = true
+getrandom.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tokio.workspace = true
+tokio-postgres = "0.7.19"
+
+[dev-dependencies]
+rondine-conformance.workspace = true
+rondine-local.workspace = true
+http-body-util.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
+serde.workspace = true
