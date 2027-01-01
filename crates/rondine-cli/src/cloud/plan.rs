@@ -83,16 +83,21 @@ pub(super) fn print_plan(target: &str, plan: &PlanView) {
 pub(super) fn record_lines(records: &[Record]) -> Vec<String> {
     // the others are for names below the domain
     let Some(domain) = records.iter().min_by_key(|r| r.name.len()) else { return Vec::new() };
+    record_table(&format!("  dns records for {}:", domain.name), records)
+}
+
+pub(super) fn record_table(title: &str, records: &[Record]) -> Vec<String> {
     let value = |r: &Record| r.value.clone().unwrap_or_else(|| "known after `rondine up`".to_owned());
     let width = |f: &dyn Fn(&Record) -> usize| records.iter().map(f).max().unwrap_or(0);
     let (kind, name, values) = (width(&|r| r.kind.len()), width(&|r| r.name.len()), width(&|r| value(r).len()));
-    let mut out = vec![format!("  dns records for {}:", domain.name)];
+    let mut out = vec![title.to_owned()];
     for r in records {
         let state = match &r.state {
             RecordState::AddIt => "add it".to_owned(),
             RecordState::Added => "`rondine up` adds it".to_owned(),
             RecordState::Present => "there".to_owned(),
             RecordState::Conflict(other) => format!("the name has {other}; change it yourself"),
+            RecordState::Recommended => "recommended: add it".to_owned(),
         };
         out.push(format!("    {:<kind$}  {:<name$}  {:<values$}  {:<30}  {state}", r.kind, r.name, value(r), r.why));
     }

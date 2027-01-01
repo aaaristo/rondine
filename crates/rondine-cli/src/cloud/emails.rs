@@ -1,54 +1,112 @@
-//! What a person has to do before the emails of an environment arrive. `preview` and `up` say it.
+//! What a person still has to do before the emails of an environment arrive. `preview` and `up` look it up and say it;
+//! they never change a DNS record, Amazon SES or a setting of Cloudflare.
 
+use super::email_check::{check_domain, Findings, Unknown};
 use super::env::{target_var, Env};
-use rondine::email::{own_service, Setting};
+use super::plan::record_table;
+use rondine::email::{own_service, to_do, Sender, Setting, ToDo};
+use rondine_aws::provision::Clients;
+use rondine_cloudflare::provision::dns::Dns;
 use serde_json::Value;
+use std::collections::{BTreeMap, BTreeSet};
+use std::time::Duration;
 
-/// The lines to print; none if the app sends no emails.
-pub(super) fn to_do(manifest: &Value, env: &Env<'_>) -> Vec<String> {
-    let mut steps = Vec::new();
+/// How long all checks together can take.
+const LIMIT: Duration = Duration::from_secs(5);
+
+/// Amazon SES in one account and Region.
+pub(super) struct Ses<'a> {
+    pub(super) account: String,
+    pub(super) region: String,
+    pub(super) clients: &'a Clients,
+    /// The senders' addresses, because SES can know these as well as their domain.
+    pub(super) addresses: BTreeSet<String>,
+}
+
+/// Who sends emails from one domain.
+#[derive(Default)]
+pub(super) struct Sending<'a> {
+    pub(super) ses: Vec<Ses<'a>>,
+    pub(super) cloudflare: bool,
+    /// Some targets send by Cloudflare's API, with a token.
+    pub(super) token: bool,
+}
+
+/// A target, as far as its emails need it.
+pub(super) struct Target<'a> {
+    pub(super) t: &'a Value,
+    pub(super) account: &'a str,
+    /// The clients and the Region, on AWS.
+    pub(super) aws: Option<(&'a Clients, &'a str)>,
+}
+
+/// Each sender's domain once, whatever number of targets and mailers use it.
+fn sendings<'a>(manifest: &Value, env: &Env<'_>, targets: &[Target<'a>]) -> BTreeMap<String, Sending<'a>> {
+    let mut all: BTreeMap<String, Sending<'a>> = BTreeMap::new();
     for m in manifest["emails"].as_array().into_iter().flatten() {
         let var = m["var"].as_str().unwrap_or_default();
-        for t in &env.targets {
+        for Target { t, account, aws } in targets {
             // `describe` has already refused a missing or wrong one
             let setting = target_var(env, t, var).or(env.json["vars"][var].as_str()).and_then(|s| Setting::parse(s).ok());
-            let of = |k: &str| t[k].as_str().unwrap_or_default();
-            for step in setting.iter().flat_map(|s| s.to_do(own_service(of("provider")), of("region"))) {
-                if !steps.contains(&step) {
-                    steps.push(step);
+            let Some(from) = setting.and_then(|s| s.from) else { continue };
+            let sending = all.entry(from.domain().to_ascii_lowercase()).or_default();
+            match (Sender::of(own_service(t["provider"].as_str().unwrap_or_default())), aws) {
+                (Sender::Ses, Some((clients, region))) => {
+                    let at = sending.ses.iter().position(|s| s.account == *account && s.region == *region).unwrap_or_else(|| {
+                        sending.ses.push(Ses { account: (*account).to_owned(), region: (*region).to_owned(), clients, addresses: BTreeSet::new() });
+                        sending.ses.len() - 1
+                    });
+                    sending.ses[at].addresses.insert(from.email().to_owned());
+                }
+                (by, _) => {
+                    sending.cloudflare = true;
+                    sending.token |= by.needs_key();
                 }
             }
         }
     }
-    if steps.is_empty() {
-        return steps;
+    all
+}
+
+/// The lines to print; none if the app sends no emails.
+pub(super) async fn lines(manifest: &Value, env: &Env<'_>, targets: &[Target<'_>]) -> Vec<String> {
+    report(&sendings(manifest, env, targets), &Dns::new(LIMIT)).await
+}
+
+async fn report(all: &BTreeMap<String, Sending<'_>>, dns: &Dns) -> Vec<String> {
+    let found = futures::future::join_all(all.iter().map(|(domain, s)| check_domain(domain, s, dns))).await;
+    let mut out = Vec::new();
+    for ((domain, _), f) in all.iter().zip(found) {
+        out.extend(block(domain, f));
     }
-    let first = "\nemails only arrive after a person has done this once (Rondine can't see whether it is done):".to_owned();
-    std::iter::once(first).chain(steps.into_iter().map(|s| format!("  ! {s}"))).collect()
+    // neither DNS nor a permission that `preview` has today shows these
+    let unseen = |token: bool| to_do(if token { Sender::CloudflareApi } else { Sender::Cloudflare }, "", "").into_iter().filter(|(k, _)| matches!(k, ToDo::Plan | ToDo::Token));
+    if all.values().any(|s| s.cloudflare) {
+        out.push("\nemails also need this once (Rondine can't see whether it is done):".to_owned());
+        out.extend(unseen(all.values().any(|s| s.token)).map(|(_, step)| format!("  ! {step}")));
+    }
+    out
+}
+
+/// What is missing for one domain; nothing if all is fine.
+fn block(domain: &str, f: Findings) -> Vec<String> {
+    let mut out = Vec::new();
+    for step in f.steps {
+        out.push(format!("  ! {step}"));
+    }
+    if !f.records.is_empty() {
+        out.extend(record_table(&format!("  dns records for emails from {domain}:"), &f.records));
+    }
+    for Unknown { what, why, steps } in f.unknown {
+        out.push(format!("  ? could not check {what}: {why}"));
+        out.extend(steps.into_iter().map(|s| format!("    a person does this once: {s}")));
+    }
+    if !out.is_empty() {
+        out.insert(0, format!("\nemails from {domain}:"));
+    }
+    out
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use serde_json::json;
-
-    #[test]
-    fn every_step_once() {
-        let manifest = json!({ "emails": [{ "var": "EMAIL_RECEIPTS" }, { "var": "EMAIL_ALERTS" }] });
-        let (a, b) = (json!({ "name": "aws-eu", "provider": "aws", "region": "eu-west-1" }), json!({ "name": "edge", "provider": "cloudflare" }));
-        let json = json!({
-            "vars": { "EMAIL_RECEIPTS": "Acme <orders@acme.com>", "EMAIL_ALERTS": "alerts@acme.com" },
-            "extension_vars": { "edge": { "EMAIL_ALERTS": "alerts@mail.acme.com" } },
-        });
-        let env = Env { name: "prod".into(), production: true, targets: vec![&a, &b], leader: None, json: &json, local: false, root: Default::default() };
-        let lines = to_do(&manifest, &env);
-        assert_eq!(lines.len(), 6, "{lines:?}");
-        assert!(lines[1].contains("SES in eu-west-1, verify the domain `acme.com`") && lines[3].contains("in Cloudflare, onboard the domain `acme.com`") && lines[5].contains("`mail.acme.com`"), "{lines:?}");
-        let json = json!({ "vars": { "EMAIL_RECEIPTS": "orders@acme.com" } });
-        let (a, b) = (json!({ "name": "a", "provider": "aws", "region": "eu-west-1" }), json!({ "name": "b", "provider": "aws", "region": "us-east-1" }));
-        let env = Env { name: "prod".into(), production: true, targets: vec![&a, &b], leader: None, json: &json, local: false, root: Default::default() };
-        let lines = to_do(&manifest, &env);
-        assert!(lines.len() == 5 && lines[1].contains("SES in eu-west-1, verify") && lines[4].contains("SES in us-east-1, request"), "{lines:?}");
-        assert!(to_do(&json!({ "emails": [] }), &env).is_empty() && to_do(&json!({}), &env).is_empty());
-    }
-}
+#[path = "emails_tests.rs"]
+mod tests;
