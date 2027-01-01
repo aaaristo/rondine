@@ -109,6 +109,11 @@ pub(super) fn select<'a>(root: &std::path::Path, d: &'a Value, sel: &Selection) 
     Ok(Env { name, production: e["production"] == true, targets, leader, json: e, local, root: root.to_owned() })
 }
 
+/// A `Selection` that only names an environment.
+pub(super) fn only_env(name: &str) -> Selection {
+    Selection { app: None, env: Some(name.to_owned()), target: None }
+}
+
 /// What the target has instead of the environment's value.
 pub(super) fn target_var<'a>(env: &'a Env<'_>, t: &Value, var: &str) -> Option<&'a str> {
     env.json["extension_vars"][t["name"].as_str().unwrap_or_default()][var].as_str()

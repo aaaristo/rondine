@@ -1,7 +1,6 @@
 # Design: several apps in one project
 
-**Status:** proposal, 2027-01-01. Nothing here is built. Names in the code samples may change. Statements about the
-code refer to commit `3acb586`.
+**Status:** accepted on 2027-01-01, being built. Statements about today's code refer to commit `3acb586`.
 
 ## Summary
 
@@ -24,8 +23,8 @@ fn main() {
 - **`run(app(), environments())` stays** and takes the same path as today, down to the files and the protocol.
 - **There is still no state file.** After a failure, the cloud says what is done.
 
-**One decision is needed first:** on Google Cloud, apps in one project can read each other's tables today. See
-[Google Cloud](#google-cloud-one-database-for-all-apps).
+**Google Cloud needed a decision,** because apps in one of its projects can read each other's tables today. Each new app now gets a
+database of its own, unless it says `.shared_database()`. See [Google Cloud](#google-cloud-a-database-for-each-app).
 
 ## Settings of one app
 
@@ -94,27 +93,31 @@ or app registration on Azure, a service binding on Cloudflare.
 | Azure | A resource group, Cosmos DB account and identity per app | Yes |
 | Cloudflare | Bindings per Worker | Yes |
 | Local | A process and a data folder per app | Yes |
-| Google Cloud | Nothing: `roles/datastore.user` on the whole project | **No** |
+| Google Cloud | A Firestore database per app, unless it says `.shared_database()` | Yes, without it |
 
-### Google Cloud: one database for all apps
+### Google Cloud: a database for each app
 
-All apps of a Google Cloud project share the Firestore database `(default)`, and Firestore has no rights per
-collection. Every app could read every table. That is so today for separate apps too, but a project promises otherwise.
+Before this, all apps of a Google Cloud project shared the Firestore database `(default)`, and Firestore has no rights per
+collection: every app could read every table. In a project with several apps, a new app gets a Firestore database of its own,
+and its role gets [a condition for that database](https://firebase.google.com/docs/firestore/manage-databases).
 
-**Proposal:** in a project with several apps, a new app gets a Firestore database of its own, and its role gets
-[a condition for that database](https://firebase.google.com/docs/firestore/manage-databases).
+Only [one database per project has the free quota](https://firebase.google.com/docs/firestore/pricing). An app can stay in
+the shared one to use it:
 
-- An app that already has data in `(default)` stays there. Nothing is moved.
-- A label on the app's image repository says which database it uses. The label outlives `down`, so a later `up` finds
-  the data again. An existing repository without the label means `(default)`.
+```rust
+.app(billing::app().shared_database())
+```
+
+Apps that share `(default)` can read and change each other's tables there. They can't reach the database of an app that has its own,
+and that app can't reach theirs.
+
+- **Data never moves.** An app that is already deployed stays in the database it uses, whatever the code says. A label on its image repository
+  names it. The label outlives `down`, so a later `up` finds the data again. An existing repository without the label means `(default)`.
+- `.shared_database()` on an app that already has a database of its own is an error: its data would stay behind.
 - When an existing app joins a project, `preview` shows one change: its role is limited to `(default)`.
-- Two *existing* apps that both have data in `(default)` can't be separated without moving it. `preview` says so.
-- **Cost:** only [one database per project has the free quota](https://firebase.google.com/docs/firestore/pricing).
-  A Google Cloud project can have 100 databases.
-- **Bonus:** `restore` then copies only this app's tables.
-
-The alternatives: refuse several apps in one Google Cloud project, which contradicts "accounts once", or only document it, which
-breaks the promise.
+- A Google Cloud project can have 100 databases.
+- `restore` then copies only this app's tables, except for apps in the shared database.
+- A project with one app, and `run(app(), ..)`, stay as they are: `(default)`, and the role without a condition.
 
 ## `rondine start`
 
@@ -237,9 +240,3 @@ Still open then: where services are published, which older versions an adapter s
 
 Not testable without real accounts: that the clouds enforce the rights between two apps, groups on Azure, Google Cloud and Cloudflare, and the
 time in which a new right starts to work. Nothing is deployed to a real account without asking first.
-
-## To decide
-
-1. **Google Cloud:** a database of its own for each new app in a project, as proposed? It is the only way to keep "never access
-   to another one's tables" in one Google Cloud project, and costs the free quota for all but one app.
-2. **Settings of one app:** is the form with `.in_env(..)` and `.on_target(..)` right?

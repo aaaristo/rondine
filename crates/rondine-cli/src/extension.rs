@@ -37,7 +37,7 @@ pub fn run(p: &Project, phase: Phase, r: &Request<'_>) -> Result<Vec<Value>, Str
     std::fs::create_dir_all(&dir).map_err(io)?;
     let (request, response) = (dir.join("request.json"), dir.join("response.json"));
     let body = json!({
-        "env": r.env, "target": r.target, "delete_data": delete_data, "names": r.names,
+        "app": p.member, "env": r.env, "target": r.target, "delete_data": delete_data, "names": r.names,
         "url": r.url, "profile": r.profile, "endpoint": r.endpoint,
     });
     let result = std::fs::write(&request, body.to_string()).map_err(io).and_then(|()| {

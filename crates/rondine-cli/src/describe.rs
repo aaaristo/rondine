@@ -4,6 +4,8 @@ use std::process::{Command, Stdio};
 
 /// The newest protocol this CLI speaks; it also understands older ones.
 const PROTOCOL: u64 = 7;
+/// The one for projects with several apps. 8 is for something this CLI doesn't know.
+const PROJECT_PROTOCOL: u64 = 9;
 
 /// Builds the deploy crate and asks it to describe the app and its environments.
 pub fn describe(p: &Project) -> Result<Value, String> {
@@ -19,7 +21,7 @@ pub fn describe(p: &Project) -> Result<Value, String> {
     let d: Value = serde_json::from_slice(&out.stdout)
         .map_err(|e| format!("`{}` did not answer the describe request: {e}", p.deploy.name))?;
     match d["protocol"].as_u64() {
-        Some(1..=PROTOCOL) => Ok(d),
+        Some(1..=PROTOCOL | PROJECT_PROTOCOL) => Ok(d),
         other => Err(format!(
             "`{}` speaks protocol {other:?} but this CLI speaks {PROTOCOL}; align the rondine-deploy and CLI versions",
             p.deploy.name
@@ -31,12 +33,38 @@ fn count(v: &Value) -> usize {
     v.as_array().map_or(0, Vec::len)
 }
 
-pub fn run(p: &Project, json: bool) -> Result<(), String> {
-    let d = describe(p)?;
-    if json {
-        println!("{}", serde_json::to_string_pretty(&d).unwrap_or_default());
+pub fn run(p: &Project, json: bool, app: Option<&str>) -> Result<(), String> {
+    if json && app.is_none() {
+        println!("{}", serde_json::to_string_pretty(&describe(p)?).unwrap_or_default());
         return Ok(());
     }
+    let solution = crate::solution::read(p, app)?;
+    for (i, m) in solution.chosen().enumerate() {
+        if json {
+            println!("{}", serde_json::to_string_pretty(&m.d).unwrap_or_default());
+            return Ok(());
+        }
+        if i > 0 {
+            println!();
+        }
+        one(&m.p, &m.d);
+    }
+    for (app, called) in solution.unknown_calls() {
+        println!("\nnote: `{app}` calls `{called}`, which isn't an app of this project; if another project deploys it, that works too");
+    }
+    if solution.errors.is_empty() {
+        println!("\nno problems found");
+        Ok(())
+    } else {
+        println!("\nproblems:");
+        for e in &solution.errors {
+            println!("  - {e}");
+        }
+        Err(format!("{} problem(s) found", solution.errors.len()))
+    }
+}
+
+fn one(p: &Project, d: &Value) {
     let m = &d["manifest"];
     println!(
         "app `{}`: {} endpoints, {} tables, {} buckets, {} queues, {} schedules",
@@ -49,6 +77,10 @@ pub fn run(p: &Project, json: bool) -> Result<(), String> {
     );
     println!("  app crate:    {} ({})", p.app.name, p.app.dir.display());
     println!("  deploy crate: {} ({})", p.deploy.name, p.deploy.dir.display());
+    let calls = crate::solution::calls_of(m);
+    if p.member.is_some() && !calls.is_empty() {
+        println!("  calls:        {}", calls.join(", "));
+    }
     println!("\nenvironments:");
     let default = d["default_env"].as_str();
     for e in d["environments"].as_array().into_iter().flatten() {
@@ -122,16 +154,5 @@ pub fn run(p: &Project, json: bool) -> Result<(), String> {
             };
             println!("    replication: {mesh} ({what})");
         }
-    }
-    let errors = d["errors"].as_array().cloned().unwrap_or_default();
-    if errors.is_empty() {
-        println!("\nno problems found");
-        Ok(())
-    } else {
-        println!("\nproblems:");
-        for e in &errors {
-            println!("  - {}", e.as_str().unwrap_or("?"));
-        }
-        Err(format!("{} problem(s) found", errors.len()))
     }
 }

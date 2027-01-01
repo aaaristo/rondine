@@ -21,23 +21,28 @@
 //! }
 //! ```
 //!
+//! Several apps that run together are a [`Project`]: `run(Project::new().app(shop::app()).app(billing::app()), environments())`.
+//!
 //! The binary is driven by the `rondine` CLI through a hidden protocol
 //! (`<binary> __rondine describe`), so you never run it directly.
 
 mod check;
 mod describe;
 pub mod extension;
+mod project;
 pub mod providers;
 mod topology;
 
 pub use check::check;
-pub use describe::{describe, Describe, PROTOCOL_VERSION};
+pub use describe::{describe, describe_project, Answer, AppDescribe, Describe, ProjectDescribe, PROJECT_PROTOCOL_VERSION, PROTOCOL_VERSION};
 pub use extension::{Extension, ExtensionCtx, ExtensionResult, Place, Step};
+pub use project::{AppSettings, Project, ProjectApp, Settings};
 pub use providers::{aws, azure, cloudflare, gcp, local};
 pub use topology::{callee, callee_url, link, oidc, otlp, Callee, Env, Environments, Link, Replication, ResourceRef, Target, TargetName};
 
 pub mod prelude {
     pub use crate::topology::{callee, callee_url, link, oidc, otlp, Env, Environments, Replication, Target};
+    pub use crate::project::{AppSettings, Project};
     pub use crate::extension::{Extension, ExtensionCtx, ExtensionResult, Place, Step};
     pub use crate::targets;
     pub use rondine::log::Level;
@@ -52,34 +57,42 @@ macro_rules! targets {
     };
 }
 
-/// Entry point of a deploy binary. Answers the CLI's protocol requests; when run by
-/// hand it prints a summary and a hint.
-pub fn run(app: rondine::App, envs: Environments) {
+/// Entry point of a deploy binary: for one app, `run(orders::app(), environments())`, or for a [`Project`] with
+/// several. Answers the CLI's protocol requests; when run by hand it prints a summary and a hint.
+pub fn run(project: impl Into<Project>, envs: Environments) {
+    let project = project.into();
     let args: Vec<String> = std::env::args().skip(1).collect();
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     match args.as_slice() {
         ["__rondine", "describe"] => {
-            let d = describe(&app, &envs);
+            let d = describe_project(&project, &envs);
             println!("{}", serde_json::to_string_pretty(&d).expect("describe output serializes"));
         }
         ["__rondine", "extension", phase, request, response] => {
-            if let Err(e) = extension::run(app.name(), &envs, phase, request.as_ref(), response.as_ref()) {
+            let several = project.apps.len() > 1;
+            let apps: Vec<(&str, Environments)> =
+                project.apps.iter().map(|a| (a.app.name(), a.environments(&a.app.manifest(), &envs, several).0)).collect();
+            if let Err(e) = extension::run(&apps, phase, request.as_ref(), response.as_ref()) {
                 eprintln!("{e}");
                 std::process::exit(1);
             }
         }
         _ => {
+            let names: Vec<String> = project.apps.iter().map(|a| format!("`{}`", a.app.name())).collect();
+            let what = if names.len() == 1 { format!("the {} app runs", names[0]) } else { format!("the apps {} run", names.join(", ")) };
             eprintln!(
-                "This binary describes where the `{}` app runs, for the rondine CLI.\n\
-                 Use `rondine describe`, `rondine start` or `rondine up` instead.\n",
-                app.name()
+                "This binary describes where {what}, for the rondine CLI.\n\
+                 Use `rondine describe`, `rondine start` or `rondine up` instead.\n"
             );
-            let d = describe(&app, &envs);
-            for e in &d.environments {
-                let names: Vec<String> = e.targets.iter().map(|t| t.summary()).collect();
-                eprintln!("  {:<10} {}", e.name, names.join(", "));
+            for (name, e) in &envs.envs {
+                let targets: Vec<String> = e.targets.iter().map(|t| t.summary()).collect();
+                eprintln!("  {name:<10} {}", targets.join(", "));
             }
-            for err in &d.errors {
+            let errors = match describe_project(&project, &envs) {
+                Answer::One(d) => d.errors,
+                Answer::Several(d) => d.errors,
+            };
+            for err in &errors {
                 eprintln!("  problem: {err}");
             }
             std::process::exit(2);
