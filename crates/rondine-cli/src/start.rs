@@ -24,13 +24,22 @@ pub struct Options {
     pub payloads: bool,
 }
 
-#[derive(Debug, PartialEq)]
+#[derive(Debug)]
 struct Plan {
     env: String,
     regions: Vec<(String, u16)>,
     /// For each region, the addresses of the apps this one calls.
     calls: Vec<BTreeMap<String, String>>,
     vars: Vec<(String, String)>,
+    /// Secrets without a value. They can be set while the app runs.
+    missing: Vec<String>,
+}
+
+impl Plan {
+    /// Whether the app would run with the same settings. Secrets are read when they are needed.
+    fn same_as(&self, other: &Plan) -> bool {
+        (&self.env, &self.regions, &self.calls, &self.vars) == (&other.env, &other.regions, &other.calls, &other.vars)
+    }
 }
 
 /// `place`: the app's place in the project, whose names `all` has. It decides the ports, also with `--app`.
@@ -96,7 +105,10 @@ fn make_plan(d: &Value, opts: &Options, place: usize, all: &[&str]) -> Result<Pl
     if let Some(n) = e["encryption_keys"].as_u64().filter(|n| *n > 1) {
         vars.push((rondine::encrypted::KEYS_VAR.to_owned(), n.to_string()));
     }
-    Ok(Plan { env, regions, calls, vars })
+    if local["local_servers"] == true {
+        vars.push(("RONDINE_LOCAL_SERVERS".to_owned(), "1".to_owned()));
+    }
+    Ok(Plan { env, regions, calls, vars, missing: Vec::new() })
 }
 
 /// Writes the wrapper crate: the app plus exactly one adapter. Returns its directory.
@@ -276,7 +288,10 @@ fn prepare(sol: &Solution, opts: &Options) -> Result<Vec<Ready>, String> {
     let all: Vec<&str> = sol.members.iter().map(|m| m.name.as_str()).collect();
     let mut plans = Vec::new();
     for i in &sol.chosen {
-        plans.push((&sol.members[*i], make_plan(&sol.members[*i].d, opts, *i, &all)?));
+        let m = &sol.members[*i];
+        let mut plan = make_plan(&m.d, opts, *i, &all)?;
+        plan.missing = crate::cloud::missing_locally(&m.p, &m.d, &plan.env);
+        plans.push((m, plan));
     }
     let mut out = Vec::new();
     for (m, plan) in plans {
@@ -318,6 +333,16 @@ fn introduce(ready: &[Ready], several: bool) {
             }
         }
     }
+    for a in ready {
+        say_missing(a, several);
+    }
+}
+
+fn say_missing(a: &Ready, several: bool) {
+    let of = if several { format!(" of `{}`", a.name) } else { String::new() };
+    for name in &a.plan.missing {
+        println!("rondine: the secret `{name}`{of} has no value; set it with `rondine secret set {} {name}` (no restart needed)", a.plan.env);
+    }
 }
 
 /// Puts the new builds in place of what runs. Returns what was done, to say it.
@@ -327,7 +352,7 @@ fn replace(running: &mut Vec<Running>, ready: Vec<Ready>, several: bool, opts: &
     let mut keep = Vec::new();
     let mut tokens = BTreeMap::new();
     for mut r in running.drain(..) {
-        let same = several && ready.iter().any(|n| n.name == r.app.name && n.p.member == r.app.p.member && n.hash == r.app.hash && n.plan == r.app.plan);
+        let same = several && ready.iter().any(|n| n.name == r.app.name && n.p.member == r.app.p.member && n.hash == r.app.hash && n.plan.same_as(&r.app.plan));
         if same && !r.exited() {
             keep.push(r);
             continue;

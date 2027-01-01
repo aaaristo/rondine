@@ -44,6 +44,15 @@ pub trait Platform: Send + Sync + 'static {
     fn now(&self) -> Timestamp;
     fn random_u128(&self) -> u128;
     fn sleep(&self, d: Duration) -> BoxFuture<'static, ()>;
+    /// Waits before something is tried again: like [`sleep`](Self::sleep), but a test that controls the clock doesn't wait.
+    fn pause(&self, d: Duration) -> BoxFuture<'static, ()> {
+        self.sleep(d)
+    }
+    /// Whether addresses that the app's users add may also lead to this computer. Only `rondine start` says yes, if its
+    /// environment wants it.
+    fn allows_localhost(&self) -> bool {
+        false
+    }
     /// Writes a log line where this target keeps them. The core has already checked the level.
     fn log(&self, line: &crate::log::Line) {
         println!("{}", line.json());

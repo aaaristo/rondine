@@ -535,8 +535,11 @@ Env::new().sign_in(oidc("https://issuer").audience("shop-api"))
 Without `.sign_in(..)`, a local environment has test users, and `rondine start` hands out their tokens:
 
 ```sh
-curl -X POST localhost:8700/_rondine/test-token -d '{"sub":"ada","email":"ada@example.com"}'
+TOKEN=$(curl -X POST localhost:8700/_rondine/test-token -d '{"sub":"ada","email":"ada@example.com"}')
+curl localhost:8700/my/notes -H "Authorization: Bearer $TOKEN"
 ```
+
+The answer is the token and nothing else, as plain text.
 
 In tests, use `RawRequest::get("/my/notes").bearer(&rt.test_token("ada"))`. Test users don't exist in the cloud. The
 details are in [`sign-in.md`](https://github.com/aaaristo/rondine/blob/main/docs/design/sign-in.md).
@@ -1122,7 +1125,24 @@ several clouds, a target can have its own: `aws::target("aws-eu").var("MODEL_ASS
   neither. On Bedrock only Claude gets PDFs.
 - `ctx.embed(MODEL, &texts)` gives one vector for each text. Vectors of different models can't be compared,
   so a cloud's own embedding model isn't portable: on another cloud you would have to compute all vectors again.
-- In tests, `testing::answers([Say::text("Hello!")])` answers instead of a model.
+- Without a key, while you develop: `.var("MODEL_ASSISTANT", "fake:any")` on a local environment repeats the question, gives the
+  smallest JSON that fits a schema, and calls a tool for a line such as `/find_order {"id": 7}` in the question.
+
+In tests, `testing::model` answers instead of a model. It sees the question, so the order doesn't matter when several agents ask:
+
+```rust
+use rondine_models::testing::{self, Say};
+
+LocalRuntime::builder(app())
+    .secret("MODEL_KEY", "test")
+    .fetch_handler(testing::model(|q| match q.results().next() {
+        Some(found) => Say::text(format!("It is {found}.")).usage(900, 50),   // tokens, if your app has a limit
+        None => Say::tool("find_order", json!({ "id": 7 })),
+    }))
+```
+
+`q` has the model's name, the system prompt, the whole conversation, the tools and the schema. `testing::answers([..])` is shorter if the order is
+known. To play other services as well, add `.fetch_handler_at("https://api.acme.com/", |req| ..)` for each address.
 
 An answer may take up to 14 minutes, but a handler has its own [limit](#portable-limits): stream it, give the
 endpoint a `timeout`, or ask in a message handler or a workflow step. How many tokens each answer took is in
@@ -1207,6 +1227,11 @@ let (answer, turns) = ask.run(10, |call| tools.run(call)).await?;
   `ctx.mcp(AddedServer::new(&c.customer, &c.name, &c.url).key(&c.key))`, with the key in an
   [encrypted field](#encrypted-fields). Such an address must use HTTPS and be on the public internet, also after its name
   is resolved. On Cloudflare that last check isn't possible.
+  These requests go out directly, also if the system has a proxy, because a proxy would resolve the name itself.
+  To try a server on your own computer with `rondine start`, allow it for that environment with `local::target().allow_local_servers()`, and check what
+  somebody enters with `server.check_on(&ctx)`.
+- `rondine_mcp::prelude` has the types `AddedServer`, `McpServer`, `McpTool`, `Server`, `ToolAnswer` and `Toolbox`, and `rondine_models::prelude`
+  has `Answer`, `Effort`, `File`, `Model`, `Piece`, `Stop`, `Tool`, `ToolCall` and `Turn`. If your app has a type with such a name, import what you need one by one.
 - With more than 30 tools, the model gets two instead: `find_tools`, a search by words, and `call_tool`.
 - An environment can have another address: `Env::new().var("MCP_GITHUB", "https://..").secret("GITHUB_TOKEN")`.
 - What a server sends is untrusted. Rondine limits its size and removes hidden characters, but text can still contain
@@ -1215,6 +1240,9 @@ let (answer, turns) = ask.run(10, |call| tools.run(call)).await?;
   `Conflict` instead of running the new one. Without a model, `call_exactly(&tool, input)` does the same with a tool that
   you got from `tools()`; `call("name", input)` takes the tool as it is now.
 - A call is never repeated on its own, because only you know whether that is safe.
+- In tests, play the server with `rondine_mcp::testing`:
+  `.fetch_handler_at("https://desk.example/mcp", server([tool("get_ticket", |input| Ok(json!({ "id": input["id"] })))]))`. An `Err` is a
+  tool that ran and failed. It works next to a fake [model](#language-models).
 
 ### MCP for a user
 
