@@ -1,8 +1,8 @@
 # Design: MCP
 
 **Status:** the first version is built, in `crates/rondine-mcp`, 2026-12-31. [Servers added while the app
-runs](#servers-added-while-the-app-runs) came on 2027-01-01. These are only designed: [on behalf of a user](#on-behalf-of-a-user),
-[the app as a server](#the-app-as-a-server) and [access per user](#access-per-user) with OAuth.
+runs](#servers-added-while-the-app-runs) and calls [on behalf of a user](#on-behalf-of-a-user) came on 2027-01-01. These are only
+designed: [the app as a server](#the-app-as-a-server) and [access per user](#access-per-user) with OAuth.
 
 ## Summary
 
@@ -164,14 +164,29 @@ The same protection is there for other addresses from users, such as webhooks: `
 
 ## On behalf of a user
 
-Not built. `ctx.mcp(CRM).on_behalf_of(&user).call(..)` works as it does [between apps](sign-in.md#on-behalf-of-a-user): the app
-exchanges the user's token for one with the server as its audience, and sends that one instead of a key.
+`ctx.mcp(CRM).on_behalf_of(&user).call(..)` works as it does [between apps](sign-in.md#on-behalf-of-a-user): the app exchanges the
+user's token for one with the server as its audience, and sends that one instead of a key.
+
+```rust
+// the app
+ctx.mcp(CRM).on_behalf_of(&user).call("find_contact", json!({ "name": "Ada" })).await?;
+let tools = ctx.toolbox([Server::from(CRM).on_behalf_of(&user), GITHUB.into()]).await?;
+
+// the deploy crate
+Env::new().sign_in(oidc(ISSUER).audience("helper").exchange(token_exchange("helper", "CLIENT_SECRET").mcp("crm", "crm-api")))
+```
 
 - **It only works if the server trusts the same sign-in service.** For any other server, see [access per user](#access-per-user).
-- The deploy crate says which audience the server has, next to those of the called apps.
-- Only for constants. A server that a user added must never get a token of the sign-in service.
-- The list of tools is kept per user, unless the server says `cacheScope: "public"`.
-- A 401 gives one new exchange, and then an error. The call itself wasn't run, so that is safe.
+- **The deploy crate says which audience the server has,** next to those of the called apps: `.mcp(name, audience)`, and
+  `.mcp_scopes(name, ..)` if it needs other scopes. App code never names a provider.
+- **Only for constants.** A server that [a user added](#servers-added-while-the-app-runs) must never get a token of the sign-in
+  service. That is an `Internal` error, before anything is sent.
+- **The key isn't sent** for these calls. A server that wants both isn't supported.
+- **The list of tools is kept per user,** under a hash of the user's ID, unless the server says `cacheScope: "public"`.
+- **A 401 gives one new exchange,** and then an error. The server didn't run the call, so that is safe. A 403 is
+  `PreconditionFailed` and is never repeated: this user may not do that.
+- **The token is in no log, no error and no table.** If the server repeats it in an answer, it is replaced by `(hidden)`, like a key.
+- **Test users** work: on your computer the server's name is its audience. A server that runs somewhere else doesn't accept such tokens.
 
 ## The app as a server
 
