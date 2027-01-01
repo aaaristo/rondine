@@ -19,6 +19,7 @@ use rondine::http::Method;
 use rondine::blob::BlobStore;
 use rondine::entity::IndexKey;
 use rondine::{App, Ctx, Error, Result, Timestamp};
+use rondine_fetch::server::Stop;
 use futures::stream::{FuturesUnordered, StreamExt};
 use rusqlite::{params, OptionalExtension};
 use std::collections::{HashMap, HashSet};
@@ -413,7 +414,7 @@ impl LocalRuntime {
     pub async fn drain(&self) -> Result<DrainReport> {
         let mut report = DrainReport::default();
         for _ in 0..10_000 {
-            let c = self.process_changes().await?;
+            let c = self.process_changes(&Stop::never()).await?;
             let m = self.process_messages().await?;
             report.changes += c;
             report.messages += m;
@@ -478,7 +479,7 @@ impl LocalRuntime {
         Ok(rows)
     }
 
-    async fn process_changes(&self) -> Result<usize> {
+    async fn process_changes(&self, stop: &Stop) -> Result<usize> {
         let rows: Vec<(i64, RawChange)> = {
             let conn = lock(&self.inner.db);
             let cursor: i64 = conn
@@ -514,6 +515,9 @@ impl LocalRuntime {
 
         let mut processed = 0;
         for (seq, change) in rows {
+            if stop.is_stopping() {
+                return Ok(0);
+            }
             let (table, pk, sk) = (change.table.clone(), change.doc.pk.clone(), change.doc.sk.clone());
             let result = self.inner.app.handle_change(&self.inner.ctx, change).await;
             processed += 1;
@@ -567,21 +571,21 @@ impl LocalRuntime {
         let ready = self.ready_messages()?;
         let processed = ready.len();
         for m in ready {
-            self.deliver(m).await?;
+            self.deliver(m, &Stop::never()).await?;
         }
         Ok(processed)
     }
 
     /// Several at the same time, as in the cloud, so a slow handler doesn't hold up the others.
-    async fn deliver_messages(&self) {
+    async fn deliver_messages(&self, stop: &Stop) {
         let mut under_way = FuturesUnordered::new();
         let mut ids = HashSet::new();
-        loop {
+        while !stop.is_stopping() {
             match self.ready_messages() {
                 Ok(ready) => {
                     for m in ready {
                         if ids.len() < MESSAGES_AT_ONCE && ids.insert(m.0.clone()) {
-                            under_way.push(async move { (m.0.clone(), self.deliver(m).await) });
+                            under_way.push(async move { (m.0.clone(), self.deliver(m, stop).await) });
                         }
                     }
                 }
@@ -597,6 +601,12 @@ impl LocalRuntime {
                     }
                 }
                 _ = pause => {}
+                _ = stop.stopping() => {}
+            }
+        }
+        while let Some((_, done)) = under_way.next().await {
+            if let Err(e) = done {
+                eprintln!("rondine-local: background delivery: {e}");
             }
         }
     }
@@ -614,7 +624,7 @@ impl LocalRuntime {
         Ok(rows)
     }
 
-    async fn deliver(&self, (id, queue, body, attempts): Ready) -> Result<()> {
+    async fn deliver(&self, (id, queue, body, attempts): Ready, stop: &Stop) -> Result<()> {
         let attempt = attempts + 1;
         if !self.inner.app.has_consumer(&queue) {
             self.dead_letter(&id, &queue, &body, attempt, &format!("no consumer for queue `{queue}`"))?;
@@ -637,7 +647,13 @@ impl LocalRuntime {
         // counted before the handler runs, in case it takes the whole process down
         self.count_attempt(&id, attempt, backoff)?;
         let msg = RawMessage { queue: queue.clone(), id: id.clone(), body: body.clone().into(), attempt };
-        match self.inner.app.handle_message(&self.inner.ctx, msg).await {
+        let done = tokio::select! {
+            biased;
+            done = self.inner.app.handle_message(&self.inner.ctx, msg) => done,
+            // not the message's fault, so the attempt doesn't count
+            _ = stop.over() => return self.count_attempt(&id, attempts, Duration::ZERO),
+        };
+        match done {
             Ok(()) if self.inner.chaos && chance(0.1) => {
                 // chaos: deliver the same message again shortly
                 let later = self.now() + Duration::from_millis(500);
@@ -681,7 +697,7 @@ impl LocalRuntime {
         let mut fired = 0;
         for s in self.inner.app.schedules() {
             if let Some(run) = self.claim_schedule(s)? {
-                self.run_schedule(run).await?;
+                self.run_schedule(run, &Stop::never()).await?;
                 fired += 1;
             }
         }
@@ -689,12 +705,12 @@ impl LocalRuntime {
     }
 
     /// Several at the same time, as in the cloud, so a slow schedule doesn't hold up the others.
-    async fn run_schedules(&self) {
+    async fn run_schedules(&self, stop: &Stop) {
         let mut under_way = FuturesUnordered::new();
-        loop {
+        while !stop.is_stopping() {
             for s in self.inner.app.schedules() {
                 match self.claim_schedule(s) {
-                    Ok(Some(run)) => under_way.push(self.run_schedule(run)),
+                    Ok(Some(run)) => under_way.push(self.run_schedule(run, stop)),
                     Ok(None) => {}
                     Err(e) => eprintln!("rondine-local: schedules: {e}"),
                 }
@@ -707,6 +723,12 @@ impl LocalRuntime {
                     }
                 }
                 _ = pause => {}
+                _ = stop.stopping() => {}
+            }
+        }
+        while let Some(done) = under_way.next().await {
+            if let Err(e) = done {
+                eprintln!("rondine-local: schedules: {e}");
             }
         }
     }
@@ -770,12 +792,20 @@ impl LocalRuntime {
         Ok(Some(TickRun { name: s.name, due, attempt, inner: self.inner.clone() }))
     }
 
-    async fn run_schedule(&self, run: TickRun) -> Result<()> {
+    async fn run_schedule(&self, run: TickRun, stop: &Stop) -> Result<()> {
         let work = self.inner.app.handle_tick(&self.inner.ctx, Tick::new(run.name.to_owned(), run.due));
         tokio::pin!(work);
         let done = loop {
             tokio::select! {
+                biased;
                 done = &mut work => break done,
+                // not the schedule's fault, so the attempt doesn't count
+                _ = stop.over() => {
+                    lock(&self.inner.db)
+                        .execute("UPDATE schedule_state SET attempts = ?2, free_at = 0 WHERE name = ?1", params![run.name, run.attempt - 1])
+                        .map_err(sql)?;
+                    return Ok(());
+                }
                 _ = tokio::time::sleep(TICK_LEASE / 3) => self.free_schedule(&run, TICK_LEASE)?,
             }
         };
@@ -804,13 +834,26 @@ impl LocalRuntime {
 
     /// Background loop used by [`LocalRuntime::serve`]: schedules, change feed and queues.
     pub async fn run_background(&self) {
-        futures::join!(self.deliver_messages(), self.run_schedules(), self.run_the_rest());
+        self.work_until(&Stop::never()).await
     }
 
-    async fn run_the_rest(&self) {
-        loop {
+    /// The same until `stop` says so. Returns when what had started is done; stops waiting for it once the limit has passed.
+    pub(crate) async fn work_until(&self, stop: &Stop) {
+        let rest = async {
+            tokio::select! {
+                biased;
+                _ = self.run_the_rest(stop) => {}
+                _ = stop.over() => {}
+            }
+        };
+        futures::join!(self.deliver_messages(stop), self.run_schedules(stop), rest);
+    }
+
+    async fn run_the_rest(&self, stop: &Stop) {
+        let mut telemetry = tokio::task::JoinSet::new();
+        while !stop.is_stopping() {
             let changes = async {
-                while self.process_changes().await? > 0 {}
+                while self.process_changes(stop).await? > 0 {}
                 self.inner.platform.docs.purge_expired()
             };
             if let Err(e) = changes.await {
@@ -823,9 +866,15 @@ impl LocalRuntime {
                     eprintln!("rondine-local: replication: {e}");
                 }
             }
-            tokio::spawn(self.inner.app.flush(&self.inner.ctx));
-            tokio::time::sleep(Duration::from_millis(200)).await;
+            telemetry.spawn(self.inner.app.flush(&self.inner.ctx));
+            while telemetry.try_join_next().is_some() {}
+            tokio::select! {
+                _ = tokio::time::sleep(Duration::from_millis(200)) => {}
+                _ = stop.stopping() => {}
+            }
         }
+        // it is on its way, and would be lost with the process
+        while telemetry.join_next().await.is_some() {}
     }
 
     /// Sends the telemetry that waits (see [`rondine::otel`]); [`LocalRuntime::serve`] does it by itself.

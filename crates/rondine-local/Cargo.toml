@@ -12,7 +12,7 @@ rust-version.workspace = true
 
 [dependencies]
 rondine.workspace = true
-rondine-fetch.workspace = true
+rondine-fetch = { workspace = true, features = ["server"] }
 async-trait.workspace = true
 bytes.workspace = true
 http.workspace = true

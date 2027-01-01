@@ -28,13 +28,16 @@ if something here matters to you, or is missing, please
   that only runs, and costs, while there is something to do. Files in, files out, started by a workflow, in the
   separate crate `rondine-jobs`.
 - **Fan-out:** `ctx.fan_out` runs a handler for many inputs at the same time and returns all results.
-- **Sandboxes** (in the next release): Python code that a language model wrote runs without internet and without access to
+- **Sandboxes:** Python code that a language model wrote runs without internet and without access to
   the app's data, and can only call the tools that the app hands it. It runs inside the app with
   [Monty](https://github.com/pydantic/monty), in the separate crate `rondine-sandbox`. Tested on all four clouds. The
   [design](docs/design/sandboxes.md) has the details.
-- **User sign-in** (in the next release): handlers know who is calling. Rondine checks the tokens of any OpenID Connect service,
+- **User sign-in:** handlers know who is calling. Rondine checks the tokens of any OpenID Connect service,
   the same way on every cloud. Passwords and accounts stay with that service. Tested with Keycloak. The
   [design](docs/design/sign-in.md) has the details.
+- **Email:** an app sends email with Amazon SES on AWS, and with Cloudflare Email Sending everywhere else, in
+  the separate crate `rondine-email`. A real email arrived from each of the four clouds. Next, `rondine preview` could check the
+  DNS records of the sender's domain. The [design](docs/design/email.md) has the details.
 
 ## 1. Prove it on every cloud (almost done)
 
@@ -51,19 +54,16 @@ The crate `rondine-mcp` connects an app or an agent to MCP servers with the app'
 hundreds. Still missing: signing in to a server as the user, so that each user has only their own access. The
 [design](docs/design/mcp.md) has the details.
 
-## 3. Email: try it for real
-
-The crate `rondine-email` sends email: with Amazon SES on AWS, and with Cloudflare Email Sending everywhere else. It has
-only been tested with fake servers so far, not with a real provider.
-Then, `rondine preview` could check whether the domain is verified and SES is out of its sandbox. The
-[design](docs/design/email.md) has the details.
-
-## 4. Custom domains: try them for real
+## 3. Custom domains: the last tests
 
 Your own domain and certificate for an app, using what each cloud offers, with Cloudflare in front of
-another cloud as an option. The code is there. Still missing:
-[tests on real accounts](docs/design/custom-domains.md#to-test-on-a-real-account)
-and [a decision about production on Google Cloud](docs/design/custom-domains.md#open-google-cloud-in-production).
+another cloud as an option. It is released, and tested on real accounts on all four clouds. Still missing are
+[some details](docs/design/custom-domains.md#to-test-on-a-real-account), such as a zone in Route 53 and the renewal of a
+certificate. Open is also [a decision about production on Google Cloud](docs/design/custom-domains.md#open-google-cloud-in-production).
+
+## 4. Easier to start with
+
+A website with the documentation, and better guidance for coding agents.
 
 ## 5. Kubernetes or your own server
 
@@ -77,10 +77,6 @@ After that, a single server, for the lowest cost, with continuous backup.
 
 Unlike on the clouds, the machines themselves cost money while idle, and you look after them.
 The [design](docs/design/server-and-kubernetes.md) has the details.
-
-## 6. Easier to start with
-
-A website with the documentation, and better guidance for coding agents.
 
 ## Not planned
 
