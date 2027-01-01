@@ -164,12 +164,14 @@ fn several_apps_go_up_and_down() {
     assert!(warning.contains("`shop` still calls `billing` on aws-ls; those calls will fail"), "{warning}");
     let status = run(&["status", "test"], true);
     assert_eq!(status.matches("not deployed").count(), 1, "{status}");
+    // it comes back, and so do the calls to it
+    in_order(&run(&["up", "test", "--yes", "--artifact", &id], true), &["applying billing on aws-ls", "applying shop on aws-ls"]);
     in_order(&run(&["down", "test", "--yes", "--delete-data"], true), &["== mail ==", "== shop ==", "== billing =="]);
     assert_eq!(run(&["status", "test"], true).matches("not deployed").count(), 3);
 
     // apps that call each other
     for (name, source) in apps(&["shop"]) {
-        project.write(&format!("{name}-app/src/lib.rs"), &source);
+        project.write(&project.app_file(name, "src/lib.rs"), &source);
     }
     let id = fake_release(&project);
     let up = run(&["up", "test", "--yes", "--artifact", &id], true);

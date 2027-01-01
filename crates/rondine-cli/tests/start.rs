@@ -100,7 +100,7 @@ fn several_apps_run_together_and_restart_alone() {
     assert!(data.join("shop/local").is_dir() && data.join("billing/local").is_dir());
 
     // only the app that changed
-    project.write("billing-app/src/lib.rs", &app("billing", "second", &[]));
+    project.write(&project.app_file("billing", "src/lib.rs"), &app("billing", "second", &[]));
     let done = lines.until("rondine: restarted");
     assert_eq!(done.last().unwrap(), "rondine: restarted `billing`");
     assert!(done.iter().any(|l| l.starts_with("[billing] ")) || lines.all.iter().any(|l| l.starts_with("[billing] ")), "{:#?}", lines.all);
@@ -108,14 +108,14 @@ fn several_apps_run_together_and_restart_alone() {
     assert_eq!(ask("GET", port, "/through"), (200, "\"second\"".to_owned()));
 
     // a mistake stops nothing
-    project.write("billing-app/src/lib.rs", "pub fn app() -> rondine::App { oops }\n");
+    project.write(&project.app_file("billing", "src/lib.rs"), "pub fn app() -> rondine::App { oops }\n");
     lines.until("still running the previous build");
     assert_eq!(ask("GET", port, "/through"), (200, "\"second\"".to_owned()));
 
     // another app
-    project.write("billing-app/src/lib.rs", &app("billing", "second", &[]));
+    project.write(&project.app_file("billing", "src/lib.rs"), &app("billing", "second", &[]));
     lines.until("rondine: nothing that runs has changed");
-    project.write("deploy/src/main.rs", "use rondine_deploy::{local, prelude::*};\nfn main() {\n    rondine_deploy::run(Project::new().app(shop::app()), Environments::new().env(\"dev\", Env::new().target(local::target())).default_env(\"dev\"))\n}\n");
+    project.write(&project.deploy_file("src/main.rs"), "use rondine_deploy::{local, prelude::*};\nfn main() {\n    rondine_deploy::run(Project::new().app(shop::app()), Environments::new().env(\"dev\", Env::new().target(local::target())).default_env(\"dev\"))\n}\n");
     lines.until("rondine: restarted");
     assert_eq!(ask("GET", port, "/text").1, "\"I am shop\"");
 }

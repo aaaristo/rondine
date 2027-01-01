@@ -5,6 +5,7 @@ use std::process::{Command, Output};
 
 pub struct TestProject {
     pub root: PathBuf,
+    name: String,
 }
 
 /// Each app answers `GET /text` with its own text, and `GET /through` with that of the app it calls.
@@ -52,25 +53,35 @@ impl TestProject {
     pub fn new(name: &str, apps: &[(&str, String)], environments: &str) -> Self {
         let root = Path::new(env!("CARGO_TARGET_TMPDIR")).join(name);
         let _ = std::fs::remove_dir_all(&root);
-        let p = TestProject { root };
+        let p = TestProject { root, name: name.to_owned() };
         let repo = Path::new(env!("CARGO_MANIFEST_DIR")).ancestors().nth(2).unwrap();
         let krate = |name: &str| format!("{name} = {{ path = {:?} }}\n", repo.join("crates").join(name).display().to_string());
         let package = |name: &str, deps: &str| format!("[package]\nname = \"{name}\"\nversion = \"0.0.0\"\nedition = \"2021\"\n\n[dependencies]\n{deps}");
-        p.write("Cargo.toml", "[workspace]\nresolver = \"3\"\nmembers = [\"*-app\", \"deploy\"]\n");
+        p.write("Cargo.toml", "[workspace]\nresolver = \"3\"\nmembers = [\"*-app\", \"*-deploy\"]\n");
         // the same versions as in the repository
         std::fs::copy(repo.join("Cargo.lock"), p.root.join("Cargo.lock")).unwrap();
         for (name, source) in apps {
-            p.write(&format!("{name}-app/Cargo.toml"), &package(name, &format!("{}serde = {{ version = \"1\", features = [\"derive\"] }}\n", krate("rondine"))));
-            p.write(&format!("{name}-app/src/lib.rs"), source);
+            p.write(&p.app_file(name, "Cargo.toml"), &package(name, &format!("{}serde = {{ version = \"1\", features = [\"derive\"] }}\n", krate("rondine"))));
+            p.write(&p.app_file(name, "src/lib.rs"), source);
         }
-        let deps: String = apps.iter().map(|(name, _)| format!("{name} = {{ path = \"../{name}-app\" }}\n")).collect();
-        p.write("deploy/Cargo.toml", &package("deploy", &format!("{}{deps}", krate("rondine-deploy"))));
+        let deps: String = apps.iter().map(|(name, _)| format!("{name} = {{ path = {:?} }}\n", p.root.join(p.app_file(name, "")).display().to_string())).collect();
+        p.write(&p.deploy_file("Cargo.toml"), &package(&format!("{}-deploy", p.name), &format!("{}{deps}", krate("rondine-deploy"))));
         let list: String = apps.iter().map(|(name, _)| format!(".app({name}::app())")).collect();
         p.write(
-            "deploy/src/main.rs",
+            &p.deploy_file("src/main.rs"),
             &format!("#[allow(unused_imports)]\nuse rondine_deploy::{{aws, local, prelude::*}};\n\nfn main() {{\n    rondine_deploy::run(Project::new(){list}, Environments::new(){environments})\n}}\n"),
         );
         p
+    }
+
+    /// The projects share a target folder, where Cargo tells crates apart by their path in the workspace. So the folders
+    /// have the project's name.
+    pub fn app_file(&self, app: &str, file: &str) -> String {
+        format!("{}-{app}-app/{file}", self.name)
+    }
+
+    pub fn deploy_file(&self, file: &str) -> String {
+        format!("{}-deploy/{file}", self.name)
     }
 
     pub fn write(&self, file: &str, text: &str) {

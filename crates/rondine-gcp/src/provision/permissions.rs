@@ -462,7 +462,8 @@ mod tests {
         assert_eq!(planned().await, 1, "preview says so");
         // before the service switches it has both, afterwards only the database
         allow_database(&c, &x, &|_| {}).await.unwrap();
-        assert_eq!((policy.lock().unwrap()["bindings"].as_array().unwrap().len(), policy.lock().unwrap()["version"].clone()), (2, json!(3)));
+        let both = policy.lock().unwrap().clone();
+        assert_eq!((both["bindings"].as_array().unwrap().len(), &both["version"]), (2, &json!(3)));
         forbid_other_databases(&c, &x, &|_| {}).await.unwrap();
         let after = policy.lock().unwrap()["bindings"].clone();
         assert_eq!((&after[0]["members"], &after[1]["members"]), (&json!(["serviceAccount:other"]), &json!([me])));

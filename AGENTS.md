@@ -318,6 +318,11 @@ can arrive twice: the called endpoint must be idempotent, for example by storing
 other app runs belongs in the deploy crate (`Env::callee`). `Env::private()` closes an app to
 everyone but its callers (on Azure with function keys, or `azure::target(..).app_registration("name")`). In tests use `LocalRuntime::builder(app).called_app("billing", other)`.
 
+**Several apps in one project:** one crate per app, all listed in the deploy crate:
+`rondine_deploy::run(Project::new().app(shop::app()).app(billing::app().private()), environments())`. Calls between them need no
+`.callee(..)`. Settings of one app go on it: `.set_var("CURRENCY", "EUR")`, `.memory_mb(..)`, `.in_env("prod", |b| ..)`,
+`.on_target("aws-eu", |b| ..)`. Commands take `--app <name>`. See `examples/shop-deploy`.
+
 **Many pieces at the same time:** `#[piece(timeout = 10)] async fn part(ctx: Ctx, input: In) -> Result<Out>`, registered with
 `App::piece(part)`; `ctx.fan_out(part, inputs).concurrency(32).await` gives a `Vec<Result<Out>>` in the order of the
 inputs. Use it to split work that needs more processors, memory or connections than one request has; for a few calls

@@ -251,11 +251,13 @@ async fn plan_one<'a>(sol: &Solution, r: &Rolling<'a>, t: &'a Value, data: Optio
     Ok(Planned { ctx, manifests, domain, changes: plan.changes, t, extend, missing })
 }
 
-/// An app that the same `up` deploys isn't missing.
+/// An app that the same `up` deploys isn't missing. Its callers have to be deployed after it, also when nothing of their
+/// own changes, because most clouds store the right to call an app on that app.
 fn calls_to_come(plan: &mut PlanView, apps: &[&str]) {
     for s in plan.steps.iter_mut().filter(|s| s.kind == "call" && s.marker == "!" && apps.contains(&s.logical.as_str())) {
         s.marker = "+";
         s.text = format!("once `{}` is deployed", s.logical);
+        plan.changes = true;
     }
 }
 
@@ -419,8 +421,11 @@ mod tests {
     #[test]
     fn an_app_that_comes_first_is_not_missing() {
         let step = |kind: &str, logical: &str| StepView { kind: kind.into(), logical: logical.into(), physical: String::new(), marker: "!", text: "not deployed".into() };
-        let mut plan = PlanView { account: String::new(), steps: vec![step("call", "billing"), step("call", "payroll"), step("secret", "billing")], changes: true, records: vec![] };
+        let mut plan = PlanView { account: String::new(), steps: vec![step("call", "billing"), step("call", "payroll"), step("secret", "billing")], changes: false, records: vec![] };
+        calls_to_come(&mut plan, &["mail"]);
+        assert!(!plan.changes);
         calls_to_come(&mut plan, &["billing"]);
+        assert!(plan.changes, "the caller is deployed again");
         assert_eq!(plan.steps.iter().map(|s| s.marker).collect::<Vec<_>>(), ["+", "!", "!"]);
         assert_eq!(plan.steps[0].text, "once `billing` is deployed");
     }

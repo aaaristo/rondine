@@ -1,6 +1,6 @@
 # Design: several apps in one project
 
-**Status:** accepted on 2027-01-01, being built. Statements about today's code refer to commit `3acb586`.
+**Status:** accepted and built on 2027-01-01. "Today" means the code before it, commit `3acb586`.
 
 ## Summary
 
@@ -33,12 +33,15 @@ What is in `environments()` holds for every app. An app can differ, in three ste
 ```rust
 .app(billing::app()
     .private()                                                  // everywhere
-    .var("CURRENCY", "EUR")
+    .set_var("CURRENCY", "EUR")
     .in_env("prod", |b| b.memory_mb(2048)                       // in one environment
         .on_target("aws-eu", |b| b.domain("billing.acme.com"))))  // on one of its targets
 ```
 
-The methods come from a trait in `rondine_deploy::prelude`, so the app crates still know nothing about where they run.
+The methods come from a trait in `rondine_deploy::prelude`, so the app crates still know nothing about where they run. The others are
+`.public()`, `.max_instances(..)`, `.requests_per_instance(..)`, `.always_on(..)` (0 turns it off), `.assets(..)`, `.extension(..)`,
+`.callee(..)`, `.app_registration(..)`, `.shared_database()` and `.package(..)`. It is `.set_var(..)`, because `App::var(..)` declares a variable.
+A setting for a target that can't have it, or for an environment that doesn't exist, is an error.
 
 | In `environments()` | In a project |
 |---|---|
@@ -111,8 +114,9 @@ the shared one to use it:
 Apps that share `(default)` can read and change each other's tables there. They can't reach the database of an app that has its own,
 and that app can't reach theirs.
 
-- **Data never moves.** An app that is already deployed stays in the database it uses, whatever the code says. A label on its image repository
-  names it. The label outlives `down`, so a later `up` finds the data again. An existing repository without the label means `(default)`.
+- **Data never moves.** An app that is already deployed stays in the database it uses, whatever the code says. The label `rondine-database` on
+  its image repository is `own` or `shared`. It outlives `down`, so a later `up` finds the data again. An existing repository without the label
+  means `(default)`.
 - `.shared_database()` on an app that already has a database of its own is an error: its data would stay behind.
 - When an existing app joins a project, `preview` shows one change: its role is limited to `(default)`.
 - A Google Cloud project can have 100 databases.
@@ -167,11 +171,11 @@ holds for extensions today.
 It stops at the first error and starts nothing else:
 
 ```
-billing   aws-test   done (created)
-shop      aws-test   failed: AccessDenied …
-mail      aws-test   not started
+billing  aws-test  done (created)
+shop     aws-test  failed: AccessDenied …
+mail     aws-test  not started
 
-`test` now has the new version of billing, but not of shop and mail.
+`test` has the new version of `billing`, but not (all of it) of `shop` and `mail`.
 Fix the problem, then continue with: rondine up test --artifact 3f9c…
 ```
 
@@ -232,9 +236,9 @@ Still open then: where services are published, which older versions an adapter s
 | What | How |
 |---|---|
 | Order, groups, failed and continued `up`, `down` | Unit tests with a fake cloud that can fail at any step |
-| The same with real provisioning code | The CLI against LocalStack: two apps up, one made to fail, continued, then down |
-| A single app shows no changes | `up` with the CLI of `main`, then `preview` with the new one, on LocalStack: no changes with the same release, and at most "new code" with new crates. Also: same protocol answer and same wrapper files as before, byte for byte |
-| The example | `examples/shop`, `examples/billing` and `examples/shop-deploy`: a test that calls through both, and `rondine start` in CI |
+| The same with real provisioning code | `crates/rondine-cli/tests/up.rs`: three apps on LocalStack, one made to fail, continued, a circle, then down |
+| A single app shows no changes | `up` with the CLI of `main`, then `preview` with the new one, on LocalStack with the same release (by hand). Tests: the protocol answer and the wrapper files are the same as before, byte for byte |
+| The example | `examples/shop`, `examples/billing` and `examples/shop-deploy`: a test that calls through both. `crates/rondine-cli/tests/start.rs` runs `rondine start` with two apps |
 | Google Cloud's database and condition | Requests checked against a fake API. The emulator has no IAM |
 | The adapters | The conformance suites |
 

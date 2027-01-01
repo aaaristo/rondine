@@ -13,6 +13,7 @@ if something here matters to you, or is missing, please
 - **Static files:** a web app's files at the same address as its API.
 - **Extensions:** an app can set up something Rondine doesn't know about.
 - **Calls between apps:** one app calls another in the same account, which can stay private.
+- **Several apps in one project:** they start and deploy together, called apps first. Each keeps its own tables and rights.
 - **Logs, metrics and tracing:** `rondine logs` and `rondine metrics` for a deployed app, and one trace ID
   that follows a request through queues, change handlers and calls to other apps. OpenTelemetry export is
   optional.
