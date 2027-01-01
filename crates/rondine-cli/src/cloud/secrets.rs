@@ -125,6 +125,12 @@ pub(super) fn without_unneeded_keys(mut manifest: Value, env: &Env<'_>) -> Value
         for t in &env.targets {
             let default = declared.and_then(|v| var_default(v, t["provider"].as_str().unwrap_or_default())).unwrap_or_default();
             let setting = target_var(env, t, var).or(env.json["vars"][var].as_str()).unwrap_or(default);
+            if m["list"] == true {
+                chosen.push((false, m["key"].as_str().map(str::to_owned)));
+                let models = rondine::hosted::list(setting).unwrap_or_default();
+                chosen.extend(models.iter().filter(|x| rondine::hosted::parse(x.setting).is_none()).map(|x| (true, x.key.or(m["key"].as_str()).map(str::to_owned))));
+                continue;
+            }
             let keyless = if email { rondine::email::keyless(setting, t["provider"].as_str().unwrap_or_default()) } else { rondine::hosted::parse(setting).is_some() };
             chosen.push((!keyless, m["key"].as_str().map(str::to_owned)));
         }
@@ -136,11 +142,19 @@ pub(super) fn without_unneeded_keys(mut manifest: Value, env: &Env<'_>) -> Value
     manifest
 }
 
-/// The manifest with exactly the secrets this environment needs, those of its telemetry, its exchange of tokens and its encryption
-/// keys included.
+/// The secrets that the environment's lists of models name.
+fn model_keys(manifest: &Value, env: &Env<'_>) -> Vec<Value> {
+    let lists = manifest["models"].as_array().into_iter().flatten().filter(|m| m["list"] == true).filter_map(|m| m["var"].as_str());
+    let settings = lists.flat_map(|var| env.targets.iter().filter_map(move |t| target_var(env, t, var).or(env.json["vars"][var].as_str())));
+    settings.flat_map(|s| rondine::hosted::list(s).unwrap_or_default()).filter_map(|m| m.key.map(Value::from)).collect()
+}
+
+/// The manifest with exactly the secrets this environment needs, those of its telemetry, its exchange of tokens, its lists of models
+/// and its encryption keys included.
 pub(super) fn with_telemetry(manifest: Value, env: &Env<'_>) -> Value {
     let mut manifest = without_unneeded_keys(manifest, env);
-    for name in env.json["telemetry"]["secret_headers"].as_object().into_iter().flat_map(|h| h.values()).chain(env.json["sign_in"]["exchange"].get("client_secret")) {
+    let models = model_keys(&manifest, env);
+    for name in env.json["telemetry"]["secret_headers"].as_object().into_iter().flat_map(|h| h.values()).chain(env.json["sign_in"]["exchange"].get("client_secret")).chain(&models) {
         if let Some(have) = manifest["secrets"].as_array_mut().filter(|a| !a.iter().any(|s| s["name"] == *name)) {
             have.push(serde_json::json!({ "name": name }));
         }
@@ -341,6 +355,23 @@ mod tests {
         // a referenced secret that doesn't exist is somebody else's to create
         plan.steps = vec![step(&two[0], "!", "attention: the referenced secret does not exist")];
         assert!(missing_keys(&mut plan, &two).is_empty());
+    }
+
+    #[test]
+    fn a_list_of_models_brings_its_secrets() {
+        let manifest = serde_json::json!({
+            "secrets": [{ "name": "KEY" }], "vars": [{ "name": "MODELS_TEAM", "default": "" }], "models": [{ "var": "MODELS_TEAM", "key": "KEY", "list": true }],
+        });
+        let wanted = |list: &str| {
+            let e = serde_json::json!({ "name": "prod", "vars": { "MODELS_TEAM": list }, "secrets": [], "targets": [{ "name": "aws", "provider": "aws" }] });
+            let env = Env { name: "prod".into(), production: true, targets: e["targets"].as_array().unwrap().iter().collect(), leader: None, json: &e, local: false, root: "/".into() };
+            let m = with_telemetry(manifest.clone(), &env);
+            m["secrets"].as_array().unwrap().iter().map(|s| s["name"].as_str().unwrap().to_owned()).collect::<Vec<_>>()
+        };
+        assert!(wanted("").is_empty() && wanted("a = bedrock:x.y").is_empty());
+        assert_eq!(wanted("a = bedrock:x.y, b = anthropic:c"), ["KEY"]);
+        assert_eq!(wanted("b = anthropic:c, d = openai:e (ROUTER_KEY), f = openai:g (ROUTER_KEY)"), ["KEY", "ROUTER_KEY"]);
+        assert_eq!(wanted("d = openai:e (ROUTER_KEY)"), ["ROUTER_KEY"]);
     }
 
     #[test]
