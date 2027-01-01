@@ -574,6 +574,38 @@ header of their own.
 
 In tests, `LocalRuntime::builder(orders).called_app("billing", billing_runtime)` connects two apps.
 
+### On behalf of a user
+
+If an endpoint of billing takes a `User`, orders can call it for the user it is working for:
+
+```rust
+#[endpoint(POST "/orders")]
+async fn order(ctx: Ctx, user: User, Json(order): Json<NewOrder>) -> ApiResult<Created<Invoice>> {
+    let res = ctx.app("billing").on_behalf_of(&user).post("/invoices").json(&order).await?;
+    Ok(Created(res.error_for_status()?.json()?))
+}
+```
+
+Billing checks which app calls, and its own `.sign_in(..)` checks for which user. So billing has to be `.private()`. Orders never forwards
+the user's token: the sign-in service exchanges it for one that is only for billing. Say how in the deploy crate of orders:
+
+```rust
+// OAuth 2.0 Token Exchange (RFC 8693): Keycloak and others
+oidc("https://id.acme.com/realms/shop").audience("orders-api")
+    .exchange(token_exchange("orders-api", "ORDERS_CLIENT_SECRET").app("billing", "billing-api"))
+
+// Microsoft Entra ID has its own way, and wants a scope instead of the audience
+oidc("https://login.microsoftonline.com/<tenant>/v2.0").audience("<client ID of orders>")
+    .exchange(entra_on_behalf_of("<client ID of orders>", "ORDERS_CLIENT_SECRET").app("billing", "api://<client ID of billing>/.default"))
+```
+
+- Set the client's password with `rondine secret set prod ORDERS_CLIENT_SECRET`.
+- Keycloak needs version 26.2, "Standard token exchange" turned on for the client of orders, and an audience mapper for billing there.
+- With Entra ID, `user.id()` is different in every app. Use `user.claim::<String>("oid")` to recognise a user in both.
+- `PreconditionFailed` means that the user has to sign in again.
+- It doesn't work with `.send_later()` yet, because the token could expire in the queue.
+- Test users work too, in tests and between apps with `rondine start`.
+
 ## Many pieces at the same time
 
 `ctx.fan_out` runs one of the app's own handlers for many inputs at the same time and waits for all answers:

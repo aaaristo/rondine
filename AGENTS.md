@@ -318,6 +318,10 @@ can arrive twice: the called endpoint must be idempotent, for example by storing
 `rondine-call-id` header. Don't use `ctx.fetch` or a shared secret between Rondine apps. Where the
 other app runs belongs in the deploy crate (`Env::callee`). `Env::private()` closes an app to
 everyone but its callers (on Azure with function keys, or `azure::target(..).app_registration("name")`). In tests use `LocalRuntime::builder(app).called_app("billing", other)`.
+For a user: `ctx.app("billing").on_behalf_of(&user).post("/invoices")`, and the endpoint there takes `user: User`. Never forward a token
+or send a user's ID instead. Billing must be `Env::private()`, and the caller's `oidc(..)` needs
+`.exchange(token_exchange("client-id", "SECRET_NAME").app("billing", "billing-api"))`, or `entra_on_behalf_of(..)` for Entra ID: ask for the
+values. It is refused with `.send_later()`, and it isn't possible in workflows, queues and schedules, where there is no `User`.
 
 **Many pieces at the same time:** `#[piece(timeout = 10)] async fn part(ctx: Ctx, input: In) -> Result<Out>`, registered with
 `App::piece(part)`; `ctx.fan_out(part, inputs).concurrency(32).await` gives a `Vec<Result<Out>>` in the order of the

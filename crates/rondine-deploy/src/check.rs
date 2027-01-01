@@ -165,7 +165,20 @@ pub fn check(manifest: &Manifest, envs: &Environments) -> Vec<String> {
                 errs.push(p(format!("does not set the required variable `{}`", v.name)));
             }
         }
-        let for_telemetry = |s: &str| env.telemetry.as_ref().is_some_and(|t| t.secret_headers.values().any(|x| x == s));
+        let own = env.own_secrets();
+        for s in &own {
+            if manifest.secrets.iter().any(|x| x.name == s) && env.sign_in.iter().flat_map(|c| &c.exchange).any(|x| x.client_secret == *s) {
+                errs.push(p(format!("exchanges tokens with the secret `{s}`, which the app declares too; it belongs to the environment only")));
+            }
+        }
+        for name in env.sign_in.iter().flat_map(|c| &c.exchange).flat_map(|x| x.apps.keys()) {
+            if !manifest.calls.contains(&name.as_str()) {
+                errs.push(p(format!("exchanges tokens for `{name}`, but the app does not call it (add `.calls(\"{name}\")`)")));
+            }
+            if env.callees.get(name).and_then(|c| c.url.as_ref()).is_some_and(|u| u.starts_with("https://")) {
+                errs.push(p(format!("exchanges tokens for `{name}`, which is called by its address. It can't tell who is calling then, so it accepts no users from other apps")));
+            }
+        }
         if let Some(t) = &env.telemetry {
             errs.extend(t.problems().into_iter().map(|e| p(format!("sends telemetry, but {e}"))));
         }
@@ -187,7 +200,7 @@ pub fn check(manifest: &Manifest, envs: &Environments) -> Vec<String> {
             _ => {}
         }
         for s in &env.secrets {
-            if !manifest.secrets.iter().any(|x| x.name == s) && !for_telemetry(s) {
+            if !manifest.secrets.iter().any(|x| x.name == s) && !own.contains(s) {
                 errs.push(p(format!("provides secret `{s}`, which the app does not declare")));
             }
         }
@@ -336,7 +349,7 @@ pub fn check(manifest: &Manifest, envs: &Environments) -> Vec<String> {
         }
         for t in &env.targets {
             for name in t.secret_refs().keys() {
-                if !manifest.secrets.iter().any(|x| x.name == name) && !for_telemetry(name) {
+                if !manifest.secrets.iter().any(|x| x.name == name) && !own.contains(name) {
                     errs.push(p(format!("target `{}` references secret `{name}`, which the app does not declare", t.name())));
                 }
             }

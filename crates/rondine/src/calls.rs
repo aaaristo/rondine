@@ -11,11 +11,17 @@
 //! - `.send_later().await` returns once the call is safely queued. It is retried until the other app
 //!   answers with a success status, so it may arrive more than once; [`CALL_ID_HEADER`] stays the
 //!   same for every attempt. After the last attempt it goes to the dead-letter queue.
+//!
+//! **On behalf of a user:** `ctx.app("billing").on_behalf_of(&user).post("/invoices")`. If the endpoint there takes a
+//! `User`, it gets the same one. Billing has to be private, and the environment of this app needs an `.exchange(..)`: see
+//! [`crate::exchange`].
 
 use crate::app::MessageHandlerDef;
 use crate::ctx::{Ctx, Platform};
-use crate::fetch::{Fetch, FetchResponse};
-use crate::http::Method;
+use crate::exchange::USER_TOKEN_HEADER;
+use crate::fetch::{Fetch, FetchRequest, FetchResponse};
+use crate::http::{HeaderValue, Method};
+use crate::sign_in::User;
 use crate::limits::MAX_MESSAGE_BYTES;
 use crate::log::{Trace, TRACEPARENT};
 use crate::queue::Message;
@@ -23,7 +29,6 @@ use crate::{BoxFuture, Error, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::future::IntoFuture;
-use std::sync::Arc;
 use std::time::Duration;
 
 /// Environment variable with the address of every app this one calls (JSON: name → address). An
@@ -70,7 +75,8 @@ pub fn addresses(calls: &[String], callees: &BTreeMap<String, Callee>, address: 
 
 /// Another app; see [`Ctx::app`].
 pub struct OtherApp {
-    platform: Arc<dyn Platform>,
+    ctx: Ctx,
+    user: Option<User>,
     name: String,
     id: String,
     trace: Trace,
@@ -78,12 +84,21 @@ pub struct OtherApp {
 
 impl OtherApp {
     pub(crate) fn new(ctx: &Ctx, name: &str) -> Self {
-        OtherApp { platform: ctx.platform().clone(), name: name.to_owned(), id: ctx.ulid().to_string(), trace: ctx.trace() }
+        OtherApp { ctx: ctx.clone(), user: None, name: name.to_owned(), id: ctx.ulid().to_string(), trace: ctx.trace() }
+    }
+    /// Calls it for this user: an endpoint there that takes a `User` gets the same one. The user's own token isn't
+    /// forwarded, but exchanged for one that is only for the other app.
+    ///
+    /// Errors: `PreconditionFailed` if the user has to sign in again, `Unavailable` if the sign-in service can't be
+    /// reached. Not together with [`Call::send_later`].
+    pub fn on_behalf_of(mut self, user: &User) -> Self {
+        self.user = Some(user.clone());
+        self
     }
     /// `path` may have a query string: `/invoices?customer=42`.
     pub fn call(self, method: Method, path: impl Into<String>) -> Call {
-        let request = Fetch::new(self.platform.clone(), method, path).header(CALL_ID_HEADER, &self.id).header(TRACEPARENT, &self.trace.traceparent());
-        Call { platform: self.platform, name: self.name, request, trace: self.trace }
+        let request = Fetch::new(self.ctx.platform().clone(), method, path).header(CALL_ID_HEADER, &self.id).header(TRACEPARENT, &self.trace.traceparent());
+        Call { ctx: self.ctx, user: self.user, name: self.name, request, trace: self.trace }
     }
     pub fn get(self, path: impl Into<String>) -> Call {
         self.call(Method::GET, path)
@@ -104,7 +119,8 @@ impl OtherApp {
 
 /// A call being built; `.await` it for the answer, or [`Call::send_later`].
 pub struct Call {
-    platform: Arc<dyn Platform>,
+    ctx: Ctx,
+    user: Option<User>,
     name: String,
     request: Fetch,
     trace: Trace,
@@ -132,8 +148,12 @@ impl Call {
     /// Queues the call and returns. The body must be text (JSON is), up to 64 KB with the headers.
     pub async fn send_later(self) -> Result<()> {
         // fail now, not in the background
-        address(&*self.platform, &self.name)?;
+        if self.user.is_some() {
+            return Err(Error::invalid("`send_later` doesn't work together with `on_behalf_of`: the user's token could expire in the queue. Wait for the answer, or send the call in the app's own name"));
+        }
+        address(&**self.ctx.platform(), &self.name)?;
         let req = self.request.checked()?;
+        check_headers(&req)?;
         check_path(&req.url)?;
         let text = |v: &[u8]| String::from_utf8(v.to_vec()).map_err(|_| Error::invalid("a call to send later must have a text body and text headers"));
         let mut headers = Vec::new();
@@ -153,7 +173,7 @@ impl Call {
             return Err(Error::limit_exceeded("a call to send later is larger than the portable 64 KB; put the data in a bucket and send its key"));
         }
         let body = crate::log::into_message(self.trace, body);
-        self.platform.queues().send(QUEUE, body.into(), Duration::ZERO).await
+        self.ctx.platform().queues().send(QUEUE, body.into(), Duration::ZERO).await
     }
 }
 
@@ -161,7 +181,7 @@ impl IntoFuture for Call {
     type Output = Result<FetchResponse>;
     type IntoFuture = BoxFuture<'static, Result<FetchResponse>>;
     fn into_future(self) -> Self::IntoFuture {
-        Box::pin(send(self.platform, self.name, self.request))
+        Box::pin(send(self.ctx, self.name, self.request, self.user))
     }
 }
 
@@ -182,13 +202,35 @@ fn address(platform: &dyn Platform, name: &str) -> Result<String> {
     })
 }
 
-async fn send(platform: Arc<dyn Platform>, name: String, request: Fetch) -> Result<FetchResponse> {
-    let to = address(&*platform, &name)?;
+/// Only [`send`] sets the header with a user's token.
+fn check_headers(req: &FetchRequest) -> Result<()> {
+    if req.headers.contains_key(USER_TOKEN_HEADER) {
+        return Err(Error::invalid(format!("`{USER_TOKEN_HEADER}` can't be set by hand; use `on_behalf_of(&user)`")));
+    }
+    Ok(())
+}
+
+async fn send(ctx: Ctx, name: String, request: Fetch, user: Option<User>) -> Result<FetchResponse> {
+    let platform = ctx.platform();
+    let to = address(&**platform, &name)?;
     let mut req = request.checked()?;
     check_path(&req.url)?;
+    check_headers(&req)?;
     // an answer that points elsewhere is for the caller to judge; the identity must not follow it
     req.follow_redirects = false;
-    let res = if to.starts_with("http://") || to.starts_with("https://") {
+    let plain = to.starts_with("http://") || to.starts_with("https://");
+    // on this computer, the adapter says which app is calling
+    let local = to.starts_with("http://localhost:") || to.starts_with("http://127.0.0.1:");
+    if let Some(user) = &user {
+        if plain && !local {
+            return Err(Error::internal(format!("the app `{name}` is called by its address, so it can't tell who is calling, and accepts no users from other apps")));
+        }
+        let token = user.token_for(&ctx, &name).await.map_err(|e| Error::new(e.kind(), format!("call to app `{name}` on behalf of a user: {}", e.message())))?;
+        let mut value = HeaderValue::from_str(&token).map_err(|_| Error::internal("the exchanged token can't be a header"))?;
+        value.set_sensitive(true);
+        req.headers.insert(USER_TOKEN_HEADER, value);
+    }
+    let res = if plain && user.is_none() {
         req.url = format!("{}{}", to.trim_end_matches('/'), req.url);
         platform.fetch(req).await
     } else {
@@ -218,12 +260,11 @@ pub(crate) fn handler() -> MessageHandlerDef {
     MessageHandlerDef::new::<QueuedCall, _>("rondine-app-calls", |ctx, q| {
         Box::pin(async move {
             let method = Method::from_bytes(q.method.as_bytes()).map_err(|e| Error::invalid(e.to_string()))?;
-            let platform = ctx.platform().clone();
-            let mut request = Fetch::new(platform.clone(), method, q.path).body(q.body).timeout(Duration::from_millis(q.timeout_ms));
+            let mut request = Fetch::new(ctx.platform().clone(), method, q.path).body(q.body).timeout(Duration::from_millis(q.timeout_ms));
             for (k, v) in &q.headers {
                 request = request.header(k, v);
             }
-            let res = send(platform, q.app.clone(), request).await?;
+            let res = send(ctx, q.app.clone(), request, None).await?;
             if !res.status.is_success() {
                 let text: String = res.text().chars().take(200).collect();
                 return Err(Error::unavailable(format!("app `{}` answered {}: {text}", q.app, res.status)));
