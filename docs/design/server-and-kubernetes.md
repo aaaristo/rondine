@@ -541,8 +541,36 @@ running a control plane on bare machines is out of scope.
 | Find | The cluster by its name, as there is no state file. Labels where they exist |
 | Create | Name, version, region, highly available control plane if it is an option |
 | Node groups | One per zone, with a minimum and a maximum of nodes |
+| Storage | Buckets and keys in the provider's own object storage, [if it has one](#storage-of-a-new-cluster) |
 | Access | A new kubeconfig each time, never saved. Some expire |
 | Delete | With the disks and load balancers that Kubernetes created, which otherwise go on costing money |
+
+#### Storage of a new cluster
+
+If Rondine creates the cluster, it sets up the files too. Without `.storage(..)` it uses **the provider's own S3**, because files and
+Postgres's backups are then still there when the cluster is lost. `.storage(s3(..))` chooses another one, and `in_cluster()` is only
+for places that have none. Deleting a cluster never deletes buckets, unless asked to with `--delete-data`.
+
+Read in the documentation on 2027-01-01, not tried:
+
+| | Infomaniak | DigitalOcean |
+|---|---|---|
+| Keys by API | Yes, [EC2 credentials](https://docs.infomaniak.cloud/object_storage/s3/) of OpenStack | Yes, [`/v2/spaces/keys`](https://github.com/digitalocean/openapi/blob/main/specification/resources/spaces/key_create.yml) |
+| A key for only one bucket | To check. The credentials belong to a user of a project | Yes, `read` or `readwrite` per bucket |
+| Presigned links, uploads in parts, versioning | [Yes](https://docs.infomaniak.cloud/s3aas/features/) | [Yes](https://docs.digitalocean.com/products/spaces/reference/s3-compatibility/) |
+| CORS, deleting unfinished uploads | Yes | Yes |
+| Events for new files | No, "not configured" | None found |
+
+- **No events on either,** so `#[on_upload]` [polls](#file-storage) there.
+- **One app must not read another one's files.** Where a key can't be limited to buckets, Rondine needs a bucket policy, or a project and user
+  per app. To settle before the adapter for Infomaniak is built.
+- **Infomaniak has two generations.** The one on Swift (`s3.pub1`) is being replaced; use the one on Ceph, with an address per region such as
+  `s3.gva2.infomaniak.cloud`.
+- **A second sign-in:** Infomaniak's clusters are managed with a token of its own API, its S3 keys with OpenStack's. To check whether the first can
+  create the second, so that `rondine login` asks only once.
+- **Backups go to another region** if the provider has one, such as `gva1` for a cluster in `gva2`.
+
+#### The providers
 
 **Ten providers compared,** on 2027-01-01. Read in the API descriptions of DigitalOcean, OVH and Exoscale and in the Terraform
 documentation of all ten; no API was called. All of them create, find, change and delete clusters and node groups, and hand out a kubeconfig.
@@ -558,7 +586,7 @@ documentation of all ten; no API was called. All of them create, find, change an
 | Exoscale | No, one zone per cluster | |
 | Akamai, Vultr, UpCloud | No field for it found | On Vultr, a highly available control plane is an option |
 
-**Infomaniak and DigitalOcean come first,** because they are opposites: one has zones, the other doesn't. If the same six tasks fit both,
+**Infomaniak and DigitalOcean come first,** because they are opposites: one has zones, the other doesn't. If the same tasks fit both,
 they should fit most others, which can come as extensions. AWS, Azure and Google Cloud aren't a goal, since Rondine runs
 there without a cluster.
 
@@ -593,7 +621,7 @@ or replaced by an answer from support.
 | Are the AZs separate sites? | [One review](https://c9group.dev/en/articles/infomaniak-european-cloud-review) suggests they may share a data centre |
 | Do the control plane and load balancer survive losing an AZ? | Unknown |
 | Can a volume move between AZs? | Unknown. The design works if it can't |
-| Does S3 storage send events and support CORS and lifecycle rules? | Unknown. `preview` will test it |
+| Does S3 storage send events and support CORS and lifecycle rules? | [Its documentation](https://docs.infomaniak.cloud/s3aas/features/) says no to events, yes to the others. `preview` will test it |
 | Can instances use `/dev/kvm`? | [One undated report](https://hackmd.io/@Alexandra-ASSAGA/H18lx2xyze) says no. Only needed for Firecracker |
 
 If the AZs share a site, three of them don't protect against losing it. Keep backups in a second region, and add a
@@ -625,7 +653,7 @@ files, first from `server` to `k8s`. Encrypted fields only stay readable if the 
 | 3. `rondine-s3` | The conformance checks for files pass on AWS and two other providers |
 | 4. Postgres documents, changes, queues | Conformance passes, and concurrent writers see changes in order |
 | 5. Shared parts: `rondine cluster up`, with Knative and Postgres, and `--local` | It works on a new cluster and on one that has Knative, and can be repeated. Each row of the table for `zones` gives the stated copies |
-| 6. Creating clusters: Infomaniak and DigitalOcean | Against fake APIs in CI, then once on real accounts: created, changed, found again without a state file, and deleted with nothing left that costs money |
+| 6. Creating clusters with their storage: Infomaniak and DigitalOcean | Against fake APIs in CI, then once on real accounts: created, changed, found again without a state file, and deleted with nothing left that costs money |
 | 7. Files in the cluster | The conformance checks for files pass, and losing a node loses no file |
 | 8. `k8s` target | `up`, `preview`, `down` work on a real cluster, and two apps can't read each other's data |
 | 9. Settings | Every option appears in `preview`, can be removed again, and a patch can't take over what Rondine owns |
