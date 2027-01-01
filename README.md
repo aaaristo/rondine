@@ -150,9 +150,10 @@ Then run `rondine login test`, `rondine preview test` and `rondine up test`.
 
 Deploying reads the target account and applies only the differences. There is no state
 file: deterministic names and `rondine:*` tags on every resource are the state. The
-binaries are compiled for Linux in a container (arm64 for Lambda, amd64 for Azure
-Functions and Cloud Run), so Docker is needed for `preview` and `up`; Cloudflare Workers
-are built natively to WASM with tools installed under `.rondine/tools`, and need Docker only for long jobs. Sign-in uses
+binaries are compiled for Linux (arm64 for Lambda, amd64 for Azure Functions and Cloud Run) on your computer, without
+Docker. For this, `rondine` installs a Rust version of its own choice with `rustup`, and downloads Zig, which compiles
+and links C and C++, into your cache folder. Cloudflare Workers are built to WASM with tools installed under
+`.rondine/tools`. Sign-in uses
 each provider's own tool (`aws login` or `aws sso login`, `az login`, `gcloud auth login`, `cf auth login`).
 
 For Cloudflare, `rondine login` installs its CLI `cf` under `.rondine/tools`. Each command then has `cf` create an
@@ -160,6 +161,10 @@ API token for the target's account, with only the permissions Rondine needs, and
 after an hour in any case. When you sign in to `cf`, turn on the permission to create account API tokens; your role
 must be Super Administrator or have the API Token Provisioning capability. Without that, or with Node.js older than 22.19, Rondine uses a Wrangler login, which can't read stored
 logs for `rondine logs`. In CI, set `CLOUDFLARE_API_TOKEN`, which always comes first.
+
+Some variables for special cases: `RONDINE_BUILD_RUST=1.101.0` takes another Rust version, `RONDINE_CACHE_DIR` another
+folder for Zig. `RONDINE_BUILD=docker` builds in a container, for dependencies that need tools or libraries your computer
+doesn't have; `RONDINE_BUILD_IMAGE` names your own image for it. Docker is also used where Rust isn't from `rustup`.
 
 ### Build once, deploy the same release everywhere
 
