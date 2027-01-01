@@ -139,6 +139,8 @@ impl Runtime {
         };
         let mut raw = RawRequest::new(method, &uri);
         raw.headers = header_map(&req);
+        // Cloudflare passes on what the visitor made up; `host` is the real one
+        raw.headers.remove("x-forwarded-host");
         let body = req.bytes().await?;
         if body.len() > MAX_BODY_BYTES {
             return too_large();

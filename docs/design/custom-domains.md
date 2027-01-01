@@ -325,18 +325,21 @@ target.
 - [x] Workers Cache with `no-store`, `no-cache`, `max-age` and a 304 from the app: as the app says. An answer to a request
   with `Authorization` is only kept if it says `public`, `s-maxage` or `must-revalidate`, which is
   [the rule of HTTP](https://developers.cloudflare.com/workers/cache/configuration/). On AWS `Authorization` is part of the key.
-- [ ] A stream of 14 minutes, also during a new deploy, and with a silence of more than 125 seconds.
+- [x] A stream of 14 minutes.
+- [ ] A stream during a new deploy, and with a silence of more than 125 seconds.
 - [ ] CPU time of a long stream on the Free plan, which allows 10 ms.
 - [x] How long the certificate takes: two to four minutes.
-- [x] How long an answer may take to start behind the Worker: after 100 seconds Cloudflare sent its error 524, on Azure and
-  on Google Cloud. 40 seconds are fine. An app on Cloudflare itself may take longer: 100 seconds worked.
+- [x] How long an answer may take to start: about 100 seconds, not the documented 125. At 100 seconds some answers arrived and
+  others became Cloudflare's error 524; 97 seconds worked. It is the same behind the Worker, for an app on Cloudflare
+  itself, and at `workers.dev`.
 - [x] Errors: a 502 or 504 from the app behind the Worker is replaced by a page of Cloudflare. 500 and 503 arrive.
 
 **All**
 
 - [x] What the app sees as the visitor's address in `x-forwarded-for`: on Cloudflare, also behind the Worker, an address that
   the visitor made up comes first and the real one after it. Don't trust the first entry.
-- [ ] Removing and changing `.domain(..)`.
+- [x] Removing `.domain(..)` on Azure, and changing it on Cloudflare: the old name stops, the new one took 3 minutes.
+- [ ] The same on Google Cloud and AWS.
 - [ ] How long it takes until the domain works. `up` asks for 5 minutes, then says to run it again.
 
 ## Sources that couldn't be opened

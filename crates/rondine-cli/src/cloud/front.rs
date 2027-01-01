@@ -19,7 +19,7 @@ use std::time::Duration;
 const POLL: Duration = Duration::from_secs(10);
 /// How often to ask a new domain. Cloudflare took two to four minutes for a certificate.
 const TRIES: u32 = 30;
-/// How long an answer may take to start behind a generated Worker. Cloudflare documents 125 seconds, but ended a
+/// How long an answer may take to start on Cloudflare, also behind a generated Worker. Cloudflare documents 125 seconds, but ended a
 /// request with its error 524 after 100.
 const WORKER_PAUSE_SECS: u64 = 100;
 
@@ -44,13 +44,17 @@ fn unfinished(s: &StepView) -> bool {
 
 /// What the domain means for the app.
 pub(super) fn notes(manifest: &Value, t: &Value) -> Vec<String> {
-    let Some(domain) = t["domain"].as_str() else { return Vec::new() };
+    let on_cloudflare = t["provider"] == "cloudflare";
+    if !on_cloudflare && !t["domain"].is_string() {
+        return Vec::new();
+    }
+    let place = if on_cloudflare { "on Cloudflare" } else { &format!("at {}", t["domain"].as_str().unwrap_or_default()) };
     let mut out = Vec::new();
-    if has_header(t) {
+    if on_cloudflare || has_header(t) {
         let most = if t["provider"] == "aws" { rondine_aws::provision::domain::PAUSE_SECS as u64 } else { WORKER_PAUSE_SECS };
         let slow = manifest["endpoints"].as_array().into_iter().flatten().filter(|e| e["timeout"].as_u64().is_some_and(|s| s > most));
         out.extend(slow.map(|e| {
-            format!("{} {} may take {} s, but at {domain} its answer must start within {most} s", e["method"].as_str().unwrap_or_default(), e["path"].as_str().unwrap_or_default(), e["timeout"])
+            format!("{} {} may take {} s, but {place} its answer must start within {most} s", e["method"].as_str().unwrap_or_default(), e["path"].as_str().unwrap_or_default(), e["timeout"])
         }));
     }
     if t["provider"] == "gcp" && !has_header(t) {
@@ -527,6 +531,7 @@ mod tests {
         assert_eq!(aws, ["POST /slow may take 600 s, but at a.com its answer must start within 120 s"]);
         let worker = notes(&manifest, &json!({ "provider": "azure", "domain": "a.com", "behind_cloudflare": true }));
         assert_eq!(worker, ["POST /slow may take 600 s, but at a.com its answer must start within 100 s"]);
+        assert_eq!(notes(&manifest, &json!({ "provider": "cloudflare" })), ["POST /slow may take 600 s, but on Cloudflare its answer must start within 100 s"]);
         assert!(notes(&manifest, &json!({ "provider": "azure", "domain": "a.com" })).is_empty());
         assert!(notes(&manifest, &json!({ "provider": "aws" })).is_empty());
         assert_eq!(notes(&manifest, &json!({ "provider": "gcp", "domain": "a.com" })).len(), 1);
