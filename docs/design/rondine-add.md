@@ -77,18 +77,18 @@ The rest is already in the app's manifest: tables, buckets, queues, jobs, secret
   Cloudflare today.
 - **Secrets** of a service are listed by `add`, and `up` refuses while one is missing, as for an app.
 
-## Three cases to support
+## Three existing projects
 
-They come from three existing projects, and each asks for something different.
+Each asks for something different.
 
-| Case | What it needs |
+| Project | What it needs |
 |---|---|
-| **A plain service,** such as [Gheppio](https://github.com/aaaristo/gheppio): a crate with `app()`, two variables, a model file | Only the description. This is the first version |
-| **A library that needs your files,** such as [Calamo](https://github.com/aaaristo/calamo): `calamo::service("pdf", &TEMPLATES)` compiles your templates in | Nothing ready-made can be installed. `add` creates a small app in your project: a crate with these lines and a `templates` folder, added to `Project::new()` |
-| **A service with a long job and its own image,** such as one that runs a browser | `add` has to build or fetch the job's image for each target |
+| [Gheppio](https://github.com/aaaristo/gheppio): a crate with `app()`, two variables, a model file | Only the description. This is the first version |
+| [Calamo](https://github.com/aaaristo/calamo): today `calamo::service("pdf", &TEMPLATES)` compiles your templates in, so its program differs for every project | An API in Calamo to create, read, replace and delete templates while it runs. Then it is a plain service too. That work belongs to Calamo, not to `add` |
+| A service with a long job and its own image, such as one that runs a browser | `add` has to build or fetch the job's image for each target |
 
-For the second case the description says `kind = "template"` and names a folder of the crate to copy. **To decide:** whether this
-belongs to `add`, or is a second command such as `rondine new --from calamo`.
+**A service's program has to be the same for everyone.** What differs between projects arrives through variables, secrets or the
+service's own API. A library that needs files of your project at build time stays a library: `cargo add`, and an app of your own.
 
 ## Where the program comes from
 
@@ -128,7 +128,7 @@ whose description says `reads_from = "0.1"` or newer is allowed; anything else i
 1. The description, and `add`, `update` and `remove` for a plain service from crates.io, with `start` and the local tests.
 2. `preview`, `up` and `down` on every target, with variables per target.
 3. Gheppio gets its description and is the first service. An example project uses it.
-4. The template kind, with Calamo.
+4. Calamo as a service, once it has its API for templates.
 5. Jobs with their own image.
 6. Ready-made builds.
 
