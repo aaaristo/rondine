@@ -106,6 +106,9 @@ impl Cmd {
 }
 
 impl Asks for Asked {
+    fn schedule(&self) -> &'static str {
+        rondine_jobs::SCHEDULE
+    }
     fn is_list(&self) -> bool {
         matches!(self.ask, Ask::List { .. })
     }

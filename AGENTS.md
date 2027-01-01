@@ -15,7 +15,8 @@ the last section too.
    `ctx.secret()`. Don't use the system clock, random numbers, threads, environment variables, the
    filesystem or global state: they break tests or some targets.
 4. Message, change, upload and schedule handlers can run more than once. Make them idempotent.
-5. Where the app runs belongs in the deploy crate. Provider names never appear in the app crate.
+5. Where the app runs belongs in the deploy crate. Provider names never appear in the app crate (one exception: `.var_on(..)`, see
+   Configuration).
 6. Never put a secret value in code. Declare its name with `.secret("NAME")`.
 7. Don't run `rondine up`, `rondine down` or `rondine secret set` unless the user asks: they change
    real cloud accounts. `rondine down --delete-data` destroys data.
@@ -323,6 +324,11 @@ or send a user's ID instead. Billing must be `Env::private()`, and the caller's 
 `.exchange(token_exchange("client-id", "SECRET_NAME").app("billing", "billing-api"))`, or `entra_on_behalf_of(..)` for Entra ID: ask for the
 values. It is refused with `.send_later()`, and it isn't possible in workflows, queues and schedules, where there is no `User`.
 
+**Several apps in one project:** one crate per app, all listed in the deploy crate:
+`rondine_deploy::run(Project::new().app(shop::app()).app(billing::app().private()), environments())`. Calls between them need no
+`.callee(..)`. Settings of one app go on it: `.set_var("CURRENCY", "EUR")`, `.memory_mb(..)`, `.in_env("prod", |b| ..)`,
+`.on_target("aws-eu", |b| ..)`. Commands take `--app <name>`. See `examples/shop-deploy`.
+
 **Many pieces at the same time:** `#[piece(timeout = 10)] async fn part(ctx: Ctx, input: In) -> Result<Out>`, registered with
 `App::piece(part)`; `ctx.fan_out(part, inputs).concurrency(32).await` gives a `Vec<Result<Out>>` in the order of the
 inputs. Use it to split work that needs more processors, memory or connections than one request has; for a few calls
@@ -453,7 +459,8 @@ writes a large file with `ctx.bucket::<Exports>().writer(key)`, `write(..)` and 
 **Configuration:** `.var("NAME")`, `.var_or("NAME", "default")` and `.secret("NAME")` on `App`; read
 them with `ctx.var("NAME")` and `ctx.secret("NAME").await?`. Every environment in the deploy crate
 must provide them: `Env::new().var("NAME", "value").secret("NAME")`. In tests, use `.var(..)` and
-`.secret(..)` on the `LocalRuntime` builder.
+`.secret(..)` on the `LocalRuntime` builder. Only in an app that is published for other projects to deploy:
+`.var_or("GROUP_MB", "300").var_on(rondine::app::Cloud::Cloudflare, "GROUP_MB", "32")` gives one cloud another default.
 
 **User sign-in:** an endpoint that takes `user: User` answers 401 without a valid token; `Option<User>` is `None` without
 a token, and still a 401 for an invalid one. `user.id()` is the ID to store, `user.claim::<String>("email")` reads another claim.

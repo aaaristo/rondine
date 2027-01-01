@@ -1,6 +1,7 @@
 //! Finds the app crate, the deploy crate and where rondine comes from, using `cargo metadata`.
 
 use serde_json::Value;
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -56,9 +57,98 @@ impl Source {
 pub struct Project {
     pub root: PathBuf,
     pub target_dir: PathBuf,
+    /// The app that a build is about.
     pub app: Package,
+    /// The app's name, in a project with several: its files then have a folder of their own.
+    pub member: Option<String>,
+    /// Every path dependency of the deploy crate that uses rondine; `app` is the first one.
+    pub packages: Vec<Package>,
+    /// Folder of a local package → folders of the local packages it depends on.
+    pub local: BTreeMap<PathBuf, Vec<PathBuf>>,
     pub deploy: Package,
     pub rondine: Source,
+}
+
+impl Project {
+    #[cfg(test)]
+    pub fn for_tests(root: PathBuf, packages: Vec<Package>, rondine: Source) -> Project {
+        let deploy = Package { name: "deploy".into(), dir: root.join("deploy") };
+        Project { target_dir: root.join("target"), root, app: packages[0].clone(), member: None, packages, local: BTreeMap::new(), deploy, rondine }
+    }
+
+    /// The same project, for one of its apps.
+    pub fn of_app(&self, name: &str, package: Package) -> Project {
+        Project { app: package, member: Some(name.to_owned()), ..self.clone() }
+    }
+
+    /// `.rondine/<what>`, or `.rondine/<what>/apps/<app>` for one of several apps.
+    pub fn folder(&self, what: &str) -> PathBuf {
+        let dir = self.root.join(".rondine").join(what);
+        match &self.member {
+            Some(app) => dir.join("apps").join(app),
+            None => dir,
+        }
+    }
+
+    /// The values of secrets on this computer.
+    pub fn local_secrets(&self) -> PathBuf {
+        let name = self.member.as_ref().map_or("secrets.local.json".to_owned(), |app| format!("secrets.{app}.local.json"));
+        self.root.join(".rondine").join(name)
+    }
+
+    /// The package name of a generated crate.
+    pub fn wrapper_name(&self, provider: &str) -> String {
+        match &self.member {
+            Some(app) => format!("rondine-{provider}-{app}-wrapper"),
+            None => format!("rondine-{provider}-wrapper"),
+        }
+    }
+
+    /// The app's folder and those of the local crates it is built from, except Rondine's own.
+    pub fn sources(&self) -> Vec<PathBuf> {
+        let own = match &self.rondine {
+            Source::Path(core) => core.parent().map(Path::to_path_buf),
+            _ => None,
+        };
+        let mut out = vec![self.app.dir.clone()];
+        let mut next = 0;
+        while let Some(dir) = out.get(next) {
+            let more: Vec<PathBuf> = self.local.get(dir).into_iter().flatten().filter(|d| !out.contains(d) && own.as_deref() != d.parent()).cloned().collect();
+            out.extend(more);
+            next += 1;
+        }
+        out
+    }
+}
+
+/// Whether a package has the name of an app.
+pub fn same_name(package: &str, app: &str) -> bool {
+    package.replace('_', "-") == app.replace('_', "-")
+}
+
+/// Which package each app is in: the one the code names, the one with the app's name, or the only one left.
+pub fn match_packages(apps: &[(String, Option<String>)], packages: &[Package], deploy: &str) -> Result<Vec<Package>, String> {
+    let mut found: Vec<Option<&Package>> = Vec::new();
+    for (app, named) in apps {
+        let p = packages.iter().find(|p| same_name(&p.name, named.as_ref().unwrap_or(app)));
+        if let (Some(named), None) = (named, p) {
+            return Err(format!("app `{app}` says it is in the package `{named}`, but `{deploy}` has no path dependency with that name that uses rondine"));
+        }
+        found.push(p);
+    }
+    let left: Vec<&Package> = packages.iter().filter(|p| !found.iter().flatten().any(|f| f.dir == p.dir)).collect();
+    if let ([one], 1) = (&left[..], found.iter().filter(|f| f.is_none()).count()) {
+        found.iter_mut().filter(|f| f.is_none()).for_each(|f| *f = Some(one));
+    }
+    let mut out: Vec<Package> = Vec::new();
+    for ((app, _), package) in apps.iter().zip(found) {
+        let package = package.ok_or_else(|| format!("can't tell which crate the app `{app}` is in; say it with `.package(\"..\")` on the app in `{deploy}`"))?;
+        if let Some(i) = out.iter().position(|p| p.dir == package.dir) {
+            return Err(format!("the apps `{}` and `{app}` are both in the package `{}`; each app needs a crate of its own, with its own `app()`", apps[i].0, package.name));
+        }
+        out.push(package.clone());
+    }
+    Ok(out)
 }
 
 fn dir_of(manifest_path: &str) -> PathBuf {
@@ -90,22 +180,29 @@ fn members(meta: &Value) -> Vec<&Value> {
     meta["packages"].as_array().into_iter().flatten().filter(|p| p["id"].as_str().is_some_and(|id| members.contains(&id))).collect()
 }
 
-/// The deploy crate of an app has the app as a dependency. One without describes clusters.
-fn app_of<'a>(deploy: &Value, members: &[&'a Value]) -> Option<&'a Value> {
-    deploy["dependencies"]
+/// The apps of a deploy crate: its path dependencies that depend on rondine. One without any describes clusters.
+fn apps_of<'a>(deploy: &Value, members: &[&'a Value]) -> Vec<&'a Value> {
+    let mut out: Vec<&'a Value> = Vec::new();
+    for path in deploy["dependencies"]
         .as_array()
         .into_iter()
         .flatten()
         .filter(|d| d["kind"].is_null() && !d["name"].as_str().is_some_and(|n| n.starts_with("rondine")))
         .filter_map(|d| d["path"].as_str().map(PathBuf::from))
-        .find_map(|path| members.iter().copied().find(|p| dir_of(p["manifest_path"].as_str().unwrap_or_default()) == path && depends_on(p, "rondine")))
+    {
+        let found = members.iter().copied().find(|p| dir_of(p["manifest_path"].as_str().unwrap_or_default()) == path && depends_on(p, "rondine"));
+        if let Some(app) = found.filter(|f| !out.iter().any(|a| a["id"] == f["id"])) {
+            out.push(app);
+        }
+    }
+    out
 }
 
 /// The workspace and the name of the deploy crate that describes clusters.
 pub fn discover_clusters(deploy_override: Option<&str>) -> Result<(PathBuf, String), String> {
     let meta = metadata()?;
     let all = members(&meta);
-    let names: Vec<&str> = all.iter().filter(|p| depends_on(p, "rondine-deploy") && app_of(p, &all).is_none()).filter_map(|p| p["name"].as_str()).collect();
+    let names: Vec<&str> = all.iter().filter(|p| depends_on(p, "rondine-deploy") && apps_of(p, &all).is_empty()).filter_map(|p| p["name"].as_str()).collect();
     let name = match (deploy_override, names.as_slice()) {
         (Some(n), _) if names.contains(&n) => n,
         (Some(n), _) => return Err(format!("no crate `{n}` that describes clusters (it depends on rondine-deploy, and on no app)")),
@@ -129,7 +226,7 @@ pub fn discover(deploy_override: Option<&str>) -> Result<Project, String> {
 
     let deploys: Vec<&Value> = member_pkgs.iter().copied().filter(|p| depends_on(p, "rondine-deploy")).collect();
     // without one that has an app, the error below says what is missing
-    let with_app: Vec<&Value> = deploys.iter().copied().filter(|p| app_of(p, &member_pkgs).is_some()).collect();
+    let with_app: Vec<&Value> = deploys.iter().copied().filter(|p| !apps_of(p, &member_pkgs).is_empty()).collect();
     let candidates = if with_app.is_empty() { deploys } else { with_app };
     let name_of = |p: &Value| p["name"].as_str().unwrap_or_default().to_owned();
     let deploy = match deploy_override {
@@ -159,10 +256,17 @@ pub fn discover(deploy_override: Option<&str>) -> Result<Project, String> {
     };
     let deploy_pkg = Package { name: name_of(deploy), dir: dir_of(deploy["manifest_path"].as_str().unwrap_or_default()) };
 
-    // the app: a path dependency of the deploy crate that depends on rondine
-    let app = app_of(deploy, &member_pkgs)
-        .ok_or_else(|| format!("deploy crate `{}` has no path dependency on an app crate that uses rondine", deploy_pkg.name))?;
-    let app_pkg = Package { name: name_of(app), dir: dir_of(app["manifest_path"].as_str().unwrap_or_default()) };
+    let apps: Vec<Package> = apps_of(deploy, &member_pkgs).into_iter().map(|p| Package { name: name_of(p), dir: dir_of(p["manifest_path"].as_str().unwrap_or_default()) }).collect();
+    let app_pkg =
+        apps.first().cloned().ok_or_else(|| format!("deploy crate `{}` has no path dependency on an app crate that uses rondine", deploy_pkg.name))?;
+    let local = packages
+        .iter()
+        .filter(|p| p["source"].is_null())
+        .map(|p| {
+            let deps = p["dependencies"].as_array().into_iter().flatten().filter(|d| d["kind"] != "dev").filter_map(|d| d["path"].as_str().map(PathBuf::from));
+            (dir_of(p["manifest_path"].as_str().unwrap_or_default()), deps.collect())
+        })
+        .collect();
 
     let core = packages
         .iter()
@@ -176,7 +280,7 @@ pub fn discover(deploy_override: Option<&str>) -> Result<Project, String> {
         Some(_) => Source::Registry(core["version"].as_str().unwrap_or("*").to_owned()),
     };
 
-    Ok(Project { root, target_dir, app: app_pkg, deploy: deploy_pkg, rondine })
+    Ok(Project { root, target_dir, app: app_pkg, member: None, packages: apps, local, deploy: deploy_pkg, rondine })
 }
 
 /// Starts a wrapper from the workspace lockfile, so it builds the exact same dependency versions;
@@ -192,6 +296,37 @@ pub fn seed_lockfile(root: &Path, wrapper: &Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_app_finds_its_package() {
+        let packages = |names: &[&str]| names.iter().map(|n| Package { name: n.to_string(), dir: n.into() }).collect::<Vec<_>>();
+        let find = |apps: &[(&str, Option<&str>)], names: &[&str]| {
+            let apps: Vec<_> = apps.iter().map(|(a, p)| (a.to_string(), p.map(str::to_owned))).collect();
+            match_packages(&apps, &packages(names), "deploy").map(|p| p.into_iter().map(|p| p.name).collect::<Vec<_>>())
+        };
+        // by name, in any order; a library that uses rondine too doesn't matter
+        assert_eq!(find(&[("shop", None), ("my-bank", None)], &["my_bank", "common", "shop"]).unwrap(), ["shop", "my_bank"]);
+        // one of each is left
+        assert_eq!(find(&[("shop", None), ("billing", None)], &["acme-billing", "shop"]).unwrap(), ["shop", "acme-billing"]);
+        assert_eq!(find(&[("shop", None), ("billing", Some("b2"))], &["b1", "b2", "shop"]).unwrap(), ["shop", "b2"]);
+        assert!(find(&[("shop", None), ("billing", None)], &["b1", "b2", "shop"]).unwrap_err().contains("`.package("));
+        assert!(find(&[("shop", None), ("billing", Some("b3"))], &["b1", "shop"]).unwrap_err().contains("`b3`"));
+        assert!(find(&[("shop", None), ("billing", Some("shop"))], &["shop"]).unwrap_err().contains("both in the package"));
+    }
+
+    #[test]
+    fn only_one_of_several_apps_has_folders_of_its_own() {
+        let package = Package { name: "a".into(), dir: "/w/a".into() };
+        let local = BTreeMap::from([
+            ("/w/a".into(), vec!["/w/common".into(), "/r/crates/rondine".into()]),
+            ("/w/common".into(), vec!["/w/deep".into(), "/w/a".into()]),
+        ]);
+        let p = Project { root: "/w".into(), target_dir: "/w/target".into(), app: package.clone(), member: None, packages: vec![], local, deploy: package.clone(), rondine: Source::Path("/r/crates/rondine".into()) };
+        assert_eq!((p.folder("build"), p.local_secrets(), p.wrapper_name("aws")), ("/w/.rondine/build".into(), "/w/.rondine/secrets.local.json".into(), "rondine-aws-wrapper".into()));
+        let one = p.of_app("shop", package);
+        assert_eq!((one.folder("build"), one.local_secrets(), one.wrapper_name("aws")), ("/w/.rondine/build/apps/shop".into(), "/w/.rondine/secrets.shop.local.json".into(), "rondine-aws-shop-wrapper".into()));
+        assert_eq!(one.sources(), ["/w/a", "/w/common", "/w/deep"].map(PathBuf::from));
+    }
 
     #[test]
     fn git_dependencies_keep_the_reference_the_app_uses() {

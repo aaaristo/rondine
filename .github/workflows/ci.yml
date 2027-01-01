@@ -28,6 +28,17 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: cargo test --workspace --all-features --locked --no-fail-fast
 
+  start:
+    name: several apps start together
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - run: RONDINE_TEST_START=1 cargo test -p rondine-cli --locked --test start -- --nocapture
+
   msrv:
     name: minimum Rust version
     runs-on: ubuntu-latest
@@ -102,7 +113,9 @@ jobs:
         if: matrix.cloud == 'aws'
         run: |
           # every table has a stream, and each check creates its own tables; the default limit is 100
-          docker run -d -p 4566:4566 -e KINESIS_SHARD_LIMIT=1000 localstack/localstack:3.8
+          # creating a function needs Docker and an image; the functions are never called, so a small one will do
+          docker run -d -p 4566:4566 -e KINESIS_SHARD_LIMIT=1000 -v /var/run/docker.sock:/var/run/docker.sock \
+            -e LAMBDA_IGNORE_ARCHITECTURE=1 -e 'LAMBDA_RUNTIME_IMAGE_MAPPING={"provided.al2023":"alpine:3"}' localstack/localstack:3.8
           echo "RONDINE_TEST_LOCALSTACK=http://localhost:4566" >> "$GITHUB_ENV"
           echo "WAIT_FOR=http://localhost:4566/_localstack/health" >> "$GITHUB_ENV"
 
@@ -186,6 +199,10 @@ jobs:
           cargo test -p "rondine-${{ matrix.cloud }}" --all-features --locked ${{ matrix.cloud == 'postgres' && '--tests' || '--test conformance' }} -- --nocapture 2>&1 | tee suite.log
           # the suites skip themselves without their emulators; that must not pass here
           if grep -E 'skip(ped|ping): set RONDINE_TEST' suite.log; then exit 1; fi
+
+      - name: Several apps go up and down
+        if: matrix.cloud == 'aws'
+        run: cargo test -p rondine-cli --locked --test up -- --nocapture
 
   # `rondine cluster up` on real clusters: zones are labels of their nodes
   cluster:

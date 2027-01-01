@@ -219,7 +219,7 @@ impl CloudflarePlatform {
     }
 
     pub fn new(env: Env, bindings: Bindings, vars: &[VarDescriptor]) -> Self {
-        let defaults = vars.iter().filter_map(|v| Some((v.name.to_owned(), v.default?.to_owned()))).collect();
+        let defaults = vars.iter().filter_map(|v| Some((v.name.to_owned(), v.default_on(Some(rondine::app::Cloud::Cloudflare))?.to_owned()))).collect();
         Self::build(env, Arc::new(bindings), Arc::new(defaults))
     }
 

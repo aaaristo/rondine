@@ -1,0 +1,18 @@
+[package]
+name = "shop-deploy"
+description = "Where the shop and billing apps run, together in every environment"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+billing.workspace = true
+rondine-deploy.workspace = true
+shop.workspace = true
+
+[dev-dependencies]
+rondine.workspace = true
+rondine-local.workspace = true
+serde_json.workspace = true
+tokio.workspace = true

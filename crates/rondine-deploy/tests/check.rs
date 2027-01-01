@@ -487,3 +487,25 @@ fn endpoints_as_tools() {
         assert!(errs.len() == 1 && errs[0].contains(why), "{errs:?}");
     }
 }
+
+#[test]
+fn defaults_per_cloud() {
+    use rondine::app::Cloud;
+    let errors = |app: App, targets: Vec<Target>| check(&app.manifest(), &Environments::new().env("prod", Env::new().targets(targets)));
+    let on_aws = || aws::target("aws").account("1").region("eu-north-1");
+    let on_cf = || cloudflare::target("edge").account("1");
+    // no default for all: each target needs one for its cloud, or a value
+    let app = || App::new("search").var("MB").var_on(Cloud::Cloudflare, "MB", "32");
+    assert_eq!(errors(app(), targets![on_cf()]), Vec::<String>::new());
+    assert!(errors(app(), targets![on_cf(), on_aws()])[0].contains("required variable `MB`"));
+    assert_eq!(errors(app(), targets![on_cf(), on_aws().var("MB", "300")]), Vec::<String>::new());
+    assert!(errors(app(), targets![local::target()])[0].contains("required variable `MB`"));
+    // the manifest says it, and only for apps that have it
+    let json = |app: App| serde_json::to_value(app.manifest()).unwrap()["vars"].clone();
+    assert_eq!(json(app()), serde_json::json!([{ "name": "MB", "default": null, "on": { "cloudflare": "32" } }]));
+    assert_eq!(json(App::new("x").var_or("A", "1")), serde_json::json!([{ "name": "A", "default": "1" }]));
+    // mistakes
+    let wrong = |app: App| app.validate().unwrap_err().join("\n");
+    assert!(wrong(App::new("x").var_on(Cloud::Aws, "MB", "1")).contains("isn't declared before it"));
+    assert!(wrong(app().var_on(Cloud::Cloudflare, "MB", "64")).contains("two defaults on cloudflare"));
+}

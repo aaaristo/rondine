@@ -1,7 +1,7 @@
 //! `rondine login`: signing in with each provider's own tool.
 
 use super::env::{Env, Provider};
-use super::s;
+use super::{s, AppCtx};
 use super::target::{aws_profile, target_ctx};
 use serde_json::Value;
 use std::io::{BufRead, Write};
@@ -131,9 +131,24 @@ fn cloudflare_login(name: &str, env: &Env<'_>, account: &str) -> Result<(), Stri
     Ok(())
 }
 
+/// Signs in everywhere the apps are deployed, once per target and account: all apps of a project use the same ones.
+pub(super) async fn login_all(apps: &[AppCtx<'_>]) -> Result<(), String> {
+    let mut done: Vec<(&str, Option<Option<&str>>)> = Vec::new();
+    for a in apps {
+        for t in &a.env.targets {
+            let place = (t["name"].as_str().unwrap_or_default(), cloudflare_account(t));
+            if !done.contains(&place) {
+                login(&a.m.name, &a.env, t).await?;
+                done.push(place);
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Checks that the signed-in identity reaches the declared account (each provisioner's status
 /// performs that identity check), signing in with the provider's own tool when it does not.
-pub(super) async fn login(app: &str, env: &Env<'_>, t: &Value) -> Result<(), String> {
+async fn login(app: &str, env: &Env<'_>, t: &Value) -> Result<(), String> {
     let name = t["name"].as_str().unwrap_or("?").to_owned();
     let provider = Provider::of(t)?;
     let no_token = std::env::var("CLOUDFLARE_API_TOKEN").map_or(true, |t| t.is_empty());

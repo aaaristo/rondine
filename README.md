@@ -127,6 +127,8 @@ enforced locally, and tests need no cloud account.
 | `rondine rollback <env> --to "2026-12-28 14:00"` | Cloudflare: takes the live tables back in place; `--undo` reverses it |
 | `rondine down <env> [--delete-data]` | Removes the deployment; data is kept unless you ask |
 
+In a project with [several apps](#several-apps-in-one-project), each command is for all of them, or for one with `--app <name>`.
+
 ## Deploying
 
 Add an environment to `deploy/src/main.rs`:
@@ -555,7 +557,8 @@ Env::new().callee("billing", callee_url("http://localhost:8701"))   // for `rond
   After 5 failed attempts it goes to the dead-letter queue. It can have up to 64 KB.
 - An answer to a waiting call can have up to 6 MB, or about 4.5 MB on AWS if it isn't text. Put
   larger files in a bucket and return a presigned link.
-- Deploy the called app first. On Azure, Google Cloud and Cloudflare `rondine up` insists on it.
+- Deploy the called app first. On Azure, Google Cloud and Cloudflare `rondine up` insists on it. In
+  [one project](#several-apps-in-one-project) this happens by itself.
 
 **On Azure** a private app asks for a function key. Every caller gets its own, which `rondine up`
 creates and keeps in the caller's Key Vault. To replace one, delete it on the called function app
@@ -605,6 +608,64 @@ oidc("https://login.microsoftonline.com/<tenant>/v2.0").audience("<client ID of 
 - `PreconditionFailed` means that the user has to sign in again.
 - It doesn't work with `.send_later()` yet, because the token could expire in the queue.
 - Test users work too, in tests and between apps with `rondine start`.
+
+## Several apps in one project
+
+Apps that belong together can be one project. Each is a crate of its own; the deploy crate depends on all of them and lists them:
+
+```rust
+use rondine_deploy::{aws, local, prelude::*};
+
+fn main() {
+    rondine_deploy::run(
+        Project::new()
+            .app(shop::app())                 // App::new("shop").calls("billing")
+            .app(billing::app().private()),   // only shop can call it
+        environments(),                       // accounts and regions once, for all apps
+    )
+}
+```
+
+`rondine start` runs all of them on ports in a row, connected to each other, and `rondine up test` deploys all of them. Called
+apps go first, so there is no `.callee(..)` to write and no order to remember. Apps may call each other.
+
+- Each app keeps its own function, tables, secrets and rights. It can't read the tables of another one, and can call only
+  what it declares.
+- `up` stops at the first error and says how far each app got. The next `up` goes on from there. `down` removes callers first.
+- An app that is deployed already keeps all its resources when it becomes part of a project.
+
+An app can differ from the environments. The narrowest setting wins:
+
+```rust
+.app(billing::app()
+    .private()
+    .set_var("CURRENCY", "EUR")
+    .in_env("prod", |b| b.memory_mb(2048).on_target("aws-eu", |b| b.domain("billing.acme.com"))))
+```
+
+Variables and secrets of an environment go to the apps that declare them. Domains and `.assets(..)` belong to one app, so they are set on
+the app. `.always_on(1)` on a target counts for each app. If the crate isn't named like the app, add `.package("acme-billing")`.
+
+An app that you publish for other projects can bring defaults for single clouds, so that nobody else has to know their limits:
+
+```rust
+use rondine::app::Cloud;
+
+App::new("search").var_or("GROUP_MB", "300").var_on(Cloud::Cloudflare, "GROUP_MB", "32")
+```
+
+What an environment, a target or `.set_var(..)` says wins. Local targets and tests use `var_or`. `rondine describe` shows the value on each
+target and where it comes from. In your own project, set such differences in the deploy crate: `cloudflare::target(..).var("GROUP_MB", "32")`.
+
+If shop calls billing [on behalf of a user](#on-behalf-of-a-user), each app needs its own audience: `shop::app().sign_in(oidc(..).audience("shop-api").exchange(..))`
+and `billing::app().private().sign_in(oidc(..).audience("billing-api"))`. Use `.in_env(..)` to leave out `dev`, which has test users.
+
+**On Google Cloud** each new app of a project with several gets a Firestore database of its own. Only the database `(default)` has a
+free quota; an app with `.shared_database()` stays there. Apps that share it can read each other's tables.
+
+[`examples/shop-deploy`](https://github.com/aaaristo/rondine/blob/main/examples/shop-deploy/src/main.rs) has two apps and a test that
+goes through both. The details are in
+[`several-apps.md`](https://github.com/aaaristo/rondine/blob/main/docs/design/several-apps.md).
 
 ## Many pieces at the same time
 
@@ -1341,6 +1402,7 @@ Schedules use 5-field cron in UTC, and idle SSE streams get a keep-alive every 1
 | `examples/chat`, `examples/chat-deploy` | Example app: a chat with a language model, with its web page |
 | `examples/orders` | Example app: customers, orders, invoices, a queue consumer, a change handler and a cron job |
 | `examples/orders-deploy` | Where the example runs: `dev`, `dev-multi`, `staging` and a three-cloud `prod` |
+| `examples/shop`, `examples/billing`, `examples/shop-deploy` | Two apps in one project: shop calls billing |
 
 ## Contributing
 

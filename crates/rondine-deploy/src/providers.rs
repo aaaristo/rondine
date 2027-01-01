@@ -473,6 +473,9 @@ pub mod gcp {
         /// A generated Worker on Cloudflare has the domain and forwards to the app.
         pub behind_cloudflare: bool,
         pub cloudflare_account: Option<String>,
+        /// See [`AppSettings::shared_database`](crate::AppSettings::shared_database).
+        #[serde(skip_serializing_if = "std::ops::Not::not")]
+        pub shared_database: bool,
     }
 
     pub fn target(name: &str) -> GcpTarget {
@@ -491,6 +494,7 @@ pub mod gcp {
             domain: None,
             behind_cloudflare: false,
             cloudflare_account: None,
+            shared_database: false,
         }
     }
 

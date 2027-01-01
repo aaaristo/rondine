@@ -108,7 +108,7 @@ pub use rondine::jobs::JobSpec;
 
 impl ManifestSpec {
     pub fn from_json(v: &serde_json::Value) -> rondine::Result<Self> {
-        serde_json::from_value(v.clone()).map_err(|e| rondine::Error::invalid(format!("unexpected manifest: {e}")))
+        serde_json::from_value(rondine::app::manifest_on(v, rondine::app::Cloud::Gcp)).map_err(|e| rondine::Error::invalid(format!("unexpected manifest: {e}")))
     }
 
     pub fn from_manifest(m: &rondine::app::Manifest) -> rondine::Result<Self> {
@@ -127,6 +127,18 @@ impl ManifestSpec {
     pub fn consumed_queues(&self) -> Vec<&QueueSpec> {
         self.queues.iter().filter(|q| self.message_handlers.iter().any(|h| h.queue == q.name)).collect()
     }
+}
+
+/// The Firestore database with the app's original tables, and what the app may do there.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Database {
+    /// The project's `(default)` database, with a role for all databases of the project.
+    #[default]
+    Project,
+    /// The `(default)` database, with a role for only this one. Apps that share it can read each other's tables.
+    Shared,
+    /// A database of its own, which no other app's role covers.
+    Own,
 }
 
 /// One GCP target in one environment.
@@ -153,6 +165,9 @@ pub struct TargetSpec {
     /// The restored copy of the tables in use, as [`rondine::restore::copy_name`]; `None` for the
     /// original ones.
     pub data: Option<String>,
+    /// Which database a new app gets. [`settle_database`](super::settle_database) replaces it with the one that an
+    /// app has already.
+    pub database: Database,
     /// The data lock, which makes `down` refuse to delete data: `Some(true)` puts it on,
     /// `Some(false)` takes it off, `None` leaves it as it is.
     pub lock_data: Option<bool>,
@@ -184,6 +199,7 @@ impl TargetSpec {
             target: at.target.clone().unwrap_or_else(|| self.target.clone()),
             suffix: at.suffix.clone(),
             data: None,
+            database: Database::default(),
             ..self.clone()
         }
     }
@@ -222,6 +238,7 @@ pub(crate) fn fit(name: &str, max: usize) -> String {
 pub struct Names {
     pub base: String,
     data: Option<String>,
+    own_database: bool,
 }
 
 impl Names {
@@ -230,12 +247,16 @@ impl Names {
         if let Some(s) = &t.suffix {
             base = format!("{base}-{s}");
         }
-        Names { base, data: t.data.clone() }
+        Names { base, data: t.data.clone(), own_database: t.database == Database::Own }
     }
 
-    /// The Firestore database: `(default)`, which all apps in the project share, or a restored copy.
+    /// The Firestore database: `(default)`, which apps in the project share, the app's own, or a restored copy.
     pub fn database(&self) -> String {
-        self.data.as_ref().map_or("(default)".to_owned(), |d| format!("{}{d}", self.copies()))
+        match &self.data {
+            Some(d) => format!("{}{d}", self.copies()),
+            None if self.own_database => fit(&self.base, 63),
+            None => "(default)".to_owned(),
+        }
     }
     /// The prefix of the names of restored copies.
     pub(crate) fn copies(&self) -> String {
@@ -327,6 +348,7 @@ pub(crate) fn test_target(app: &str, env: &str, name: &str) -> TargetSpec {
         secret_refs: Default::default(),
         allowed_origins: Default::default(),
         data: None,
+        database: Database::default(),
         lock_data: None,
         backup_days: None,
         assets: None,
@@ -343,6 +365,17 @@ pub(crate) fn test_target(app: &str, env: &str, name: &str) -> TargetSpec {
 mod tests {
     use super::test_target as target;
     use super::*;
+
+    #[test]
+    fn a_database_of_its_own() {
+        let t = target("shop", "test", "gcp-eu");
+        assert_eq!(Names::new(&t).database(), "(default)");
+        assert_eq!(Names::new(&TargetSpec { database: Database::Shared, ..t.clone() }).database(), "(default)");
+        let own = TargetSpec { database: Database::Own, ..t };
+        assert_eq!(Names::new(&own).database(), "shop-test-gcp-eu");
+        let long = Names::new(&TargetSpec { app: "a".repeat(80), ..own }).database();
+        assert!(long.len() == 63 && long.starts_with("aaa"), "{long}");
+    }
 
     fn is_resource_id(s: &str, max: usize) -> bool {
         s.len() <= max
@@ -386,5 +419,14 @@ mod tests {
         assert_eq!(t.project().unwrap(), "acme-orders");
         t.account = None;
         assert!(t.project().unwrap_err().message().contains(".project("));
+    }
+
+    #[test]
+    fn a_default_for_this_cloud_wins() {
+        use rondine::app::Cloud;
+        let app = rondine::App::new("search").var_or("MB", "1").var_or("SAME", "2").var_on(Cloud::Aws, "MB", "300").var_on(Cloud::Azure, "MB", "200").var_on(Cloud::Gcp, "MB", "100").var_on(Cloud::Cloudflare, "MB", "32");
+        let m = ManifestSpec::from_manifest(&app.manifest()).unwrap();
+        let defaults: Vec<_> = m.vars.iter().map(|v| v.default.as_deref().unwrap()).collect();
+        assert_eq!(defaults, ["100", "2"]);
     }
 }

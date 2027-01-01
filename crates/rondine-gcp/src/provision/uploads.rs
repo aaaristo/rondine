@@ -69,7 +69,7 @@ pub(super) async fn apply_uploads(c: &Clients, x: &Target<'_>, m: &ManifestSpec,
         let email = agent["email_address"].as_str().ok_or_else(|| Error::unavailable("Cloud Storage has no account in this project"))?;
         let api = PolicyApi::ReadWithGet { resource_url: format!("{}/v1/{topic}", c.apis.pubsub) };
         let member = Member::ServiceAccount(email.to_owned());
-        grant_all(c, &[Grant { api, role: "roles/pubsub.publisher".into(), member, what: "messages about new files".into() }], log).await?;
+        grant_all(c, &[Grant { api, role: "roles/pubsub.publisher".into(), member, condition: None, what: "messages about new files".into() }], log).await?;
     }
     for b in m.buckets.iter().filter(|b| b.name != rondine::assets::BUCKET) {
         let physical = x.bucket(&b.name);
