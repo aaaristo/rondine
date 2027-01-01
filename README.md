@@ -210,7 +210,7 @@ aws::target("aws").account("123456789012").region("eu-west-1").domain("app.examp
 gcp::target("gcp").project("my-project").region("europe-west1").domain("app.example.com").behind_cloudflare()
 ```
 
-**This is new and not yet tested on real accounts.** The
+**This is new.** It was tested on real accounts on Azure, Google Cloud and Cloudflare, but not yet on AWS. The
 [design](https://github.com/aaaristo/rondine/blob/main/docs/design/custom-domains.md) lists what still has to be tested,
 and the prices.
 
@@ -229,7 +229,8 @@ and the prices.
 - **The cloud's own address** stops working for visitors once the domain works, if there is a CDN on AWS, Azure or Google
   Cloud. The CDN adds a secret header, and the app refuses requests without it. On Azure and Google Cloud that includes
   calls from your other Rondine apps: let them use the domain, with `callee_url`.
-- **On AWS** an answer must start within 120 seconds, also for endpoints with a longer `timeout`.
+- **Slow answers:** an answer must start within 120 seconds on AWS, and within 100 on Cloudflare or behind it, also for
+  endpoints with a longer `timeout`. Send a stream, or start a job.
 - **Cloudflare login:** Rondine finds the account by the zone. If you use `cf`, add `.cloudflare_account("…")`.
 
 ### Production data

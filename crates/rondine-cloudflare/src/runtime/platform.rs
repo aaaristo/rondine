@@ -349,7 +349,7 @@ impl Platform for CloudflarePlatform {
         u128::from_le_bytes(b)
     }
     fn sleep(&self, d: Duration) -> BoxFuture<'static, ()> {
-        Box::pin(send(worker::Delay::from(d)))
+        Box::pin(send(crate::waking::WakesLast::new(worker::Delay::from(d))))
     }
     fn log(&self, line: &rondine::log::Line) {
         use rondine::log::Level;

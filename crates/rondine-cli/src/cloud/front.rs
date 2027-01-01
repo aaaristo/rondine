@@ -17,6 +17,11 @@ use std::time::Duration;
 
 /// How often to ask a cloud that is still working.
 const POLL: Duration = Duration::from_secs(10);
+/// How often to ask a new domain. Cloudflare took two to four minutes for a certificate.
+const TRIES: u32 = 30;
+/// How long an answer may take to start on Cloudflare, also behind a generated Worker. Cloudflare documents 125 seconds, but ended a
+/// request with its error 524 after 100.
+const WORKER_PAUSE_SECS: u64 = 100;
 
 /// Whether something in front of this target adds the secret header.
 fn has_header(t: &Value) -> bool {
@@ -31,14 +36,25 @@ pub(super) fn with_secret(mut manifest: Value, t: &Value) -> Value {
     manifest
 }
 
+/// Whether `up` has to go on with a step. One that waits, for DNS or a certificate, counts too: `up` looks again and says
+/// whether the domain works now.
+fn unfinished(s: &StepView) -> bool {
+    matches!(s.marker, "+" | "~" | "-" | "!")
+}
+
 /// What the domain means for the app.
 pub(super) fn notes(manifest: &Value, t: &Value) -> Vec<String> {
-    let Some(domain) = t["domain"].as_str() else { return Vec::new() };
+    let on_cloudflare = t["provider"] == "cloudflare";
+    if !on_cloudflare && !t["domain"].is_string() {
+        return Vec::new();
+    }
+    let place = if on_cloudflare { "on Cloudflare" } else { &format!("at {}", t["domain"].as_str().unwrap_or_default()) };
     let mut out = Vec::new();
-    if t["provider"] == "aws" {
-        let slow = manifest["endpoints"].as_array().into_iter().flatten().filter(|e| e["timeout"].as_u64().is_some_and(|s| s > rondine_aws::provision::domain::PAUSE_SECS as u64));
+    if on_cloudflare || has_header(t) {
+        let most = if t["provider"] == "aws" { rondine_aws::provision::domain::PAUSE_SECS as u64 } else { WORKER_PAUSE_SECS };
+        let slow = manifest["endpoints"].as_array().into_iter().flatten().filter(|e| e["timeout"].as_u64().is_some_and(|s| s > most));
         out.extend(slow.map(|e| {
-            format!("{} {} may take {} s, but at {domain} its answer must start within {} s", e["method"].as_str().unwrap_or_default(), e["path"].as_str().unwrap_or_default(), e["timeout"], rondine_aws::provision::domain::PAUSE_SECS)
+            format!("{} {} may take {} s, but {place} its answer must start within {most} s", e["method"].as_str().unwrap_or_default(), e["path"].as_str().unwrap_or_default(), e["timeout"])
         }));
     }
     if t["provider"] == "gcp" && !has_header(t) {
@@ -57,6 +73,8 @@ pub(super) struct Domain {
     root: std::path::PathBuf,
     /// Something in front of the app isn't as it should be.
     unfinished: bool,
+    /// The domain of an app on Cloudflare, where its own Worker has it.
+    own: Option<String>,
 }
 
 /// The settings of the app while `d` is in place.
@@ -126,8 +144,11 @@ pub(super) async fn take_down(ctx: &TargetCtx, env: &Env<'_>) -> Result<(), Stri
 impl Domain {
     /// Reads what is there, and tells the target's settings.
     pub(super) async fn read(ctx: &mut TargetCtx, env: &Env<'_>, t: &Value) -> Result<Self, String> {
-        let mut d = Domain { header: has_header(t), want: None, deployed: deployed(ctx).await?, worker: None, root: env.root.clone(), unfinished: false };
-        let domain = t["domain"].as_str().filter(|_| !matches!(ctx, TargetCtx::Cloudflare(..)));
+        let mut d = Domain { header: has_header(t), want: None, deployed: deployed(ctx).await?, worker: None, root: env.root.clone(), unfinished: false, own: None };
+        if matches!(ctx, TargetCtx::Cloudflare(..)) {
+            d.own = t["domain"].as_str().map(str::to_owned);
+        }
+        let domain = t["domain"].as_str().filter(|_| d.own.is_none());
         if let Some(domain) = domain {
             let mut account = None;
             if t["behind_cloudflare"] == true {
@@ -184,7 +205,7 @@ impl Domain {
                 steps.push(StepView { kind: "front".into(), logical: "secret header".into(), physical: want.domain.clone(), marker, text: text.into() });
             }
         }
-        self.unfinished = steps.iter().any(|s| matches!(s.marker, "+" | "~" | "-"));
+        self.unfinished = steps.iter().any(unfinished);
         plan.steps.extend(steps);
         Ok(())
     }
@@ -277,6 +298,12 @@ impl Clouds for Real<'_> {
     async fn deploy(&mut self, d: &Deployed) -> Result<(), String> {
         set(self.ctx, d);
         if let Some(url) = self.ctx.apply(self.manifests, self.built, &log).await? {
+            if let Some(own) = self.domain.own.as_deref().filter(|own| url.contains(*own)) {
+                if !answers(own).await {
+                    println!("  {own} doesn't answer here yet. Cloudflare may still be making its certificate, or your network may remember for up to 30 minutes that the name didn't exist. Neither needs a second `rondine up`.");
+                    return Ok(());
+                }
+            }
             println!("  {} is live at {url}", self.ctx.target());
         }
         Ok(())
@@ -301,8 +328,8 @@ impl Clouds for Real<'_> {
 
     async fn works(&mut self) -> bool {
         let Some(want) = &self.domain.want else { return false };
-        log(format!("waiting until {} reaches the app (up to 3 minutes)", want.domain));
-        for _ in 0..18 {
+        log(format!("waiting until {} reaches the app (up to 5 minutes)", want.domain));
+        for _ in 0..TRIES {
             if probe(&format!("https://{}", want.domain)).await {
                 return true;
             }
@@ -312,8 +339,27 @@ impl Clouds for Real<'_> {
     }
 }
 
+/// Waits until `domain` answers at all, which needs its certificate.
+async fn answers(domain: &str) -> bool {
+    for n in 0..TRIES {
+        if ask(&format!("https://{domain}")).await.is_some() {
+            return true;
+        }
+        if n == 0 {
+            log(format!("waiting until {domain} answers (up to 5 minutes)"));
+        }
+        tokio::time::sleep(POLL).await;
+    }
+    false
+}
+
 /// Asks the app through its front whether the secret is right.
 async fn probe(base: &str) -> bool {
+    ask(base).await == Some(204)
+}
+
+/// The status of the answer to [`PROBE`].
+async fn ask(base: &str) -> Option<u16> {
     let req = rondine::fetch::FetchRequest {
         method: rondine::http::Method::GET,
         url: format!("{base}{PROBE}"),
@@ -324,7 +370,7 @@ async fn probe(base: &str) -> bool {
         service: None,
         confidential: false,
     };
-    rondine_fetch::fetch(req).await.is_ok_and(|r| r.status.as_u16() == 204)
+    rondine_fetch::fetch(req).await.ok().map(|r| r.status.as_u16())
 }
 
 /// Brings the app and its domain up.
@@ -402,7 +448,7 @@ mod tests {
     }
 
     fn domain(want: Option<&str>, header: bool, deployed: &Deployed) -> Domain {
-        Domain { header, want: want.map(setup), deployed: deployed.clone(), worker: None, root: Default::default(), unfinished: true }
+        Domain { header, want: want.map(setup), deployed: deployed.clone(), worker: None, root: Default::default(), unfinished: true, own: None }
     }
 
     async fn run(want: Option<&str>, header: bool, app: Deployed, works: (bool, bool), app_changes: bool) -> (Vec<String>, End, Deployed) {
@@ -473,10 +519,20 @@ mod tests {
     }
 
     #[test]
+    fn a_domain_that_waits_is_not_up_to_date() {
+        let marked = |marker| unfinished(&StepView { kind: "domain".into(), logical: "mapping".into(), physical: "a.com".into(), marker, text: String::new() });
+        assert!(marked("!") && marked("+") && !marked(" "));
+    }
+
+    #[test]
     fn slow_endpoints_are_mentioned() {
         let manifest = json!({ "endpoints": [{ "method": "GET", "path": "/fast", "timeout": 30 }, { "method": "POST", "path": "/slow", "timeout": 600 }] });
         let aws = notes(&manifest, &json!({ "provider": "aws", "domain": "a.com" }));
         assert_eq!(aws, ["POST /slow may take 600 s, but at a.com its answer must start within 120 s"]);
+        let worker = notes(&manifest, &json!({ "provider": "azure", "domain": "a.com", "behind_cloudflare": true }));
+        assert_eq!(worker, ["POST /slow may take 600 s, but at a.com its answer must start within 100 s"]);
+        assert_eq!(notes(&manifest, &json!({ "provider": "cloudflare" })), ["POST /slow may take 600 s, but on Cloudflare its answer must start within 100 s"]);
+        assert!(notes(&manifest, &json!({ "provider": "azure", "domain": "a.com" })).is_empty());
         assert!(notes(&manifest, &json!({ "provider": "aws" })).is_empty());
         assert_eq!(notes(&manifest, &json!({ "provider": "gcp", "domain": "a.com" })).len(), 1);
     }

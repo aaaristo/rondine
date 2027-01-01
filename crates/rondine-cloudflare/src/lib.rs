@@ -49,10 +49,14 @@
 pub mod arrivals;
 pub mod bindings;
 pub mod cron;
+#[cfg(any(target_arch = "wasm32", test))]
+mod https;
 pub mod presign;
 #[cfg(any(target_arch = "wasm32", test))]
 mod refusals;
 pub mod rollback;
+#[cfg(any(target_arch = "wasm32", test))]
+mod waking;
 pub mod wire;
 
 #[cfg(target_arch = "wasm32")]
