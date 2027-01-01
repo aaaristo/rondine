@@ -113,8 +113,9 @@ Both HTTP servers, the one in `rondine-local` and the one in `rondine-gcp`, shar
 
 1. Stop accepting connections and taking new messages, changes and schedules. Connections that are already open may
    bring one more request for 200 ms, because it may have been on its way.
-2. Close SSE streams, so clients reconnect elsewhere with `Last-Event-ID`. Only answers to a `GET` are closed: nobody
-   can resume the others, such as the answer of a model to a `POST` in `examples/chat`, so they count as running requests.
+2. Close SSE streams, so clients reconnect elsewhere with `Last-Event-ID`. Only answers to a `GET`
+   that have sent an event with an ID are closed: nobody can resume the others, such as the answer of a model to a `POST` in
+   `examples/chat`, so they count as running requests.
 3. Let running requests and handlers finish, up to a limit.
 4. Send waiting telemetry for up to 3 s, then exit. This also works if a handler never gives its thread back.
 
