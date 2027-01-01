@@ -1147,6 +1147,34 @@ It works as it does [between apps](#on-behalf-of-a-user). Say in the deploy crat
 `.exchange(token_exchange("helper", "HELPER_CLIENT_SECRET").mcp("crm", "crm-api"))`. The server then gets a token that is only for it,
 instead of your key. Each user has a list of tools of their own. A server that a customer added never gets such a token.
 
+### Your app as an MCP server
+
+With the feature `server` of `rondine-mcp`, and the crate `schemars`, endpoints of your app can be tools for MCP clients:
+
+```rust
+#[derive(Deserialize, JsonSchema)]
+struct NewTicket {
+    /// One line that says what is wrong.
+    title: String,
+}
+
+/// Creates a ticket for the signed-in user.
+#[endpoint(POST "/tickets", mcp(title = "Create a ticket", destructive = false))]
+async fn create_ticket(ctx: Ctx, user: User, Json(t): Json<NewTicket>) -> ApiResult<Json<Ticket>> { .. }
+
+App::new("desk").endpoints(endpoints![create_ticket, delete_ticket]).mcp_server("/mcp")
+```
+
+- Only endpoints with `mcp` are tools, and each has to take a [`User`](#user-sign-in). `rondine describe` lists them.
+- The description is the doc comment, and the hints follow from the method: a `GET` is read-only. Set what doesn't fit:
+  `mcp(name = "..", title = "..", description = "..", inputs(id = ".."), read_only = .., destructive = .., idempotent = .., open_world = ..)`.
+  A long description can be in a file: `description = include_str!("create_ticket.md")`.
+- `.mcp_server(McpEndpoint::new("/mcp").title("..").instructions(".."))` describes the whole server.
+- Every request needs a token for this app. A client without one learns where to sign in. If your sign-in service wants a scope for
+  that, add it: `.sign_in(oidc("https://..").audience("desk").scopes(&["api://desk/access"]))`.
+
+The [design](docs/design/mcp.md#the-app-as-a-server) has the details.
+
 ## Email
 
 Add the crate `rondine-email` to send email:
@@ -1293,7 +1321,7 @@ Schedules use 5-field cron in UTC, and idle SSE streams get a keep-alive every 1
 | `crates/rondine-jobs` | Long jobs in containers of their own, with files in and files out |
 | `crates/rondine-models` | Language and embedding models, with the provider chosen per environment |
 | `crates/rondine-sandbox` | Runs Python code that a language model wrote, with the app's tools and nothing else |
-| `crates/rondine-mcp` | A client for MCP servers, whose tools an app or a language model can use |
+| `crates/rondine-mcp` | Tools of MCP servers for an app or a language model, and endpoints of an app as such tools |
 | `crates/rondine-email` | Email, sent by the cloud the app runs in or by Cloudflare; kept locally instead of sent |
 | `crates/rondine-local` | Local adapter: one process per region, SQLite and the filesystem, replication between local regions, chaos mode. In-memory mode for tests. |
 | `crates/rondine-conformance` | Behaviour every adapter must show. A feature joins the core only when every adapter passes. |

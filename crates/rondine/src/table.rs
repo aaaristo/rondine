@@ -48,8 +48,11 @@ impl<T> Page<T> {
 
 /// `?limit=20&cursor=...` query parameters; use with `Query<PageParams>`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 pub struct PageParams {
+    /// At most this many.
     pub limit: Option<usize>,
+    /// The `cursor` of the last answer, for the next page.
     pub cursor: Option<String>,
 }
 

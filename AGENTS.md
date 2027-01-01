@@ -407,6 +407,15 @@ with `.mcp([GITHUB])`, all in one call. `ctx.mcp(GITHUB).call("get_issue", json!
 - Only servers over HTTP. There is no OAuth sign-in for each user of other servers yet.
 In tests: `LocalRuntime::builder(app).secret("GITHUB_TOKEN", "x").fetch_handler(..)` plays the server.
 
+**The app as an MCP server:** `rondine-mcp` with the feature `server`, and `schemars = "1"`. Add `mcp` to each endpoint that should be a tool,
+and only to those: `#[endpoint(POST "/tickets", mcp(title = "..", destructive = false))]`; on the app `.mcp_server("/mcp")`.
+- Such an endpoint takes a `User`, and checks by itself what this user may do. Its `Query<T>` and `Json<T>` are structs with
+  `#[derive(JsonSchema)]` and named fields, without two inputs of the same name.
+- The doc comment of the function is what a model reads; write in it when to use the tool. `description = ".."` replaces it,
+  `inputs(id = "..")` describes parameters of the path, and the doc comments of fields describe the rest.
+- Hints: `read_only` (default for `GET`), `destructive`, `idempotent` (default for `PUT` and `DELETE`), `open_world`. Set what is known.
+- Never write the protocol or the document below `/.well-known/` by hand.
+
 **Email:** use the crate `rondine-email` (`use rondine_email::prelude::*;`), never an SMTP library or a provider's API.
 `const RECEIPTS: Mailer = Mailer::new("receipts");`, registered with `.mailers([RECEIPTS])`, all in one call;
 `ctx.email(RECEIPTS).to((name, address)).subject(..).text(..).html(..).attach(Attachment::new("a.pdf", "application/pdf", bytes))

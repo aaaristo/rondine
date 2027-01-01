@@ -11,6 +11,19 @@ use std::time::Duration;
 #[serde(transparent)]
 pub struct Timestamp(i64);
 
+#[cfg(feature = "schemars")]
+impl schemars::JsonSchema for Timestamp {
+    fn inline_schema() -> bool {
+        true
+    }
+    fn schema_name() -> std::borrow::Cow<'static, str> {
+        "Timestamp".into()
+    }
+    fn json_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
+        schemars::json_schema!({ "type": "integer", "description": "Milliseconds since 1970-01-01 UTC" })
+    }
+}
+
 impl Timestamp {
     pub const UNIX_EPOCH: Timestamp = Timestamp(0);
 

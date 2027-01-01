@@ -56,6 +56,9 @@ pub struct EndpointInfo {
     pub path: &'static str,
     /// Whether it takes a [`User`](crate::User).
     pub user: crate::sign_in::TakesUser,
+    /// Whether others may use it as a tool.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tool: Option<super::EndpointTool>,
 }
 #[derive(Debug, Clone, Serialize)]
 pub struct ChangeHandlerInfo {
@@ -96,7 +99,7 @@ impl App {
             endpoints: self
                 .endpoints
                 .iter()
-                .map(|e| EndpointInfo { name: e.name, method: e.method.to_string(), path: e.path, user: e.user })
+                .map(|e| EndpointInfo { name: e.name, method: e.method.to_string(), path: e.path, user: e.user, tool: e.tool.clone() })
                 .collect(),
             tables: self.tables.clone(),
             buckets: self.buckets.clone(),

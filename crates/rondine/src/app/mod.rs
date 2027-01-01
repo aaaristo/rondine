@@ -1,12 +1,14 @@
 //! The portable description of an application and the dispatch entry points
 //! that adapters call.
 
+mod as_tool;
 mod deliver;
 mod handlers;
 mod manifest;
 mod routing;
 mod work;
 
+pub use as_tool::{AppHandler, EndpointTool, Hints, Inputs, MAX_TOOL_ANSWER};
 pub use handlers::{
     ChangeHandlerDef, EndpointDef, HandlerResult, IntoChangeHandler, IntoEndpoint, IntoMessageHandler, IntoSchedule, IntoUploadHandler,
     MessageHandlerDef, ScheduleDef, UploadHandlerDef,
@@ -351,6 +353,7 @@ impl App {
                 errs.push(format!("`{name}` is declared twice (variables and secrets share one namespace)"));
             }
         }
+        errs.extend(as_tool::check(self));
         let mut routes = std::collections::HashSet::new();
         for e in &self.endpoints {
             if let Err(msg) = parse_route(e.path) {
