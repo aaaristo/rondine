@@ -5,7 +5,9 @@
 
 # Rondine
 
-**Write a backend once in Rust. Run it on AWS, Azure, Google Cloud, Cloudflare or your laptop.**
+**Backends your agent can build once, and any cloud can run.**
+
+Write a backend once in Rust. Run it on AWS, Azure, Google Cloud, Cloudflare or your laptop.
 
 Serverless is simple until you need to know how each cloud does it. Rondine gives you one set of building blocks
 with the same behaviour and the same limits everywhere, so you learn it once. Where clouds really differ, it tells
