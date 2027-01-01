@@ -43,7 +43,8 @@ impl Harness for Aws {
     }
     /// A function URL event through the Lambda entry point, answered in streaming mode.
     async fn http(&self, req: RawRequest) -> Option<Result<HttpTrace>> {
-        Some(function_url(&self.app, &self.ctx, req).await)
+        // as every client sends it
+        Some(function_url(&self.app, &self.ctx, req.header("host", "app.example.com")).await)
     }
 }
 
