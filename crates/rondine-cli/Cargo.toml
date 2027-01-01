@@ -24,6 +24,7 @@ rondine-aws = { workspace = true, features = ["provision"] }
 rondine-azure = { workspace = true, features = ["provision"] }
 rondine-gcp = { workspace = true, features = ["provision"] }
 rondine-cloudflare = { workspace = true, features = ["provision"] }
+rondine-k8s = { workspace = true, features = ["provision"] }
 # credentials-login: profiles created by `aws login`
 aws-config = { workspace = true, features = ["credentials-login"] }
 tokio = { workspace = true, features = ["signal"] }

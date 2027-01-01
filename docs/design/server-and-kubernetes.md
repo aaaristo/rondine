@@ -1,6 +1,6 @@
 # Design: `server` and `k8s` targets
 
-**Status:** proposal, 2026-12-30. Nothing here is built. The `server::`, `k8s::` and storage APIs are
+**Status:** proposal, 2026-12-30. The [build order](#build-order) says what is built. The `server::`, `k8s::target` and storage APIs are
 sketches. Statements about the code refer to commit `96c259c`, except those about long jobs and fan-out. Knative
 and many apps per cluster were added on 2026-12-31. On 2027-01-01, `k8s` moved
 before `server`, and has to work without outside services.
@@ -269,17 +269,27 @@ Knative is used for every app, also for a cluster with only one, so that there i
 
 ### Cluster and apps
 
-What the apps share is installed once. A deploy crate of its own describes it:
+What the apps share is installed once. A deploy crate of its own, without an app, describes it:
 
 ```rust
-k8s::cluster("ik").context("infomaniak-prod").region("dc4-a")
-    .zones(["az-1", "az-2", "az-3"])
-    .domain("apps.example.com")
-    .storage(s3("https://…").region("…"))
+fn main() {
+    rondine_deploy::run_clusters([k8s::cluster("ik").context("infomaniak-prod").region("dc4-a")
+        .zones(["az-1", "az-2", "az-3"])
+        .domain("apps.example.com")
+        .postgres(|p| p.disk_gb(50))
+        .storage(s3("https://…").region("…"))])        // comes with step 7
+}
 ```
 
-`rondine cluster up` installs and upgrades Knative, its gateway, CloudNativePG, the shared Postgres and the dispatcher.
-It keeps the settings in the cluster, where the apps' `up` reads them. `rondine cluster down` refuses while there are apps.
+`rondine cluster up` installs and upgrades Knative, its gateway, CloudNativePG, the shared Postgres and the dispatcher (from step 10).
+It keeps the settings in the cluster, where the apps' `up` reads them. `rondine cluster down` refuses while there are apps, databases, or
+anything of Knative's or CloudNativePG's types that Rondine didn't create: with a type, Kubernetes deletes every object of it.
+
+- **The releases are part of Rondine,** as their projects published them, so nothing is downloaded from GitHub and a change shows up in a
+  review. Rondine changes them for the number of copies, and removes what an upgrade no longer has.
+- **Upgrades.** Knative supports going up by one minor version at a time. Whoever skips versions of Rondine is told to install those in between.
+- **What was there before stays.** A Knative or CloudNativePG that somebody else installed isn't upgraded, and keeps its gateway.
+- **The domain is only for what Rondine deploys.** Other services of Knative in the cluster don't get a public address through it.
 
 **`zones` is the only setting for availability.** It says where the shared parts go, and Rondine derives the number of copies:
 
@@ -296,7 +306,10 @@ It keeps the settings in the cluster, where the apps' `up` reads them. `rondine 
 - **`preview` states the result in words:** "Survives the loss of one zone. No confirmed write is lost." It can only speak for what
   Rondine installs. The control plane, the load balancer and a storage outside the cluster are up to the provider, and so is whether the
   zones are really separate buildings.
-- **Taking a zone away** moves its copies first. `preview` shows that, because it takes time.
+- **Taking a zone away** moves its copies first. `preview` shows that, because it takes time. An instance of Postgres can't take its disk
+  along, so a new one is made from the others, one at a time; if the primary has to go, another instance takes over before.
+- **Copies never go away on their own.** If a zone that had nodes has none, or fewer than three nodes are left, `up` stops and says so: they
+  may only be down. Going back from three instances of Postgres to one isn't supported.
 
 An app then only says where it goes, and what differs from the defaults:
 
@@ -374,7 +387,7 @@ For a cluster:
 | `postgres(..)` | 3 instances with three nodes or more, else 1 | Instances, memory, CPU, disk, storage class and Postgres's own parameters |
 | `durability` | `required` | `preferred` keeps accepting writes with no standby, and can then lose the last ones |
 | `backups` | 7 days | How long backups are kept, and where |
-| `connections_per_app` | 20 | The limit in PgBouncer |
+| `connections_per_app` | 20 | The limit in PgBouncer. Each of its copies counts for itself, so two copies get half of it each |
 | `dispatcher(..)` | 1 second, 1 minute | How often it asks apps that are awake, and all apps |
 | `domain`, `certificates` | none, required | Addresses of the apps, and who issues their certificates |
 | `patch(part, ..)` | none | Any other field of a shared part |
@@ -404,10 +417,14 @@ Some defaults of Knative, for [timeouts](https://github.com/knative/serving/blob
 | `kubernetes.podspec-topologyspreadconstraints` | `disabled`, so pods can't be spread over AZs | `enabled` |
 | `kubernetes.podspec-nodeselector`, `kubernetes.podspec-tolerations` | `disabled` | `enabled`, for the options of the same names |
 
-They belong to the whole cluster. On one that already has Knative, `cluster up` shows them and asks before changing them.
+They belong to the whole cluster. On one that already has Knative, `cluster up` shows them and asks before changing them; with `--yes` it
+also needs `--change-knative`. If Knative's operator manages them, it would take the change back, so Rondine says what to set there.
+
+Two more things are changed in the releases. Their disruption budgets ask for 80% of the pods, so with one or two copies no node could
+ever be emptied; Rondine lets one pod go at a time. And the rules of Knative's webhooks are left to Knative, which writes them itself.
 
 [Kourier](https://github.com/knative-extensions/net-kourier) is the gateway, because it is the smallest one for Knative.
-It has to let 14-minute streams through.
+It lets 14-minute streams through as it is: one that was silent for 13m50s arrived whole.
 
 ### The dispatcher
 
@@ -488,7 +505,8 @@ resources, and lets only the owner connect. What one app can take from the other
   statements. `pg_advisory_xact_lock` is fine.
 - **The database's clock decides** what is due and which lease has ended, so the nodes' clocks don't have to agree. Use
   `statement_timestamp()`: with `clock_timestamp()`, Postgres reads all waiting work to find what is due.
-- **Connections aren't encrypted yet.** Step 5 adds that, with the certificates of CloudNativePG.
+- **Connections are encrypted,** and PgBouncer refuses others. The app checks the server's name against the authority of CloudNativePG. That
+  one is renewed every 90 days but keeps its key, so an app's copy of it stays valid.
 
 ### Surviving the loss of an AZ
 
@@ -540,7 +558,7 @@ only of this one. Backups can go to S3, Azure Blob or Google Cloud Storage.
 
 `preview` checks for these, and nothing else is assumed:
 
-- a Kubernetes version that the chosen releases of Knative and CloudNativePG support
+- a Kubernetes version that the chosen releases of Knative and CloudNativePG support: 1.35 or newer for the first ones
 - the right to install cluster-wide resources, for `rondine cluster up` only
 - a storage class with persistent volumes
 - a working `LoadBalancer` service
@@ -559,7 +577,8 @@ k8s::cluster("own").context("our-data-center")       // bring your own: Rondine 
 ```
 
 `rondine cluster up` creates the cluster if there is none, then installs the shared parts. `rondine cluster up --local` creates a test
-cluster on a laptop. In your own data centre you bring the cluster, and so does everyone whose provider has no managed Kubernetes:
+cluster on a laptop, with [kind](https://kind.sigs.k8s.io) in Docker. It needs no deploy crate, has one node, and its apps answer at
+`http://<app>.localhost:8080`. In your own data centre you bring the cluster, and so does everyone whose provider has no managed Kubernetes:
 running a control plane on bare machines is out of scope.
 
 **Rules**
@@ -691,7 +710,7 @@ files, first from `server` to `k8s`. Encrypted fields only stay readable if the 
 | 2. Graceful shutdown | Done: a server stopped under load fails no request within the time limit |
 | 3. `rondine-s3` | The conformance checks for files pass on LocalStack, SeaweedFS and RustFS in CI (done), then once on AWS and two other providers (not done: needs accounts) |
 | 4. Postgres documents, changes, queues | Done: conformance passes, and concurrent writers see changes in order |
-| 5. Shared parts: `rondine cluster up`, with Knative and Postgres, and `--local` | It works on a new cluster and on one that has Knative, and can be repeated. Each row of the table for `zones` gives the stated copies |
+| 5. Shared parts: `rondine cluster up`, with Knative and Postgres, and `--local` | Done: it works on a new cluster and on one that has Knative, and can be repeated. Each row of the table for `zones` gives the stated copies. Only on kind; not yet with a provider's load balancer and disks |
 | 6. Creating clusters with their storage: Infomaniak and DigitalOcean | Against fake APIs in CI, then once on real accounts: created, changed, found again without a state file, and deleted with nothing left that costs money |
 | 7. Files in the cluster | The conformance checks for files pass, and losing a node loses no file |
 | 8. `k8s` target | `up`, `preview`, `down` work on a real cluster, changes and schedules go on after a failed `up`, and two apps can't read each other's data |

@@ -27,11 +27,13 @@
 mod check;
 mod describe;
 pub mod extension;
+pub mod k8s;
 pub mod providers;
 mod topology;
 
 pub use check::check;
 pub use describe::{describe, Describe, PROTOCOL_VERSION};
+pub use k8s::run_clusters;
 pub use extension::{Extension, ExtensionCtx, ExtensionResult, Place, Step};
 pub use providers::{aws, azure, cloudflare, gcp, local};
 pub use topology::{callee, callee_url, entra_on_behalf_of, link, oidc, otlp, Callee, Env, Environments, Link, Replication, ResourceRef, Target, TargetName, token_exchange};

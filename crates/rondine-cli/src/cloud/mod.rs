@@ -22,6 +22,7 @@ use crate::project::Project;
 use env::select;
 use secrets::with_telemetry;
 
+pub(crate) use plan::confirm;
 pub use release::build;
 pub use target::compute_of;
 
@@ -50,7 +51,7 @@ pub struct Selection {
 
 // ------------------------------------------------------------------- helpers
 
-fn runtime() -> Result<tokio::runtime::Runtime, String> {
+pub(crate) fn runtime() -> Result<tokio::runtime::Runtime, String> {
     tokio::runtime::Builder::new_multi_thread().enable_all().build().map_err(s)
 }
 

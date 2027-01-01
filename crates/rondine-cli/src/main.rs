@@ -6,6 +6,7 @@
 mod assets;
 mod build;
 mod cloud;
+mod cluster;
 mod describe;
 mod extension;
 mod images;
@@ -196,6 +197,11 @@ enum Cmd {
         #[command(subcommand)]
         cmd: jobs::Cmd,
     },
+    /// Set up a Kubernetes cluster for apps, or take that away again.
+    Cluster {
+        #[command(subcommand)]
+        cmd: cluster::Cmd,
+    },
     /// Remove an environment's function and triggers; data is kept unless --delete-data.
     Down {
         env: String,
@@ -285,6 +291,7 @@ fn main() -> ExitCode {
             let (env, target, ask) = cmd.split();
             cloud_cmd(cli.deploy, cloud::Command::Operate(Box::new(ask)), env, target)
         }
+        Cmd::Cluster { cmd } => cluster::run(cli.deploy.as_deref(), cmd),
         Cmd::Down { env, target, delete_data, yes } => {
             cloud_cmd(cli.deploy, cloud::Command::Down { yes, delete_data }, Some(env), target)
         }

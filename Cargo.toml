@@ -10,6 +10,7 @@ members = [
     "crates/rondine-deploy",
     "crates/rondine-cli",
     "crates/rondine-postgres",
+    "crates/rondine-k8s",
     "crates/rondine-s3",
     "crates/rondine-aws",
     "crates/rondine-azure",
@@ -43,6 +44,8 @@ rondine-fetch = { path = "crates/rondine-fetch", version = "0.0.16" }
 rondine-conformance = { path = "crates/rondine-conformance", version = "0.0.16" }
 rondine-deploy = { path = "crates/rondine-deploy", version = "0.0.16" }
 rondine-s3 = { path = "crates/rondine-s3", version = "0.0.16" }
+rondine-k8s = { path = "crates/rondine-k8s", version = "0.0.16" }
+rondine-postgres = { path = "crates/rondine-postgres", version = "0.0.16" }
 rondine-aws = { path = "crates/rondine-aws", version = "0.0.16" }
 rondine-azure = { path = "crates/rondine-azure", version = "0.0.16" }
 rondine-gcp = { path = "crates/rondine-gcp", version = "0.0.16" }

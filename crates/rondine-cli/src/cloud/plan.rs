@@ -141,7 +141,7 @@ pub(super) fn missing_secrets(plan: &mut PlanView, keys: &[String], why: &str) -
     missing
 }
 
-pub(super) fn confirm(question: &str, expected: &str) -> bool {
+pub(crate) fn confirm(question: &str, expected: &str) -> bool {
     print!("{question} ");
     let _ = std::io::stdout().flush();
     let mut line = String::new();

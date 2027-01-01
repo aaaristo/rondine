@@ -71,7 +71,7 @@ fn depends_on(pkg: &Value, name: &str) -> bool {
         .is_some_and(|deps| deps.iter().any(|d| d["name"] == name && d["kind"].is_null()))
 }
 
-pub fn discover(deploy_override: Option<&str>) -> Result<Project, String> {
+fn metadata() -> Result<Value, String> {
     let out = Command::new("cargo")
         .args(["metadata", "--format-version", "1"])
         .output()
@@ -82,15 +82,55 @@ pub fn discover(deploy_override: Option<&str>) -> Result<Project, String> {
             String::from_utf8_lossy(&out.stderr).trim()
         ));
     }
-    let meta: Value = serde_json::from_slice(&out.stdout).map_err(|e| format!("unexpected cargo metadata output: {e}"))?;
+    serde_json::from_slice(&out.stdout).map_err(|e| format!("unexpected cargo metadata output: {e}"))
+}
+
+fn members(meta: &Value) -> Vec<&Value> {
+    let members: Vec<&str> = meta["workspace_members"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+    meta["packages"].as_array().into_iter().flatten().filter(|p| p["id"].as_str().is_some_and(|id| members.contains(&id))).collect()
+}
+
+/// The deploy crate of an app has the app as a dependency. One without describes clusters.
+fn app_of<'a>(deploy: &Value, members: &[&'a Value]) -> Option<&'a Value> {
+    deploy["dependencies"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|d| d["kind"].is_null() && !d["name"].as_str().is_some_and(|n| n.starts_with("rondine")))
+        .filter_map(|d| d["path"].as_str().map(PathBuf::from))
+        .find_map(|path| members.iter().copied().find(|p| dir_of(p["manifest_path"].as_str().unwrap_or_default()) == path && depends_on(p, "rondine")))
+}
+
+/// The workspace and the name of the deploy crate that describes clusters.
+pub fn discover_clusters(deploy_override: Option<&str>) -> Result<(PathBuf, String), String> {
+    let meta = metadata()?;
+    let all = members(&meta);
+    let names: Vec<&str> = all.iter().filter(|p| depends_on(p, "rondine-deploy") && app_of(p, &all).is_none()).filter_map(|p| p["name"].as_str()).collect();
+    let name = match (deploy_override, names.as_slice()) {
+        (Some(n), _) if names.contains(&n) => n,
+        (Some(n), _) => return Err(format!("no crate `{n}` that describes clusters (it depends on rondine-deploy, and on no app)")),
+        (None, [one]) => one,
+        (None, []) => {
+            return Err("no crate describes a cluster: add a binary crate that depends on rondine-deploy, without an app, \
+                        and calls rondine_deploy::run_clusters([..]). `--local` needs none"
+                .to_owned())
+        }
+        (None, many) => return Err(format!("several crates describe clusters ({}); pick one with --deploy", many.join(", "))),
+    };
+    Ok((PathBuf::from(meta["workspace_root"].as_str().unwrap_or(".")), name.to_owned()))
+}
+
+pub fn discover(deploy_override: Option<&str>) -> Result<Project, String> {
+    let meta = metadata()?;
     let root = PathBuf::from(meta["workspace_root"].as_str().unwrap_or("."));
     let target_dir = PathBuf::from(meta["target_directory"].as_str().unwrap_or("target"));
-    let members: Vec<&str> = meta["workspace_members"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
     let packages: Vec<&Value> = meta["packages"].as_array().into_iter().flatten().collect();
-    let member_pkgs: Vec<&Value> =
-        packages.iter().copied().filter(|p| p["id"].as_str().is_some_and(|id| members.contains(&id))).collect();
+    let member_pkgs = members(&meta);
 
-    let candidates: Vec<&Value> = member_pkgs.iter().copied().filter(|p| depends_on(p, "rondine-deploy")).collect();
+    let deploys: Vec<&Value> = member_pkgs.iter().copied().filter(|p| depends_on(p, "rondine-deploy")).collect();
+    // without one that has an app, the error below says what is missing
+    let with_app: Vec<&Value> = deploys.iter().copied().filter(|p| app_of(p, &member_pkgs).is_some()).collect();
+    let candidates = if with_app.is_empty() { deploys } else { with_app };
     let name_of = |p: &Value| p["name"].as_str().unwrap_or_default().to_owned();
     let deploy = match deploy_override {
         Some(name) => candidates
@@ -120,15 +160,7 @@ pub fn discover(deploy_override: Option<&str>) -> Result<Project, String> {
     let deploy_pkg = Package { name: name_of(deploy), dir: dir_of(deploy["manifest_path"].as_str().unwrap_or_default()) };
 
     // the app: a path dependency of the deploy crate that depends on rondine
-    let app = deploy["dependencies"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter(|d| d["kind"].is_null() && !d["name"].as_str().is_some_and(|n| n.starts_with("rondine")))
-        .filter_map(|d| d["path"].as_str().map(PathBuf::from))
-        .find_map(|path| {
-            member_pkgs.iter().copied().find(|p| dir_of(p["manifest_path"].as_str().unwrap_or_default()) == path && depends_on(p, "rondine"))
-        })
+    let app = app_of(deploy, &member_pkgs)
         .ok_or_else(|| format!("deploy crate `{}` has no path dependency on an app crate that uses rondine", deploy_pkg.name))?;
     let app_pkg = Package { name: name_of(app), dir: dir_of(app["manifest_path"].as_str().unwrap_or_default()) };
 
