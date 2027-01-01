@@ -96,7 +96,7 @@ async fn task(ctx: Ctx, t: Task) -> Result<()> {
     Ok(())
 }
 
-/// The only test with schedules is `schedules_run_once`.
+/// Only for `schedules_run_once`: the real time can pass a full hour during any test.
 static TICKS_FAIL: AtomicBool = AtomicBool::new(false);
 
 #[schedule(cron = "0 * * * *", run = once_globally)]
@@ -106,8 +106,13 @@ async fn hourly(ctx: Ctx, tick: Tick) -> Result<()> {
     if TICKS_FAIL.load(SeqCst) { Err(Error::unavailable("planned")) } else { Ok(()) }
 }
 
+#[schedule(cron = "0 * * * *", run = once_globally)]
+async fn quiet(_: Ctx, _: Tick) -> Result<()> {
+    Ok(())
+}
+
 fn app() -> App {
-    App::new("work").tables(tables![Counter]).on_change(counted).on_message(task).schedule(hourly)
+    App::new("work").tables(tables![Counter]).on_change(counted).on_message(task)
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Entity)]
@@ -176,8 +181,8 @@ impl Process {
         Self::with(database, app(), None).await
     }
 
-    fn worker_with(&self, change: impl FnOnce(Worker) -> Worker) -> Worker {
-        change(Worker::new(Arc::new(app()), self.ctx.clone(), self.db.clone(), true))
+    fn worker_with(&self, app: App, change: impl FnOnce(Worker) -> Worker) -> Worker {
+        change(Worker::new(Arc::new(app), self.ctx.clone(), self.db.clone(), true))
     }
 
     /// With another limit for the handlers than that of Rondine.
@@ -443,20 +448,24 @@ async fn a_deploy_costs_no_attempt() {
 async fn schedules_run_once() {
     const HOUR: Duration = Duration::from_secs(3600);
     let Some(database) = common::database().await else { return };
-    let p = Process::start(&database).await;
-    let workers: Vec<_> = (0..4).map(|_| p.worker.clone()).collect();
+    let p = Process::with(&database, app(), None).await;
+    // not close to a full hour
+    let into = p.db.now().as_millis() as u64 % 3_600_000;
+    p.db.advance(Duration::from_millis(3_600_000 + 600_000 - into));
+    let worker = Arc::new(p.worker_with(app().schedule(hourly), |w| w));
+    let workers: Vec<_> = (0..4).map(|_| worker.clone()).collect();
     let run = async || {
         futures::future::join_all(workers.iter().map(|w| async { w.drain(&Stop::never()).await.unwrap() })).await;
         seen("hourly")
     };
     let hour = |n: i64| (p.db.now().as_millis() / 3_600_000 - n) * 3_600_000;
-    p.worker.announce().await.unwrap();
+    worker.announce().await.unwrap();
     assert_eq!(run().await, [0; 0], "a new schedule counts from now on");
     p.db.advance(HOUR);
     let mut want = vec![hour(0)];
     assert_eq!(run().await, want);
     // another start changes nothing
-    p.worker.announce().await.unwrap();
+    worker.announce().await.unwrap();
     assert_eq!(run().await, want);
     // missed times become one run
     p.db.advance(5 * HOUR);
@@ -652,7 +661,7 @@ async fn expired_documents_are_removed() {
 #[tokio::test(flavor = "multi_thread")]
 async fn an_old_version_leaves_the_work_of_the_new_one() {
     let Some(database) = common::database().await else { return };
-    let new = Process::start(&database).await;
+    let new = Process::with(&database, app().schedule(quiet), None).await;
     let old = Process::with(&database, old_app(), None).await;
     let client = database.direct().await;
     let count = async |table: &str| client.query(&format!("SELECT 1 FROM {table}"), &[]).await.unwrap().len();
@@ -785,7 +794,7 @@ async fn a_handler_ends_with_its_lease() {
     let way = Way::to(&database).await;
     let p = Process::start(&database.by(&way.url)).await;
     p.ctx.send(Task { name: "cut-off".into(), hang: 9, block_ms: 0 }).await.unwrap();
-    let worker = p.worker_with(|w| w.with_lease(LEASE));
+    let worker = p.worker_with(app(), |w| w.with_lease(LEASE));
     let run = tokio::spawn(async move { worker.run_one(Kind::Message, &Stop::never()).await });
     until("the start", async || seen("cut-off").len() == 1).await;
     // no renewal at the first try, after 2 s
@@ -806,7 +815,7 @@ async fn a_handler_ends_with_its_lease() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_new_time_of_a_schedule_counts_after_the_deploy() {
     let Some(database) = common::database().await else { return };
-    let p = Process::start(&database).await;
+    let p = Process::with(&database, app().schedule(quiet), None).await;
     let client = database.direct().await;
     client.batch_execute("UPDATE schedules SET cron = '0 0 1 1 *', free_at = 9000000000000").await.unwrap();
     let cron = async || client.query_one("SELECT cron, free_at < 9000000000000 FROM schedules", &[]).await.map(|r| (r.get::<_, String>(0), r.get::<_, bool>(1))).unwrap();
