@@ -1,7 +1,7 @@
 //! Extensions: set up something Rondine doesn't know about, as part of `rondine preview`, `up`
 //! and `down`.
 //!
-//! An extension is attached to a target: `aws::target("aws").extension(LogRetention::days(30))`.
+//! An extension is attached to a target: `aws::target("aws").extension(ErrorAlarm::over(5))`.
 //! `up` deploys the app first and then applies the target's extensions in order, so tables,
 //! buckets and the function exist by then. `down` removes extensions first, in reverse order.
 //! Extensions run on the machine that runs `rondine`, inside the deploy crate, never in the app.

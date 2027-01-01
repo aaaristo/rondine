@@ -42,6 +42,7 @@ use std::net::SocketAddr;
 /// - `RONDINE_REPLICATION_TOKEN`: shared secret for the replication endpoints
 /// - `RONDINE_LEADER`: `0` if `run = once_globally` schedules must not fire here
 /// - `RONDINE_CHAOS`: `1` for duplicate and delayed deliveries and replication lag
+/// - `RONDINE_LOCAL_SERVERS`: `1` if users may add MCP servers on this computer
 /// - `RONDINE_SECRETS_FILE`: JSON object of secrets (default `.rondine/secrets.local.json`)
 ///
 /// On SIGTERM it stops as [`LocalRuntime::serve_until`] describes, and waits as long as the app's slowest endpoint may
@@ -77,6 +78,7 @@ pub fn run(app: App) {
             .region(&region)
             .leader(leader)
             .chaos(chaos)
+            .allow_local_servers(std::env::var("RONDINE_LOCAL_SERVERS").is_ok_and(|v| v == "1"))
             .secrets_file(secrets_file);
         if let Ok(token) = std::env::var("RONDINE_REPLICATION_TOKEN") {
             builder = builder.replication_token(token);

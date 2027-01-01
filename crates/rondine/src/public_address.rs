@@ -7,6 +7,9 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 /// What every refusal says. It doesn't repeat the address.
 pub const NOT_PUBLIC: &str = "the address is not on the public internet";
 
+/// What an adapter adds to the reason why such an address can't be reached, if the system has a proxy.
+pub const PROXY_IGNORED: &str = "a proxy is set up, and ignored for addresses that users add, because it would resolve the name itself and nobody could check where that leads";
+
 /// Names that only mean something in a private network, or on this computer.
 const PRIVATE_NAMES: [&str; 9] = ["localhost", "localdomain", "local", "internal", "intranet", "lan", "home", "corp", "arpa"];
 
@@ -105,6 +108,19 @@ pub fn check_url(url: &str) -> Result<()> {
     Ok(())
 }
 
+/// Whether an address leads to this computer, by one of its usual names: `http://localhost:9000/mcp`. For
+/// [`Platform::allows_localhost`](crate::Platform::allows_localhost).
+pub fn is_localhost(url: &str) -> bool {
+    let Some(rest) = url.strip_prefix("http://").or_else(|| url.strip_prefix("https://")) else { return false };
+    if url.contains(|c: char| c.is_whitespace() || c.is_control() || c == '\\' || c == '#') {
+        return false;
+    }
+    let authority = rest.split(['/', '?']).next().unwrap_or_default();
+    ["localhost", "127.0.0.1", "[::1]"].iter().filter_map(|host| authority.strip_prefix(host)).any(|port| {
+        port.is_empty() || port.strip_prefix(':').is_some_and(|p| p.bytes().all(|b| b.is_ascii_digit()) && p.parse::<u16>().is_ok_and(|p| p > 0))
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -120,6 +136,19 @@ mod tests {
             "64:ff9b:1::1", "fe80::1", "fc00::1", "fd00:ec2::254", "ff02::1", "fec0::1", "2001::1", "2001:db8::1", "2002:7f00:1::", "3fff::1", "100::1",
         ] {
             assert!(!is_public(special.parse().unwrap()), "{special}");
+        }
+    }
+
+    #[test]
+    fn this_computer() {
+        for ok in ["http://localhost:9000/mcp", "http://127.0.0.1", "https://[::1]:1/x?y"] {
+            assert!(is_localhost(ok), "{ok}");
+        }
+        for no in [
+            "http://localhost.evil.example/", "http://localhost@evil.example/", "http://127.0.0.1.evil.example", "http://localhost:x", "http://localhost:80@evil.example/", "http://localhost:0", "http://127.0.0.2/",
+            "http://LOCALHOST/", "ftp://localhost/", "http://localhost\\@evil.example", "http://localhost#@evil.example", "http://10.0.0.1/", "localhost", "",
+        ] {
+            assert!(!is_localhost(no), "{no}");
         }
     }
 

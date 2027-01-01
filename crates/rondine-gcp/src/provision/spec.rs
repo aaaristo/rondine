@@ -173,6 +173,8 @@ pub struct TargetSpec {
     pub lock_data: Option<bool>,
     /// Days of backups to keep: 0 turns them off, `None` leaves them as they are.
     pub backup_days: Option<u32>,
+    /// How long the project keeps its logs; `None`: 7 days, unless somebody chose a period already.
+    pub log_days: Option<u32>,
     /// The web app's static files; uploaded before the app switches to them.
     pub assets: Option<std::sync::Arc<rondine::assets::AssetSet>>,
     /// Memory and scaling of the function.
@@ -351,6 +353,7 @@ pub(crate) fn test_target(app: &str, env: &str, name: &str) -> TargetSpec {
         database: Database::default(),
         lock_data: None,
         backup_days: None,
+        log_days: None,
         assets: None,
         private: false,
         callees: Default::default(),
