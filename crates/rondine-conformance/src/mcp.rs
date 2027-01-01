@@ -3,11 +3,13 @@
 
 use super::sign_in::{signed, Instance, WithIssuer, ISSUER, OTHER_AUDIENCE};
 use super::{e2s, ensure, Harness, HttpTrace, Outcome, R};
+use rondine::http::Body;
 use rondine::prelude::*;
 use rondine_mcp::prelude::*;
 use serde_json::{json, Value};
 use std::future::Future;
 use std::sync::Arc;
+use std::time::Duration;
 
 pub(super) const PATH: &str = "/rn/mcp";
 
@@ -54,16 +56,19 @@ pub(super) async fn mcp_server(h: Arc<dyn Harness>) -> R {
         let how = res.header_str("www-authenticate").unwrap_or_default();
         ensure!(res.status == StatusCode::UNAUTHORIZED && how.contains("resource_metadata=\"https://"), "{what} got {} with `{how}`", res.status);
     }
-    if h.http(RawRequest::get("/rn/hello")).await.is_none() {
-        // the same requests without a network
-        let good = p.token("1", 1, json!({}));
-        let (app, good) = (&app, &good);
-        let send = |req: RawRequest| async move {
-            let started = std::time::Instant::now();
-            super::trace(started, app.app.handle_http(&app.ctx, req.header("host", "desk.example.com")).await).await
+    // what `check_http` does from outside, for the adapters whose suite runs without HTTP. There is no `Instant` in a Worker
+    let good = p.token("1", 1, json!({}));
+    let app = &app;
+    let send = |req: RawRequest| async move {
+        let mut res = app.app.handle_http(&app.ctx, req.header("host", "desk.example.com")).await;
+        let body = std::mem::replace(&mut res.body, Bytes::new().into());
+        let chunks = match body {
+            Body::Full(b) => vec![(Duration::ZERO, b)],
+            Body::Stream(_) => return Err(Error::internal("the answer arrives in pieces")),
         };
-        check(&send, good, ISSUER).await?;
-    }
+        Ok(HttpTrace { status: res.status, headers: res.headers, chunks })
+    };
+    check(&send, &good, ISSUER).await?;
     Ok(Outcome::Passed)
 }
 
