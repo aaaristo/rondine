@@ -277,7 +277,8 @@ all of them to the client). Use presigned requests for anything that may exceed 
 **Queues:** `ctx.send(msg)`, `ctx.send_delayed(msg, 5.minutes())` (up to 15 minutes).
 
 **Outbound HTTP:** `ctx.fetch(Method::POST, url).bearer(&token).json(&body).await?`, then
-`.error_for_status()?` and `.json::<T>()?`. In tests, `LocalRuntime::builder(app).fetch_handler(..)`
+`.error_for_status()?` and `.json::<T>()?`. For an address that a user entered (a webhook, an image), always add
+`.public_only()`: otherwise it can lead into the cloud's own network. In tests, `LocalRuntime::builder(app).fetch_handler(..)`
 answers instead of the network.
 
 **Websites:** to serve a web app from the API's own address, add `.assets("web/dist")` to
@@ -393,7 +394,10 @@ with `.mcp([GITHUB])`, all in one call. `ctx.mcp(GITHUB).call("get_issue", json!
 - Everything from a server is untrusted, descriptions included. Limit a model to the tools it needs with `keep`, and check
   `tools.wanted(&call)?` before one that changes something. `tool.read_only` is only what the server says.
 - A call isn't repeated after an error: it may have run. Do that only if it's safe, and in workflows call tools in a step.
-- Only servers over HTTP, and only with a key of the app. There is no sign-in for each user yet.
+- For servers that users add, with the address and the key in a table: `AddedServer::new(&owner, &name, &url).key(&encrypted)`, where
+  `owner` is whose server it is and `encrypted` an `Encrypted<String>`. It goes wherever a constant does; register `.mcp([])` if there
+  are no constants. Call `.check()` when somebody enters one. Never build such a server with `ctx.fetch`.
+- Only servers over HTTP, and only with a key. There is no sign-in for each user yet.
 In tests: `LocalRuntime::builder(app).secret("GITHUB_TOKEN", "x").fetch_handler(..)` plays the server.
 
 **Email:** use the crate `rondine-email` (`use rondine_email::prelude::*;`), never an SMTP library or a provider's API.

@@ -1,6 +1,7 @@
 use crate::list::{self, List};
 use crate::wire::{Called, Link};
-use crate::{McpServer, McpTool, ToolAnswer, DEFAULT_KEEP, MAX_INPUT_BYTES, MAX_KEEP};
+use crate::server::Server;
+use crate::{McpTool, ToolAnswer, MAX_INPUT_BYTES};
 use futures::lock::Mutex;
 use rondine::{Ctx, Error, Result};
 use serde::Serialize;
@@ -15,12 +16,13 @@ pub struct Client {
 }
 
 impl Client {
-    pub(crate) fn new(ctx: Ctx, server: McpServer) -> Self {
-        Client { link: Arc::new(Link::new(ctx, server)), list: Default::default() }
+    pub(crate) fn new(ctx: Ctx, server: Server) -> Self {
+        Client { link: Arc::new(Link::new(ctx, server.0)), list: Default::default() }
     }
 
-    pub fn server(&self) -> McpServer {
-        self.link.server
+    /// The name of the server.
+    pub fn name(&self) -> &str {
+        &self.link.server.name
     }
 
     /// The server's tools, from the table if they are there and not too old. Tools that are not valid or too large
@@ -108,7 +110,7 @@ impl Client {
     async fn fetch(&self, outdated: bool) -> Result<Arc<List>> {
         let (ctx, server, url) = (&self.link.ctx, &self.link.server, self.link.url()?);
         let (l, allowed) = self.link.list().await?;
-        let keep = server.keep.or(allowed).unwrap_or(DEFAULT_KEEP).min(MAX_KEEP);
+        let keep = server.keep_for(allowed);
         let kept = match keep.is_zero() {
             true if outdated => list::forget(ctx, server).await,
             true => Ok(()),
@@ -124,6 +126,6 @@ impl Client {
 
 impl std::fmt::Debug for Client {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Client").field("server", &self.link.server).finish_non_exhaustive()
+        f.debug_struct("Client").field("server", &*self.link.server).finish_non_exhaustive()
     }
 }

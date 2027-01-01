@@ -41,6 +41,7 @@ pub mod otel;
 pub mod patch;
 #[doc(hidden)]
 pub mod pauses;
+pub mod public_address;
 pub mod queue;
 pub mod resource;
 pub mod restore;

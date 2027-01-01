@@ -137,15 +137,18 @@ impl Platform for LocalPlatform {
             return Box::pin(async move { Ok(answer) });
         }
         match &self.fetch_handler {
-            Some(h) => h(req),
+            Some(h) => match req.check_address() {
+                Ok(()) => h(req),
+                Err(e) => Box::pin(async move { Err(e) }),
+            },
             None => rondine_fetch::fetch(req),
         }
     }
     fn fetch_stream(&self, req: FetchRequest) -> BoxFuture<'static, Result<rondine::fetch::FetchStream>> {
         match &self.fetch_handler {
             Some(h) => {
-                let answer = h(req);
-                Box::pin(async move { Ok(answer.await?.into()) })
+                let answer = req.check_address().map(|()| h(req));
+                Box::pin(async move { Ok(answer?.await?.into()) })
             }
             None => rondine_fetch::fetch_stream(req),
         }

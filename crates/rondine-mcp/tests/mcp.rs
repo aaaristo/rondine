@@ -181,7 +181,8 @@ impl Test {
             .on_log(move |l| lines.lock().unwrap().push(l.json()))
             .fetch_handler(move |req| -> rondine::BoxFuture<'static, Result<FetchResponse>> {
                 match req.url.as_str() {
-                    "https://desk.example/mcp" => {
+                    // the server of a constant, and one that a user added
+                    "https://desk.example/mcp" | "https://crm.example/mcp" => {
                         let res = server.lock().unwrap().answer(req);
                         Box::pin(async move { Ok(res) })
                     }
@@ -573,6 +574,107 @@ fn an_address_without_encryption() {
 #[should_panic(expected = "two MCP servers are named `desk`")]
 fn the_same_name_twice() {
     let _ = App::new("helper").mcp([DESK, DESK]);
+}
+
+/// What an app reads from its table.
+fn crm(owner: &str) -> AddedServer {
+    AddedServer::new(owner, "crm", "https://crm.example/mcp").key(&KEY.into())
+}
+
+#[tokio::test]
+async fn a_server_that_a_user_added() {
+    for speaks in EVERY {
+        let t = Test::new(Desk::new(speaks));
+        let ctx = t.rt.ctx();
+        assert_eq!(ctx.mcp(crm("acme")).call("get_ticket", json!({"id": 7})).await.unwrap().text(), "done", "{speaks:?}");
+        t.change(|d| {
+            assert!(d.seen.iter().all(|(req, _)| req.public_only && !req.follow_redirects && req.url == "https://crm.example/mcp"));
+            d.seen.clear();
+        });
+        // its list is kept
+        ctx.mcp(crm("acme")).tools().await.unwrap();
+        assert_eq!(t.asked().len(), 0);
+        // a constant is not restricted
+        ctx.mcp(DESK).tools().await.unwrap();
+        t.change(|d| assert!(d.seen.iter().all(|(req, _)| !req.public_only)));
+    }
+}
+
+#[tokio::test]
+async fn owners_never_see_the_tools_of_others() {
+    let t = Test::new(Desk::new(Speaks::New));
+    let names = |tools: Vec<McpTool>| tools.into_iter().map(|t| t.name).collect::<Vec<_>>();
+    t.change(|d| d.tools = vec![tool("acme_only")]);
+    assert_eq!(names(t.rt.ctx().mcp(crm("acme")).tools().await.unwrap()), ["acme_only"]);
+    t.change(|d| d.tools = vec![tool("other")]);
+    assert_eq!(names(t.rt.ctx().mcp(crm("globex")).tools().await.unwrap()), ["other"]);
+    // nor does a constant with the same name
+    const CRM: McpServer = McpServer::new("desk", "https://desk.example/mcp").key("DESK_KEY");
+    assert_eq!(names(t.rt.ctx().mcp(CRM).tools().await.unwrap()), ["other"]);
+    assert_eq!(names(t.rt.ctx().mcp(crm("acme")).tools().await.unwrap()), ["acme_only"], "still kept");
+    assert_eq!(t.asked().len(), 3);
+    // the same owner with another address: the list there is not for this one
+    let moved = AddedServer::new("acme", "crm", "https://crm.example/mcp?v=2").key(&KEY.into());
+    let _ = t.rt.ctx().mcp(moved).tools().await;
+    assert_eq!(names(t.rt.ctx().mcp(crm("acme")).tools().await.unwrap()), ["acme_only"]);
+}
+
+#[tokio::test]
+async fn a_private_address_is_refused() {
+    let t = Test::new(Desk::new(Speaks::New));
+    for url in [
+        "http://crm.example/mcp", "http://localhost:3000/mcp", "https://localhost/mcp", "https://127.0.0.1/mcp", "https://10.1.2.3/mcp", "https://169.254.169.254/latest/meta-data/", "https://[::1]/mcp",
+        "https://[::ffff:10.0.0.1]/mcp", "https://2130706433/mcp", "https://metadata.google.internal/", "https://key@crm.example/mcp", "",
+    ] {
+        let s = AddedServer::new("acme", "crm", url).key(&KEY.into());
+        assert_eq!(s.check().unwrap_err().kind(), ErrorKind::Invalid, "{url}");
+        let e = t.rt.ctx().mcp(&s).tools().await.unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::Invalid, "{url}: {e}");
+        assert!(t.rt.ctx().mcp(&s).call("get_ticket", json!({})).await.is_err() && t.rt.ctx().toolbox([&s]).await.is_err());
+        assert!(!e.to_string().contains(KEY));
+    }
+    assert_eq!(t.asked().len(), 0, "nothing was sent");
+    // a redirect there isn't followed
+    t.change(|d| d.instead.push(("tools/list", 302, Value::Null)));
+    let e = t.rt.ctx().mcp(crm("acme")).tools().await.unwrap_err();
+    assert!(e.kind() == ErrorKind::Invalid && e.message().contains("redirect"), "{e}");
+    assert_eq!(t.asked().len(), 1);
+}
+
+#[tokio::test]
+async fn what_a_user_entered_wrong() {
+    let t = Test::new(Desk::new(Speaks::New));
+    let with = |key: &str| AddedServer::new("acme", "crm", "https://crm.example/mcp").key(&key.into());
+    let e = t.rt.ctx().mcp(with("wrong-but-secret")).tools().await.unwrap_err();
+    assert_eq!((e.kind(), e.message()), (ErrorKind::Invalid, "MCP server `crm` refuses the key (HTTP 401)"));
+    let e = t.rt.ctx().mcp(with("two\nlines-secret")).tools().await.unwrap_err();
+    assert_eq!((e.kind(), e.message()), (ErrorKind::Invalid, "MCP server `crm` needs a key, and the key can't be one"));
+    for (owner, name, header) in [("", "crm", "x-api-key"), ("acme", "Crm", "x-api-key"), ("acme", "a/b", "x-api-key"), ("acme", "crm", "host"), ("acme", "crm", "a b")] {
+        let s = AddedServer::new(owner, name, "https://crm.example/mcp").key_header(header, &KEY.into());
+        assert_eq!(s.check().unwrap_err().kind(), ErrorKind::Invalid, "{owner} {name} {header}");
+    }
+    // neither the key nor the address is shown
+    let s = AddedServer::new("acme", "crm", "https://crm.example/mcp?key=very-secret-address").key(&KEY.into());
+    let c = t.rt.ctx().mcp(&s);
+    let shown = format!("{s:?} {c:?} {:?} {}", Server::from(&s), t.log());
+    assert!(!shown.contains("secret"), "{shown}");
+}
+
+#[tokio::test]
+async fn constants_and_added_servers_in_one_toolbox() {
+    let t = Test::new(Desk::new(Speaks::New));
+    let ctx = t.rt.ctx();
+    let tools = ctx.toolbox([Server::from(DESK), Server::from(crm("acme"))]).await.unwrap();
+    assert_eq!(tools.definitions().len(), 4);
+    t.asked();
+    let call = ToolCall { id: "1".into(), name: "crm__get_ticket".into(), input: json!({}) };
+    assert_eq!(tools.wanted(&call).unwrap().unwrap().server, "crm");
+    tools.run(call).await.unwrap();
+    t.change(|d| assert_eq!(d.seen.last().unwrap().0.url, "https://crm.example/mcp"));
+    // one of two with the same name could get what is meant for the other
+    let e = ctx.toolbox([crm("acme"), crm("globex")]).await.unwrap_err();
+    assert!(e.kind() == ErrorKind::Invalid && e.message().contains("named `crm`"), "{e}");
+    assert_eq!(ctx.toolbox([crm("acme"), crm("acme")]).await.unwrap().definitions().len(), 2, "the same one twice is one");
 }
 
 fn result_of(turn: &Turn) -> (&str, bool) {

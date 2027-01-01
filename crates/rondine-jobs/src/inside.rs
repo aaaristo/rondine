@@ -70,7 +70,7 @@ fn lost() -> Error {
 }
 
 fn request(method: Method, url: &str) -> FetchRequest {
-    FetchRequest { method, url: url.to_owned(), headers: HeaderMap::new(), body: Bytes::new(), timeout: Duration::from_secs(600), follow_redirects: false, service: None, confidential: false }
+    FetchRequest { method, url: url.to_owned(), headers: HeaderMap::new(), body: Bytes::new(), timeout: Duration::from_secs(600), follow_redirects: false, service: None, confidential: false, public_only: false }
 }
 
 fn signed(r: &PresignedRequest, body: Bytes) -> Result<FetchRequest> {
