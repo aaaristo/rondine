@@ -27,6 +27,8 @@ enum Speaks {
 
 /// What the server does and has seen. Tests change it while it runs.
 struct Desk {
+    /// More events before the answer.
+    flood: String,
     speaks: Speaks,
     events: bool,
     tools: Vec<Value>,
@@ -52,7 +54,7 @@ fn text(t: &str) -> Value {
 impl Desk {
     fn new(speaks: Speaks) -> Shared {
         let ttl = (speaks == Speaks::New).then_some(600_000);
-        Arc::new(Mutex::new(Desk { speaks, events: false, tools: vec![tool("get_ticket"), tool("close_ticket")], page: 100, ttl, instead: vec![], result: text("done"), sessions: vec![], seen: vec![] }))
+        Arc::new(Mutex::new(Desk { speaks, events: false, tools: vec![tool("get_ticket"), tool("close_ticket")], page: 100, ttl, instead: vec![], result: text("done"), sessions: vec![], seen: vec![], flood: String::new() }))
     }
 
     /// The methods it was asked for since the last time.
@@ -74,7 +76,7 @@ impl Desk {
             FetchResponse { status: StatusCode::from_u16(status).unwrap(), headers, body: if body.is_null() { Bytes::new() } else { body.to_string().into() } }
         };
         let error = |status, code: i64, why: &str| send(status, json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": why}}));
-        if header("authorization") != Some(format!("Bearer {KEY}")) {
+        if header("authorization") != Some(format!("Bearer {KEY}")) && header("x-crm-auth").as_deref() != Some(KEY) {
             return send(401, Value::Null);
         }
         if let Some(i) = self.instead.iter().position(|(n, ..)| *n == method) {
@@ -150,6 +152,7 @@ impl Desk {
         if self.speaks != Speaks::New {
             events += &format!("data: {}\n\ndata: {}\n\n", json!({"jsonrpc": "2.0", "id": 1, "method": "ping"}), json!({"jsonrpc": "2.0", "id": "x", "method": "roots/list"}));
         }
+        events += &self.flood;
         events += &format!("event: message\ndata: {reply}\n\n");
         let mut res = send(200, Value::Null);
         res.headers.insert("content-type", "text/event-stream; charset=utf-8".parse().unwrap());
@@ -170,10 +173,13 @@ impl Test {
     }
     /// The model says this.
     fn with<const N: usize>(desk: Shared, say: [Say; N]) -> Self {
+        Self::build(desk, say, |b| b)
+    }
+    fn build<const N: usize>(desk: Shared, say: [Say; N], change: impl FnOnce(rondine_local::LocalBuilder) -> rondine_local::LocalBuilder) -> Self {
         let log = Arc::new(Mutex::new(Vec::new()));
         let (server, model, lines) = (desk.clone(), answers(say), log.clone());
-        let app = App::new("helper").models([ASSISTANT]).mcp([DESK, OPEN]);
-        let rt = LocalRuntime::builder(app)
+        let app = App::new("helper").models([ASSISTANT]).mcp([DESK, OPEN]).endpoints(endpoints![ask_crm]);
+        let rt = change(LocalRuntime::builder(app))
             .secret("DESK_KEY", format!("{KEY}\n"))
             .secret("MODEL_KEY", "m")
             .var("RONDINE_LOG", "debug")
@@ -182,7 +188,7 @@ impl Test {
             .fetch_handler(move |req| -> rondine::BoxFuture<'static, Result<FetchResponse>> {
                 match req.url.as_str() {
                     // the server of a constant, and one that a user added
-                    "https://desk.example/mcp" | "https://crm.example/mcp" => {
+                    "https://desk.example/mcp" | "https://crm.example/mcp" | SECRET_URL => {
                         let res = server.lock().unwrap().answer(req);
                         Box::pin(async move { Ok(res) })
                     }
@@ -574,6 +580,37 @@ fn an_address_without_encryption() {
 #[should_panic(expected = "two MCP servers are named `desk`")]
 fn the_same_name_twice() {
     let _ = App::new("helper").mcp([DESK, DESK]);
+}
+
+const SECRET_URL: &str = "https://crm.example/s/abcdef-in-the-path/mcp?q=in-the-query";
+
+/// Only the work of a handler is logged with its contents.
+#[endpoint(GET "/ask-crm")]
+async fn ask_crm(ctx: Ctx) -> Result<String> {
+    let crm = AddedServer::new("acme", "crm", SECRET_URL).key_header("x-crm-auth", &KEY.into());
+    Ok(ctx.mcp(crm).call("get_ticket", json!({"id": 7})).await?.text())
+}
+
+/// Also while contents are logged, a key from a table stays out of the log, whatever its header is called.
+#[tokio::test]
+async fn the_key_of_an_added_server_stays_secret() {
+    let t = Test::build(Desk::new(Speaks::New), [], |b| b.var("RONDINE_LOG_PAYLOADS_UNTIL", "2027-01-16T00:00:00Z"));
+    assert_eq!(t.rt.call(RawRequest::get("/ask-crm")).await.body_text(), "done");
+    let log = t.log();
+    assert!(log.contains("x-crm-auth") && log.contains("https://crm.example") && log.contains("mcp-tools"), "contents are logged");
+    for secret in [KEY, "in-the-path", "in-the-query"] {
+        assert!(!log.contains(secret), "{secret}: {log}");
+    }
+}
+
+#[tokio::test]
+async fn a_server_that_asks_without_end() {
+    let t = Test::new(Desk::new(Speaks::Older("2025-06-18", true)));
+    let asks: String = (0..500).map(|i| format!("data: {}\n\n", json!({"jsonrpc": "2.0", "id": i, "method": "ping"}))).collect();
+    t.change(|d| (d.events, d.flood) = (true, asks));
+    t.desk().tools().await.unwrap();
+    let replies = t.desk.lock().unwrap().seen.iter().filter(|(_, m)| m["method"].is_null()).count();
+    assert!((1..=20).contains(&replies), "{replies} replies to the handshake and the list");
 }
 
 /// What an app reads from its table.
