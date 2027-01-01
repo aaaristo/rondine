@@ -1,8 +1,8 @@
 # Design: user sign-in
 
-**Status:** 2026-12-31, built together with this document. Tested with the emulators only, not with a real OpenID Connect
-service or on a real cloud account. [On behalf of a user](#on-behalf-of-a-user) came on 2027-01-01, tested with a real Keycloak, but not with
-Entra ID.
+**Status:** 2026-12-31, built together with this document. [On behalf of a user](#on-behalf-of-a-user) came on 2027-01-01 and was tested
+the same day with Entra ID and real accounts on AWS, Azure, Google Cloud and Cloudflare: sign-in, calls to a private app, and to an MCP
+server of another app. RFC 8693 was only tested with Keycloak on a local computer.
 
 ## Summary
 
