@@ -1,6 +1,6 @@
 [package]
 name = "rondine-mcp"
-description = "MCP client for Rondine apps: lists and calls the tools of MCP servers, for the app or for a language model"
+description = "MCP for Rondine apps: use the tools of MCP servers, from the app or by a language model, and offer endpoints as tools"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -18,8 +18,15 @@ serde_json.workspace = true
 futures.workspace = true
 base64.workspace = true
 sha2.workspace = true
+schemars = { workspace = true, optional = true }
+serde_urlencoded = { workspace = true, optional = true }
+
+[features]
+# endpoints of the app as tools for MCP clients: `#[endpoint(.., mcp)]` and `App::mcp_server`
+server = ["dep:schemars", "dep:serde_urlencoded", "rondine/schemars"]
 
 [dev-dependencies]
+schemars.workspace = true
 # without a version, so that publishing doesn't need it
 rondine-local = { path = "../rondine-local" }
 tokio.workspace = true

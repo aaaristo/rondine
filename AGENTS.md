@@ -401,8 +401,20 @@ with `.mcp([GITHUB])`, all in one call. `ctx.mcp(GITHUB).call("get_issue", json!
 - For servers that users add, with the address and the key in a table: `AddedServer::new(&owner, &name, &url).key(&encrypted)`, where
   `owner` is whose server it is and `encrypted` an `Encrypted<String>`. It goes wherever a constant does; register `.mcp([])` if there
   are no constants. Call `.check()` when somebody enters one. Never build such a server with `ctx.fetch`.
-- Only servers over HTTP, and only with a key. There is no sign-in for each user yet.
+- For a user: `ctx.mcp(CRM).on_behalf_of(&user).call(..)`, or `Server::from(CRM).on_behalf_of(&user)` in a toolbox. Only if the server
+  trusts the app's own sign-in service, and the caller's `oidc(..).exchange(..)` has `.mcp("crm", "crm-api")`: ask for the audience. Not
+  for an `AddedServer`. Never send a user's token or ID yourself.
+- Only servers over HTTP. There is no OAuth sign-in for each user of other servers yet.
 In tests: `LocalRuntime::builder(app).secret("GITHUB_TOKEN", "x").fetch_handler(..)` plays the server.
+
+**The app as an MCP server:** `rondine-mcp` with the feature `server`, and `schemars = "1"`. Add `mcp` to each endpoint that should be a tool,
+and only to those: `#[endpoint(POST "/tickets", mcp(title = "..", destructive = false))]`; on the app `.mcp_server("/mcp")`.
+- Such an endpoint takes a `User`, and checks by itself what this user may do. Its `Query<T>` and `Json<T>` are structs with
+  `#[derive(JsonSchema)]` and named fields, without two inputs of the same name.
+- The doc comment of the function is what a model reads; write in it when to use the tool. `description = ".."` replaces it,
+  `inputs(id = "..")` describes parameters of the path, and the doc comments of fields describe the rest.
+- Hints: `read_only` (default for `GET`), `destructive`, `idempotent` (default for `PUT` and `DELETE`), `open_world`. Set what is known.
+- Never write the protocol or the document below `/.well-known/` by hand.
 
 **Email:** use the crate `rondine-email` (`use rondine_email::prelude::*;`), never an SMTP library or a provider's API.
 `const RECEIPTS: Mailer = Mailer::new("receipts");`, registered with `.mailers([RECEIPTS])`, all in one call;

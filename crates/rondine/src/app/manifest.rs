@@ -31,6 +31,8 @@ pub struct Manifest {
     pub models: Vec<crate::hosted::ModelInfo>,
     /// What it sends emails with.
     pub emails: Vec<crate::email::EmailInfo>,
+    /// The MCP servers it uses, without those that are added while it runs.
+    pub mcp: Vec<&'static str>,
 }
 
 /// A configuration variable the app reads with `ctx.var(..)`.
@@ -54,6 +56,9 @@ pub struct EndpointInfo {
     pub path: &'static str,
     /// Whether it takes a [`User`](crate::User).
     pub user: crate::sign_in::TakesUser,
+    /// Whether others may use it as a tool.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tool: Option<super::EndpointTool>,
 }
 #[derive(Debug, Clone, Serialize)]
 pub struct ChangeHandlerInfo {
@@ -94,7 +99,7 @@ impl App {
             endpoints: self
                 .endpoints
                 .iter()
-                .map(|e| EndpointInfo { name: e.name, method: e.method.to_string(), path: e.path, user: e.user })
+                .map(|e| EndpointInfo { name: e.name, method: e.method.to_string(), path: e.path, user: e.user, tool: e.tool.clone() })
                 .collect(),
             tables: self.tables.clone(),
             buckets: self.buckets.clone(),
@@ -132,6 +137,7 @@ impl App {
             calls: self.calls.clone(),
             models: self.models.clone(),
             emails: self.emails.clone(),
+            mcp: self.mcp.clone(),
         }
     }
 }

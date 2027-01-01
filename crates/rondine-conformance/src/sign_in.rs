@@ -22,7 +22,7 @@ use std::future::Future;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
-const ISSUER: &str = "https://issuer.example.com";
+pub(super) const ISSUER: &str = "https://issuer.example.com";
 const AUDIENCE: &str = "rn-conformance";
 /// 2100-01-01, in seconds.
 const FAR: i64 = 4_102_444_800;
@@ -61,6 +61,7 @@ pub(super) async fn rn_on_behalf(ctx: Ctx, user: User, Path(how): Path<String>) 
         "later" => other(OTHER).send_later().await.map(|()| None),
         "by-hand" => ctx.app(OTHER).get("/rn/user").header("Rondine-User-Token", "x").await.map(Some),
         "by-hand-later" => ctx.app(OTHER).get("/rn/user").header(USER_TOKEN_HEADER, "x").send_later().await.map(|()| None),
+        "mcp" | "mcp-again" => rondine::exchange::token_for_mcp(&ctx, &user, OTHER, how == "mcp-again").await.map(|_| None),
         name => other(name).await.map(Some),
     };
     Json(match done {
@@ -117,12 +118,12 @@ pub fn sign_in_setting(origin: &str) -> String {
     setting(&format!("{origin}/issuer"))
 }
 
-fn setting(issuer: &str) -> String {
-    serde_json::to_string(&Config { issuer: issuer.to_owned(), audience: AUDIENCE.to_owned(), exchange: None }).expect("it serializes")
+pub(super) fn setting(issuer: &str) -> String {
+    serde_json::to_string(&Config { issuer: issuer.to_owned(), audience: AUDIENCE.to_owned(), ..Default::default() }).expect("it serializes")
 }
 
 /// The adapter's platform with this issuer instead of the network, and a clock that can be moved.
-struct WithIssuer {
+pub(super) struct WithIssuer {
     inner: Arc<dyn Platform>,
     setting: Option<String>,
     vars: Vec<(&'static str, String)>,
@@ -146,7 +147,7 @@ struct State {
 }
 
 impl WithIssuer {
-    fn new(h: &dyn Harness, setting: Option<String>) -> Arc<Self> {
+    pub(super) fn new(h: &dyn Harness, setting: Option<String>) -> Arc<Self> {
         Self::with_vars(h, setting, Vec::new())
     }
     fn with_vars(h: &dyn Harness, setting: Option<String>, vars: Vec<(&'static str, String)>) -> Arc<Self> {
@@ -167,7 +168,7 @@ impl WithIssuer {
         self.state().asked
     }
     /// Seconds.
-    fn time(&self) -> i64 {
+    pub(super) fn time(&self) -> i64 {
         self.now().as_millis() / 1000
     }
     /// The claims of a good token, changed by `with`; `null` removes one.
@@ -178,7 +179,7 @@ impl WithIssuer {
         all.into()
     }
     /// A token that says so, signed with key `n`.
-    fn token(&self, kid: &str, n: u8, with: Value) -> String {
+    pub(super) fn token(&self, kid: &str, n: u8, with: Value) -> String {
         sign(head(kid), &self.claims(with), n)
     }
 }
@@ -265,13 +266,13 @@ impl Platform for WithIssuer {
 }
 
 /// A new instance of the app with that platform.
-struct Instance {
-    app: App,
-    ctx: Ctx,
+pub(super) struct Instance {
+    pub(super) app: App,
+    pub(super) ctx: Ctx,
 }
 
 impl Instance {
-    fn new(p: &Arc<WithIssuer>) -> Self {
+    pub(super) fn new(p: &Arc<WithIssuer>) -> Self {
         Instance { app: super::app(), ctx: Ctx::new(p.clone()) }
     }
     async fn get(&self, path: &str, authorization: &str) -> RawResponse {
@@ -474,7 +475,7 @@ async fn setup(h: &dyn Harness) -> std::result::Result<(), String> {
 }
 
 const OTHER: &str = "rn-other";
-const OTHER_AUDIENCE: &str = "rn-other-api";
+pub(super) const OTHER_AUDIENCE: &str = "rn-other-api";
 /// Its characters have to be written differently in a form.
 const CLIENT_SECRET: (&str, &str) = ("RN_CLIENT_SECRET", "s3cr:t +/%");
 
@@ -488,8 +489,8 @@ pub(super) async fn on_behalf_of(h: Arc<dyn Harness>) -> R {
 /// The setting of an app that calls [`OTHER`] on behalf of a user.
 fn exchanging(way: Way) -> String {
     let exchange = Exchange { way, client_id: "rn:client".to_owned(), client_secret: CLIENT_SECRET.0.to_owned(), ..Default::default() };
-    let config = Config { issuer: ISSUER.to_owned(), audience: AUDIENCE.to_owned(), exchange: None };
-    serde_json::to_string(&config.exchange(exchange.app(OTHER, OTHER_AUDIENCE).app("rn-plain", "plain"))).expect("it serializes")
+    let config = Config { issuer: ISSUER.to_owned(), audience: AUDIENCE.to_owned(), ..Default::default() };
+    serde_json::to_string(&config.exchange(exchange.app(OTHER, OTHER_AUDIENCE).mcp(OTHER, OTHER_AUDIENCE).mcp_scopes(OTHER, &["tools"]).app("rn-plain", "plain"))).expect("it serializes")
 }
 
 fn calling(h: &dyn Harness, way: Way) -> Arc<WithIssuer> {
@@ -558,6 +559,13 @@ async fn exchange(h: &dyn Harness) -> std::result::Result<(), String> {
     for secret in [&token, &tokens[0], CLIENT_SECRET.1] {
         ensure!(!log.contains(secret), "a token or the secret is in the log");
     }
+
+    // the same for an MCP server, with its own scopes; and a new one if the server refused the first
+    for (how, asked) in [("mcp", 4), ("mcp", 4), ("mcp-again", 5), ("mcp", 5)] {
+        let got = app.on_behalf(how, &token).await?;
+        ensure!(got == json!({ "status": null }) && p.state().exchanges.len() == asked, "`{how}` got {got}, after {} exchanges", p.state().exchanges.len());
+    }
+    ensure!(form(&p.state().exchanges[3])["scope"] == "tools", "the scopes of the MCP server are missing");
 
     // Entra ID asks in another way
     let p = calling(h, Way::EntraOnBehalfOf);
@@ -645,6 +653,11 @@ async fn called(h: &dyn Harness) -> std::result::Result<(), String> {
     Ok(())
 }
 
+/// A token of the user `ada` from the issuer that [`outside`] is.
+pub(super) fn signed(issuer: &str, audience: &str) -> String {
+    sign(head("1"), &json!({ "iss": issuer, "aud": audience, "sub": "ada", "exp": FAR }), 1)
+}
+
 /// The same from outside: the header arrives, and the keys come from a real request.
 pub(super) async fn check_tokens<F, Fut>(send: &F) -> std::result::Result<(), String>
 where
@@ -671,6 +684,7 @@ where
         ensure!(t.status == StatusCode::UNAUTHORIZED, "{what} got {}", t.status);
         ensure!(t.headers.contains_key("www-authenticate"), "{what}: `www-authenticate` got lost");
     }
+    crate::mcp::check(send, &good, issuer).await?;
     // nobody checked which app this is. The good token next to it shows that the header arrived
     let t = send(RawRequest::get("/rn/user").bearer(&good).header(USER_TOKEN_HEADER, &good)).await.map_err(e2s)?;
     ensure!(t.status == StatusCode::UNAUTHORIZED, "a stranger with a user got {}", t.status);

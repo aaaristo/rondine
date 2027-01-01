@@ -197,10 +197,11 @@ impl LocalBuilder {
             .collect();
         let test_users = !self.vars.contains_key(SIGN_IN_VAR) && std::env::var_os(SIGN_IN_VAR).is_none();
         if test_users {
+            let manifest = self.app.manifest();
             // another app's audience is its name, also if this one calls it something else
-            let declared = self.app.manifest().calls.iter().map(|n| ((*n).to_owned(), (*n).to_owned())).collect::<Vec<_>>();
+            let declared = manifest.calls.iter().map(|n| ((*n).to_owned(), (*n).to_owned())).collect::<Vec<_>>();
             let calls = declared.into_iter().chain(self.called_apps.iter().map(|(n, rt)| (n.clone(), rt.app().name().to_owned())));
-            let config = serde_json::to_string(&crate::test_users::config(self.app.name(), calls)).map_err(|e| Error::internal(e.to_string()))?;
+            let config = serde_json::to_string(&crate::test_users::config(self.app.name(), calls, &manifest.mcp)).map_err(|e| Error::internal(e.to_string()))?;
             self.vars.insert(SIGN_IN_VAR.to_owned(), config);
         }
         let jobs = Arc::new(crate::jobs::LocalJobs {

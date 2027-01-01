@@ -1,7 +1,8 @@
 //! Routing and answering HTTP requests.
 
 use super::work::elapsed;
-use super::App;
+use super::handlers::Handler;
+use super::{App, EndpointDef};
 use crate::cors::Cors;
 use crate::ctx::Ctx;
 use crate::http::{ApiError, Body, IntoResponse, Method, RawRequest, RawResponse, StatusCode};
@@ -20,7 +21,7 @@ impl App {
     /// How long this request may take until its response starts. Adapters stop it after that.
     pub fn deadline(&self, req: &RawRequest) -> Duration {
         let endpoint = self.endpoints.iter().find(|e| e.method == req.method && match_route(e.path, &req.path).is_some());
-        endpoint.map_or(crate::limits::RESPONSE_DEADLINE, |e| e.timeout)
+        endpoint.map_or(crate::limits::RESPONSE_DEADLINE, |e| if matches!(e.handler, Handler::OfApp(_)) { super::as_tool::slowest(self) } else { e.timeout })
     }
 
     /// The longest of all endpoints' deadlines: what a server that stops should wait for running requests.
@@ -46,15 +47,17 @@ impl App {
         }
         let status = res.status.as_u16();
         // files and unknown paths are only noise, unless something broke
-        let level = match (status, route) {
-            (500.., _) => Level::Error,
+        // a tool that broke is an answer with status 200
+        let broken = status >= 500 || (status == 200 && res.cause.is_some());
+        let level = match (broken, route) {
+            (true, _) => Level::Error,
             (_, Some(_)) => Level::Info,
             _ => Level::Debug,
         };
         if let Some(o) = ctx.otel.as_ref().filter(|_| level != Level::Debug) {
             let mut about = vec![("http.request.method", method.to_string()), ("http.response.status_code", status.to_string())];
             about.extend(route.map(|r| ("http.route", r.to_owned())));
-            let error = (status >= 500).then(|| (status.to_string(), res.cause.clone().unwrap_or_else(|| format!("HTTP {status}"))));
+            let error = broken.then(|| (status.to_string(), res.cause.clone().unwrap_or_else(|| format!("HTTP {status}"))));
             let name = route.map_or_else(|| method.to_string(), |r| format!("{method} {r}"));
             o.work(ctx, Work { name, kind: "http", started, about, error });
         }
@@ -89,7 +92,7 @@ impl App {
         cors.apply(crate::front::no_store(self.route_http(ctx, req).await))
     }
 
-    async fn route_http(&self, ctx: &Ctx, mut req: RawRequest) -> RawResponse {
+    async fn route_http(&self, ctx: &Ctx, req: RawRequest) -> RawResponse {
         if req.body.len() > MAX_BODY_BYTES {
             return ApiError::new(StatusCode::PAYLOAD_TOO_LARGE, "request body is larger than the portable 6 MB")
                 .into_response();
@@ -101,25 +104,7 @@ impl App {
                 path_matched = true;
                 has_get |= e.method == Method::GET;
                 if e.method == req.method {
-                    req.set_params(params);
-                    if e.user != TakesUser::No {
-                        match self.sign_in.check(ctx, &req, e.user).await {
-                            Ok(user) => req.set_user(user),
-                            Err(refused) => return *refused,
-                        }
-                    }
-                    let mut res = (e.handler)(ctx.clone(), req).await;
-                    match res.body {
-                        Body::Full(ref b) if b.len() > MAX_BODY_BYTES => {
-                            return ApiError::internal("response body is larger than the portable 6 MB").into_response();
-                        }
-                        Body::Stream(s) => {
-                            ctx.ends_in(crate::limits::MAX_STREAM_DURATION);
-                            res.body = Body::Stream(crate::stream::enforce_limits(ctx, s));
-                        }
-                        Body::Full(_) => {}
-                    }
-                    return res;
+                    return self.run(ctx, e, req, params).await;
                 }
             }
         }
@@ -133,6 +118,32 @@ impl App {
         } else {
             ApiError::not_found(format!("no route for {}", req.path)).into_response()
         }
+    }
+
+    /// Runs one endpoint, after checking the user if it takes one.
+    pub(super) async fn run(&self, ctx: &Ctx, e: &EndpointDef, mut req: RawRequest, params: Vec<(String, String)>) -> RawResponse {
+        req.set_params(params);
+        if e.user != TakesUser::No && matches!(e.handler, Handler::Own(_)) {
+            match self.sign_in.check(ctx, &req, e.user).await {
+                Ok(user) => req.set_user(user),
+                Err(refused) => return *refused,
+            }
+        }
+        let mut res = match &e.handler {
+            Handler::Own(h) => h(ctx.clone(), req).await,
+            Handler::OfApp(h) => h.handle(self, ctx, req).await,
+        };
+        match res.body {
+            Body::Full(ref b) if b.len() > MAX_BODY_BYTES => {
+                return ApiError::internal("response body is larger than the portable 6 MB").into_response();
+            }
+            Body::Stream(s) => {
+                ctx.ends_in(crate::limits::MAX_STREAM_DURATION);
+                res.body = Body::Stream(crate::stream::enforce_limits(ctx, s));
+            }
+            Body::Full(_) => {}
+        }
+        res
     }
 }
 

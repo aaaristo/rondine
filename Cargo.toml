@@ -48,6 +48,7 @@ rondine-gcp = { path = "crates/rondine-gcp", version = "0.0.16" }
 rondine-cloudflare = { path = "crates/rondine-cloudflare", version = "0.0.16" }
 rondine-workflows = { path = "crates/rondine-workflows", version = "0.0.16" }
 rondine-models = { path = "crates/rondine-models", version = "0.0.16" }
+rondine-mcp = { path = "crates/rondine-mcp", version = "0.0.16" }
 rondine-jobs = { path = "crates/rondine-jobs", version = "0.0.16" }
 orders = { path = "examples/orders" }
 
@@ -63,6 +64,7 @@ async-trait = "0.1"
 # macros
 syn = { version = "2", features = ["full"] }
 quote = "1"
+schemars = "1"
 proc-macro2 = "1"
 chacha20poly1305 = { version = "0.10", default-features = false, features = ["alloc"] }
 # only public keys: the advisory about `rsa` (RUSTSEC-2023-0071) is about private ones

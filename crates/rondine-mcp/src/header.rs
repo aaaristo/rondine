@@ -101,6 +101,15 @@ pub(crate) fn encode(text: &str) -> String {
     if plain { text.to_owned() } else { format!("=?base64?{}?=", BASE64_STANDARD.encode(text)) }
 }
 
+/// The opposite. `None` if it isn't valid.
+#[cfg(feature = "server")]
+pub(crate) fn decode(value: &str) -> Option<String> {
+    match value.strip_prefix("=?base64?").and_then(|v| v.strip_suffix("?=")) {
+        Some(coded) => String::from_utf8(BASE64_STANDARD.decode(coded).ok()?).ok(),
+        None => Some(value.to_owned()),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
