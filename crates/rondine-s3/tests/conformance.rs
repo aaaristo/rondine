@@ -189,7 +189,12 @@ async fn with_gaps(to: &str, without: &'static [&'static str]) -> String {
                 // the signature covers the `Host` header, which stays
                 *req.uri_mut() = format!("http://{to}{path}").parse().unwrap();
                 let client = client.clone();
+                let refuse = without.contains(&"refuse") && path.query().is_some_and(|q| q.starts_with("delete"));
                 async move {
+                    if refuse {
+                        let body = "<DeleteResult><Error><Key>a</Key><Code>AccessDenied</Code><Message>no</Message></Error></DeleteResult>";
+                        return Ok(hyper::Response::new(Either::Left(Full::new(bytes::Bytes::from(body)))));
+                    }
                     if gap {
                         let body = "<Error><Code>NotImplemented</Code><Message>no</Message></Error>";
                         return hyper::Response::builder().status(501).body(Either::Left(Full::new(bytes::Bytes::from(body))));
@@ -230,6 +235,32 @@ async fn a_bucket_that_is_left_is_named() {
     let (name, _) = found.left.expect("nothing could be deleted");
     assert!(name.starts_with("rn-left-"), "{name}");
     buckets::delete(&client, &name).await.expect("it is there");
+}
+
+/// The key may create buckets, but not delete files.
+#[tokio::test(flavor = "multi_thread")]
+async fn files_that_cannot_be_deleted_are_an_error() {
+    let Some(mut s) = storage("RONDINE_TEST_RUSTFS") else { return };
+    let (client, name) = (s.client(), random("keeps"));
+    buckets::create(&client, &name).await.unwrap();
+    let store = S3BlobStore::new(client.clone(), Arc::new(HashMap::from([("files".to_owned(), name.clone())])));
+    store.put("files", "a", "x".into(), None).await.unwrap();
+    s.endpoint = with_gaps(&s.endpoint, &["refuse"]).await;
+    let without_rights = s.client();
+    let done = tokio::time::timeout(std::time::Duration::from_secs(20), buckets::delete(&without_rights, &name)).await;
+    let e = done.expect("it goes on forever").unwrap_err();
+    assert!(e.message().contains("AccessDenied"), "{e}");
+    buckets::delete(&client, &name).await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_check_that_cannot_start_leaves_no_bucket() {
+    let Some(mut s) = storage("RONDINE_TEST_RUSTFS") else { return };
+    let client = s.client();
+    s.endpoint = with_gaps(&s.endpoint, &["list-type"]).await;
+    check(&s.client(), "rn-unlisted").await.unwrap_err();
+    let all = client.list_buckets().send().await.unwrap();
+    assert!(!all.buckets().iter().any(|b| b.name().unwrap().starts_with("rn-unlisted")), "{all:?}");
 }
 
 /// Somebody else's bucket, with the name the check was given.
