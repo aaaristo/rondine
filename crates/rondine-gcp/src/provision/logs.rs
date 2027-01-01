@@ -1,10 +1,58 @@
-//! Reading the service's log lines back from Cloud Logging, for `rondine logs`.
+//! Reading the service's log lines back from Cloud Logging, for `rondine logs`, and how long they are kept.
 
 use super::spec::TargetSpec;
-use super::target::{identity, Clients};
+use super::target::{identity, step, Change, Clients, Step, Target};
+use super::{api_err, list_all};
 use rondine::log::{Query, Stored, MAX_STORED};
 use rondine::{Result, Timestamp};
 use serde_json::{json, Value};
+
+/// How long the project keeps its logs unless the target says something else.
+const DAYS: u64 = 7;
+/// What Google Cloud sets in a new project.
+const GOOGLES: u64 = 30;
+
+/// The period to set, if the project has another one. Without a wish of the target's, only Google's own default is
+/// changed: any other period was somebody's decision, maybe another app's in the same project.
+fn wanted(target: Option<u32>, have: u64) -> Option<u64> {
+    match target {
+        Some(days) => Some(days.into()).filter(|d| *d != have),
+        None => (have == GOOGLES).then_some(DAYS),
+    }
+}
+
+/// The project's log bucket, and the days to set there. The period is one for all logs of the project.
+async fn change(c: &Clients, x: &Target<'_>) -> Result<Option<(String, u64, u64)>> {
+    let url = format!("{}/v2/projects/{}/locations/-/buckets", c.apis.logging, x.project);
+    let buckets = match list_all(&c.rest, &url, "buckets").await {
+        // the API is switched on by the first `up`
+        Err(e) if e.is_api_disabled() => return Ok(None),
+        // whoever deploys may not have this right, and didn't ask for it
+        Err(e) if e.status == 403 && x.t.log_days.is_none() => return Ok(None),
+        r => r.map_err(api_err("list log buckets"))?,
+    };
+    let Some(b) = buckets.iter().find(|b| b["name"].as_str().is_some_and(|n| n.ends_with("/_Default"))) else { return Ok(None) };
+    let have = b["retentionDays"].as_u64().unwrap_or(GOOGLES);
+    Ok(wanted(x.t.log_days, have).map(|days| (b["name"].as_str().unwrap_or_default().to_owned(), have, days)))
+}
+
+pub(super) async fn plan_retention(c: &Clients, x: &Target<'_>, steps: &mut Vec<Step>) -> Result<()> {
+    if let Some((name, have, days)) = change(c, x).await? {
+        steps.push(step("logs", "the whole project", &name, Change::Update(format!("keep for {days} days instead of {have}"))));
+    }
+    Ok(())
+}
+
+pub(super) async fn apply_retention(c: &Clients, x: &Target<'_>, log: &(dyn Fn(String) + Sync)) -> Result<()> {
+    let Some((name, _, days)) = change(c, x).await? else { return Ok(()) };
+    let url = format!("{}/v2/{name}?updateMask=retentionDays", c.apis.logging);
+    match c.rest.json(reqwest::Method::PATCH, &url, Some(&json!({ "retentionDays": days }))).await {
+        Ok(_) => log(format!("logs of project {}, kept for {days} days", x.project)),
+        Err(e) if e.status == 403 && x.t.log_days.is_none() => log("logs are kept as long as before: no permission to change it".into()),
+        Err(e) => return Err(api_err("set how long logs are kept")(e)),
+    }
+    Ok(())
+}
 
 fn filter(service: &str, jobs: &str, region: &str, q: &Query) -> String {
     let mut f = format!(
@@ -54,6 +102,12 @@ pub async fn logs(c: &Clients, t: &TargetSpec, q: &Query) -> Result<Vec<Stored>>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_period_that_somebody_chose_stays() {
+        assert_eq!((wanted(None, 30), wanted(None, 7), wanted(None, 365)), (Some(7), None, None));
+        assert_eq!((wanted(Some(30), 30), wanted(Some(30), 7), wanted(Some(90), 365)), (None, Some(30), Some(90)));
+    }
 
     #[test]
     fn entries() {

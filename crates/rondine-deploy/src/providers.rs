@@ -473,6 +473,7 @@ pub mod gcp {
         /// A generated Worker on Cloudflare has the domain and forwards to the app.
         pub behind_cloudflare: bool,
         pub cloudflare_account: Option<String>,
+        pub log_days: Option<u32>,
         /// See [`AppSettings::shared_database`](crate::AppSettings::shared_database).
         #[serde(skip_serializing_if = "std::ops::Not::not")]
         pub shared_database: bool,
@@ -494,6 +495,7 @@ pub mod gcp {
             domain: None,
             behind_cloudflare: false,
             cloudflare_account: None,
+            log_days: None,
             shared_database: false,
         }
     }
@@ -515,6 +517,13 @@ pub mod gcp {
         }
         pub fn service_account(mut self, email: &str) -> Self {
             self.service_account = Some(email.to_owned());
+            self
+        }
+        /// How long the project keeps its logs, 1 to 3650 days: `.keep_logs(30.days())`; 7 days otherwise.
+        /// Google Cloud has one period for **all logs of the project**, also those of other programs.
+        /// A shorter period deletes older logs. Without this, a period other than Google's own 30 days stays.
+        pub fn keep_logs(mut self, keep: std::time::Duration) -> Self {
+            self.log_days = Some(days(keep));
             self
         }
         /// Uses an existing GCS bucket for bucket `B`.

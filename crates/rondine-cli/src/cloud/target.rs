@@ -80,7 +80,7 @@ pub(super) fn callees(env: &Env<'_>, t: &Value) -> BTreeMap<String, Callee> {
 }
 
 /// How long AWS and Azure keep the app's logs unless the target says something else with `.keep_logs(..)`.
-/// On Google Cloud the period is one for the whole project, so Rondine doesn't touch it.
+/// On Google Cloud the period is one for the whole project, see `rondine_gcp::provision`.
 const LOG_DAYS: u32 = 7;
 
 fn log_days(t: &Value) -> Option<u32> {
@@ -187,6 +187,7 @@ pub(super) async fn target_ctx(app: &str, env: &Env<'_>, t: &Value, assets: Opti
                 allowed_origins,
                 data: None,
                 lock_data,
+                log_days: t["log_days"].as_u64().map(|d| d as u32),
                 backup_days,
                 assets,
                 private,
