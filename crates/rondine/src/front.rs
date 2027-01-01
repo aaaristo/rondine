@@ -119,6 +119,8 @@ pub enum RecordState {
     Present,
     /// The name has something else, which Rondine doesn't touch.
     Conflict(String),
+    /// Things work without it, but better with it.
+    Recommended,
 }
 
 /// One DNS record that a domain needs.

@@ -35,7 +35,7 @@
 //!
 //! [`Mailer::key`] chooses another name for the secret. If no address is set, the deploy check refuses a cloud target.
 //!
-//! `rondine preview` says what a person has to do at the provider before it delivers.
+//! `rondine preview` looks up what a person still has to do before the provider delivers, such as adding DNS records.
 //!
 //! **Locally** nothing is ever sent, whatever the setting is, and no key is needed. `rondine start` shows the emails at
 //! `/_rondine/emails`. In tests, `rt.emails()?` has them, with every address and attachment.

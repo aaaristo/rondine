@@ -306,6 +306,9 @@ pub fn metadata(main_module: &str, bindings: &[ScriptBinding], migrations: Optio
     let mut m = json!({
         "main_module": main_module,
         "compatibility_date": COMPATIBILITY_DATE,
+        // otherwise `ctx.fetch` can't reach another Worker on the same zone, such as `workers.dev` (error 1042), and goes
+        // around the security rules of that zone
+        "compatibility_flags": ["global_fetch_strictly_public"],
         "bindings": bindings,
         "keep_bindings": ["secret_text", "secret_key"],
         // Rondine writes a line per request itself, so Cloudflare's own would only cost twice
@@ -610,6 +613,7 @@ mod tests {
         assert_eq!(meta["bindings"][4], json!({ "type": "queue", "name": "RONDINE_Q_RENDER_INVOICE", "queue_name": "orders-prod-edge-render-invoice" }));
         assert_eq!(meta["migrations"]["steps"][0]["new_sqlite_classes"][0], "RondinePartition");
         assert_eq!(meta["keep_bindings"][0], "secret_text");
+        assert_eq!(meta["compatibility_flags"], json!(["global_fetch_strictly_public"]));
         assert!(config_bindings(&t, &m, None, None).is_err(), "indexes need the D1 id");
 
         let who = (rondine::sign_in::SIGN_IN_VAR.to_owned(), "who".to_owned());
