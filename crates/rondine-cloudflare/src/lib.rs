@@ -55,6 +55,8 @@ pub mod presign;
 #[cfg(any(target_arch = "wasm32", test))]
 mod refusals;
 pub mod rollback;
+#[cfg(any(target_arch = "wasm32", test))]
+mod waking;
 pub mod wire;
 
 #[cfg(target_arch = "wasm32")]

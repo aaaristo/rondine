@@ -296,7 +296,7 @@ impl Clouds for Real<'_> {
         if let Some(url) = self.ctx.apply(self.manifests, self.built, &log).await? {
             if let Some(own) = self.domain.own.as_deref().filter(|own| url.contains(*own)) {
                 if !answers(own).await {
-                    println!("  {own} doesn't work yet: Cloudflare is still making its certificate. That needs no second `rondine up`.");
+                    println!("  {own} doesn't answer here yet. Cloudflare may still be making its certificate, or your network may remember for up to 30 minutes that the name didn't exist. Neither needs a second `rondine up`.");
                     return Ok(());
                 }
             }
@@ -342,7 +342,7 @@ async fn answers(domain: &str) -> bool {
             return true;
         }
         if n == 0 {
-            log(format!("waiting for the certificate of {domain} (up to 5 minutes)"));
+            log(format!("waiting until {domain} answers (up to 5 minutes)"));
         }
         tokio::time::sleep(POLL).await;
     }
