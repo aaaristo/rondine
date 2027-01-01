@@ -245,7 +245,7 @@ async fn conformance_in_local_workerd() {
         let (http, base) = (http.clone(), base.clone());
         async move {
             let io = |e: reqwest::Error| rondine::Error::unavailable(e.to_string());
-            let mut rb = http.request(req.method.clone(), format!("{base}{}", req.path));
+            let mut rb = http.request(req.method.clone(), format!("{base}{}", req.path)).body(req.body);
             for (k, v) in &req.headers {
                 rb = rb.header(k, v);
             }
