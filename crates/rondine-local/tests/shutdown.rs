@@ -367,7 +367,8 @@ async fn write_late(ctx: Ctx) -> Result<NoContent> {
 
 #[tokio::test]
 async fn nothing_new_starts_and_the_last_telemetry_is_sent() {
-    let sent: Arc<Mutex<Vec<(String, Vec<u8>)>>> = Arc::default();
+    type Sent = Arc<Mutex<Vec<(String, Vec<u8>)>>>;
+    let sent = Sent::default();
     let to = sent.clone();
     let config = rondine::otel::Config { endpoint: "http://localhost".into(), ..Default::default() };
     let rt = LocalRuntime::builder(App::new("last").endpoint(write_late).on_message(letter))
