@@ -37,6 +37,8 @@ pub struct BucketDescriptor {
 /// A portable pointer to a blob: logical bucket plus key, valid in every region.
 /// Store it in documents; never store presigned URLs.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+#[cfg_attr(feature = "schemars", schemars(description = "A file in a bucket"))]
 pub struct BlobRef {
     pub bucket: String,
     pub key: String,

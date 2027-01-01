@@ -1,7 +1,8 @@
 # Design: user sign-in
 
 **Status:** 2026-12-31, built together with this document. Tested with the emulators only, not with a real OpenID Connect
-service or on a real cloud account.
+service or on a real cloud account. [On behalf of a user](#on-behalf-of-a-user) came on 2027-01-01, tested with a real Keycloak, but not with
+Entra ID.
 
 ## Summary
 
@@ -17,8 +18,7 @@ async fn my_orders(ctx: Ctx, user: User) -> ApiResult<Json<Vec<Order>>> { .. use
 Env::new().sign_in(oidc("https://issuer").audience("shop-api"))
 ```
 
-**What a user may do is up to the app.** Not in this version: roles, sign-in pages, own accounts, cookies, passing the user
-on to other apps.
+**What a user may do is up to the app.** Not in this version: roles, sign-in pages, own accounts, cookies.
 
 ## For the app
 
@@ -78,6 +78,104 @@ secret. `rondine-deploy` speaks protocol 6, so an older CLI refuses it instead o
 
 Both are required. Without a check of the audience, a token that the same issuer made for another app would work here.
 
+## On behalf of a user
+
+One Rondine app calls another for the user it is working for:
+
+```rust
+// orders
+#[endpoint(POST "/orders")]
+async fn order(ctx: Ctx, user: User, ..) -> .. {
+    ctx.app("billing").on_behalf_of(&user).post("/invoices").json(&order).await?;
+}
+
+// billing: nothing new
+#[endpoint(POST "/invoices")]
+async fn invoice(ctx: Ctx, user: User, ..) -> .. { .. user.id() .. }
+```
+
+**Billing checks two things,** and both have to be right:
+
+1. **Which app calls:** the cloud's identity, as for every call between apps. Only a `private()` app has that check. An app that is open
+   to the internet can't tell who sent a request, so it refuses a user from another app.
+2. **For which user:** a token with billing as its audience. Billing's own `.sign_in(..)` checks it like any other.
+
+### The exchange
+
+Orders never forwards the token it got. That one is for orders, and whoever gets it could do everything there in the user's name.
+Instead, orders asks the sign-in service for another one. There are two ways, and the deploy crate chooses:
+
+```rust
+oidc(issuer).audience("orders-api")
+    .exchange(token_exchange("orders", "ORDERS_CLIENT_SECRET").app("billing", "billing-api"))          // RFC 8693
+
+oidc("https://login.microsoftonline.com/<tenant>/v2.0").audience("<client ID of orders>")
+    .exchange(entra_on_behalf_of("<client ID of orders>", "ORDERS_CLIENT_SECRET").app("billing", "api://<billing>/.default"))
+```
+
+| | RFC 8693 (Keycloak and others) | Entra ID |
+|---|---|---|
+| `grant_type` | `urn:ietf:params:oauth:grant-type:token-exchange` | `urn:ietf:params:oauth:grant-type:jwt-bearer` |
+| The user's token | `subject_token` | `assertion`, with `requested_token_use=on_behalf_of` |
+| For whom | `audience`, and `scope` if `.scopes(..)` are set | `scope` |
+| Who asks | the client's ID and secret, with HTTP Basic | the same as form fields |
+
+The address comes from the issuer's metadata (`token_endpoint`), under the same rules as the one of its keys. The secret belongs to the
+environment, so the app doesn't declare it.
+
+An answer is only used if it is a bearer token, and not the one that was sent. For a service that leaves out the audience it was asked
+for, the audience inside is checked too: billing would refuse the token, and the error says why.
+
+**With Entra ID, `sub` is different in every app.** `user.id()` in billing isn't the one in orders. Both can use
+`user.claim::<String>("oid")`, which is the same in the whole tenant.
+
+### The header
+
+The token goes into `rondine-user-token`, on every target. `authorization` isn't free everywhere: on Azure with an app registration,
+it has the token of the calling app, which App Service checks. Billing takes the header only if it is private. Otherwise the answer is
+401, and the log says why. With the header, `authorization` isn't looked at for the user. Payload logs hide it.
+
+### Keeping tokens
+
+Only in memory, per instance, and until a minute before they expire. The key is the user's token (as a hash), the audience and the scopes,
+so a token is never used for another user or target, nor for the same user after a new sign-in. At most 1000 are kept.
+No error and no log line has a token. From an error of the sign-in service, only its code is used, not its text.
+
+| What happened | The caller gets |
+|---|---|
+| The sign-in service refuses (`invalid_grant`, `interaction_required`, `invalid_request`), or the user's token has expired | `PreconditionFailed`: the user has to sign in again, or agree |
+| It can't be reached, or answers 5xx or 429 | `Unavailable` |
+| Wrong client, secret or audience; no exchange set up | `Internal` |
+
+RFC 8693 uses `invalid_request` for a token that is no longer valid, for example because the user signed out. Keycloak sends the same code
+if the client may not exchange tokens, or not for that app. So the message names both, and the refusal is in the log.
+
+### `send_later`
+
+Refused with an error for now. The call would wait in a queue, with a token that is stored there and can expire before it is used.
+
+### Locally
+
+- In tests, `called_app(..)` is the check of the app, and the small issuer of the [test users](#test-users) answers the exchange in the
+  same way as a real one. `rt.call(..)` is a stranger: a user in the header is refused.
+- Between two apps with `rondine start`, the calling one proves with a signature that it runs locally. The key is public, like that of
+  the test users, and only a local app accepts it.
+
+### Without the user
+
+Workflows, queues and schedules run when the user is gone. Not built; the options:
+
+| Option | For | Against |
+|---|---|---|
+| **A refresh token per user,** in an encrypted field (`offline_access`) | Standard, and the user can take it back. The issuer stays in control | The user has to agree once, in the browser. A table of lasting access, which needs care: one renewal at a time, deletion |
+| Keep the exchanged token, encrypted | Simple | Only lasts as long as the token, often 5 to 60 minutes. Too short for a workflow |
+| The app calls in its own name, and gives the user's ID as data | No token at all. Works for any time | Billing has to trust orders with every user. Must look different from a `User` in the handler |
+| The issuer makes a token without the user's (impersonation) | Nothing to store | Orders could be anybody at any time. Few services offer it, and for good reasons seldom turn it on |
+| Ask the user again when it is needed | The strongest | The workflow waits for a person |
+
+We would take the first one for work that the user started, and the third, as a type of its own such as `Claimed<UserId>`, for apps
+that trust each other anyway.
+
 ## Test users
 
 They exist only in `rondine-local`, which no cloud build contains. It is a small issuer of its own: a fixed key, and the
@@ -104,8 +202,8 @@ The core gets `rsa`, `p256` and `sha2`, which compile to WebAssembly. `ring` nee
 - **A token without `aud` is refused.** Some services leave it out of access tokens.
 - **Every token has to name its key** (`kid`).
 - **One issuer per environment.**
-- **Not together with an app registration on Azure.** Calls between apps then carry Azure's own token in the `Authorization` header,
-  so an endpoint that takes a `User` answers them with 401. Access by function key, the default, has no such conflict.
+- **With an app registration on Azure,** calls between apps carry Azure's own token in the `Authorization` header. An endpoint that takes
+  a `User` answers them with 401, unless they are [on behalf of a user](#on-behalf-of-a-user).
 
 ## Tests
 

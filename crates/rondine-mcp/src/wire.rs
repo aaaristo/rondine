@@ -2,29 +2,33 @@
 
 use crate::header::{self, encode};
 use crate::list::{Collected, List};
-use crate::{check_url, clean, McpServer, McpTool, MAX_RESPONSE_BYTES};
+use crate::server::Spec;
+use crate::{clean, McpTool, MAX_RESPONSE_BYTES};
 use futures::future::{select, Either};
 use futures::lock::Mutex;
 use futures::StreamExt;
 use rondine::fetch::{FetchRequest, FetchStream};
 use rondine::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
+use rondine::public_address::NOT_PUBLIC;
 use rondine::{Ctx, Error, ErrorKind, Result};
 use rondine_models::sse::Reader;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
 /// The version without a handshake.
-const MODERN: &str = "2026-07-28";
+pub(crate) const MODERN: &str = "2026-07-28";
 /// Versions that begin with `initialize`, the newest one first.
 const OLDER: [&str; 4] = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
 
-const HEADER_MISMATCH: i64 = -32020;
+pub(crate) const HEADER_MISMATCH: i64 = -32020;
 const MISSING_CAPABILITY: i64 = -32021;
-const UNSUPPORTED_VERSION: i64 = -32022;
-const INVALID_PARAMS: i64 = -32602;
+/// How many questions of a server are answered while it answers one of ours.
+const MAX_REPLIES: u32 = 10;
+pub(crate) const UNSUPPORTED_VERSION: i64 = -32022;
+pub(crate) const INVALID_PARAMS: i64 = -32602;
 
 /// The list of tools is asked for this often; a call only once.
 const ATTEMPTS: u32 = 3;
@@ -70,29 +74,28 @@ pub(crate) enum Called {
 /// The connection to one server.
 pub(crate) struct Link {
     pub ctx: Ctx,
-    pub server: McpServer,
+    pub server: Arc<Spec>,
     session: Mutex<Option<Arc<Session>>>,
     next: AtomicU64,
+    /// The server refused the user's token, and a new one too. A new list changes nothing then.
+    refused: AtomicBool,
 }
 
 impl Link {
-    pub fn new(ctx: Ctx, server: McpServer) -> Self {
-        Link { ctx, server, session: Mutex::new(None), next: AtomicU64::new(1) }
+    pub fn new(ctx: Ctx, server: Arc<Spec>) -> Self {
+        Link { ctx, server, session: Mutex::new(None), next: AtomicU64::new(1), refused: AtomicBool::new(false) }
     }
 
     pub fn url(&self) -> Result<String> {
-        let var = self.server.var();
-        let url = self.ctx.var(&var).ok_or_else(|| Error::internal(format!("MCP server `{}` is not registered: add it to `App::mcp`", self.server.name)))?;
-        check_url(&url).map_err(|e| Error::internal(format!("{var}: {}", e.message())))?;
-        Ok(url)
+        self.server.url(&self.ctx)
     }
 
     fn unavailable(&self, why: impl std::fmt::Display) -> Error {
         Error::unavailable(format!("MCP server `{}` {why}", self.server.name))
     }
-    /// For mistakes in the app or its settings: users of the app don't get to see it.
-    fn internal(&self, why: impl std::fmt::Display) -> Error {
-        Error::internal(format!("MCP server `{}` {why}", self.server.name))
+    /// For mistakes in the settings of the server.
+    fn misfit(&self, why: impl std::fmt::Display) -> Error {
+        Error::new(self.server.fault(), format!("MCP server `{}` {why}", self.server.name))
     }
 
     /// Sends one message and reads the answer to `id`, all within the server's time limit.
@@ -108,39 +111,46 @@ impl Link {
         let url = self.url()?;
         headers.insert("content-type", HeaderValue::from_static("application/json"));
         headers.insert("accept", HeaderValue::from_static("application/json, text/event-stream"));
-        if let (Some((header, secret)), Some(key)) = (self.server.key, key) {
-            let (name, value) = match header {
+        if let Some(key) = key {
+            let (name, value) = match self.server.header() {
                 Some(h) => (HeaderName::from_bytes(h.as_bytes()).ok(), key.to_owned()),
                 None => (Some(HeaderName::from_static("authorization")), format!("Bearer {key}")),
             };
             let (Some(name), Ok(mut value)) = (name, HeaderValue::from_str(&value)) else {
-                return Err(self.internal(format!("needs a key, and the value of the secret `{secret}` can't be one")));
+                let from = self.server.key.as_ref().filter(|_| self.server.user.is_none()).map_or("the user's token".to_owned(), |(_, k)| k.to_string());
+                return Err(self.misfit(format!("needs a key, and {from} can't be one")));
             };
             value.set_sensitive(true);
             headers.insert(name, value);
         }
         // not with `ctx.fetch`: that follows redirects, and would take the key along
-        let req = FetchRequest { method: Method::POST, url, headers, body: message.to_string().into(), timeout: self.server.timeout, follow_redirects: false, service: None, confidential: false };
+        let req = FetchRequest { method: Method::POST, url, headers, body: message.to_string().into(), timeout: self.server.timeout, follow_redirects: false, service: None, confidential: false, public_only: self.server.is_added() };
         // the reason may repeat the address, and is in the log of the request
         self.ctx.platform().fetch_stream(req).await.map_err(|e| match e.kind() {
             ErrorKind::Unavailable => self.unavailable("can't be reached"),
+            _ if e.message() == NOT_PUBLIC => self.misfit(format!("can't be used: {NOT_PUBLIC}")),
             kind => Error::new(kind, format!("the request to MCP server `{}` failed", self.server.name)),
         })
     }
 
     async fn send(&self, headers: HeaderMap, message: &Value, id: Option<u64>) -> Result<Got> {
-        let key = match self.server.key {
-            Some((_, secret)) => Some(self.ctx.secret(secret).await?.trim().to_owned()),
-            None => None,
-        };
+        let mut key = self.server.key(&self.ctx, false).await?;
+        let mut res = self.post(headers.clone(), message, key.as_deref()).await?;
+        if res.status == StatusCode::UNAUTHORIZED && self.server.user.is_some() {
+            // a token that was kept may have been revoked. The server didn't run anything
+            key = self.server.key(&self.ctx, true).await?;
+            res = self.post(headers.clone(), message, key.as_deref()).await?;
+        }
         let key = key.as_deref();
-        let res = self.post(headers.clone(), message, key).await?;
+        self.refused.store(res.status == StatusCode::UNAUTHORIZED && self.server.user.is_some(), Ordering::Relaxed);
         let (status, session) = (res.status, res.headers.get("mcp-session-id").cloned());
         match status.as_u16() {
-            300..=399 => return Err(self.internal("answers with a redirect, which is not followed because of the key: use the new address")),
+            300..=399 => return Err(self.misfit("answers with a redirect, which is not followed because of the key: use the new address")),
+            401 if self.server.user.is_some() => return Err(self.misfit("doesn't accept the user's token (HTTP 401): it has to trust the same sign-in service, and the audience in `.mcp(..)` has to be its own")),
+            403 if self.server.user.is_some() => return Err(Error::precondition_failed(format!("MCP server `{}` doesn't allow this user to do that (HTTP 403)", self.server.name))),
             401 | 403 => {
-                return Err(self.internal(match self.server.key {
-                    Some((_, secret)) => format!("refuses the key in the secret `{secret}` (HTTP {})", status.as_u16()),
+                return Err(self.misfit(match &self.server.key {
+                    Some((_, key)) => format!("refuses {key} (HTTP {})", status.as_u16()),
                     None => format!("wants a key (HTTP {})", status.as_u16()),
                 }));
             }
@@ -191,7 +201,7 @@ impl Link {
 
     /// Events until the one with the answer. An older server may ask something in between.
     async fn events(&self, mut res: FetchStream, headers: HeaderMap, id: Option<u64>, key: Option<&str>) -> Result<Option<Value>> {
-        let (mut reader, mut size) = (Reader::default(), 0);
+        let (mut reader, mut size, mut replies) = (Reader::default(), 0, 0);
         loop {
             let (events, end) = match res.body.next().await {
                 Some(chunk) => {
@@ -208,7 +218,9 @@ impl Link {
                 if answers(&m, id) {
                     return Ok(Some(hide(m, key)));
                 }
-                if m["method"].is_string() && !m["id"].is_null() {
+                // without the limit, one answer could make this app send thousands of requests
+                if m["method"].is_string() && !m["id"].is_null() && replies < MAX_REPLIES {
+                    replies += 1;
                     let mut reply = json!({ "jsonrpc": "2.0", "id": m["id"] });
                     match m["method"] == "ping" {
                         true => reply["result"] = json!({}),
@@ -271,21 +283,21 @@ impl Link {
         let got = self.exchange(HeaderMap::new(), &hello, Some(number)).await?;
         let version = match got.reply {
             Reply::Result(v) => OLDER.into_iter().find(|o| v["protocolVersion"] == *o),
-            Reply::Error { message, .. } => return Err(self.internal(format!("refuses to start a session: {message}"))),
-            Reply::Refused => return Err(self.internal(format!("doesn't answer like an MCP server with one address (HTTP {})", got.status.as_u16()))),
+            Reply::Error { message, .. } => return Err(self.misfit(format!("refuses to start a session: {message}"))),
+            Reply::Refused => return Err(self.misfit(format!("doesn't answer like an MCP server with one address (HTTP {})", got.status.as_u16()))),
         };
-        let version = version.ok_or_else(|| self.internal("wants a version of the protocol that this client doesn't know"))?;
+        let version = version.ok_or_else(|| self.misfit("wants a version of the protocol that this client doesn't know"))?;
         let session = Arc::new(Session { version, id: got.session, number });
         let ready = self.exchange(session.headers(), &json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }), None).await?;
         if !ready.status.is_success() {
-            return Err(self.internal(format!("broke off the start of a session (HTTP {})", ready.status.as_u16())));
+            return Err(self.misfit(format!("broke off the start of a session (HTTP {})", ready.status.as_u16())));
         }
         *current = Some(session.clone());
         Ok(session)
     }
 
-    /// All tools of the server, and for how long it allows to keep them.
-    pub async fn list(&self) -> Result<(List, Option<Duration>)> {
+    /// All tools of the server, for how long it allows to keep them, and whether they are the same for all users.
+    pub async fn list(&self) -> Result<(List, Option<Duration>, bool)> {
         let mut attempt = 1;
         loop {
             let started = self.ctx.now();
@@ -305,9 +317,9 @@ impl Link {
         }
     }
 
-    async fn pages(&self) -> Result<(List, Option<Duration>)> {
+    async fn pages(&self) -> Result<(List, Option<Duration>, bool)> {
         let (mut all, mut keep, mut cursor) = (Collected::default(), None, None::<String>);
-        let mut era = Era::Modern;
+        let (mut era, mut shared) = (Era::Modern, true);
         for _ in 0..MAX_PAGES {
             let params = cursor.as_ref().map_or(json!({}), |c| json!({ "cursor": c }));
             let first = cursor.is_none();
@@ -318,21 +330,22 @@ impl Link {
             }
             let mut page = match got.reply {
                 Reply::Result(v) => v,
-                Reply::Error { code, message, .. } => return Err(self.internal(format!("doesn't list its tools: {message} ({code})"))),
-                Reply::Refused => return Err(self.internal(format!("doesn't list its tools (HTTP {})", got.status.as_u16()))),
+                Reply::Error { code, message, .. } => return Err(self.misfit(format!("doesn't list its tools: {message} ({code})"))),
+                Reply::Refused => return Err(self.misfit(format!("doesn't list its tools (HTTP {})", got.status.as_u16()))),
             };
             // negative counts as 0
             let ttl = page["ttlMs"].as_f64().map(|ms| Duration::from_millis(ms.max(0.0) as u64));
             keep = if first { ttl } else { keep.min(ttl) };
+            shared &= page["cacheScope"] == "public";
             all.add(&self.ctx, &self.server, &mut page);
             // an empty cursor is one too
             cursor = page["nextCursor"].as_str().map(str::to_owned);
             if cursor.is_none() || all.full {
-                return Ok((List { tools: all.tools, era, kept: false }, keep));
+                return Ok((List { tools: all.tools, era, kept: false }, keep, shared));
             }
         }
         rondine::warn!(self.ctx, "an MCP server has too many pages of tools; the rest is left out", server = self.server.name, used = all.tools.len());
-        Ok((List { tools: all.tools, era, kept: false }, keep))
+        Ok((List { tools: all.tools, era, kept: false }, keep, shared))
     }
 
     /// Whether this answer to a new request comes from an older server.
@@ -342,7 +355,7 @@ impl Link {
             Reply::Result(v) => !v["resultType"].is_string(),
             Reply::Error { code: UNSUPPORTED_VERSION, supported, .. } => {
                 if !supported.iter().any(|v| OLDER.contains(&v.as_str())) {
-                    return Err(self.internal("speaks no version of the protocol that this client knows"));
+                    return Err(self.misfit("speaks no version of the protocol that this client knows"));
                 }
                 true
             }
@@ -364,7 +377,7 @@ impl Link {
             Era::Older => {
                 if let Err(e) = self.session(None).await {
                     // the server may have been updated; only the handshake was sent
-                    return if e.kind() == ErrorKind::Internal { Ok(Called::OutOfDate(e)) } else { Err(e) };
+                    return if e.kind() == self.server.fault() && !self.refused.load(Ordering::Relaxed) { Ok(Called::OutOfDate(e)) } else { Err(e) };
                 }
                 self.older("tools/call", params).await?
             }
@@ -372,14 +385,14 @@ impl Link {
         let status = got.status.as_u16();
         match got.reply {
             Reply::Result(v) => Ok(Called::Done(v)),
-            Reply::Error { code: HEADER_MISMATCH | UNSUPPORTED_VERSION, message, .. } => Ok(Called::OutOfDate(self.internal(format!("refuses the call: {message}")))),
+            Reply::Error { code: HEADER_MISMATCH | UNSUPPORTED_VERSION, message, .. } => Ok(Called::OutOfDate(self.misfit(format!("refuses the call: {message}")))),
             Reply::Error { code: INVALID_PARAMS, message, .. } => Err(Error::invalid(message)),
             Reply::Error { code, message, .. } => {
                 let e = self.unavailable(format!("couldn't run the tool: {message} ({code})"));
                 // refused before it ran, for example by a server that now wants a session
                 if got.status.is_success() { Err(e) } else { Ok(Called::OutOfDate(e)) }
             }
-            Reply::Refused => Ok(Called::OutOfDate(self.internal(format!("refuses the call (HTTP {status})")))),
+            Reply::Refused => Ok(Called::OutOfDate(self.misfit(format!("refuses the call (HTTP {status})")))),
         }
     }
 }

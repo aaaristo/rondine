@@ -40,13 +40,13 @@ What is in `environments()` holds for every app. An app can differ, in three ste
 
 The methods come from a trait in `rondine_deploy::prelude`, so the app crates still know nothing about where they run. The others are
 `.public()`, `.max_instances(..)`, `.requests_per_instance(..)`, `.always_on(..)` (0 turns it off), `.assets(..)`, `.extension(..)`,
-`.callee(..)`, `.app_registration(..)`, `.shared_database()` and `.package(..)`. It is `.set_var(..)`, because `App::var(..)` declares a variable.
+`.sign_in(..)`, `.callee(..)`, `.app_registration(..)`, `.shared_database()` and `.package(..)`. It is `.set_var(..)`, because `App::var(..)` declares a variable.
 A setting for a target that can't have it, or for an environment that doesn't exist, is an error.
 
 | In `environments()` | In a project |
 |---|---|
 | Accounts, regions, production, backups, leader, logs, telemetry, allowed origins | The same for all apps |
-| Variables, secrets, `sign_in`, `encryption_keys`, `replication` | Each app gets only what it declares or uses. It is an error if no app does |
+| Variables, secrets, `sign_in` and its `.exchange(..)`, `encryption_keys`, `replication` | Each app gets only what it declares or uses. It is an error if no app does |
 | Memory, `max_instances`, `always_on`, extensions | For **each** app: `always_on(1)` with three apps pays for three instances |
 | `.domain(..)`, `.assets(..)`, `.bind::<T>(..)` | An error with several apps: these belong to one app, so they go on the app |
 
@@ -203,8 +203,7 @@ them, so several apps fit without a change, and there is no project name anywher
 
 ## Inside
 
-- **Protocol:** for a project, the deploy crate answers with the next version (9, because
-  [#51](https://github.com/aaaristo/rondine/pull/51) takes 8): a list of apps, each described as a single app is today. An older CLI
+- **Protocol:** for a project, the deploy crate answers with the next version (9): a list of apps, each described as a single app is today. An older CLI
   refuses it instead of deploying half.
 - **Order, connection and continuing are in the CLI** and work on that JSON, not on Rust types.
 - **Releases:** a project's release is a folder with one ordinary release per app and an index. Its ID covers all of them.

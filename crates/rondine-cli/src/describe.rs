@@ -3,8 +3,8 @@ use serde_json::Value;
 use std::process::{Command, Stdio};
 
 /// The newest protocol this CLI speaks; it also understands older ones.
-const PROTOCOL: u64 = 7;
-/// The one for projects with several apps. 8 is for something this CLI doesn't know.
+const PROTOCOL: u64 = 8;
+/// The one for projects with several apps.
 const PROJECT_PROTOCOL: u64 = 9;
 
 /// Builds the deploy crate and asks it to describe the app and its environments.
@@ -31,6 +31,14 @@ pub fn describe(p: &Project) -> Result<Value, String> {
 
 fn count(v: &Value) -> usize {
     v.as_array().map_or(0, Vec::len)
+}
+
+/// `create_ticket: POST /tickets (destructive = false)`.
+fn tool(e: &Value) -> String {
+    let hints: Vec<String> = e["tool"]["hints"].as_object().into_iter().flatten().map(|(k, v)| if *v == true { k.clone() } else { format!("{k} = {v}") }).collect();
+    let hints = if hints.is_empty() { String::new() } else { format!(" ({})", hints.join(", ")) };
+    let text = |v: &Value| v.as_str().unwrap_or("?").to_owned();
+    format!("{}: {} {}{hints}", text(&e["tool"]["name"]), text(&e["method"]), text(&e["path"]))
 }
 
 pub fn run(p: &Project, json: bool, app: Option<&str>) -> Result<(), String> {
@@ -81,6 +89,11 @@ fn one(p: &Project, d: &Value) {
     if p.member.is_some() && !calls.is_empty() {
         println!("  calls:        {}", calls.join(", "));
     }
+    let tools: Vec<String> = m["endpoints"].as_array().into_iter().flatten().filter(|e| e["tool"].is_object()).map(tool).collect();
+    if !tools.is_empty() {
+        println!("\ntools for MCP clients:");
+        tools.iter().for_each(|t| println!("  {t}"));
+    }
     println!("\nenvironments:");
     let default = d["default_env"].as_str();
     for e in d["environments"].as_array().into_iter().flatten() {
@@ -126,6 +139,11 @@ fn one(p: &Project, d: &Value) {
         }
         if let (Some(issuer), Some(audience)) = (e["sign_in"]["issuer"].as_str(), e["sign_in"]["audience"].as_str()) {
             println!("    sign-in: {issuer} for `{audience}`");
+        }
+        let targets = ["apps", "mcp"].map(|k| e["sign_in"]["exchange"][k].as_object()).into_iter().flatten().flatten();
+        let apps: Vec<String> = targets.map(|(name, t)| format!("{name} (`{}`)", t["audience"].as_str().unwrap_or_default())).collect();
+        if !apps.is_empty() {
+            println!("    calls on behalf of users: {}", apps.join(", "));
         }
         if let Some(l) = e["leader"].as_array().filter(|l| !l.is_empty()) {
             let l: Vec<&str> = l.iter().filter_map(Value::as_str).collect();

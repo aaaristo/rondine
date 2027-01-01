@@ -11,29 +11,168 @@ struct EndpointArgs {
     path: LitStr,
     /// Seconds.
     timeout: Option<u64>,
+    mcp: Option<McpArgs>,
+}
+
+/// `mcp(name = "..", ..)`: everything in it is optional.
+struct McpArgs {
+    at: Span,
+    name: Option<LitStr>,
+    title: Option<Expr>,
+    description: Option<Expr>,
+    inputs: Vec<(Ident, Expr)>,
+    /// `read_only` and so on.
+    hints: Vec<(Ident, Expr)>,
+}
+
+const HINTS: [&str; 4] = ["read_only", "destructive", "idempotent", "open_world"];
+const MCP_USAGE: &str = "expected `name`, `title`, `description`, `inputs(..)`, `read_only`, `destructive`, `idempotent` or `open_world`";
+
+impl McpArgs {
+    fn parse(at: Span, input: ParseStream) -> Result<Self> {
+        let mut out = McpArgs { at, name: None, title: None, description: None, inputs: Vec::new(), hints: Vec::new() };
+        if !input.peek(syn::token::Paren) {
+            return Ok(out);
+        }
+        let inner;
+        syn::parenthesized!(inner in input);
+        let mut seen: Vec<String> = Vec::new();
+        while !inner.is_empty() {
+            let key: Ident = inner.parse()?;
+            let name = key.to_string();
+            if seen.contains(&name) {
+                return Err(Error::new_spanned(key, format!("`{name}` is there twice")));
+            }
+            match name.as_str() {
+                "inputs" => {
+                    let list;
+                    syn::parenthesized!(list in inner);
+                    while !list.is_empty() {
+                        let input: Ident = list.parse()?;
+                        list.parse::<Token![=]>()?;
+                        out.inputs.push((input, list.parse()?));
+                        if !list.is_empty() {
+                            list.parse::<Token![,]>()?;
+                        }
+                    }
+                }
+                "name" => {
+                    inner.parse::<Token![=]>()?;
+                    let tool: LitStr = inner.parse()?;
+                    let valid = |b: u8| b.is_ascii_alphanumeric() || b"_-.".contains(&b);
+                    if !(1..=128).contains(&tool.value().len()) || !tool.value().bytes().all(valid) {
+                        return Err(Error::new_spanned(tool, "a tool name has 1 to 128 characters of [A-Za-z0-9_.-]"));
+                    }
+                    out.name = Some(tool);
+                }
+                "title" | "description" => {
+                    inner.parse::<Token![=]>()?;
+                    let text = Some(inner.parse()?);
+                    if name == "title" { out.title = text } else { out.description = text }
+                }
+                hint if HINTS.contains(&hint) => {
+                    inner.parse::<Token![=]>()?;
+                    out.hints.push((key, inner.parse()?));
+                }
+                _ => return Err(Error::new_spanned(key, MCP_USAGE)),
+            }
+            seen.push(name);
+            if !inner.is_empty() {
+                inner.parse::<Token![,]>()?;
+            }
+        }
+        Ok(out)
+    }
 }
 
 impl Parse for EndpointArgs {
     fn parse(input: ParseStream) -> Result<Self> {
         let method: Ident = input.parse()?;
         let path: LitStr = input.parse()?;
-        let mut timeout = None;
-        if !input.is_empty() {
-            let expected = "expected `#[endpoint(METHOD \"/path\")]` or `#[endpoint(METHOD \"/path\", timeout = 60)]`";
+        let (mut timeout, mut mcp) = (None, None);
+        let expected = "expected `#[endpoint(METHOD \"/path\")]`, optionally with `timeout = 60` and `mcp(..)`";
+        while !input.is_empty() {
             input.parse::<Token![,]>().map_err(|e| Error::new(e.span(), expected))?;
+            if input.is_empty() {
+                break;
+            }
             let key: Ident = input.parse()?;
-            if key != "timeout" {
+            if key == "timeout" && timeout.is_none() {
+                input.parse::<Token![=]>()?;
+                let secs: syn::LitInt = input.parse()?;
+                timeout = Some(timeout_secs(&secs)?);
+            } else if key == "mcp" && mcp.is_none() {
+                mcp = Some(McpArgs::parse(key.span(), input)?);
+            } else {
                 return Err(Error::new_spanned(key, expected));
             }
-            input.parse::<Token![=]>()?;
-            let secs: syn::LitInt = input.parse()?;
-            timeout = Some(timeout_secs(&secs)?);
-            if !input.is_empty() {
-                return Err(input.error(expected));
-            }
         }
-        Ok(EndpointArgs { method, path, timeout })
+        Ok(EndpointArgs { method, path, timeout, mcp })
     }
+}
+
+/// The text of a function's doc comment.
+fn docs(func: &ItemFn) -> Option<String> {
+    let lines = func.attrs.iter().filter(|a| a.path().is_ident("doc")).filter_map(|a| match &a.meta {
+        Meta::NameValue(nv) => match &nv.value {
+            Expr::Lit(syn::ExprLit { lit: syn::Lit::Str(s), .. }) => Some(s.value()),
+            _ => None,
+        },
+        _ => None,
+    });
+    let lines: Vec<String> = lines.flat_map(|l| l.split('\n').map(|l| l.strip_prefix(' ').unwrap_or(l).trim_end().to_owned()).collect::<Vec<_>>()).collect();
+    let text = lines.join("\n").trim().to_owned();
+    (!text.is_empty()).then_some(text)
+}
+
+/// The JSON type of a parameter of the path. Everything that isn't a number or a `bool` is written as text.
+fn path_type(ty: &Type) -> &'static str {
+    let Type::Path(p) = ty else { return "string" };
+    match p.path.segments.last().map(|s| s.ident.to_string()).as_deref() {
+        Some("u8" | "u16" | "u32" | "u64" | "usize" | "i32" | "i64") => "integer",
+        Some("bool") => "boolean",
+        _ => "string",
+    }
+}
+
+/// `.tool(..)` of the endpoint.
+fn as_tool(mcp: &McpArgs, method: &Ident, func: &ItemFn, tys: &[Type], params: &[String]) -> Result<TokenStream> {
+    let name = mcp.name.as_ref().map_or_else(|| func.sig.ident.to_string(), LitStr::value);
+    let description = match (&mcp.description, docs(func)) {
+        (Some(d), _) => quote!(#d),
+        (None, Some(d)) => quote!(#d),
+        (None, None) => return Err(Error::new(mcp.at, "a tool needs a description: a doc comment on the function, or `mcp(description = \"..\")`")),
+    };
+    let title = mcp.title.as_ref().map_or_else(|| quote!(::std::option::Option::None), |t| quote!(::std::option::Option::Some(#t)));
+    let hints = mcp.hints.iter().map(|(k, v)| quote!(#k: ::std::option::Option::Some(#v)));
+    let described = mcp.inputs.iter().map(|(k, v)| {
+        let k = k.to_string();
+        quote!((#k, #v))
+    });
+    let types: Vec<&Type> = match tys.iter().find_map(|t| generic_of(t, "Path")) {
+        Some(Type::Tuple(t)) => t.elems.iter().collect(),
+        Some(t) => vec![t],
+        None => Vec::new(),
+    };
+    let path = params.iter().enumerate().map(|(i, p)| {
+        let ty = types.get(i).map_or("string", |t| path_type(t));
+        quote!(.path(#p, #ty))
+    });
+    let parts = tys.iter().filter_map(|t| {
+        let body = generic_of(t, "Json").or_else(|| generic_of(t, "Request"));
+        let query = generic_of(t, "Query");
+        body.map(|t| quote_spanned!(t.span()=> .body::<#t>())).or_else(|| query.map(|t| quote_spanned!(t.span()=> .query::<#t>())))
+    });
+    Ok(quote! {
+        .tool(::rondine::app::EndpointTool {
+            name: #name,
+            title: #title,
+            description: #description,
+            hints: ::rondine::app::Hints { #(#hints,)* ..::rondine::app::Hints::of(&::rondine::http::Method::#method) },
+            described: &[#(#described),*],
+            inputs: || ::rondine_mcp::inputs::Schemas::default() #(#path)* #(#parts)* .done(),
+        })
+    })
 }
 
 fn timeout_secs(secs: &syn::LitInt) -> Result<u64> {
@@ -143,6 +282,7 @@ pub fn endpoint(attr: TokenStream, item: TokenStream) -> Result<TokenStream> {
     });
     let def = struct_and_call(&func);
     let timeout = args.timeout.map(|s| quote!(.timeout(::std::time::Duration::from_secs(#s))));
+    let tool = args.mcp.as_ref().map(|m| as_tool(m, method, &func, &tys, &params)).transpose()?;
 
     Ok(quote! {
         #def
@@ -162,6 +302,7 @@ pub fn endpoint(attr: TokenStream, item: TokenStream) -> Result<TokenStream> {
                     },
                 )
                 #timeout
+                #tool
                 #(.takes(<#tys as ::rondine::http::FromRequest>::USER))*
             }
         }
@@ -490,4 +631,35 @@ pub fn job(attr: TokenStream, item: TokenStream) -> Result<TokenStream> {
             }
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tool(attr: &str, item: &str) -> std::result::Result<String, String> {
+        endpoint(attr.parse().unwrap(), item.parse().unwrap()).map(|t| t.to_string().replace(' ', "")).map_err(|e| e.to_string())
+    }
+
+    #[test]
+    fn endpoints_as_tools() {
+        let f = "/// Reads it.\nasync fn read(user: User, Path((a, b)): Path<(u32, Key)>) -> String {}";
+        assert!(!tool("GET \"/x/{a}/{b}\"", f).unwrap().contains(".tool("), "only with `mcp`");
+        let all = tool("GET \"/x/{a}/{b}\", mcp, timeout = 9", f).unwrap();
+        for part in ["name:\"read\"", "description:\"Readsit.\"", ".path(\"a\",\"integer\").path(\"b\",\"string\")", "from_secs(9u64)", "Hints::of("] {
+            assert!(all.contains(part), "{part}: {all}");
+        }
+        let all = tool("GET \"/x/{a}/{b}\", mcp(name = \"a.b\", description = TEXT, open_world = !true, inputs(a = \"A\",),)", f).unwrap();
+        for part in ["name:\"a.b\"", "description:TEXT", "open_world:::std::option::Option::Some(!true)", "(\"a\",\"A\")"] {
+            assert!(all.contains(part), "{part}: {all}");
+        }
+        for (attr, why) in [
+            ("GET \"/x/{a}/{b}\", mcp(name = \"a b\")", "1 to 128 characters"), ("GET \"/x/{a}/{b}\", mcp(readonly = true)", "expected `name`"),
+            ("GET \"/x/{a}/{b}\", mcp(title = \"a\", title = \"b\")", "twice"), ("GET \"/x/{a}/{b}\", mcp, mcp", "expected `#[endpoint"), ("GET \"/x/{a}/{b}\", tool", "expected `#[endpoint"),
+        ] {
+            let e = tool(attr, f).unwrap_err();
+            assert!(e.contains(why), "{attr}: {e}");
+        }
+        assert!(tool("GET \"/x\", mcp", "async fn read(user: User) {}").unwrap_err().contains("needs a description"));
+    }
 }

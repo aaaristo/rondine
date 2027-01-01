@@ -437,3 +437,53 @@ fn user_sign_in() {
     let d = serde_json::to_value(describe(&app().endpoint(me), &Environments::new().env("test", cloud().sign_in(good())))).unwrap();
     assert_eq!(d["environments"][0]["sign_in"], serde_json::json!({ "issuer": "https://issuer.example.com", "audience": "shop-api" }));
 }
+
+#[test]
+fn calls_on_behalf_of_a_user() {
+    let app = |name| App::new("orders").endpoint(me).calls(name);
+    let with = |x| Env::new().target(aws::target("aws").account("1").region("eu-north-1")).sign_in(oidc("https://issuer.example.com").audience("orders-api").exchange(x));
+    let errors = |app: App, env: Env| check(&app.manifest(), &Environments::new().env("test", env)).join("\n");
+    let good = || token_exchange("orders", "ORDERS_CLIENT_SECRET").app("billing", "billing-api");
+    assert_eq!(errors(app("billing"), with(good())), "");
+    assert_eq!(errors(app("billing"), with(entra_on_behalf_of("id", "ORDERS_CLIENT_SECRET").app("billing", "api://b/.default"))), "");
+    for (why, app, env) in [
+        ("does not call it", app("email"), with(good())),
+        ("the app does not use", app("billing"), with(good().mcp("crm", "crm-api"))),
+        ("is for no app", app("billing"), with(token_exchange("orders", "S"))),
+        ("no client ID", app("billing"), with(token_exchange("", "S").app("billing", "b"))),
+        ("name of a secret", app("billing"), with(token_exchange("orders", "the secret itself").app("billing", "b"))),
+        ("no valid audience", app("billing"), with(token_exchange("orders", "S").app("billing", ""))),
+        ("has spaces", app("billing"), with(good().scopes("billing", &["a b"]))),
+        ("which the app declares too", app("billing").secret("ORDERS_CLIENT_SECRET"), with(good()).secret("ORDERS_CLIENT_SECRET")),
+        ("can't tell who is calling", app("billing"), with(good()).callee("billing", callee_url("https://billing.example.com"))),
+    ] {
+        let found = errors(app, env);
+        assert!(found.contains(why), "{why}: {found}");
+    }
+    assert_eq!(errors(App::new("orders").endpoint(me).mcp_info("crm"), with(token_exchange("orders", "S").mcp("crm", "crm-api"))), "");
+    let d = serde_json::to_value(describe(&app("billing"), &Environments::new().env("test", with(good())))).unwrap();
+    let env = &d["environments"][0];
+    assert_eq!(env["sign_in"]["exchange"], serde_json::json!({ "way": "token_exchange", "client_id": "orders", "client_secret": "ORDERS_CLIENT_SECRET", "apps": { "billing": { "audience": "billing-api" } } }));
+    assert_eq!(env["secrets"], serde_json::json!(["ORDERS_CLIENT_SECRET"]), "`rondine secret set` accepts it");
+}
+
+#[test]
+fn endpoints_as_tools() {
+    use rondine::app::{EndpointDef, EndpointTool, Hints, Inputs};
+    use rondine::http::Method;
+    let tool = EndpointTool { name: "find", title: None, description: "Finds it.", hints: Hints::default(), described: &[], inputs: Inputs::default };
+    let mut endpoint = EndpointDef::new(Method::GET, "/find", "find", |_, _| Box::pin(async { RawResponse::new(StatusCode::OK) })).tool(tool);
+    endpoint.user = rondine::sign_in::TakesUser::Required;
+    let app = App::new("desk").endpoint(endpoint);
+    let errors = |sign_in, private| {
+        let env = Env::new().sign_in(sign_in).target(aws::target("aws").account("1").region("eu-north-1"));
+        check(&app.manifest(), &Environments::new().env("prod", if private { env.private() } else { env }))
+    };
+    let id = || oidc("https://id.acme.com").audience("desk");
+    assert!(errors(id().scopes(&["openid", "api://desk/access"]).address("https://desk.acme.com/"), false).is_empty());
+    assert!(errors(id(), true).iter().any(|e| e.contains("`find` is a tool for MCP clients, but the app is private")));
+    for (wrong, why) in [(id().scopes(&["a b"]), "the scope `a b`"), (id().scopes(&["a\"b"]), "the scope"), (id().address("http://desk.acme.com"), "the address"), (id().address("https://desk.acme.com/\""), "the address")] {
+        let errs = errors(wrong, false);
+        assert!(errs.len() == 1 && errs[0].contains(why), "{errs:?}");
+    }
+}

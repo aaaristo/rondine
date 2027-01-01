@@ -38,6 +38,8 @@ pub struct LocalPlatform {
     pub(crate) pieces: crate::pieces::LocalPieces,
     /// No OpenID Connect service is set up, so the one in [`crate::test_users`] is.
     pub(crate) test_users: bool,
+    /// The name of this app.
+    pub(crate) app: String,
     /// Other apps running in this process (tests).
     pub(crate) called_apps: HashMap<String, crate::LocalRuntime>,
     /// Gets the log lines instead of the terminal (tests).
@@ -105,6 +107,9 @@ impl Platform for LocalPlatform {
             if let Some(v) = self.secrets.get(name) {
                 return Ok(v.clone());
             }
+            if self.test_users && name == crate::test_users::SECRET.0 {
+                return Ok(crate::test_users::SECRET.1.to_owned());
+            }
             // read on every call so `rondine secret set` applies without a restart
             if let Some(path) = &self.secrets_file {
                 if let Ok(text) = std::fs::read_to_string(path) {
@@ -133,19 +138,22 @@ impl Platform for LocalPlatform {
         Box::pin(async move { done })
     }
     fn fetch(&self, req: FetchRequest) -> BoxFuture<'static, Result<FetchResponse>> {
-        if let Some(answer) = self.test_users.then(|| crate::test_users::answer(&req.url)).flatten() {
+        if let Some(answer) = self.test_users.then(|| crate::test_users::answer(&req, self.clock.now())).flatten() {
             return Box::pin(async move { Ok(answer) });
         }
         match &self.fetch_handler {
-            Some(h) => h(req),
+            Some(h) => match req.check_address() {
+                Ok(()) => h(req),
+                Err(e) => Box::pin(async move { Err(e) }),
+            },
             None => rondine_fetch::fetch(req),
         }
     }
     fn fetch_stream(&self, req: FetchRequest) -> BoxFuture<'static, Result<rondine::fetch::FetchStream>> {
         match &self.fetch_handler {
             Some(h) => {
-                let answer = h(req);
-                Box::pin(async move { Ok(answer.await?.into()) })
+                let answer = req.check_address().map(|()| h(req));
+                Box::pin(async move { Ok(answer?.await?.into()) })
             }
             None => rondine_fetch::fetch_stream(req),
         }
@@ -153,13 +161,26 @@ impl Platform for LocalPlatform {
     fn run_piece(&self, call: PieceCall) -> BoxFuture<'static, Outcome> {
         self.pieces.run(call)
     }
-    fn call(&self, address: &str, req: FetchRequest) -> BoxFuture<'static, Result<FetchResponse>> {
+    fn call(&self, address: &str, mut req: FetchRequest) -> BoxFuture<'static, Result<FetchResponse>> {
+        // another app of `rondine start`, which learns that this one is an app too
+        if address.starts_with("http://") {
+            req.url = format!("{}{}", address.trim_end_matches('/'), req.url);
+            let proof = crate::test_users::prove_app(&self.app, self.clock.now());
+            return match proof.parse() {
+                Ok(value) => {
+                    req.headers.insert(crate::test_users::APP_HEADER, value);
+                    self.fetch(req)
+                }
+                Err(_) => Box::pin(async { Err(Error::internal("malformed proof of the app")) }),
+            };
+        }
         let app = address.strip_prefix("test:").and_then(|name| self.called_apps.get(name)).cloned();
         let address = address.to_owned();
         Box::pin(async move {
             let app = app.ok_or_else(|| Error::internal(format!("unknown address `{address}`")))?;
             let mut raw = rondine::http::RawRequest::new(req.method, &req.url).with_body(req.body);
             raw.headers = req.headers;
+            raw.set_from_app();
             let res = app.call(raw).await;
             let (status, headers) = (res.status, res.headers);
             Ok(FetchResponse { status, headers, body: res.body.collect().await? })

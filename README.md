@@ -5,7 +5,9 @@
 
 # Rondine
 
-**Write a backend once in Rust. Run it on AWS, Azure, Google Cloud, Cloudflare or your laptop.**
+**Backends your agent can build once, and any cloud can run.**
+
+Write a backend once in Rust. Run it on AWS, Azure, Google Cloud, Cloudflare or your laptop.
 
 Serverless is simple until you need to know how each cloud does it. Rondine gives you one set of building blocks
 with the same behaviour and the same limits everywhere, so you learn it once. Where clouds really differ, it tells
@@ -212,7 +214,7 @@ aws::target("aws").account("123456789012").region("eu-west-1").domain("app.examp
 gcp::target("gcp").project("my-project").region("europe-west1").domain("app.example.com").behind_cloudflare()
 ```
 
-**This is new.** It was tested on real accounts on Azure, Google Cloud and Cloudflare, but not yet on AWS. The
+**This is new.** It was tested on real accounts on all four clouds. The
 [design](https://github.com/aaaristo/rondine/blob/main/docs/design/custom-domains.md) lists what still has to be tested,
 and the prices.
 
@@ -233,6 +235,8 @@ and the prices.
   calls from your other Rondine apps: let them use the domain, with `callee_url`.
 - **Slow answers:** an answer must start within 120 seconds on AWS, and within 100 on Cloudflare or behind it, also for
   endpoints with a longer `timeout`. Send a stream, or start a job.
+- **AWS login:** ACM refuses a certificate to credentials from `aws login`, even for an administrator. To set up a domain, use
+  a profile with a role that you assume.
 - **Cloudflare login:** Rondine finds the account by the zone. If you use `cf`, add `.cloudflare_account("…")`.
 
 ### Production data
@@ -462,7 +466,8 @@ dead-letter queue. A few things to know:
 - `table.get_many(&keys)`: up to 100 documents in one call, in order.
 - `bucket.head(key)`, `bucket.get_range(key, 0..4096)`, `bucket.get_last(key, 1024)`; presigned
   GETs honour `Range` too.
-- `ctx.fetch(Method::POST, url).json(&body).await?`: outbound HTTP that also works on Workers.
+- `ctx.fetch(Method::POST, url).json(&body).await?`: outbound HTTP that also works on Workers. Add `.public_only()` if
+  a user entered the address, so that it can't lead into the cloud's own network.
   In tests, `LocalRuntime::builder(app).fetch_handler(..)` answers instead of the network.
 - `Env::new().allow_origins(["https://app.acme.com"])` in the deploy crate: lets a website call the
   API from a browser (CORS) and use presigned URLs, on every target.
@@ -572,6 +577,38 @@ header of their own.
 
 In tests, `LocalRuntime::builder(orders).called_app("billing", billing_runtime)` connects two apps.
 
+### On behalf of a user
+
+If an endpoint of billing takes a `User`, orders can call it for the user it is working for:
+
+```rust
+#[endpoint(POST "/orders")]
+async fn order(ctx: Ctx, user: User, Json(order): Json<NewOrder>) -> ApiResult<Created<Invoice>> {
+    let res = ctx.app("billing").on_behalf_of(&user).post("/invoices").json(&order).await?;
+    Ok(Created(res.error_for_status()?.json()?))
+}
+```
+
+Billing checks which app calls, and its own `.sign_in(..)` checks for which user. So billing has to be `.private()`. Orders never forwards
+the user's token: the sign-in service exchanges it for one that is only for billing. Say how in the deploy crate of orders:
+
+```rust
+// OAuth 2.0 Token Exchange (RFC 8693): Keycloak and others
+oidc("https://id.acme.com/realms/shop").audience("orders-api")
+    .exchange(token_exchange("orders-api", "ORDERS_CLIENT_SECRET").app("billing", "billing-api"))
+
+// Microsoft Entra ID has its own way, and wants a scope instead of the audience
+oidc("https://login.microsoftonline.com/<tenant>/v2.0").audience("<client ID of orders>")
+    .exchange(entra_on_behalf_of("<client ID of orders>", "ORDERS_CLIENT_SECRET").app("billing", "api://<client ID of billing>/.default"))
+```
+
+- Set the client's password with `rondine secret set prod ORDERS_CLIENT_SECRET`.
+- Keycloak needs version 26.2, "Standard token exchange" turned on for the client of orders, and an audience mapper for billing there.
+- With Entra ID, `user.id()` is different in every app. Use `user.claim::<String>("oid")` to recognise a user in both.
+- `PreconditionFailed` means that the user has to sign in again.
+- It doesn't work with `.send_later()` yet, because the token could expire in the queue.
+- Test users work too, in tests and between apps with `rondine start`.
+
 ## Several apps in one project
 
 Apps that belong together can be one project. Each is a crate of its own; the deploy crate depends on all of them and lists them:
@@ -608,6 +645,9 @@ An app can differ from the environments. The narrowest setting wins:
 
 Variables and secrets of an environment go to the apps that declare them. Domains and `.assets(..)` belong to one app, so they are set on
 the app. `.always_on(1)` on a target counts for each app. If the crate isn't named like the app, add `.package("acme-billing")`.
+
+If shop calls billing [on behalf of a user](#on-behalf-of-a-user), each app needs its own audience: `shop::app().sign_in(oidc(..).audience("shop-api").exchange(..))`
+and `billing::app().private().sign_in(oidc(..).audience("billing-api"))`. Use `.in_env(..)` to leave out `dev`, which has test users.
 
 **On Google Cloud** each new app of a project with several gets a Firestore database of its own. Only the database `(default)` has a
 free quota; an app with `.shared_database()` stays there. Apps that share it can read each other's tables.
@@ -1130,14 +1170,60 @@ let (answer, turns) = ask.run(10, |call| tools.run(call)).await?;
 ```
 
 - It is a client for servers with an HTTP address, in the current version of MCP and the older ones. The app signs in with its own
-  key; access for each user is [designed](docs/design/mcp.md#access-per-user), but not built.
+  key, or [for a user](#mcp-for-a-user) if the server trusts the same sign-in service. Access for each user of other servers is
+  [designed](docs/design/mcp.md#access-per-user), but not built.
 - The list of tools is kept in a table, for as long as the server allows. `ctx.mcp(GITHUB).refresh()` asks again.
+- If your customers bring their own servers, the address and the key are data:
+  `ctx.mcp(AddedServer::new(&c.customer, &c.name, &c.url).key(&c.key))`, with the key in an
+  [encrypted field](#encrypted-fields). Such an address must use HTTPS and be on the public internet, also after its name
+  is resolved. On Cloudflare that last check isn't possible.
 - With more than 30 tools, the model gets two instead: `find_tools`, a search by words, and `call_tool`.
 - An environment can have another address: `Env::new().var("MCP_GITHUB", "https://..").secret("GITHUB_TOKEN")`.
 - What a server sends is untrusted. Rondine limits its size and removes hidden characters, but text can still contain
   instructions for the model. Give a model only the tools it needs with `keep`, and ask a person before a tool changes
   something: `tools.wanted(&call)` says which one a call is for.
 - A call is never repeated on its own, because only you know whether that is safe.
+
+### MCP for a user
+
+If a server trusts the same sign-in service as your app, it can know for which user you call it:
+
+```rust
+ctx.mcp(CRM).on_behalf_of(&user).call("find_contact", json!({ "name": "Ada" })).await?;
+let tools = ctx.toolbox([Server::from(CRM).on_behalf_of(&user)]).await?;
+```
+
+It works as it does [between apps](#on-behalf-of-a-user). Say in the deploy crate which audience the server has:
+`.exchange(token_exchange("helper", "HELPER_CLIENT_SECRET").mcp("crm", "crm-api"))`. The server then gets a token that is only for it,
+instead of your key. Each user has a list of tools of their own. A server that a customer added never gets such a token.
+
+### Your app as an MCP server
+
+With the feature `server` of `rondine-mcp`, and the crate `schemars`, endpoints of your app can be tools for MCP clients:
+
+```rust
+#[derive(Deserialize, JsonSchema)]
+struct NewTicket {
+    /// One line that says what is wrong.
+    title: String,
+}
+
+/// Creates a ticket for the signed-in user.
+#[endpoint(POST "/tickets", mcp(title = "Create a ticket", destructive = false))]
+async fn create_ticket(ctx: Ctx, user: User, Json(t): Json<NewTicket>) -> ApiResult<Json<Ticket>> { .. }
+
+App::new("desk").endpoints(endpoints![create_ticket, delete_ticket]).mcp_server("/mcp")
+```
+
+- Only endpoints with `mcp` are tools, and each has to take a [`User`](#user-sign-in). `rondine describe` lists them.
+- The description is the doc comment, and the hints follow from the method: a `GET` is read-only. Set what doesn't fit:
+  `mcp(name = "..", title = "..", description = "..", inputs(id = ".."), read_only = .., destructive = .., idempotent = .., open_world = ..)`.
+  A long description can be in a file: `description = include_str!("create_ticket.md")`.
+- `.mcp_server(McpEndpoint::new("/mcp").title("..").instructions(".."))` describes the whole server.
+- Every request needs a token for this app. A client without one learns where to sign in. If your sign-in service wants a scope for
+  that, add it: `.sign_in(oidc("https://..").audience("desk").scopes(&["api://desk/access"]))`.
+
+The [design](docs/design/mcp.md#the-app-as-a-server) has the details.
 
 ## Email
 
@@ -1285,7 +1371,7 @@ Schedules use 5-field cron in UTC, and idle SSE streams get a keep-alive every 1
 | `crates/rondine-jobs` | Long jobs in containers of their own, with files in and files out |
 | `crates/rondine-models` | Language and embedding models, with the provider chosen per environment |
 | `crates/rondine-sandbox` | Runs Python code that a language model wrote, with the app's tools and nothing else |
-| `crates/rondine-mcp` | A client for MCP servers, whose tools an app or a language model can use |
+| `crates/rondine-mcp` | Tools of MCP servers for an app or a language model, and endpoints of an app as such tools |
 | `crates/rondine-email` | Email, sent by the cloud the app runs in or by Cloudflare; kept locally instead of sent |
 | `crates/rondine-local` | Local adapter: one process per region, SQLite and the filesystem, replication between local regions, chaos mode. In-memory mode for tests. |
 | `crates/rondine-conformance` | Behaviour every adapter must show. A feature joins the core only when every adapter passes. |

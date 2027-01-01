@@ -55,6 +55,7 @@ pub(crate) fn lowest(platform: &dyn Platform) -> Level {
 }
 
 /// What must not be in a log.
+#[derive(Clone)]
 pub(crate) struct Hide {
     names: Vec<String>,
     secrets: Vec<String>,
@@ -80,6 +81,18 @@ impl Hide {
         // a secret that contains another one first
         secrets.sort_by_key(|s| std::cmp::Reverse(s.len()));
         Hide { names: names.iter().map(|n| plain(n)).collect(), secrets }
+    }
+
+    /// The same, and without the credentials in the headers of this request: an answer may repeat them, and a user's token or a
+    /// key from a table is no secret that the app declared.
+    fn with_credentials(&self, headers: &HeaderMap) -> Self {
+        let mut all = self.secrets.clone();
+        for v in headers.iter().filter(|(k, v)| v.is_sensitive() || self.name(k.as_str())).filter_map(|(_, v)| v.to_str().ok()) {
+            // `Bearer <token>`; a very short one would only damage the log
+            all.extend(v.split([' ', ';', ',']).filter(|part| part.len() >= 8).map(str::to_owned));
+        }
+        all.sort_by_key(|s| std::cmp::Reverse(s.len()));
+        Hide { names: self.names.clone(), secrets: all }
     }
 
     fn name(&self, name: &str) -> bool {
@@ -172,7 +185,8 @@ impl Hide {
         let mut out = Map::new();
         for (k, v) in headers {
             let v = match v.to_str() {
-                Ok(_) if self.name(k.as_str()) => HIDDEN.to_owned(),
+                // a key from a table can be in a header of any name
+                Ok(_) if v.is_sensitive() || self.name(k.as_str()) => HIDDEN.to_owned(),
                 Ok(v) => self.text(v),
                 Err(_) => "(not text)".to_owned(),
             };
@@ -296,7 +310,7 @@ impl Watch {
     }
 
     pub(crate) fn received(&self, req: &Request, res: &RawResponse) {
-        let Some(h) = self.hide.as_deref() else { return };
+        let Some(h) = &self.hide.as_deref().map(|h| h.with_credentials(&req.headers)) else { return };
         let body = match &res.body {
             Body::Full(b) => h.body(b, res.headers.get("content-type").and_then(|v| v.to_str().ok())),
             Body::Stream(_) => "(stream)".into(),
@@ -384,7 +398,8 @@ fn fetched(w: &Watch, line: Line, req: &FetchRequest, done: &Result<FetchRespons
     let w = &if req.confidential { Watch { hide: None, ..w.clone() } } else { w.clone() };
     let kind = |h: &HeaderMap| h.get("content-type").and_then(|v| v.to_str().ok()).map(str::to_owned);
     let mut line = line.field("sent_bytes", &req.body.len());
-    line = w.contents(line, "url", |h| fit(if req.url.starts_with('/') { h.after_scheme(&req.url) } else { h.text(&req.url) }.into()));
+    // an address that a user entered may have a key anywhere in it
+    line = w.contents(line, "url", |h| fit(if req.public_only { format!("{}/{HIDDEN}", origin(&req.url)) } else if req.url.starts_with('/') { h.after_scheme(&req.url) } else { h.text(&req.url) }.into()));
     line = w.contents(line, "headers", |h| h.headers(&req.headers));
     line = w.contents(line, "body", |h| h.body(&req.body, kind(&req.headers).as_deref()));
     if let Ok(res) = done {
@@ -392,8 +407,8 @@ fn fetched(w: &Watch, line: Line, req: &FetchRequest, done: &Result<FetchRespons
         if !line.fields.contains_key("bytes") {
             line = line.field("bytes", &res.body.len());
         }
-        line = w.contents(line, "answer_headers", |h| h.headers(&res.headers));
-        line = w.contents(line, "answer", |h| h.body(&res.body, kind(&res.headers).as_deref()));
+        line = w.contents(line, "answer_headers", |h| h.with_credentials(&req.headers).headers(&res.headers));
+        line = w.contents(line, "answer", |h| h.with_credentials(&req.headers).body(&res.body, kind(&res.headers).as_deref()));
     }
     w.end(line, done);
 }
@@ -776,6 +791,19 @@ mod tests {
     }
 
     #[test]
+    fn an_answer_may_repeat_credentials() {
+        let mut m = HeaderMap::new();
+        for (k, v) in [("authorization", "Bearer eyJhbGci.a.token"), ("x-api-key", "key-from-a-table"), ("accept", "application/json")] {
+            m.insert(k, v.parse().unwrap());
+        }
+        let mut key: crate::http::HeaderValue = "8letters".parse().unwrap();
+        key.set_sensitive(true);
+        m.insert("x-crm-auth", key);
+        let v = json!({ "a": "you sent eyJhbGci.a.token", "b": "key-from-a-table", "c": "Bearer application/json s3cr3t/+x", "d": "8letters" });
+        assert_eq!(hide().with_credentials(&m).value(v), json!({ "a": "you sent (hidden)", "b": HIDDEN, "c": "Bearer application/json (hidden)", "d": HIDDEN }));
+    }
+
+    #[test]
     fn urls_are_cleaned() {
         let h = hide();
         for (url, clean) in [
@@ -823,9 +851,12 @@ mod tests {
             m.append(k, v.parse().unwrap());
         }
         m.append("accept", "b".parse().unwrap());
+        let mut key: crate::http::HeaderValue = "k".parse().unwrap();
+        key.set_sensitive(true);
+        m.append("x-crm-auth", key);
         assert_eq!(
             hide().headers(&m),
-            json!({ "authorization": HIDDEN, "x-functions-key": HIDDEN, "set-cookie": HIDDEN, "accept": "a, b", "referer": "https://a.com/?token=(hidden)" })
+            json!({ "x-crm-auth": HIDDEN, "authorization": HIDDEN, "x-functions-key": HIDDEN, "set-cookie": HIDDEN, "accept": "a, b", "referer": "https://a.com/?token=(hidden)" })
         );
     }
 }

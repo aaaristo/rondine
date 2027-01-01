@@ -342,6 +342,7 @@ mod tests {
             follow_redirects: false,
             service: None,
             confidential: false,
+            public_only: false,
         };
         let by_key = format!("key:rondine-call-billing@{}", called_app("x-functions-key: k-new").await);
         assert_eq!(p.call(&by_key, req()).await.unwrap().status, 200);
@@ -354,6 +355,13 @@ mod tests {
 
         let by_token = format!("entra:cid@{}", called_app("authorization: Bearer tok").await);
         assert_eq!(p.call(&by_token, req()).await.unwrap().status, 200);
+        // a user's token for the called app has a header of its own, next to the one for this app
+        let mut for_user = req();
+        for_user.headers.insert(rondine::exchange::USER_TOKEN_HEADER, "user-token".parse().unwrap());
+        for expected in ["authorization: Bearer tok", "rondine-user-token: user-token"] {
+            let to = format!("entra:cid@{}", called_app(expected).await);
+            assert_eq!(p.call(&to, for_user.clone()).await.unwrap().status, 200, "{expected}");
+        }
         let mut own = req();
         own.headers.insert("authorization", "Bearer mine".parse().unwrap());
         assert!(p.call(&by_token, own).await.unwrap_err().message().contains("under another name"));

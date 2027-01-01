@@ -38,10 +38,10 @@ pub use describe::{describe, describe_project, Answer, AppDescribe, Describe, Pr
 pub use extension::{Extension, ExtensionCtx, ExtensionResult, Place, Step};
 pub use project::{AppSettings, Project, ProjectApp, Settings};
 pub use providers::{aws, azure, cloudflare, gcp, local};
-pub use topology::{callee, callee_url, link, oidc, otlp, Callee, Env, Environments, Link, Replication, ResourceRef, Target, TargetName};
+pub use topology::{callee, callee_url, entra_on_behalf_of, link, oidc, otlp, Callee, Env, Environments, Link, Replication, ResourceRef, Target, TargetName, token_exchange};
 
 pub mod prelude {
-    pub use crate::topology::{callee, callee_url, link, oidc, otlp, Env, Environments, Replication, Target};
+    pub use crate::topology::{callee, callee_url, entra_on_behalf_of, link, oidc, otlp, Env, Environments, Replication, Target, token_exchange};
     pub use crate::project::{AppSettings, Project};
     pub use crate::extension::{Extension, ExtensionCtx, ExtensionResult, Place, Step};
     pub use crate::targets;

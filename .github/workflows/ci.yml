@@ -65,6 +65,34 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: cargo publish --workspace --dry-run --locked
 
+  # Calls on behalf of a user, with a real sign-in service
+  keycloak:
+    name: token exchange (Keycloak)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Start Keycloak
+        run: |
+          docker run -d -p 8080:8080 -e KC_BOOTSTRAP_ADMIN_USERNAME=admin -e KC_BOOTSTRAP_ADMIN_PASSWORD=admin \
+            quay.io/keycloak/keycloak:26.4 start-dev
+      - run: cargo test -p rondine-local --locked --test keycloak --no-run
+      - name: Wait for Keycloak
+        run: |
+          for _ in $(seq 120); do
+            curl -sf -m 2 -o /dev/null http://localhost:8080/realms/master && exit 0
+            sleep 1
+          done
+          echo "::error::Keycloak did not start"; docker ps -a; exit 1
+      - name: Run the test
+        env: { RONDINE_TEST_KEYCLOAK: "http://localhost:8080" }
+        run: |
+          cargo test -p rondine-local --locked --test keycloak -- --nocapture 2>&1 | tee suite.log
+          if grep -q 'skipped: RONDINE_TEST' suite.log; then exit 1; fi
+
   # The conformance suite against local emulators. Nothing contacts a real cloud account.
   conformance:
     name: conformance (${{ matrix.cloud }})

@@ -216,10 +216,10 @@ async fn conformance_in_local_workerd() {
         "only the checks that need a controllable clock, HTTP from outside (run below), or containers may be skipped"
     );
     let passed: Vec<String> = serde_json::from_value(report["passed"].clone()).unwrap();
-    for check in ["fan_out", "change_trace", "docs_patch", "docs_patch_concurrent", "docs_get_many", "blobs_range", "fetch_outbound", "docs_versions_monotonic", "sign_in"] {
+    for check in ["fan_out", "change_trace", "docs_patch", "docs_patch_concurrent", "docs_get_many", "blobs_range", "fetch_outbound", "docs_versions_monotonic", "sign_in", "on_behalf_of", "mcp_server"] {
         assert!(passed.iter().any(|p| p == check), "{check} did not pass inside the Worker");
     }
-    assert_eq!(passed.len(), 32);
+    assert_eq!(passed.len(), 34);
 
     // hostile programs in the sandbox of `rondine-sandbox`: the Worker goes on after each of them
     let mut wrong = Vec::new();
@@ -245,7 +245,7 @@ async fn conformance_in_local_workerd() {
         let (http, base) = (http.clone(), base.clone());
         async move {
             let io = |e: reqwest::Error| rondine::Error::unavailable(e.to_string());
-            let mut rb = http.request(req.method.clone(), format!("{base}{}", req.path));
+            let mut rb = http.request(req.method.clone(), format!("{base}{}", req.path)).body(req.body);
             for (k, v) in &req.headers {
                 rb = rb.header(k, v);
             }

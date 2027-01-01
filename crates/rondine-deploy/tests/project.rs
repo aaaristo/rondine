@@ -48,10 +48,10 @@ fn one_app_answers_as_without_a_project() {
     for project in [Project::from(shop()), Project::new().app(shop())] {
         assert_eq!(serde_json::to_string_pretty(&describe_project(&project, &envs())).unwrap(), alone);
     }
-    assert!(alone.contains("\"protocol\": 7") && !alone.contains("shared_database"));
+    assert!(alone.contains("\"protocol\": 8") && !alone.contains("shared_database"));
     // its settings work the same way
     let d = answer(Project::new().app(shop().private()), envs());
-    assert_eq!((&d["protocol"], &d["environments"][0]["private"]), (&json!(7), &json!(true)));
+    assert_eq!((&d["protocol"], &d["environments"][0]["private"]), (&json!(8), &json!(true)));
 }
 
 #[test]
@@ -168,4 +168,38 @@ fn a_named_package_is_part_of_the_answer() {
     let envs = || Environments::new().env("dev", Env::new().target(local::target()));
     let Answer::Several(d) = describe_project(&Project::new().app(App::new("mail").package("acme-mail")), &envs()) else { panic!() };
     assert_eq!((d.apps.len(), d.apps[0].package.as_deref(), d.errors.len()), (1, Some("acme-mail"), 0));
+}
+
+#[endpoint(GET "/me")]
+async fn me(user: User) -> ApiResult<Json<String>> {
+    Ok(Json(user.id().to_owned()))
+}
+
+#[test]
+fn apps_can_call_each_other_on_behalf_of_a_user() {
+    let id = |audience: &str| oidc("https://id.acme.com/realms/shop").audience(audience);
+    let exchange = || token_exchange("shop", "SHOP_CLIENT_SECRET").app("billing", "billing-api");
+    let envs = |env: Env| Environments::new().env("prod", env.target(aws_eu()));
+    let users = |app: App| app.endpoint(me);
+    // each app with its own audience
+    let project = || Project::new().app(users(shop()).sign_in(id("shop-api").exchange(exchange()))).app(users(billing()).private().in_env("prod", |b| b.sign_in(id("billing-api"))));
+    for shared in [base(), base().sign_in(id("unused")), base().secret("SHOP_CLIENT_SECRET")] {
+        let d = answer(project(), envs(shared));
+        assert_eq!(d["errors"], json!([]));
+        let (s, b) = (env(&d, 0, "prod"), env(&d, 1, "prod"));
+        assert_eq!((&s["sign_in"]["audience"], &b["sign_in"]["audience"]), (&json!("shop-api"), &json!("billing-api")));
+        assert_eq!((&s["secrets"], &b["secrets"]), (&json!(["SHOP_CLIENT_SECRET", "SHOP_KEY"]), &json!(["BANK_KEY"])), "only shop gets the password");
+        assert!(b["sign_in"]["exchange"].is_null());
+    }
+    // one sign-in for all: only the app that calls gets the exchange
+    let d = answer(Project::new().app(users(shop())).app(users(billing()).private()), envs(base().sign_in(id("acme").exchange(exchange()))));
+    assert_eq!(d["errors"], json!([]));
+    assert!(env(&d, 0, "prod")["sign_in"]["exchange"].is_object() && env(&d, 1, "prod")["sign_in"]["exchange"].is_null());
+    assert_eq!(env(&d, 1, "prod")["secrets"], json!(["BANK_KEY"]));
+
+    let errs = errors(Project::new().app(users(shop())).app(users(billing())), envs(base().sign_in(id("acme").exchange(exchange().app("mail", "m")))));
+    assert!(errs.iter().any(|e| e.contains("`shop` calls `billing` on behalf of users")) && errs.iter().any(|e| e.contains("tokens for `mail`")), "{errs:?}");
+    // what an app says itself has to fit
+    let errs = errors(Project::new().app(shop()).app(billing().sign_in(id("billing-api"))), envs(base()));
+    assert!(errs.len() == 1 && errs[0].contains("User"), "{errs:?}");
 }

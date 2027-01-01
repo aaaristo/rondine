@@ -1,12 +1,14 @@
 //! The portable description of an application and the dispatch entry points
 //! that adapters call.
 
+mod as_tool;
 mod deliver;
 mod handlers;
 mod manifest;
 mod routing;
 mod work;
 
+pub use as_tool::{AppHandler, EndpointTool, Hints, Inputs, MAX_TOOL_ANSWER};
 pub use handlers::{
     ChangeHandlerDef, EndpointDef, HandlerResult, IntoChangeHandler, IntoEndpoint, IntoMessageHandler, IntoSchedule, IntoUploadHandler,
     MessageHandlerDef, ScheduleDef, UploadHandlerDef,
@@ -42,6 +44,7 @@ pub struct App {
     calls: Vec<&'static str>,
     models: Vec<crate::hosted::ModelInfo>,
     emails: Vec<crate::email::EmailInfo>,
+    mcp: Vec<&'static str>,
     assets: crate::assets::Assets,
     sensitive: Vec<&'static str>,
     pub(crate) operations: Vec<(&'static str, crate::operate::Handler)>,
@@ -68,6 +71,7 @@ impl App {
             calls: Vec::new(),
             models: Vec::new(),
             emails: Vec::new(),
+            mcp: Vec::new(),
             assets: Default::default(),
             sensitive: Vec::new(),
             operations: Vec::new(),
@@ -235,6 +239,13 @@ impl App {
         self
     }
 
+    /// Notes the name of an MCP server that the app uses. `rondine-mcp` does this for apps.
+    #[doc(hidden)]
+    pub fn mcp_info(mut self, server: &'static str) -> Self {
+        self.mcp.push(server);
+        self
+    }
+
     /// Declares that this app calls another Rondine app, by that app's name; the code then uses
     /// `ctx.app("billing")`. See [`crate::calls`].
     pub fn calls(mut self, app: &'static str) -> Self {
@@ -342,6 +353,7 @@ impl App {
                 errs.push(format!("`{name}` is declared twice (variables and secrets share one namespace)"));
             }
         }
+        errs.extend(as_tool::check(self));
         let mut routes = std::collections::HashSet::new();
         for e in &self.endpoints {
             if let Err(msg) = parse_route(e.path) {

@@ -22,6 +22,7 @@ pub struct RawRequest {
     pub body: Bytes,
     params: Vec<(String, String)>,
     user: Option<User>,
+    from_app: bool,
 }
 
 impl RawRequest {
@@ -31,7 +32,7 @@ impl RawRequest {
             Some((p, q)) => (p.to_owned(), Some(q.to_owned())),
             None => (uri.to_owned(), None),
         };
-        RawRequest { method, path, query, headers: HeaderMap::new(), body: Bytes::new(), params: Vec::new(), user: None }
+        RawRequest { method, path, query, headers: HeaderMap::new(), body: Bytes::new(), params: Vec::new(), user: None, from_app: false }
     }
     pub fn get(uri: &str) -> Self {
         Self::new(Method::GET, uri)
@@ -82,6 +83,14 @@ impl RawRequest {
     #[doc(hidden)]
     pub fn set_params(&mut self, params: Vec<(String, String)>) {
         self.params = params;
+    }
+    /// For adapters that check by themselves which app is calling. Where the cloud does it, the app is private instead.
+    #[doc(hidden)]
+    pub fn set_from_app(&mut self) {
+        self.from_app = true;
+    }
+    pub(crate) fn is_from_app(&self) -> bool {
+        self.from_app
     }
     /// Whose token was checked, if the endpoint takes a [`User`].
     pub(crate) fn user(&self) -> Option<&User> {

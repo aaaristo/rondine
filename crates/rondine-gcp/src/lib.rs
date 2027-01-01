@@ -72,9 +72,16 @@ pub use server::{EventAuth, Service};
 
 use rondine::App;
 use std::sync::Arc;
+use std::time::Duration;
+
+/// How long running requests may take after SIGTERM. Cloud Run kills the process 10 seconds after the signal
+/// (<https://docs.cloud.google.com/run/docs/container-contract>), and that can't be changed. The rest is for noting what was
+/// cut off and sending telemetry, which take up to 3.5 seconds.
+const STOP_LIMIT: Duration = Duration::from_secs(6);
 
 /// Cloud Run entry point: serves on `PORT` (default 8080) with configuration from the
-/// environment the provisioner sets.
+/// environment the provisioner sets. On SIGTERM it stops as [`Service::serve_until`] describes, within
+/// the 10 seconds that Cloud Run allows.
 pub fn run(app: App) {
     // the same program is also the container of a job
     if std::env::var_os(rondine::jobs::JOB_VAR).is_some() {
@@ -108,10 +115,15 @@ pub fn run(app: App) {
         };
         let port: u16 = std::env::var("PORT").ok().and_then(|p| p.parse().ok()).unwrap_or(8080);
         let service = Service::new(Arc::new(app), platform, auth);
-        service.serve(([0, 0, 0, 0], port).into()).await.map_err(|e| e.to_string())
+        let listener = tokio::net::TcpListener::bind(("0.0.0.0", port)).await.map_err(|e| format!("cannot listen on port {port}: {e}"))?;
+        let stop = rondine_fetch::server::sigterm("rondine-gcp", STOP_LIMIT).map_err(|e| format!("cannot listen for SIGTERM: {e}"))?;
+        service.serve_until(listener, stop, STOP_LIMIT).await;
+        Ok(())
     });
     if let Err(e) = result {
         eprintln!("rondine-gcp: {e}");
         std::process::exit(1);
     }
+    // without waiting for threads that a handler holds
+    std::process::exit(0);
 }

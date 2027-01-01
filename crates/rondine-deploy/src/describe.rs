@@ -8,8 +8,8 @@ use std::collections::BTreeMap;
 /// Version of the CLI ⇄ deploy binary protocol. 2 added allowed origins, extensions, static files, private apps and
 /// calls between apps, which an
 /// older CLI would silently leave out. 3 added the log settings and telemetry. 4 added memory and scaling. 5 added
-/// base images for jobs. 6 added user sign-in and email. 7 added domains.
-pub const PROTOCOL_VERSION: u32 = 7;
+/// base images for jobs. 6 added user sign-in and email. 7 added domains. 8 added the exchange of tokens, with a secret.
+pub const PROTOCOL_VERSION: u32 = 8;
 
 /// The version for a project with several apps, which an older CLI refuses instead of deploying only one. (8 is taken by
 /// another change.)
@@ -136,6 +136,7 @@ pub fn describe_project(project: &Project, envs: &Environments) -> Answer {
     let names: Vec<&str> = project.apps.iter().map(|a| a.app.name()).collect();
     errors.extend(crate::project::unused(envs, &manifests.iter().collect::<Vec<_>>(), &seen));
     errors.extend(crate::project::clashes(&names, &seen));
+    errors.extend(crate::project::refused_users(&names, &seen));
     Answer::Several(ProjectDescribe { protocol: PROJECT_PROTOCOL_VERSION, deploy_version: env!("CARGO_PKG_VERSION"), apps, errors })
 }
 

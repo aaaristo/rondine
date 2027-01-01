@@ -118,11 +118,11 @@ pub(super) fn without_unneeded_keys(mut manifest: Value, env: &Env<'_>) -> Value
     manifest
 }
 
-/// The manifest with exactly the secrets this environment needs, those of its telemetry and its encryption
+/// The manifest with exactly the secrets this environment needs, those of its telemetry, its exchange of tokens and its encryption
 /// keys included.
 pub(super) fn with_telemetry(manifest: Value, env: &Env<'_>) -> Value {
     let mut manifest = without_unneeded_keys(manifest, env);
-    for name in env.json["telemetry"]["secret_headers"].as_object().into_iter().flat_map(|h| h.values()) {
+    for name in env.json["telemetry"]["secret_headers"].as_object().into_iter().flat_map(|h| h.values()).chain(env.json["sign_in"]["exchange"].get("client_secret")) {
         if let Some(have) = manifest["secrets"].as_array_mut().filter(|a| !a.iter().any(|s| s["name"] == *name)) {
             have.push(serde_json::json!({ "name": name }));
         }
@@ -272,6 +272,10 @@ mod tests {
         let env = Env { name: "prod".to_owned(), production: false, targets: vec![], leader: None, json: &json, local: false, root: Default::default() };
         let m = with_telemetry(serde_json::json!({ "secrets": [{ "name": "S" }] }), &env);
         assert_eq!(m["secrets"], serde_json::json!([{ "name": "S" }, { "name": "K" }]));
+        // and so does the exchange of tokens
+        let json = serde_json::json!({ "sign_in": { "issuer": "https://x", "exchange": { "client_secret": "X" } } });
+        let env = Env { json: &json, ..env };
+        assert_eq!(with_telemetry(serde_json::json!({ "secrets": [] }), &env)["secrets"], serde_json::json!([{ "name": "X" }]));
     }
 
     #[test]

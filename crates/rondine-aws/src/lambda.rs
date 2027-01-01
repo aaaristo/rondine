@@ -435,6 +435,7 @@ mod tests {
                 follow_redirects: false,
                 service: None,
                 confidential: false,
+                public_only: false,
             };
             let Ok(lambda_runtime::FunctionResponse::BufferedResponse(v)) = invoke(&app, &ctx, &Bindings::default(), None, call_event(&req)).await else {
                 panic!("not a buffered answer")

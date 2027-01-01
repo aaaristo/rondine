@@ -4,35 +4,58 @@
 pub mod image;
 #[cfg(feature = "jobs")]
 pub mod job;
+mod public;
+#[cfg(feature = "server")]
+pub mod server;
 
 use rondine::fetch::{FetchRequest, FetchResponse, FetchStream};
 use rondine::limits::MAX_FETCH_RESPONSE_BYTES;
 use rondine::{BoxFuture, Error, Result};
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
+
+/// Which client a request needs.
+enum Kind {
+    Following,
+    Direct,
+    /// Without redirects, and only to addresses on the public internet.
+    PublicOnly,
+}
 
 fn client(follow_redirects: bool) -> &'static reqwest::Client {
+    client_of(if follow_redirects { Kind::Following } else { Kind::Direct })
+}
+
+fn client_of(kind: Kind) -> &'static reqwest::Client {
     static FOLLOWING: OnceLock<reqwest::Client> = OnceLock::new();
     static DIRECT: OnceLock<reqwest::Client> = OnceLock::new();
-    let (client, policy) = if follow_redirects {
-        (&FOLLOWING, reqwest::redirect::Policy::limited(10))
-    } else {
-        (&DIRECT, reqwest::redirect::Policy::none())
+    static PUBLIC: OnceLock<reqwest::Client> = OnceLock::new();
+    let builder = || reqwest::Client::builder().user_agent(concat!("rondine/", env!("CARGO_PKG_VERSION")));
+    let none = reqwest::redirect::Policy::none;
+    let (client, builder): (_, Box<dyn FnOnce() -> reqwest::ClientBuilder>) = match kind {
+        Kind::Following => (&FOLLOWING, Box::new(move || builder().redirect(reqwest::redirect::Policy::limited(10)))),
+        Kind::Direct => (&DIRECT, Box::new(move || builder().redirect(none()))),
+        // a proxy would resolve the name itself
+        Kind::PublicOnly => (&PUBLIC, Box::new(move || builder().redirect(none()).no_proxy().dns_resolver(Arc::new(public::Resolver)))),
     };
-    client.get_or_init(|| {
-        reqwest::Client::builder()
-            .user_agent(concat!("rondine/", env!("CARGO_PKG_VERSION")))
-            .redirect(policy)
-            .build()
-            .expect("the HTTP client builds")
-    })
+    client.get_or_init(|| builder().build().expect("the HTTP client builds"))
+}
+
+/// The client for a request whose address is allowed.
+fn client_for(req: &FetchRequest) -> Result<&'static reqwest::Client> {
+    req.check_address()?;
+    Ok(client_of(match (req.public_only, req.follow_redirects) {
+        (true, _) => Kind::PublicOnly,
+        (false, true) => Kind::Following,
+        (false, false) => Kind::Direct,
+    }))
 }
 
 /// Sends `req` and returns when the answer starts. The core applies the timeouts and limits.
 pub fn fetch_stream(req: FetchRequest) -> BoxFuture<'static, Result<FetchStream>> {
     Box::pin(async move {
         let url = req.url.clone();
-        let fail = move |e: reqwest::Error| Error::unavailable(format!("request to {url} failed: {e}"));
-        let res = client(req.follow_redirects).request(req.method, &req.url).headers(req.headers).body(req.body).send().await.map_err(fail.clone())?;
+        let fail = move |e: reqwest::Error| public::refused(&e).unwrap_or_else(|| Error::unavailable(format!("request to {url} failed: {e}")));
+        let res = client_for(&req)?.request(req.method, &req.url).headers(req.headers).body(req.body).send().await.map_err(fail.clone())?;
         let (status, headers) = (res.status(), res.headers().clone());
         let body = futures::stream::unfold(Some(res), move |res| {
             let fail = fail.clone();
@@ -53,10 +76,13 @@ pub fn fetch(req: FetchRequest) -> BoxFuture<'static, Result<FetchResponse>> {
     Box::pin(async move {
         let url = req.url.clone();
         let fail = move |e: reqwest::Error| {
+            if let Some(refused) = public::refused(&e) {
+                return refused;
+            }
             let what = if e.is_timeout() { "timed out" } else { "failed" };
             Error::unavailable(format!("request to {url} {what}: {e}"))
         };
-        let mut res = client(req.follow_redirects)
+        let mut res = client_for(&req)?
             .request(req.method, &req.url)
             .headers(req.headers)
             .body(req.body)

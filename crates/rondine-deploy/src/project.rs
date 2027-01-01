@@ -66,6 +66,7 @@ impl From<App> for ProjectApp {
 #[derive(Default)]
 pub struct Settings {
     private: Option<bool>,
+    sign_in: Option<rondine::sign_in::Config>,
     vars: BTreeMap<String, String>,
     memory_mb: Option<u32>,
     max_instances: Option<u32>,
@@ -127,6 +128,9 @@ settings! {
     fn private() |s| { s.private = Some(true); }
     /// Keeps the app on the internet where the environment is private.
     fn public() |s| { s.private = Some(false); }
+    /// The app's own sign-in, instead of the environment's (see [`Env::sign_in`]). An app that calls others on behalf of a user needs
+    /// it, with its own audience and `.exchange(..)`.
+    fn sign_in(with: rondine::sign_in::Config) |s| { s.sign_in = Some(with); }
     /// The value of a variable the app declares with `.var(..)` or `.var_or(..)`.
     fn set_var(name: &str, value: &str) |s| { s.vars.insert(name.to_owned(), value.to_owned()); }
     /// The memory of each instance, on targets that have this setting.
@@ -191,10 +195,14 @@ impl ProjectApp {
             }
         }
         for (name, env) in &mut envs.envs {
+            let own = self.envs.iter().filter(|(n, _)| n == name).map(|(_, s)| s);
             if several {
+                // first, because it says which secrets are needed
+                if let Some(s) = own.clone().rev().chain([&self.everywhere]).find_map(|s| s.sign_in.clone()) {
+                    env.sign_in = Some(s);
+                }
                 keep_used(manifest, env);
             }
-            let own = self.envs.iter().filter(|(n, _)| n == name).map(|(_, s)| s);
             for s in std::iter::once(&self.everywhere).chain(own) {
                 s.apply(env);
             }
@@ -230,6 +238,9 @@ impl ProjectApp {
 impl Settings {
     fn apply(&self, env: &mut Env) {
         env.private = self.private.unwrap_or(env.private);
+        if self.sign_in.is_some() {
+            env.sign_in = self.sign_in.clone();
+        }
         for (k, v) in &self.vars {
             env.vars.insert(k.clone(), v.clone());
             // the app's own value also wins over the one that the environment has for a target
@@ -282,6 +293,7 @@ impl Settings {
         let no_size = t.compute().is_none();
         [
             (self.private.is_some(), "`.private()` or `.public()` (use it on an environment)"),
+            (self.sign_in.is_some(), "`.sign_in(..)` (use it on an environment)"),
             (!self.callees.is_empty(), "`.callee(..)` (use it on an environment)"),
             (!self.targets.is_empty(), "another `.on_target(..)`"),
             (no_size && self.memory_mb.is_some(), "`.memory_mb(..)`"),
@@ -321,20 +333,25 @@ fn has_var(m: &Manifest, name: &str) -> bool {
 fn has_secret(m: &Manifest, name: &str) -> bool {
     m.secrets.iter().any(|s| s.name == name)
 }
-fn for_telemetry(env: &Env, name: &str) -> bool {
-    env.telemetry.as_ref().is_some_and(|t| t.secret_headers.values().any(|x| x == name))
-}
 
 /// Leaves out what is meant for other apps of the project. [`unused`] says what no app uses.
 fn keep_used(m: &Manifest, env: &mut Env) {
     env.vars.retain(|k, _| has_var(m, k));
-    let telemetry = env.telemetry.clone();
-    let wanted = |name: &str| has_secret(m, name) || telemetry.as_ref().is_some_and(|t| t.secret_headers.values().any(|x| x == name));
-    env.secrets.retain(|s| wanted(s));
     env.callees.retain(|app, _| m.calls.contains(&app.as_str()));
     if !takes_user(m) {
         env.sign_in = None;
     }
+    if let Some(s) = &mut env.sign_in {
+        // the password for it is only for the apps that use it
+        s.exchange = s.exchange.take().and_then(|mut x| {
+            x.apps.retain(|app, _| m.calls.contains(&app.as_str()));
+            x.mcp.retain(|server, _| m.mcp.contains(&server.as_str()));
+            (!x.apps.is_empty() || !x.mcp.is_empty()).then_some(x)
+        });
+    }
+    let own = env.own_secrets();
+    let wanted = |name: &String| has_secret(m, name) || own.contains(name);
+    env.secrets.retain(|s| wanted(s));
     if !has_encrypted(m) {
         env.encryption_keys = None;
     }
@@ -373,10 +390,20 @@ pub(crate) fn unused(shared: &Environments, manifests: &[&Manifest], seen: &[Env
     for (name, env) in &shared.envs {
         let mut p = |m: String| errs.push(format!("env `{name}`: {m}"));
         let as_seen = || seen.iter().filter_map(|e| e.get(name));
+        // those of the environment, and of the sign-in of single apps
+        let own: std::collections::BTreeSet<String> = as_seen().flat_map(Env::own_secrets).chain(env.own_secrets()).collect();
+        for x in env.sign_in.iter().flat_map(|s| &s.exchange) {
+            for app in x.apps.keys().filter(|app| !any(&|m| takes_user(m) && m.calls.contains(&app.as_str()))) {
+                p(format!("exchanges tokens for `{app}`, but no app with a `User` calls it"));
+            }
+            for server in x.mcp.keys().filter(|s| !any(&|m| takes_user(m) && m.mcp.contains(&s.as_str()))) {
+                p(format!("exchanges tokens for the MCP server `{server}`, but no app with a `User` uses it"));
+            }
+        }
         for var in env.vars.keys().filter(|v| !any(&|m| has_var(m, v))) {
             p(format!("sets variable `{var}`, which no app declares"));
         }
-        for s in env.secrets.iter().filter(|s| !any(&|m| has_secret(m, s)) && !for_telemetry(env, s)) {
+        for s in env.secrets.iter().filter(|s| !any(&|m| has_secret(m, s)) && !own.contains(*s)) {
             p(format!("provides secret `{s}`, which no app declares"));
         }
         for app in env.callees.keys().filter(|app| !any(&|m| m.calls.contains(&app.as_str()))) {
@@ -398,7 +425,7 @@ pub(crate) fn unused(shared: &Environments, manifests: &[&Manifest], seen: &[Env
             for var in t.vars().keys().filter(|v| !any(&|m| has_var(m, v))) {
                 p(format!("sets variable `{var}` on target `{}`, which no app declares", t.name()));
             }
-            for s in t.secret_refs().keys().filter(|s| !any(&|m| has_secret(m, s)) && !for_telemetry(env, s)) {
+            for s in t.secret_refs().keys().filter(|s| !any(&|m| has_secret(m, s)) && !own.contains(*s)) {
                 p(format!("target `{}` references secret `{s}`, which no app declares", t.name()));
             }
             for b in t.bindings().iter().filter(|b| !any(&|m| registers(m, &b.resource))) {
@@ -412,6 +439,22 @@ pub(crate) fn unused(shared: &Environments, manifests: &[&Manifest], seen: &[Env
             if let Target::Azure(a) = t {
                 if let Some(r) = a.app_registration.as_ref().filter(|_| !as_seen().any(|e| e.private)) {
                     p(format!("target `{}` has the app registration `{r}`, which only a private app uses", a.name));
+                }
+            }
+        }
+    }
+    errs
+}
+
+/// Calls on behalf of a user to an app of the project that would refuse them.
+pub(crate) fn refused_users(names: &[&str], seen: &[Environments]) -> Vec<String> {
+    let mut errs = Vec::new();
+    for (app, envs) in names.iter().zip(seen) {
+        for (name, env) in envs.envs.iter().filter(|(_, e)| e.targets.iter().any(|t| !matches!(t, Target::Local(_)))) {
+            for called in env.sign_in.iter().flat_map(|s| &s.exchange).flat_map(|x| x.apps.keys()).filter(|c| !env.callees.contains_key(*c)) {
+                let other = names.iter().position(|n| n == called).and_then(|i| seen[i].get(name));
+                if other.is_some_and(|e| !e.private) {
+                    errs.push(format!("env `{name}`: `{app}` calls `{called}` on behalf of users, which only a private app accepts; say `.private()` on `{called}`"));
                 }
             }
         }

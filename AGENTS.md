@@ -277,7 +277,8 @@ all of them to the client). Use presigned requests for anything that may exceed 
 **Queues:** `ctx.send(msg)`, `ctx.send_delayed(msg, 5.minutes())` (up to 15 minutes).
 
 **Outbound HTTP:** `ctx.fetch(Method::POST, url).bearer(&token).json(&body).await?`, then
-`.error_for_status()?` and `.json::<T>()?`. In tests, `LocalRuntime::builder(app).fetch_handler(..)`
+`.error_for_status()?` and `.json::<T>()?`. For an address that a user entered (a webhook, an image), always add
+`.public_only()`: otherwise it can lead into the cloud's own network. In tests, `LocalRuntime::builder(app).fetch_handler(..)`
 answers instead of the network.
 
 **Websites:** to serve a web app from the API's own address, add `.assets("web/dist")` to
@@ -317,6 +318,10 @@ can arrive twice: the called endpoint must be idempotent, for example by storing
 `rondine-call-id` header. Don't use `ctx.fetch` or a shared secret between Rondine apps. Where the
 other app runs belongs in the deploy crate (`Env::callee`). `Env::private()` closes an app to
 everyone but its callers (on Azure with function keys, or `azure::target(..).app_registration("name")`). In tests use `LocalRuntime::builder(app).called_app("billing", other)`.
+For a user: `ctx.app("billing").on_behalf_of(&user).post("/invoices")`, and the endpoint there takes `user: User`. Never forward a token
+or send a user's ID instead. Billing must be `Env::private()`, and the caller's `oidc(..)` needs
+`.exchange(token_exchange("client-id", "SECRET_NAME").app("billing", "billing-api"))`, or `entra_on_behalf_of(..)` for Entra ID: ask for the
+values. It is refused with `.send_later()`, and it isn't possible in workflows, queues and schedules, where there is no `User`.
 
 **Several apps in one project:** one crate per app, all listed in the deploy crate:
 `rondine_deploy::run(Project::new().app(shop::app()).app(billing::app().private()), environments())`. Calls between them need no
@@ -398,8 +403,23 @@ with `.mcp([GITHUB])`, all in one call. `ctx.mcp(GITHUB).call("get_issue", json!
 - Everything from a server is untrusted, descriptions included. Limit a model to the tools it needs with `keep`, and check
   `tools.wanted(&call)?` before one that changes something. `tool.read_only` is only what the server says.
 - A call isn't repeated after an error: it may have run. Do that only if it's safe, and in workflows call tools in a step.
-- Only servers over HTTP, and only with a key of the app. There is no sign-in for each user yet.
+- For servers that users add, with the address and the key in a table: `AddedServer::new(&owner, &name, &url).key(&encrypted)`, where
+  `owner` is whose server it is and `encrypted` an `Encrypted<String>`. It goes wherever a constant does; register `.mcp([])` if there
+  are no constants. Call `.check()` when somebody enters one. Never build such a server with `ctx.fetch`.
+- For a user: `ctx.mcp(CRM).on_behalf_of(&user).call(..)`, or `Server::from(CRM).on_behalf_of(&user)` in a toolbox. Only if the server
+  trusts the app's own sign-in service, and the caller's `oidc(..).exchange(..)` has `.mcp("crm", "crm-api")`: ask for the audience. Not
+  for an `AddedServer`. Never send a user's token or ID yourself.
+- Only servers over HTTP. There is no OAuth sign-in for each user of other servers yet.
 In tests: `LocalRuntime::builder(app).secret("GITHUB_TOKEN", "x").fetch_handler(..)` plays the server.
+
+**The app as an MCP server:** `rondine-mcp` with the feature `server`, and `schemars = "1"`. Add `mcp` to each endpoint that should be a tool,
+and only to those: `#[endpoint(POST "/tickets", mcp(title = "..", destructive = false))]`; on the app `.mcp_server("/mcp")`.
+- Such an endpoint takes a `User`, and checks by itself what this user may do. Its `Query<T>` and `Json<T>` are structs with
+  `#[derive(JsonSchema)]` and named fields, without two inputs of the same name.
+- The doc comment of the function is what a model reads; write in it when to use the tool. `description = ".."` replaces it,
+  `inputs(id = "..")` describes parameters of the path, and the doc comments of fields describe the rest.
+- Hints: `read_only` (default for `GET`), `destructive`, `idempotent` (default for `PUT` and `DELETE`), `open_world`. Set what is known.
+- Never write the protocol or the document below `/.well-known/` by hand.
 
 **Email:** use the crate `rondine-email` (`use rondine_email::prelude::*;`), never an SMTP library or a provider's API.
 `const RECEIPTS: Mailer = Mailer::new("receipts");`, registered with `.mailers([RECEIPTS])`, all in one call;

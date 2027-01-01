@@ -422,6 +422,7 @@ impl Otel {
                     follow_redirects: false,
                     service: None,
                     confidential: false,
+                    public_only: false,
                 };
                 all.push(async move { (signal, platform.fetch(req).await) });
             }

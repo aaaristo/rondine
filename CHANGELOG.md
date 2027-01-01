@@ -4,6 +4,30 @@ All notable changes to this project are documented in this file. All crates shar
 
 ## [Unreleased]
 
+## [0.0.16](https://github.com/aaaristo/rondine/compare/v0.0.15...v0.0.16) - 2027-01-01
+
+### Added
+
+- custom domains: `.domain("app.example.com")` on a target sets up what its cloud offers, with the certificate. `.behind_cloudflare()` puts Cloudflare in front of an app on Azure or Google Cloud. Tested on real accounts on all four clouds. On AWS, `aws login` can't request the certificate: use a profile with a role that you assume ([#47](https://github.com/aaaristo/rondine/pull/47), [#48](https://github.com/aaaristo/rondine/pull/48), [#53](https://github.com/aaaristo/rondine/pull/53))
+- email, in the new crate `rondine-email`: `ctx.email(RECEIPTS).to(..).subject(..).text(..).send()`. Amazon SES sends on AWS, Cloudflare Email Sending everywhere else; locally nothing is sent, and `rondine start` shows the emails. Tested on real accounts on all four clouds ([#44](https://github.com/aaaristo/rondine/pull/44))
+- user sign-in with OpenID Connect: a handler takes a `User`, and `.sign_in(oidc("https://issuer").audience("shop-api"))` names the service. Accounts and passwords stay there. Tested with Keycloak on one computer, not yet on real cloud accounts ([#43](https://github.com/aaaristo/rondine/pull/43))
+- MCP servers, in the new crate `rondine-mcp`: the app or a language model calls their tools over HTTP. Tested against a public server from one computer, not yet on real cloud accounts ([#42](https://github.com/aaaristo/rondine/pull/42))
+- a sandbox for Python code that a language model wrote, in the new crate `rondine-sandbox`. The code reaches only the tools that the app hands it. This crate needs Rust 1.98, the others still 1.94.1 ([#45](https://github.com/aaaristo/rondine/pull/45))
+- *(cli)* `rondine preview` names endpoints that are too slow for Cloudflare, where an answer has to start within about 100 seconds ([#48](https://github.com/aaaristo/rondine/pull/48))
+
+### Changed
+
+- **breaking:** structs of the deploy settings and the manifest have new fields, for example `AwsTarget.domain` and `EndpointInfo.user`. Code that only uses the builder methods doesn't notice
+- an answer without `cache-control` gets `no-store`, and event streams send `no-store` instead of `no-cache`, so that no CDN keeps them by accident ([#47](https://github.com/aaaristo/rondine/pull/47))
+- *(cloudflare)* presigned downloads are no longer cached ([#47](https://github.com/aaaristo/rondine/pull/47))
+- *(cloudflare)* visitors who come over HTTP are sent to HTTPS, and the app no longer sees an `x-forwarded-host` that a visitor made up ([#48](https://github.com/aaaristo/rondine/pull/48))
+- the deploy protocol is now 7: update the `rondine` command together with `rondine-deploy`, because an older command refuses it
+
+### Fixed
+
+- *(cloudflare)* in a stream that was quiet for more than 15 seconds, the next event arrived up to 15 seconds late ([#48](https://github.com/aaaristo/rondine/pull/48))
+- *(cloudflare)* two `rondine` commands at the same time no longer break each other's installation of the Cloudflare tools ([#48](https://github.com/aaaristo/rondine/pull/48))
+
 ## [0.0.15](https://github.com/aaaristo/rondine/compare/v0.0.14...v0.0.15) - 2026-12-31
 
 ### Added
