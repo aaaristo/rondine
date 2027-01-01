@@ -310,6 +310,8 @@ target.
 - [ ] The top of a zone.
 - [x] A stream of 14 minutes, directly.
 - [ ] The same through the Worker.
+- [x] Behind the Worker the app doesn't see its domain or the visitor's address: Azure replaces `x-forwarded-host` with its
+  own name and `x-forwarded-for` with one address.
 
 **Google Cloud**
 

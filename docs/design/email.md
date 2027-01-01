@@ -2,8 +2,8 @@
 
 **Status:** 2026-12-31. All of it is built, in `rondine-email` and the adapters, except where it says so. On 2027-01-01 an
 app on each cloud sent an email that arrived: on AWS through SES, on Azure and Google Cloud through Cloudflare's API, and on
-Cloudflare through the binding. Azure Communication Services, Postmark and Resend were not tried: their tests use fake servers, made from the
-documentation. "To check" marks what the documentation doesn't say.
+Cloudflare through the binding. The automatic tests use fake servers,
+made from the documentation. "To check" marks what the documentation doesn't say.
 
 ## Summary
 
