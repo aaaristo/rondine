@@ -1120,6 +1120,31 @@ Cloudflare's documentation, and with embedding models.
 These models only work on their own cloud, so give your local environment another one. In an environment with
 several clouds, a target can have its own: `aws::target("aws-eu").var("MODEL_ASSISTANT", "bedrock:<model>")`.
 
+If whoever deploys the app should decide how many models there are, declare a list instead. The environment fills it:
+
+```rust
+const TEAM: ModelList = ModelList::new("team", "strong = anthropic:claude-opus-5-6").key("MODEL_KEY");
+
+App::new("helper").model_list(TEAM)
+
+// the environment
+Env::new()
+    .var("MODELS_TEAM", "strong = bedrock:eu.anthropic.claude-opus-5-5, open = openai:<model>@https://openrouter.ai/api/v1 (OPENROUTER_KEY)")
+    .secret("OPENROUTER_KEY")
+
+// in a handler
+let all = ctx.models(TEAM).list().await?;                 // to choose from: `name()`, and `is()` for what it is now
+let chosen = ctx.models(TEAM).get(&role.model).await?;    // by a name that you stored
+let answer = ctx.model(chosen).user(&text).await?;
+```
+
+- There are commas or line breaks between the models. Each has the settings from above, with a name in front. Without a name, it is called like its
+  setting. A target can have a list of its own.
+- In parentheses is the secret with its key, if it isn't the one that the app declared. Only the environment provides it: the app's code doesn't change.
+- `rondine up` allows the app to use each listed model of the cloud, and no other.
+- If a later deployment takes a model out of the list, `get` is a `NotFound` for its name. Only you know what is right then: take another one,
+  or ask somebody to choose again. The same name can stand for another model after a deployment.
+
 - `.stream()` gives the answer while the model writes it; `examples/chat` sends it on to the browser. When the
   reader goes away, the request to the model ends too.
 - `.schema(json_schema)` and `answer.json::<T>()` for answers with a fixed structure.
@@ -1236,7 +1261,7 @@ let (answer, turns) = ask.run(10, |call| tools.run(call)).await?;
   To try a server on your own computer with `rondine start`, allow it for that environment with `local::target().allow_local_servers()`, and check what
   somebody enters with `server.check_on(&ctx)`.
 - `rondine_mcp::prelude` has the types `AddedServer`, `McpServer`, `McpTool`, `Server`, `ToolAnswer` and `Toolbox`, and `rondine_models::prelude`
-  has `Answer`, `Effort`, `File`, `Model`, `Piece`, `Stop`, `Tool`, `ToolCall` and `Turn`. If your app has a type with such a name, import what you need one by one.
+  has `Answer`, `Effort`, `File`, `ListedModel`, `Model`, `ModelList`, `Piece`, `Stop`, `Tool`, `ToolCall` and `Turn`. If your app has a type with such a name, import what you need one by one.
 - With more than 30 tools, the model gets two instead: `find_tools`, a search by words, and `call_tool`.
 - An environment can have another address: `Env::new().var("MCP_GITHUB", "https://..").secret("GITHUB_TOKEN")`.
 - What a server sends is untrusted. Rondine limits its size and removes hidden characters, but text can still contain
