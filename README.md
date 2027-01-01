@@ -68,11 +68,16 @@ doesn't offer that for Rust, so Rondine deploys the finished program to Cloud Ru
 
 ## Get started
 
-You need Rust 1.94.1 or newer.
+You need [Rust](https://rustup.rs) 1.94.1 or newer. Install the `rondine` command on macOS or Linux:
 
 ```sh
-cargo install rondine-cli --locked
+curl -fsSL https://github.com/aaaristo/rondine/releases/latest/download/install.sh | sh
+```
 
+It goes to `~/.local/bin`. On Windows, download it from the [newest release](https://github.com/aaaristo/rondine/releases/latest), or use
+`cargo binstall rondine-cli`. `cargo install rondine-cli --locked` compiles it instead, on every system, which takes some minutes.
+
+```sh
 rondine init my-app
 cd my-app
 rondine start          # http://127.0.0.1:8700, rebuilds when files change
