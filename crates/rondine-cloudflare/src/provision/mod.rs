@@ -58,6 +58,7 @@ pub mod api;
 mod buckets;
 pub mod build;
 mod cf;
+pub mod dns;
 pub mod domain;
 pub mod front;
 mod function;

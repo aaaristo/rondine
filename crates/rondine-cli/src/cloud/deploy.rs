@@ -1,5 +1,6 @@
 //! `rondine preview`, `up`, `repoint` and `down`.
 
+use super::emails;
 use super::env::Env;
 use super::front::{self, Domain};
 use super::plan::{add_extension_steps, confirm, missing_keys, missing_secrets, print_plan, PlanView};
@@ -19,6 +20,7 @@ use std::collections::{BTreeMap, BTreeSet};
 /// A target with its part of the preview.
 struct Planned<'a> {
     ctx: TargetCtx,
+    account: String,
     manifests: Manifests,
     domain: Domain,
     /// Something of the app changes.
@@ -32,6 +34,11 @@ struct Planned<'a> {
 impl Planned<'_> {
     fn has_work(&self) -> bool {
         self.changes || self.extend || !self.missing.is_empty() || self.domain.has_work()
+    }
+
+    fn for_emails(&self) -> emails::Target<'_> {
+        let aws = if let TargetCtx::Aws(spec, clients) = &self.ctx { Some((clients, spec.region.as_str())) } else { None };
+        emails::Target { t: self.t, account: &self.account, aws }
     }
 }
 
@@ -113,9 +120,10 @@ pub(super) fn preview_or_up(rt: &tokio::runtime::Runtime, p: &Project, sol: &Sol
                 let one = plan_one(sol, r, t, data.as_deref(), &planned).await?;
                 r.plans.push(one);
             }
-            for line in super::emails::to_do(&r.release.manifest, &r.app.env) {
-                println!("{line}");
-            }
+        }
+        let senders: Vec<_> = rolling.iter().map(|r| emails::App { manifest: &r.release.manifest, env: &r.app.env, targets: r.plans.iter().map(Planned::for_emails).collect() }).collect();
+        for line in emails::lines(&senders).await {
+            println!("{line}");
         }
         let name_of = |r: &Rolling<'_>| r.app.m.name.clone();
         // what to type to go on with this release
@@ -248,7 +256,7 @@ async fn plan_one<'a>(sol: &Solution, r: &Rolling<'a>, t: &'a Value, data: Optio
     for n in front::notes(&r.release.manifest, t) {
         println!("  note: {n}");
     }
-    Ok(Planned { ctx, manifests, domain, changes: plan.changes, t, extend, missing })
+    Ok(Planned { ctx, account: plan.account, manifests, domain, changes: plan.changes, t, extend, missing })
 }
 
 /// An app that the same `up` deploys isn't missing. Its callers have to be deployed after it, also when nothing of their

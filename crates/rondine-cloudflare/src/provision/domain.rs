@@ -1,6 +1,7 @@
 //! Custom Domains of Workers, for an app's own Worker and for [`super::front`]. Cloudflare makes the DNS record and
 //! the certificate. See `docs/design/custom-domains.md`.
 
+use super::dns::knows;
 use super::target::{step, Change, Clients, Step};
 use rondine::front::{zones, Record, RecordState, SENDS};
 use rondine::{Error, Result};
@@ -119,28 +120,6 @@ async fn wait_for_name(servers: &[String], domain: &str) {
     }
 }
 
-/// Asks one name server whether `domain` has an address. `None` without an answer.
-async fn knows(server: SocketAddr, domain: &str) -> Option<bool> {
-    let id = [0x52, 0x6e];
-    // one question, type A, class IN
-    let mut question = vec![id[0], id[1], 0, 0, 0, 1, 0, 0, 0, 0, 0, 0];
-    for label in domain.split('.') {
-        question.push(u8::try_from(label.len()).ok()?);
-        question.extend(label.as_bytes());
-    }
-    question.extend([0, 0, 1, 0, 1]);
-    let socket = tokio::net::UdpSocket::bind("0.0.0.0:0").await.ok()?;
-    socket.connect(server).await.ok()?;
-    let mut answer = [0; 1500];
-    for _ in 0..2 {
-        socket.send(&question).await.ok()?;
-        if let Ok(Ok(n)) = tokio::time::timeout(Duration::from_secs(3), socket.recv(&mut answer)).await {
-            return (n >= 12 && answer[..2] == id).then(|| answer[6..8] != [0, 0]);
-        }
-    }
-    None
-}
-
 /// Takes `domain` from the Worker, if it still has it.
 pub(super) async fn detach(c: &Clients, account: &str, script: &str, domain: &str, log: &(dyn Fn(String) + Sync)) -> Result<()> {
     let Some(d) = custom_domain(c, account, domain).await?.filter(|d| d["service"] == script) else { return Ok(()) };
@@ -148,25 +127,4 @@ pub(super) async fn detach(c: &Clients, account: &str, script: &str, domain: &st
     c.api.delete(&format!("/accounts/{account}/workers/domains/{id}")).await?;
     log(format!("custom domain {domain} (removed)"));
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[tokio::test]
-    async fn asks_a_name_server() {
-        for (answers, want) in [(0u8, Some(false)), (2, Some(true))] {
-            let server = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
-            let at = server.local_addr().unwrap();
-            tokio::spawn(async move {
-                let mut buf = [0; 512];
-                let (n, from) = server.recv_from(&mut buf).await.unwrap();
-                assert_eq!(&buf[12..n], b"\x03app\x07example\x03com\0\0\x01\0\x01");
-                buf[7] = answers;
-                server.send_to(&buf[..n], from).await.unwrap();
-            });
-            assert_eq!(knows(at, "app.example.com").await, want);
-        }
-    }
 }

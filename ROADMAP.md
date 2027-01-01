@@ -37,8 +37,8 @@ if something here matters to you, or is missing, please
   the same way on every cloud. Passwords and accounts stay with that service. Tested with Keycloak. The
   [design](docs/design/sign-in.md) has the details.
 - **Email:** an app sends email with Amazon SES on AWS, and with Cloudflare Email Sending everywhere else, in
-  the separate crate `rondine-email`. A real email arrived from each of the four clouds. Next, `rondine preview` could check the
-  DNS records of the sender's domain. The [design](docs/design/email.md) has the details.
+  the separate crate `rondine-email`. A real email arrived from each of the four clouds. The
+  [design](docs/design/email.md) has the details.
 
 ## 1. Prove it on every cloud (almost done)
 
