@@ -284,8 +284,9 @@ fn alias(name: &str, kind: r53::RrType, host: &str) -> Result<r53::ResourceRecor
 fn no_key(domain: &str, code: Option<&str>, message: Option<&str>) -> Option<Error> {
     (code == Some("AccessDeniedException") && message?.contains("KMS")).then(|| {
         Error::invalid(format!(
-            "AWS refuses the certificate for {domain}: this sign-in may not use KMS in us-east-1, where CloudFront needs the certificate. \
-             Either its role lacks the permission, or a service control policy of the organization forbids it"
+            "AWS refuses the certificate for {domain}: this sign-in may not use KMS for it. Credentials from `aws login` can't, even as \
+             administrator: sign in with a role that you assume instead. If you already do, \
+             the role lacks the permission, or a policy of the organization forbids it"
         ))
     })
 }
@@ -407,6 +408,40 @@ fn distribution_config(f: &Front<'_>, reference: &str, enabled: bool) -> Result<
     build(config.build())
 }
 
+/// The settings in `new` on top of `now`. CloudFront fills in what a new distribution leaves out, but refuses an
+/// update without it.
+fn updated(now: &cf::DistributionConfig, new: cf::DistributionConfig) -> cf::DistributionConfig {
+    let mut all = now.clone();
+    let old_origin = now.origins().and_then(|o| o.items().first().cloned());
+    all.origins = new.origins.map(|mut origins| {
+        if let (Some(old), Some(new)) = (old_origin, origins.items.first_mut()) {
+            let ours = std::mem::replace(new, old);
+            (new.id, new.domain_name) = (ours.id, ours.domain_name);
+            (new.custom_headers, new.custom_origin_config) = (ours.custom_headers, ours.custom_origin_config);
+        }
+        origins
+    });
+    all.default_cache_behavior = match (now.default_cache_behavior.clone(), new.default_cache_behavior) {
+        (Some(mut b), Some(ours)) => {
+            (b.target_origin_id, b.viewer_protocol_policy) = (ours.target_origin_id, ours.viewer_protocol_policy);
+            (b.allowed_methods, b.compress) = (ours.allowed_methods, ours.compress);
+            (b.cache_policy_id, b.origin_request_policy_id) = (ours.cache_policy_id, ours.origin_request_policy_id);
+            Some(b)
+        }
+        (_, ours) => ours,
+    };
+    all.custom_error_responses = new.custom_error_responses.map(|mut errors| {
+        for e in errors.items.iter_mut().flatten() {
+            (e.response_page_path, e.response_code) = (Some(String::new()), Some(String::new()));
+        }
+        errors
+    });
+    (all.aliases, all.viewer_certificate) = (new.aliases, new.viewer_certificate);
+    (all.comment, all.enabled) = (new.comment, new.enabled);
+    (all.http_version, all.is_ipv6_enabled) = (new.http_version, new.is_ipv6_enabled);
+    all
+}
+
 fn front_tags(t: &TargetSpec, settings: &str) -> Result<cf::Tags> {
     let mut pairs = tags_of(t).pairs("domain");
     pairs.push((SETTINGS_TAG.to_owned(), settings.to_owned()));
@@ -431,8 +466,8 @@ async fn ensure_distribution(c: &Clients, t: &TargetSpec, n: &Names, f: &Front<'
     };
     // always, because the secret may be another one
     let now = c.cloudfront.get_distribution_config().id(&have.id).send().await.map_err(|e| Error::unavailable(format!("GetDistributionConfig: {}", e.message().unwrap_or("failed"))))?;
-    let reference = now.distribution_config().map(|c| c.caller_reference().to_owned()).unwrap_or_default();
-    let config = distribution_config(f, &reference, true)?;
+    let current = now.distribution_config().ok_or_else(|| Error::unavailable("CloudFront: no settings in the answer"))?;
+    let config = updated(current, distribution_config(f, current.caller_reference(), true)?);
     let sent = c.cloudfront.update_distribution().id(&have.id).set_if_match(now.e_tag().map(str::to_owned)).distribution_config(config).send().await;
     sent.map_err(|e| Error::unavailable(format!("UpdateDistribution: {}", e.message().unwrap_or("failed"))))?;
     c.cloudfront.tag_resource().resource(&have.arn).tags(front_tags(t, &settings)?).send().await.map_err(err("TagResource"))?;
@@ -575,7 +610,7 @@ mod tests {
     #[test]
     fn a_refusal_over_kms_is_explained() {
         let e = no_key("app.example.com", Some("AccessDeniedException"), Some("Caller is not authorized to perform action in KMS."));
-        assert!(e.unwrap().message().contains("may not use KMS in us-east-1"));
+        assert!(e.unwrap().message().contains("`aws login`"));
         assert!(no_key("app.example.com", Some("AccessDeniedException"), Some("no identity-based policy allows acm:RequestCertificate")).is_none());
         assert!(no_key("app.example.com", None, None).is_none());
     }
@@ -696,12 +731,17 @@ mod tests {
                     self.changes.push("CreateDistribution".into());
                     self.dist_tags = between(body, "<Tags", "</Tags>").trim_start_matches(|c| c != '>').trim_start_matches('>').into();
                     let config = format!("<DistributionConfig>{}</DistributionConfig>", between(body, "<DistributionConfig>", "</DistributionConfig>"));
-                    self.distribution = Some(config.clone());
+                    self.distribution = Some(with_defaults(&config));
                     (201, whole(&config))
                 }
                 ("GET", "distribution/E1/config") => (200, self.distribution.clone().unwrap()),
                 ("GET", "distribution/E1") => (200, whole(self.distribution.as_ref().unwrap())),
                 ("PUT", "distribution/E1/config") => {
+                    for name in DEFAULTS.iter().flat_map(|d| d.1.split('<')).filter(|n| !n.starts_with('/')).filter_map(|n| n.split_once('>')).map(|n| n.0) {
+                        if !body.contains(&format!("<{name}>")) && !body.contains(&format!("<{name}/>")) {
+                            return (400, format!("<ErrorResponse><Error><Code>IllegalUpdate</Code><Message>{name} is missing for the resource</Message></Error></ErrorResponse>"));
+                        }
+                    }
                     self.changes.push(format!("UpdateDistribution enabled={}", body.contains("<Enabled>true</Enabled>")));
                     self.distribution = Some(body[body.find("<DistributionConfig").unwrap()..].to_owned());
                     (200, whole(self.distribution.as_ref().unwrap()))
@@ -731,6 +771,21 @@ mod tests {
                 other => panic!("{other:?}"),
             }
         }
+    }
+
+    /// What CloudFront adds to a new distribution, and wants back with every update.
+    const DEFAULTS: [(&str, &str); 4] = [
+        ("</DistributionConfig>", "<DefaultRootObject></DefaultRootObject><CacheBehaviors><Quantity>0</Quantity></CacheBehaviors><Logging><Enabled>false</Enabled><IncludeCookies>false</IncludeCookies><Bucket></Bucket><Prefix></Prefix></Logging><PriceClass>PriceClass_All</PriceClass><Restrictions><GeoRestriction><RestrictionType>none</RestrictionType><Quantity>0</Quantity></GeoRestriction></Restrictions><WebACLId></WebACLId>"),
+        ("</CustomHeaders>", "<OriginPath></OriginPath><ConnectionAttempts>3</ConnectionAttempts><ConnectionTimeout>10</ConnectionTimeout>"),
+        ("</DefaultCacheBehavior>", "<SmoothStreaming>false</SmoothStreaming><LambdaFunctionAssociations><Quantity>0</Quantity></LambdaFunctionAssociations><FieldLevelEncryptionId></FieldLevelEncryptionId>"),
+        ("</CustomErrorResponse>", "<ResponsePagePath></ResponsePagePath><ResponseCode></ResponseCode>"),
+    ];
+
+    fn with_defaults(config: &str) -> String {
+        DEFAULTS.iter().fold(config.to_owned(), |c, (end, more)| match *end {
+            "</CustomHeaders>" => c.replace(end, &format!("{end}{more}")),
+            _ => c.replace(end, &format!("{more}{end}")),
+        })
     }
 
     async fn aws(account: Account) -> (Clients, Arc<Mutex<Account>>) {
@@ -801,6 +856,13 @@ mod tests {
         ] {
             assert!(config.contains(part), "{part}: {config}");
         }
+
+        // until the app requires the secret, a deployment sends the settings again, with a new one
+        state.lock().unwrap().changes.clear();
+        assert!(apply(&c, &t, DOMAIN, "another-secret", FAST, &|_| ()).await.unwrap().ready);
+        assert_eq!(state.lock().unwrap().changes, ["UpdateDistribution enabled=true"]);
+        let config = state.lock().unwrap().distribution.clone().unwrap();
+        assert!(config.contains("another-secret") && !config.contains(SECRET), "{config}");
 
         // the second time there is nothing left to do
         t.domain.required = true;
