@@ -37,7 +37,7 @@ The account is required: every command checks that you are signed in to it.
 
 ## Sign in and deploy
 
-You need the AWS CLI and Docker. The app is compiled for arm64 in a container.
+You need the AWS CLI. The app is compiled for arm64 on your computer, [without Docker](/look-up/how-it-works/#building-for-linux).
 
 ```sh
 rondine login test

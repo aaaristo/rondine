@@ -26,8 +26,7 @@ cloudflare::target("cf-edge").account("0123456789abcdef0123456789abcdef")
 
 ## Sign in and deploy
 
-The Worker is built on your computer, with tools that `rondine` installs under `.rondine/tools`. Docker is needed only
-for long jobs.
+The Worker is built on your computer, with tools that `rondine` installs under `.rondine/tools`.
 
 ```sh
 rondine login test

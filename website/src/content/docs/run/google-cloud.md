@@ -39,7 +39,7 @@ The project is required.
 
 ## Sign in and deploy
 
-You need the `gcloud` CLI and Docker. The app is compiled for amd64 in a container.
+You need the `gcloud` CLI. The app is compiled for amd64 on your computer, [without Docker](/look-up/how-it-works/#building-for-linux).
 
 ```sh
 rondine login test

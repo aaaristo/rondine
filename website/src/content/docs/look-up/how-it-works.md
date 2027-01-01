@@ -14,6 +14,20 @@ description: "The app crate, the deploy crate, the local runtime and the crates 
   last-writer-wins on a hybrid logical clock and never relay them again, so nothing loops.
   Change handlers only see local writes unless they opt in with `origin = any`.
 
+## Building for Linux
+
+Programs for Lambda are compiled for arm64, those for Azure Functions and Cloud Run for amd64. This works on macOS,
+Linux and Windows, without Docker:
+
+- `rondine` installs a Rust version of its own choice with `rustup`, so that everybody gets the same program from the
+  same code. `RONDINE_BUILD_RUST=1.101.0` takes another version.
+- Zig compiles and links C and C++. `rondine` downloads it once into your cache folder and checks it.
+  `RONDINE_CACHE_DIR` names another folder.
+- `RONDINE_BUILD=docker` builds in a container, for dependencies that need tools or libraries your computer doesn't
+  have. `RONDINE_BUILD_IMAGE` names your own image for it. Docker is also used where Rust isn't from `rustup`.
+
+Cloudflare Workers are compiled to WebAssembly.
+
 ## Crates
 
 | Crate | What it is |

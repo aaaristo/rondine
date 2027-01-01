@@ -38,7 +38,7 @@ The subscription is required. Each app, environment and target has a resource gr
 
 ## Sign in and deploy
 
-You need the Azure CLI (`az`) and Docker. The app is compiled for amd64 in a container.
+You need the Azure CLI (`az`). The app is compiled for amd64 on your computer, [without Docker](/look-up/how-it-works/#building-for-linux).
 
 ```sh
 rondine login test

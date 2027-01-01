@@ -13,22 +13,22 @@ Deploying creates real resources in your cloud account, and they can cost money.
 	<TabItem label="AWS">
 		- An AWS account.
 		- The AWS CLI, to sign in (`aws login` or `aws sso login`).
-		- Docker: the app is compiled for Linux (arm64) in a container.
+		- `rustup`: the app is compiled for Linux (arm64) on your computer.
 	</TabItem>
 	<TabItem label="Azure">
 		- An Azure subscription.
 		- The Azure CLI (`az`), to sign in.
-		- Docker: the app is compiled for Linux (amd64) in a container.
+		- `rustup`: the app is compiled for Linux (amd64) on your computer.
 	</TabItem>
 	<TabItem label="Google Cloud">
 		- A Google Cloud project.
 		- The `gcloud` CLI, to sign in.
-		- Docker: the app is compiled for Linux (amd64) in a container.
+		- `rustup`: the app is compiled for Linux (amd64) on your computer.
 	</TabItem>
 	<TabItem label="Cloudflare">
 		- A Cloudflare account.
 		- Node.js: `rondine` installs Cloudflare's tools under `.rondine/tools`. Its `cf` CLI needs Node.js 22.19 or newer.
-		- The app is compiled to WebAssembly on your computer. Docker is needed only for long jobs.
+		- The app is compiled to WebAssembly on your computer.
 	</TabItem>
 </Tabs>
 

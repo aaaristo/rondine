@@ -38,6 +38,9 @@ An app can differ from the environments. The narrowest setting wins:
 Variables and secrets of an environment go to the apps that declare them. Domains and `.assets(..)` belong to one app, so they are set on
 the app. `.always_on(1)` on a target counts for each app. If the crate isn't named like the app, add `.package("acme-billing")`.
 
+An app can also come from crates.io or git, as a normal dependency of the deploy crate: `cargo add gheppio` and
+`.app(gheppio::app())`. It has to use the same version of Rondine as your project.
+
 An app that you publish for other projects can bring defaults for single clouds, so that nobody else has to know their limits:
 
 ```rust
