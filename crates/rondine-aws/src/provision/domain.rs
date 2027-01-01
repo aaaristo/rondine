@@ -256,7 +256,7 @@ fn change_of(s: &RecordState) -> Change {
         RecordState::Added => Change::Create,
         RecordState::Present => Change::Keep,
         RecordState::Conflict(other) => Change::Attention(format!("has {other}, which Rondine doesn't change")),
-        RecordState::AddIt => Change::Attention("add it yourself".into()),
+        RecordState::AddIt | RecordState::Recommended => Change::Attention("add it yourself".into()),
     }
 }
 

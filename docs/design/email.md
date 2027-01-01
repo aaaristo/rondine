@@ -127,11 +127,45 @@ answer, or another error of the server, ends as `Unavailable`, which says that t
 **An app that must not send twice** sends in a workflow step with `.at_most_once()`. That step never runs twice, so in rare
 cases the email isn't sent at all, and the workflow is told.
 
-**`preview` and `up` say what a person has to do.** They don't check whether it is done yet.
+**`preview` and `up` look up what a person still has to do,** and print only what is missing or wrong, with the record to add. They only
+read, and nothing that they find stops them. See [what `preview` checks](#what-preview-checks).
 
 **No check in the conformance suite:** the core has no email service that every adapter must offer. Everything goes through `ctx.fetch`, which
 the suite covers; for SES the adapter signs the request, and for the binding it hands the request over. The test in local workerd
 sends one email through a real binding, which only keeps it there.
+
+## What `preview` checks
+
+Each sending domain once, whatever number of targets and mailers use it; Amazon SES once per account and region. Everything runs at the same
+time and ends after 5 seconds. Only SES is asked for one thing after the other, as it takes
+[one request per second](https://docs.aws.amazon.com/ses/latest/dg/quotas.html); a 429 is repeated within that time.
+
+| | Records | Missing or wrong |
+|---|---|---|
+| [Cloudflare](https://developers.cloudflare.com/email-service/configuration/domains/), on every cloud that it sends for | On `cf-bounce.<domain>` three MX records, `route1` to `route3.mx.cloudflare.net`, and one SPF record with `include:_spf.mx.cloudflare.net`. On `cf-bounce._domainkey.<domain>` a DKIM key | A warning. Only Cloudflare knows the key, so any key is fine, and `preview` says where [Cloudflare shows it](https://developers.cloudflare.com/email-service/reference/troubleshooting/) |
+| Amazon SES | The CNAME records `<token>._domainkey.<domain>`, which lead to `<token>.<zone>`. [`GetEmailIdentity`](https://docs.aws.amazon.com/ses/latest/APIReference-V2/API_DkimAttributes.html) says the tokens and the zone, which [depends on the region](https://docs.aws.amazon.com/general/latest/gr/ses.html). With [an own key](https://docs.aws.amazon.com/ses/latest/dg/send-email-authentication-dkim-bring-your-own.html), one TXT record instead | A warning. Also if the region is in the sandbox, or AWS paused sending |
+| Amazon SES with a [custom MAIL FROM domain](https://docs.aws.amazon.com/ses/latest/dg/mail-from.html) | On that domain exactly one MX record, `10 feedback-smtp.<region>.amazonses.com`, and SPF with `include:amazonses.com` | A warning. Without a custom domain, neither matters |
+| DMARC, for both | `_dmarc.<domain>`, then the same for each domain above it, whose policy also covers its subdomains | Only recommended, with `p=none`: a stricter policy can stop emails that other services send for the domain |
+
+- **The name servers of the zone are asked,** found from the root servers down. The computer's resolver can remember for 30 minutes that a
+  name doesn't exist. A long answer is read over TCP.
+- **"Could not check" is a result of its own.** Without an answer, or without one of the two SES permissions, `preview` says why, and prints the
+  general advice. Only an answer that is marked as coming from the zone's own server counts: some networks answer every
+  question themselves, and say that nothing exists.
+- **The content counts, not that there is an answer,** because a wildcard record answers for every name. Two SPF records on one name are an
+  error, and so are two DMARC records.
+- **Answers come from strangers:** they have at most 16 KiB, and only printable ASCII characters get out of the DNS client.
+- **SES identities:** the domain, then its parents, up to the first verified one: [its settings count](https://docs.aws.amazon.com/ses/latest/dg/creating-identities.html).
+  Only if none is verified, the closest one shows what to add. If one can't be read, the rest would be a guess, so that is "could not check". A
+  verified address has its own settings. If only the address is verified, the domain doesn't sign, and `preview` says so.
+- **To check:** what `GetEmailIdentity` says about DKIM signatures for an address that only inherits them. If it says "off" while the
+  domain signs, `preview` says that it can't tell.
+- **SES stops looking** for DKIM and MAIL FROM records after 72 hours. `preview` then says to start again, also if the DNS is right by now.
+- **A name that doesn't exist** below a zone can be a new part of a domain, or one that nobody registered, as in `acme.co.za`. DNS
+  doesn't show which, so `preview` mentions both.
+- **Cloudflare adds `p=reject`** when it onboards a domain without a DMARC record. If that record is missing too, `preview` says to add
+  one with `p=none` first, if other services send as the domain.
+- **Not visible:** the Workers Paid plan and the API token's permission. `preview` still prints these two as a reminder.
 
 ## The clouds' own services
 
@@ -142,14 +176,13 @@ sends one email through a real binding, which only keeps it there.
 | Who | Permission | For |
 |---|---|---|
 | The app | [`ses:SendEmail` and `ses:SendRawEmail`](https://docs.aws.amazon.com/service-authorization/latest/reference/list_amazonsimpleemailservicev2.html) on the identities and configuration sets of the account in this region, with the [condition](https://docs.aws.amazon.com/ses/latest/dg/control-user-access.html) `ses:FromAddress` equal to the sender's address | Sending, only as this sender |
-| Whoever runs `preview`, not built | [`ses:GetAccount`](https://docs.aws.amazon.com/ses/latest/APIReference-V2/API_GetAccount.html) and [`ses:GetEmailIdentity`](https://docs.aws.amazon.com/ses/latest/APIReference-V2/API_GetEmailIdentity.html) | Seeing whether the region is out of the sandbox and the domain is verified |
+| Whoever runs `preview` | [`ses:GetAccount`](https://docs.aws.amazon.com/ses/latest/APIReference-V2/API_GetAccount.html) and [`ses:GetEmailIdentity`](https://docs.aws.amazon.com/ses/latest/APIReference-V2/API_GetEmailIdentity.html) | Seeing whether the region is out of the sandbox and the domain is verified |
 
 - The condition is the limit, not the identity: whether the address, its domain or a parent domain counts depends on
   [what is verified](https://docs.aws.amazon.com/ses/latest/dg/creating-identities.html). The role gets this only if the environment uses SES.
 - Names with other characters than ASCII are [encoded](https://docs.aws.amazon.com/ses/latest/APIReference/API_SendEmail.html), as SES asks for.
 - Rondine doesn't create the domain's identity: its DNS records are a person's work, and it must outlive an environment.
 - There is no ID. Only a 429 is repeated.
-- Later, `preview` could say exactly what is missing in each region, instead of a general list.
 
 ### Cloudflare Email Sending
 
@@ -159,7 +192,7 @@ A `send_email` binding of the Worker, with `send()`.
 |---|---|---|
 | The app | The binding, with [`allowed_sender_addresses`](https://developers.cloudflare.com/email-service/configuration/send-bindings/) set to the sender's address | Sending, only as this sender |
 | Whoever runs `up` | [None more than today](https://developers.cloudflare.com/email-service/configuration/send-bindings/): a token that deploys Workers is enough | Creating the binding |
-| Whoever runs `preview`, not built | [Email Sending Read](https://developers.cloudflare.com/fundamentals/api/reference/permissions/) | Seeing whether the domain is onboarded, as a deployment doesn't check it |
+| Whoever runs `preview` | None: the public DNS shows the records | Seeing whether the domain is onboarded, as a deployment doesn't check it |
 
 - It is a beta, and for transactional emails [only](https://developers.cloudflare.com/email-service/reference/faq/).
 - There is no ID: only `E_RATE_LIMIT_EXCEEDED` and `E_EMAIL_SENDING_NOT_READY` are repeated.

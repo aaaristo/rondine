@@ -1,5 +1,6 @@
 //! `rondine preview`, `up`, `repoint` and `down`.
 
+use super::emails::{self, Target};
 use super::env::Env;
 use super::front::{self, Domain};
 use super::plan::{add_extension_steps, confirm, missing_keys, missing_secrets, print_plan};
@@ -16,6 +17,7 @@ use std::collections::BTreeSet;
 /// A target with its part of the preview.
 struct Planned<'a> {
     ctx: TargetCtx,
+    account: String,
     manifests: Manifests,
     domain: Domain,
     /// Something of the app changes.
@@ -79,9 +81,14 @@ pub(super) fn preview_or_up(rt: &tokio::runtime::Runtime, p: &Project, d: &Value
             for n in front::notes(&release.manifest, t) {
                 println!("  note: {n}");
             }
-            plans.push(Planned { ctx, manifests, domain, changes: plan.changes, t, extend, missing });
+            plans.push(Planned { ctx, account: plan.account, manifests, domain, changes: plan.changes, t, extend, missing });
         }
-        for line in super::emails::to_do(&release.manifest, env) {
+        let targets = plans.iter().map(|p| {
+            let aws = if let TargetCtx::Aws(spec, clients) = &p.ctx { Some((clients, spec.region.as_str())) } else { None };
+            Target { t: p.t, account: &p.account, aws }
+        });
+        let targets: Vec<_> = targets.collect();
+        for line in emails::lines(&release.manifest, env, &targets).await {
             println!("{line}");
         }
         let Command::Up { yes, .. } = cmd else {

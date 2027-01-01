@@ -3757,6 +3757,7 @@ name = "rondine-cli"
 version = "0.0.16"
 dependencies = [
  "aws-config",
+ "aws-credential-types",
  "clap",
  "flate2",
  "futures",
