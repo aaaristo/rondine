@@ -264,6 +264,23 @@ k8s::cluster("ik").context("infomaniak-prod").region("dc4-a")
 `rondine cluster up` installs and upgrades Knative, its gateway, CloudNativePG, the shared Postgres and the dispatcher.
 It keeps the settings in the cluster, where the apps' `up` reads them. `rondine cluster down` refuses while there are apps.
 
+**`zones` is the only setting for availability.** It says where the shared parts go, and Rondine derives the number of copies:
+
+| Zones | Shared parts | Survives the loss of |
+|---|---|---|
+| One, with one or two nodes | One copy of each | Nothing |
+| One, with three or more nodes | Three instances of Postgres, two or more of the others, on different nodes | One node |
+| Three or more | The same, in different zones | One AZ |
+
+- **Without `zones`,** Rondine takes the ones it finds on the nodes, and shows them.
+- **A listed zone without nodes** is an error, so nobody believes in a protection that isn't there.
+- **Two zones count as one.** If they lose contact, neither has a majority, so neither can know whether the other is down. `preview`
+  says so.
+- **`preview` states the result in words:** "Survives the loss of one zone. No confirmed write is lost." It can only speak for what
+  Rondine installs. The control plane, the load balancer and a storage outside the cluster are up to the provider, and so is whether the
+  zones are really separate buildings.
+- **Taking a zone away** moves its copies first. `preview` shows that, because it takes time.
+
 An app then only says where it goes, and what differs from the defaults:
 
 ```rust
@@ -335,9 +352,9 @@ For a cluster:
 
 | Option | Default | What it sets |
 |---|---|---|
-| `zones` | those found on the nodes | Where the shared parts are spread |
-| `replicas` | 2 with several AZs, else 1 | Copies of Knative, the gateway and the dispatcher |
-| `postgres(..)` | 3 instances with several AZs, else 1 | Instances, memory, CPU, disk, storage class and Postgres's own parameters |
+| `zones` | those found on the nodes | Where the shared parts are spread, and [what they survive](#cluster-and-apps) |
+| `replicas` | 2 with three nodes or more, else 1 | Copies of Knative, the gateway and the dispatcher |
+| `postgres(..)` | 3 instances with three nodes or more, else 1 | Instances, memory, CPU, disk, storage class and Postgres's own parameters |
 | `durability` | `required` | `preferred` keeps accepting writes with no standby, and can then lose the last ones |
 | `backups` | 7 days | How long backups are kept, and where |
 | `connections_per_app` | 20 | The limit in PgBouncer |
@@ -491,6 +508,21 @@ only of this one. Backups can go to S3, Azure Blob or Google Cloud Storage.
 - `topology.kubernetes.io/zone` labels on nodes, for more than one AZ
 - file storage, as above
 
+### Creating the cluster
+
+Rondine installs into a cluster that exists. Creating one is a feature of its own, in this order:
+
+1. **A test cluster on a laptop,** with `rondine cluster up --local`, for trying the target and for its tests. It is part of the first version.
+2. **Later, one provider,** the one that somebody really uses. `zones` then also says where the nodes go, and `preview` shows the
+   monthly price.
+3. **More providers as extensions,** so that others can add theirs.
+
+It comes later because every provider has its own API for networks, nodes and access, and because creating isn't the end of it:
+clusters need upgrades, more nodes and repairs. AWS, Azure and Google Cloud aren't a goal here, since Rondine runs there without a
+cluster. In your own data centre, there is usually no API for machines, so you bring the cluster.
+
+OpenTofu knows many providers already, but it keeps a state file, which Rondine avoids. To consider only if adapters of our own are too much work.
+
 ### Without outside services
 
 Some rules don't allow a cloud, or any connection to the outside. This is what an app then uses:
@@ -551,7 +583,7 @@ files, first from `server` to `k8s`. Encrypted fields only stay readable if the 
 | 2. Graceful shutdown | A deploy under load fails no request within the time limit |
 | 3. `rondine-s3` | The conformance checks for files pass on AWS and two other providers |
 | 4. Postgres documents, changes, queues | Conformance passes, and concurrent writers see changes in order |
-| 5. Shared parts: `rondine cluster up`, with Knative and Postgres | It works on a new cluster and on one that has Knative, and can be repeated |
+| 5. Shared parts: `rondine cluster up`, with Knative and Postgres, and `--local` | It works on a new cluster and on one that has Knative, and can be repeated. Each row of the table for `zones` gives the stated copies |
 | 6. Files in the cluster | The conformance checks for files pass, and losing a node loses no file |
 | 7. `k8s` target | `up`, `preview`, `down` work on a real cluster, and two apps can't read each other's data |
 | 8. Settings | Every option appears in `preview`, can be removed again, and a patch can't take over what Rondine owns |
@@ -561,6 +593,8 @@ files, first from `server` to `k8s`. Encrypted fields only stay readable if the 
 | 12. Restore of one app | Its data goes back, and the other apps notice nothing |
 | 13. Loss of an AZ | One AZ is cut off under load: no acknowledged write lost, no change out of order |
 | 14. `server` target, with calls and long jobs | `up`, `preview`, `down` work, and a lost machine is recovered from S3 |
+
+Creating clusters at a provider comes after these steps.
 
 Step 2 is useful on its own. Step 4 carries the most risk, and needs only a plain Postgres.
 
