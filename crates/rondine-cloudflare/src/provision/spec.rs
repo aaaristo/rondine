@@ -123,7 +123,7 @@ impl ManifestSpec {
         rondine::email::senders(settings.iter().map(String::as_str))
     }
     pub fn from_json(v: &serde_json::Value) -> rondine::Result<Self> {
-        serde_json::from_value(v.clone()).map_err(|e| rondine::Error::invalid(format!("unexpected manifest: {e}")))
+        serde_json::from_value(rondine::app::manifest_on(v, rondine::app::Cloud::Cloudflare)).map_err(|e| rondine::Error::invalid(format!("unexpected manifest: {e}")))
     }
 
     pub fn from_manifest(m: &rondine::app::Manifest) -> rondine::Result<Self> {
@@ -317,5 +317,14 @@ mod tests {
         assert_eq!(Names::new(&t).script(), "orders-prod-edge-stg");
         t.account = None;
         assert!(t.account().is_err());
+    }
+
+    #[test]
+    fn a_default_for_this_cloud_wins() {
+        use rondine::app::Cloud;
+        let app = rondine::App::new("search").var_or("MB", "1").var_or("SAME", "2").var_on(Cloud::Aws, "MB", "300").var_on(Cloud::Azure, "MB", "200").var_on(Cloud::Gcp, "MB", "100").var_on(Cloud::Cloudflare, "MB", "32");
+        let m = ManifestSpec::from_manifest(&app.manifest()).unwrap();
+        let defaults: Vec<_> = m.vars.iter().map(|v| v.default.as_deref().unwrap()).collect();
+        assert_eq!(defaults, ["32", "2"]);
     }
 }

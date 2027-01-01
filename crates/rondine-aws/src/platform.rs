@@ -75,7 +75,7 @@ impl AwsPlatform {
         self.var_defaults = app
             .var_descriptors()
             .iter()
-            .filter_map(|v| v.default.map(|d| (v.name.to_owned(), d.to_owned())))
+            .filter_map(|v| v.default_on(Some(rondine::app::Cloud::Aws)).map(|d| (v.name.to_owned(), d.to_owned())))
             .collect();
         self
     }

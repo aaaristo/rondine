@@ -1,6 +1,7 @@
 //! The Cloud Run service that runs the app, and the repository of its images.
 
 use super::permissions::uses_vertex;
+use super::restore::{database_label, DATABASE};
 use super::spec::{ManifestSpec, TargetSpec};
 use super::target::{create, get_opt, identity, step, Artifact, Change, Clients, Step, Target};
 use super::{api_err, check_owner, labels_of, object, wait_op, Labels};
@@ -212,7 +213,11 @@ pub(super) async fn ensure_repository(c: &Clients, x: &Target<'_>) -> Result<()>
         Some(v) => check_owner("repository", &repo, &labels_of(&v), x.t),
         None => {
             let url = format!("{}/v1/{}/repositories?repositoryId={}", c.apis.artifactregistry, x.location(), x.n.repository());
-            let body = json!({ "format": "DOCKER", "labels": Labels::of(x.t).json("images"), "description": "rondine service images" });
+            let mut labels = Labels::of(x.t).json("images");
+            if let Some(database) = database_label(x.t.database) {
+                labels[DATABASE] = json!(database);
+            }
+            let body = json!({ "format": "DOCKER", "labels": labels, "description": "rondine service images" });
             if let Some(op) = create(c, &url, &body, "create repository").await? {
                 wait_op(&c.rest, &format!("{}/v1", c.apis.artifactregistry), op, "create repository").await?;
             }

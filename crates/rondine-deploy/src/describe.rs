@@ -1,4 +1,5 @@
 use crate::extension::vars_of;
+use crate::project::Project;
 use crate::topology::{Env, Environments, Replication, Target};
 use rondine::app::Manifest;
 use serde::Serialize;
@@ -8,9 +9,10 @@ use std::collections::BTreeMap;
 /// calls between apps, which an
 /// older CLI would silently leave out. 3 added the log settings and telemetry. 4 added memory and scaling. 5 added
 /// base images for jobs. 6 added user sign-in and email. 7 added domains. 8 added the exchange of tokens, with a secret.
-pub const PROTOCOL_VERSION: u32 = 8;
+/// 9 was only for projects with several apps. 10 added defaults of variables per cloud, and is for both.
+pub const PROTOCOL_VERSION: u32 = 10;
 
-/// What `<deploy binary> __rondine describe` prints.
+/// What `<deploy binary> __rondine describe` prints for one app.
 #[derive(Debug, Serialize)]
 pub struct Describe {
     pub protocol: u32,
@@ -60,6 +62,79 @@ impl EnvDescribe {
             .collect();
         EnvDescribe { name: name.to_owned(), production: e.production, targets: e.targets.clone(), leader: e.leader.clone(), replication: e.replication.clone(), vars: e.vars.clone(), secrets: e.wanted_secrets(), allowed_origins: e.allowed_origins.clone(), allow_data_deletion: e.allow_data_deletion, backup_days: e.wanted_backup_days(), log_level: e.log_level, log_payloads_until: e.log_payloads_until.clone(), telemetry: e.telemetry.clone().map(|t| rondine::otel::Config { environment: name.to_owned(), ..t }), sign_in: e.sign_in.clone(), private: e.private, encryption_keys: e.encryption_keys.unwrap_or(1), callees: e.callees.clone(), extension_vars }
     }
+}
+
+/// What `<deploy binary> __rondine describe` prints for a project with several apps.
+#[derive(Debug, Serialize)]
+pub struct ProjectDescribe {
+    pub protocol: u32,
+    pub deploy_version: &'static str,
+    pub apps: Vec<AppDescribe>,
+    /// The problems of all apps, and those between them.
+    pub errors: Vec<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct AppDescribe {
+    /// Where the app comes from; only `crate` for now.
+    pub source: &'static str,
+    /// Its package, if the code says.
+    pub package: Option<String>,
+    /// The app, as if it were the only one.
+    pub app: Describe,
+}
+
+/// The answer of a project.
+#[derive(Debug, Serialize)]
+#[serde(untagged)]
+pub enum Answer {
+    /// The same as without a project.
+    One(Box<Describe>),
+    Several(ProjectDescribe),
+}
+
+/// Describes a project; one with a single app like that app alone.
+pub fn describe_project(project: &Project, envs: &Environments) -> Answer {
+    if let [only] = &project.apps[..] {
+        let (envs, wrong) = only.environments(&only.app.manifest(), envs, false);
+        let mut d = describe(&only.app, &envs);
+        d.errors.extend(wrong.into_iter().map(|e| format!("app `{}` {e}", only.app.name())));
+        if only.package.is_none() {
+            return Answer::One(Box::new(d));
+        }
+        let errors = d.errors.clone();
+        let apps = vec![AppDescribe { source: "crate", package: only.package.clone(), app: d }];
+        return Answer::Several(ProjectDescribe { protocol: PROTOCOL_VERSION, deploy_version: env!("CARGO_PKG_VERSION"), apps, errors });
+    }
+    let manifests: Vec<Manifest> = project.apps.iter().map(|a| a.app.manifest()).collect();
+    let (mut seen, mut apps, mut own) = (Vec::new(), Vec::new(), Vec::new());
+    for (a, m) in project.apps.iter().zip(&manifests) {
+        let (envs, wrong) = a.environments(m, envs, true);
+        let d = describe(&a.app, &envs);
+        own.push((a.app.name(), d.errors.clone()));
+        own.push((a.app.name(), wrong));
+        apps.push(AppDescribe { source: "crate", package: a.package.clone(), app: d });
+        seen.push(envs);
+    }
+    let mut errors = Vec::new();
+    if apps.is_empty() {
+        errors.push("the project has no apps; add one with `.app(..)`".to_owned());
+    }
+    // what is wrong with an environment is wrong for every app, but worth saying once
+    let same = |e: &String| apps.iter().all(|a| a.app.errors.contains(e));
+    for (app, errs) in own {
+        for e in errs {
+            let line = if same(&e) { e } else { format!("app `{app}`: {}", e.strip_prefix("app: ").unwrap_or(&e)) };
+            if !errors.contains(&line) {
+                errors.push(line);
+            }
+        }
+    }
+    let names: Vec<&str> = project.apps.iter().map(|a| a.app.name()).collect();
+    errors.extend(crate::project::unused(envs, &manifests.iter().collect::<Vec<_>>(), &seen));
+    errors.extend(crate::project::clashes(&names, &seen));
+    errors.extend(crate::project::refused_users(&names, &seen));
+    Answer::Several(ProjectDescribe { protocol: PROTOCOL_VERSION, deploy_version: env!("CARGO_PKG_VERSION"), apps, errors })
 }
 
 pub fn describe(app: &rondine::App, envs: &Environments) -> Describe {

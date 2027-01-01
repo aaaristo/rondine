@@ -403,7 +403,7 @@ emails from acme.com:
     CNAME  bbb._domainkey.acme.com  bbb.dkim.amazonses.com  proves who sent an email        add it";
     assert_eq!(got, want);
 
-    let got = by_ses("acme.com", &fake_ses(&[fine.clone()]), &all.client()).await;
+    let got = by_ses("acme.com", &fake_ses(std::slice::from_ref(&fine)), &all.client()).await;
     assert!(got.contains("add the domain `acme.com` or its parent as an identity") && !got.contains("could not"), "{got}");
     let got = by_ses("acme.com", &fake_ses(&[fine.clone(), ("identities/orders%40acme.com", 200, json!({ "VerifiedForSendingStatus": true }))]), &all.client()).await;
     assert!(got.contains("only the sender's address is verified"), "{got}");
@@ -539,8 +539,12 @@ async fn every_domain_and_provider_once() {
     let env = Env { name: "prod".into(), production: true, targets: all.iter().collect(), leader: None, json: &json, local: false, root: Default::default() };
     let ses = fake_ses(&[("account", 200, account(true)), ("identities/acme.com", 200, identity(true, "SUCCESS"))]);
     let accounts = ["1", "1", "2", "x", "x", "x"];
-    let targets: Vec<Target> = all.iter().zip(accounts).map(|(t, account)| Target { t, account, aws: (t["provider"] == "aws").then_some((&ses.clients, "eu-west-1")) }).collect();
-    let found = sendings(&manifest, &env, &targets);
+    let app = |manifest| {
+        let targets = all.iter().zip(accounts).map(|(t, account)| Target { t, account, aws: (t["provider"] == "aws").then_some((&ses.clients, "eu-west-1")) });
+        App { manifest, env: &env, targets: targets.collect() }
+    };
+    // a second app that sends the same way changes nothing
+    let found = sendings(&[app(&manifest), app(&manifest)]);
     let s = &found["acme.com"];
     assert!(found.len() == 1 && s.cloudflare && s.token && s.ses.len() == 2);
     assert_eq!(s.ses[0].addresses.len(), 2);
@@ -555,7 +559,7 @@ async fn every_domain_and_provider_once() {
     assert_eq!(asked.len(), 4, "{asked:?}");
     // each of the two accounts: itself, the domain and two addresses
     assert_eq!(ses.asked.lock().unwrap().len(), 8);
-    assert!(sendings(&json!({ "emails": [] }), &env, &targets).is_empty() && sendings(&json!({}), &env, &targets).is_empty());
+    assert!(sendings(&[app(&json!({ "emails": [] })), app(&json!({}))]).is_empty());
     assert!(report(&BTreeMap::new(), &dns.client()).await.is_empty());
 }
 
