@@ -79,6 +79,14 @@ pub(super) fn callees(env: &Env<'_>, t: &Value) -> BTreeMap<String, Callee> {
     out
 }
 
+/// How long AWS and Azure keep the app's logs unless the target says something else with `.keep_logs(..)`.
+/// On Google Cloud the period is one for the whole project, so Rondine doesn't touch it.
+const LOG_DAYS: u32 = 7;
+
+fn log_days(t: &Value) -> Option<u32> {
+    Some(t["log_days"].as_u64().map_or(LOG_DAYS, |d| d as u32))
+}
+
 pub(super) async fn target_ctx(app: &str, env: &Env<'_>, t: &Value, assets: Option<Arc<AssetSet>>) -> Result<TargetCtx, String> {
     let name = t["name"].as_str().unwrap_or_default().to_owned();
     let leader = env.leader.as_deref() == Some(name.as_str());
@@ -105,7 +113,7 @@ pub(super) async fn target_ctx(app: &str, env: &Env<'_>, t: &Value, assets: Opti
     let suffix = t["suffix"].as_str().map(str::to_owned);
     let lock_data = env.lock_data();
     let backup_days = env.json["backup_days"].as_u64().map(|d| d as u32);
-    let log_days = t["log_days"].as_u64().map(|d| d as u32);
+    let log_days = log_days(t);
     let private = env.json["private"] == true;
     let compute = compute_of(t);
     let callees = callees(env, t);
@@ -441,6 +449,12 @@ impl TargetCtx {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn logs_are_kept_for_7_days_unless_the_target_says_otherwise() {
+        assert_eq!(log_days(&serde_json::json!({ "name": "aws", "log_days": null })), Some(7));
+        assert_eq!(log_days(&serde_json::json!({ "name": "aws", "log_days": 365 })), Some(365));
+    }
 
     #[tokio::test]
     async fn apps_of_a_project_are_found_beside_each_other() {

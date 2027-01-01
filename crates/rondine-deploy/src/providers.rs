@@ -191,8 +191,8 @@ pub mod aws {
             self.bindings.push(Binding { resource: ResourceRef::of::<T>(), existing: json!({ "table": t.0 }) });
             self
         }
-        /// How long CloudWatch keeps the app's logs: `.keep_logs(30.days())`. AWS keeps them forever
-        /// otherwise, and offers only some periods, such as 1, 7, 14, 30, 90 or 365 days.
+        /// How long CloudWatch keeps the app's logs: `.keep_logs(30.days())`; 7 days otherwise.
+        /// AWS offers only some periods, such as 1, 7, 14, 30, 90 or 365 days. A shorter period deletes older logs.
         pub fn keep_logs(mut self, keep: std::time::Duration) -> Self {
             self.log_days = Some(days(keep));
             self
@@ -361,7 +361,7 @@ pub mod azure {
             self
         }
         /// How long the Application Insights resource that Rondine creates keeps logs, 4 to 730 days:
-        /// `.keep_logs(30.days())`. Azure keeps them for 90 days otherwise; longer costs more.
+        /// `.keep_logs(30.days())`; 7 days otherwise. A shorter period deletes older logs.
         pub fn keep_logs(mut self, keep: std::time::Duration) -> Self {
             self.log_days = Some(days(keep));
             self
