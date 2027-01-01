@@ -237,6 +237,33 @@ impl Seal {
         Ok(())
     }
 
+    /// For an import: encrypts what is in the encrypted fields of a stored body and isn't encrypted yet, as in
+    /// data from elsewhere.
+    pub(crate) async fn seal_stored(&self, table: &str, pk: &str, sk: &str, body: &mut Value) -> Result<()> {
+        let mut values = Vec::new();
+        for (field, value) in fields_of(body) {
+            if self.fields.contains(&field) && !value.is_null() && marked(value, SEALED).is_none() {
+                *value = json!({ PLAIN: value.take() });
+                values.push((field, value));
+            }
+        }
+        self.seal(&mut [Doc { table, pk, sk, values }]).await
+    }
+
+    /// A fingerprint of each key, by its number: enough to see that two targets have the same keys, and nothing
+    /// to find a key with.
+    pub(crate) async fn fingerprints(&self) -> Result<BTreeMap<u32, String>> {
+        use sha2::{Digest, Sha256};
+        let mut out = BTreeMap::new();
+        for n in 1..=self.current()? {
+            let name = key_name(n);
+            let key = parse_key(&self.platform.secret(&name).await?).map_err(|e| Error::internal(format!("secret `{name}`: {e}")))?;
+            let hash = Sha256::new().chain_update(b"rondine key fingerprint 1").chain_update(key).finalize();
+            out.insert(n, hash[..8].iter().map(|b| format!("{b:02x}")).collect());
+        }
+        Ok(out)
+    }
+
     async fn seal_op(&self, op: &mut WriteOp) -> Result<()> {
         let WriteOp { table, pk, sk, kind, .. } = op;
         let mut docs = Vec::new();
@@ -320,6 +347,9 @@ impl DocStore for Sealed {
     }
     async fn apply_replicated(&self, w: ReplicatedWrite) -> Result<bool> {
         self.inner.apply_replicated(w).await // as it is: every region has the same keys
+    }
+    async fn scan(&self, req: crate::store::ScanRequest) -> Result<crate::store::ScanPage> {
+        self.inner.scan(req).await // as it is: an export has the ciphertext
     }
 }
 

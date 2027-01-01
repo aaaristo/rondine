@@ -657,3 +657,23 @@ mod tests {
         assert_eq!(e.kind(), rondine::ErrorKind::Conflict);
     }
 }
+
+/// What [`rondine::store::DocStore::scan`] asks objects, on the path `/scan`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ScanStep {
+    /// To a registry: the ids of the registered partitions after this one, in order.
+    Known { after: String },
+    /// To a partition: its rows after a sort key, tombstones included, if it belongs to the table.
+    Rows { ns: String, table: String, after: Option<String>, limit: usize },
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ScanAnswer {
+    Known(Vec<String>),
+    Rows { items: Vec<WireDoc>, more: bool },
+    /// The partition of another table, or an object without documents.
+    Other,
+    Error(String),
+}

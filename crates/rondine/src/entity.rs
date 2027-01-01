@@ -79,7 +79,47 @@ pub struct TableDescriptor {
     pub replicate: Replicate,
     /// See [`Entity::ENCRYPTED`].
     pub encrypted: &'static [&'static str],
+    /// The keys of a document, from its body.
+    #[serde(skip)]
+    pub keys: KeysFn,
 }
+
+/// What an entity's code says about one document: where it is stored, under which index entries, and until when.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DocKeys {
+    pub pk: String,
+    pub sk: String,
+    pub indexes: Vec<IndexKey>,
+    pub expires_at: Option<Timestamp>,
+}
+
+/// Reads a body as the table's entity and returns its [`DocKeys`]. `rondine import` uses it, which has documents
+/// and not their type. Encrypted fields have to be decrypted before.
+#[derive(Clone, Copy)]
+pub struct KeysFn(pub fn(&serde_json::Value) -> crate::Result<DocKeys>);
+
+impl KeysFn {
+    pub fn of<T: Entity>() -> Self {
+        fn keys<T: Entity>(body: &serde_json::Value) -> crate::Result<DocKeys> {
+            let doc = T::deserialize(body).map_err(|e| crate::Error::invalid(format!("not a document of `{}`: {e}", T::TABLE)))?;
+            Ok(DocKeys { pk: doc.partition_key(), sk: doc.sort_key(), indexes: doc.index_keys(), expires_at: doc.expires_at() })
+        }
+        KeysFn(keys::<T>)
+    }
+}
+
+impl std::fmt::Debug for KeysFn {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("KeysFn")
+    }
+}
+/// Two descriptors are the same if what they describe is.
+impl PartialEq for KeysFn {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+impl Eq for KeysFn {}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct IndexDescriptor {

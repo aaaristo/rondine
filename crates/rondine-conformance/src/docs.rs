@@ -391,3 +391,118 @@ pub(super) async fn docs_get_many(h: Arc<dyn Harness>) -> R {
     kind(t.get_many(&too_many).await, ErrorKind::LimitExceeded)?;
     Ok(Outcome::Passed)
 }
+
+/// A whole table in pages, as `rondine export` reads it: every document once, tombstones of deleted ones, no
+/// expired ones, and a cursor that goes on after the table changed.
+pub(super) async fn docs_scan(h: Arc<dyn Harness>) -> R {
+    use rondine::store::{ScanRequest, StoredDoc};
+    use std::collections::BTreeMap;
+    let ctx = h.ctx();
+    let docs = ctx.platform().docs();
+    let t = ctx.table::<Item>();
+    const PARTITIONS: usize = 40;
+    const ITEMS: usize = 250;
+    let item = |i: usize| Item::new(&format!("scan-{:02}", i % PARTITIONS), &format!("i{i:03}"), "blue", i as i64);
+
+    let mut versions = BTreeMap::new();
+    for chunk in (0..ITEMS).collect::<Vec<_>>().chunks(25) {
+        let puts = chunk.iter().map(|i| {
+            let (t, item) = (t.clone(), item(*i));
+            async move { t.put(&item).await.map(|m| ((item.group, item.id), m)) }
+        });
+        for done in futures::future::join_all(puts).await {
+            let (key, meta) = done.map_err(e2s)?;
+            versions.insert(key, meta);
+        }
+    }
+    // every seventh is deleted, and one has expired
+    let deleted: Vec<usize> = (0..ITEMS).filter(|i| i % 7 == 3).collect();
+    for i in &deleted {
+        t.delete(&item(*i).key()).await.map_err(e2s)?;
+    }
+    let mut expired = Item::new("scan-00", "expired", "blue", 0);
+    expired.expires_at = Some(ctx.now() - 1.seconds());
+    t.put(&expired).await.map_err(e2s)?;
+
+    // the documents of this check: other tests may have left theirs
+    let own = |d: &StoredDoc| d.pk.starts_with("scan-");
+    let page = |cursor: Option<String>, limit: usize| {
+        let docs = docs.clone();
+        async move { docs.scan(ScanRequest { table: Item::TABLE.into(), cursor, limit }).await.map_err(e2s) }
+    };
+    for limit in [7, 1000] {
+        let (mut found, mut cursor, mut pages) = (Vec::new(), None, 0);
+        loop {
+            let p = page(cursor, limit).await?;
+            ensure!(p.items.len() <= limit, "a page of {} items, the limit was {limit}", p.items.len());
+            found.extend(p.items.into_iter().filter(own));
+            pages += 1;
+            ensure!(pages <= 20 * ITEMS, "the scan doesn't end");
+            cursor = p.cursor;
+            if cursor.is_none() {
+                break;
+            }
+        }
+        let mut live = BTreeMap::new();
+        let mut tombstones = BTreeMap::new();
+        for d in found {
+            let key = (d.pk.clone(), d.sk.clone());
+            ensure!(key.1 != "expired", "an expired document was returned");
+            let twice = match d.body.is_some() && !d.meta.deleted {
+                true => live.insert(key.clone(), d).is_some() || tombstones.contains_key(&key),
+                false => tombstones.insert(key.clone(), d).is_some() || live.contains_key(&key),
+            };
+            ensure!(!twice, "{key:?} was returned twice with pages of {limit}");
+        }
+        ensure!(live.len() == ITEMS - deleted.len(), "{} live documents with pages of {limit}, not {}", live.len(), ITEMS - deleted.len());
+        for (key, d) in &live {
+            let written = versions.get(key).ok_or_else(|| format!("{key:?} was never written"))?;
+            ensure!(d.meta.version == written.version && d.meta.origin == written.origin, "{key:?} has version {:?}, written was {:?}", d.meta.version, written.version);
+            let body: Item = serde_json::from_value(d.body.clone().unwrap_or_default()).map_err(|e| format!("{key:?}: {e}"))?;
+            ensure!((body.group.as_str(), body.id.as_str()) == (key.0.as_str(), key.1.as_str()) && body.color == "blue", "{key:?} has the body of {:?}", body.id);
+        }
+        for i in &deleted {
+            let it = item(*i);
+            let key = (it.group, it.id);
+            let d = tombstones.get(&key).ok_or_else(|| format!("no tombstone for {key:?} with pages of {limit}"))?;
+            ensure!(d.body.is_none() && d.meta.deleted, "the tombstone of {key:?} has a body");
+            ensure!(d.meta.version > versions[&key].version, "the tombstone of {key:?} is not newer than the document");
+        }
+        ensure!(tombstones.len() == deleted.len(), "{} tombstones, not {}", tombstones.len(), deleted.len());
+    }
+
+    // stop in the middle, change the table, go on: what wasn't touched still arrives, once
+    let mut seen: BTreeMap<(String, String), usize> = BTreeMap::new();
+    let mut count = |items: Vec<StoredDoc>| items.into_iter().filter(own).for_each(|d| *seen.entry((d.pk, d.sk)).or_default() += 1);
+    let (mut cursor, mut pages) = (None, 0);
+    for _ in 0..5 {
+        let p = page(cursor, 20).await?;
+        count(p.items);
+        cursor = Some(p.cursor.ok_or("the table ended after less than 100 of 250 documents")?);
+    }
+    let touched: Vec<usize> = (0..ITEMS).filter(|i| i % 7 != 3 && i % 5 == 0).collect();
+    for (n, i) in touched.iter().enumerate() {
+        match n % 2 {
+            0 => t.delete(&item(*i).key()).await.map_err(e2s)?,
+            _ => t.update(&item(*i).key(), |it| it.note = "changed".into()).await.map(|_| ()).map_err(e2s)?,
+        }
+    }
+    t.put(&Item::new("scan-new", "new", "blue", 0)).await.map_err(e2s)?;
+    loop {
+        let p = page(cursor, 20).await?;
+        count(p.items);
+        pages += 1;
+        ensure!(pages <= 20 * ITEMS, "the scan doesn't end");
+        cursor = p.cursor;
+        if cursor.is_none() {
+            break;
+        }
+    }
+    for i in (0..ITEMS).filter(|i| !touched.contains(i)) {
+        let it = item(i);
+        let n = seen.get(&(it.group.clone(), it.id.clone())).copied().unwrap_or(0);
+        ensure!(n == 1, "{}/{} was returned {n} times by a scan during which other documents changed", it.group, it.id);
+    }
+    kind(docs.scan(ScanRequest { table: Item::TABLE.into(), cursor: Some("not a cursor".into()), limit: 10 }).await, ErrorKind::Invalid)?;
+    Ok(Outcome::Passed)
+}

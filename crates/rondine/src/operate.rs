@@ -113,6 +113,9 @@ impl App {
     /// Does what the `rondine` command asks. Adapters call this after they checked who asks.
     pub async fn handle_operation(&self, ctx: &Ctx, op: Operation) -> Answer {
         let ctx = self.work(ctx, None).await;
+        if op.name == crate::transfer::OPERATION {
+            return crate::transfer::handle(self, &ctx, op.input).await.into();
+        }
         match self.operations.iter().find(|(n, _)| *n == op.name) {
             Some((_, f)) => f(ctx, op.input).await.into(),
             None => Answer::from(Err(Error::not_found(format!("this app has no {}", op.name)))),

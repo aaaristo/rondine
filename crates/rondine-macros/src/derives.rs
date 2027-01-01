@@ -252,6 +252,7 @@ pub fn entity(input: DeriveInput) -> Result<TokenStream> {
                     ttl: #ttl_desc,
                     replicate: #replicate,
                     encrypted: &[#(#encrypted),*],
+                    keys: ::rondine::entity::KeysFn::of::<Self>(),
                 }
             }
             fn partition_key(&self) -> ::std::string::String {
@@ -453,6 +454,7 @@ fn entity_enum(input: &DeriveInput, data: &syn::DataEnum) -> Result<TokenStream>
                     ttl: #ttl_desc,
                     replicate: #replicate,
                     encrypted: &[#(#encrypted),*],
+                    keys: ::rondine::entity::KeysFn::of::<Self>(),
                 }
             }
             fn partition_key(&self) -> #string {

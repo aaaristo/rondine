@@ -162,6 +162,24 @@ pub struct QueryPage {
     pub cursor: Option<String>,
 }
 
+/// One page of a whole table, for [`DocStore::scan`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct ScanRequest {
+    pub table: String,
+    /// The cursor of the page before; `None` starts at the beginning.
+    pub cursor: Option<String>,
+    /// The most items in the page.
+    pub limit: usize,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ScanPage {
+    /// Live documents, and tombstones (`body: None`) of deleted ones.
+    pub items: Vec<StoredDoc>,
+    /// `None` at the end of the table. A page can be empty and still have one.
+    pub cursor: Option<String>,
+}
+
 /// Contract every document store adapter must satisfy (checked by `rondine-conformance`):
 ///
 /// - `get` and `query` never return tombstones or expired documents.
@@ -170,6 +188,12 @@ pub struct QueryPage {
 ///   be skipped when it changes quickly (Cosmos DB's change feed works this way).
 /// - A change carries the [`Meta::trace`] of the write that made that version.
 /// - `batch` is atomic, only touches one partition, writes each document once and keeps to [`BatchSize`].
+/// - `scan` reads a whole table in pages, for `rondine export`; apps can't call it. Followed from the first page
+///   to the one without a cursor, it returns every document that was in the table all that time, and none twice
+///   if the table didn't change. A document written or deleted meanwhile is there in its old version, in its new
+///   one, or not at all. Deleted documents come as tombstones for as long as the store keeps them
+///   ([`crate::limits::TOMBSTONE_TTL`]); expired ones never come. The metadata has the stored version, origin and
+///   time. A cursor is valid in another process and days later, and the order is the store's own.
 /// - `apply_replicated` applies a write only if its `(version, origin)` is newer than the
 ///   stored one, keeps the write's origin (so it is never relayed again) and appends a change.
 ///   It also advances the local clock past the remote version.
@@ -181,6 +205,10 @@ pub trait DocStore: Send + Sync {
     async fn query(&self, q: QueryRequest) -> Result<QueryPage>;
     /// Returns whether the write was applied (`false` when the stored version is newer).
     async fn apply_replicated(&self, write: ReplicatedWrite) -> Result<bool>;
+    /// One page of the whole table; see the contract above.
+    async fn scan(&self, _req: ScanRequest) -> Result<ScanPage> {
+        Err(Error::unavailable("this document store can't read whole tables"))
+    }
     /// A server-side update; see [`PatchOp`] for the contract. Returns the new version.
     async fn patch(&self, op: PatchOp) -> Result<StoredDoc>;
     /// Several documents of one table, in the order of `keys` (`None` where missing). At most

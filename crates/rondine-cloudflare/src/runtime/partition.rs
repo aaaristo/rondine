@@ -42,7 +42,7 @@ use super::worker_err;
 use crate::bindings::{Bindings, BINDINGS_VAR};
 use crate::wire::{
     index_statements, sort_sql, version_key, IndexUpdate, OutboxEntry, Param, PartitionId, PartitionRequest, PartitionResponse,
-    WireChange, WireCondition, WireDoc, WireOp, WirePatch, Stmt,
+    ScanAnswer, ScanStep, WireChange, WireCondition, WireDoc, WireOp, WirePatch, Stmt,
 };
 use crate::rollback::{Job, ObjectAnswer, ObjectStep, Plan, HISTORY_DAYS, PAUSED};
 use rondine::entity::{Hlc, IndexKey, Meta};
@@ -703,6 +703,39 @@ impl Partition {
         timer.call2(&JsValue::UNDEFINED, &call, &JsValue::from_f64(50.0)).map(|_| ()).map_err(failed)
     }
 
+    /// What a scan of a whole table wants from this object; it only reads.
+    fn scan(&self, step: ScanStep) -> Result<ScanAnswer> {
+        match step {
+            ScanStep::Known { after } => {
+                #[derive(Deserialize)]
+                struct K {
+                    k: String,
+                }
+                let sql = "SELECT k FROM kv WHERE k > ? AND k < 'partition;' ORDER BY k LIMIT 100";
+                let rows: Vec<K> = self.rows(sql, vec![format!("partition:{after}").into()])?;
+                Ok(ScanAnswer::Known(rows.into_iter().filter_map(|r| r.k.strip_prefix("partition:").map(str::to_owned)).collect()))
+            }
+            ScanStep::Rows { ns, table, after, limit } => {
+                let Some(id) = self.kv("id")?.map(|i| serde_json::from_str::<PartitionId>(&i)).transpose()? else { return Ok(ScanAnswer::Other) };
+                if id.ns != ns || id.table != table {
+                    return Ok(ScanAnswer::Other);
+                }
+                let mut params: Vec<Param> = vec![now().as_millis().into()];
+                let mut sql = format!("SELECT {DOC_COLUMNS} FROM docs WHERE (exp IS NULL OR exp > ?)");
+                if let Some(after) = after {
+                    sql.push_str(" AND sk > ?");
+                    params.push(after.into());
+                }
+                sql.push_str(" ORDER BY sk ASC LIMIT ?");
+                params.push((limit as i64 + 1).into());
+                let rows: Vec<DocRow> = self.rows(&sql, params)?;
+                let more = rows.len() > limit;
+                let items = rows[..rows.len().min(limit)].iter().map(|r| r.to_wire(&id.pk)).collect::<Result<Vec<_>>>()?;
+                Ok(ScanAnswer::Rows { items, more })
+            }
+        }
+    }
+
     /// One step of a rollback; see [`crate::rollback`].
     async fn rollback(&self, step: ObjectStep) -> Result<ObjectAnswer> {
         if let ObjectStep::Register { id } = &step {
@@ -858,6 +891,13 @@ impl Partition {
             let res = match serde_json::from_str::<ObjectStep>(&text) {
                 Ok(s) => self.rollback(s).await.unwrap_or_else(|e| ObjectAnswer::Error(e.message().to_owned())),
                 Err(e) => ObjectAnswer::Error(format!("bad rollback step: {e}")),
+            };
+            return Response::from_json(&res);
+        }
+        if req.url()?.path() == "/scan" {
+            let res = match serde_json::from_str::<ScanStep>(&text) {
+                Ok(s) => self.scan(s).unwrap_or_else(|e| ScanAnswer::Error(e.message().to_owned())),
+                Err(e) => ScanAnswer::Error(format!("bad scan step: {e}")),
             };
             return Response::from_json(&res);
         }

@@ -310,6 +310,7 @@ impl Entity for Row {
             // a run belongs to the region that started it
             replicate: Replicate::None,
             encrypted: &[],
+            keys: rondine::entity::KeysFn::of::<Self>(),
         }
     }
     fn partition_key(&self) -> String {

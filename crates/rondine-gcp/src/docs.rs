@@ -34,7 +34,8 @@ use base64::Engine;
 use rondine::entity::{Hlc, IndexKey, Meta};
 use rondine::limits::{MAX_DOC_BYTES, TOMBSTONE_TTL};
 use rondine::store::{
-    BatchSize, Condition, DocStore, Live, PatchOp, QueryPage, QueryRequest, ReplicatedWrite, StoredDoc, WriteKind, WriteOp,
+    BatchSize, Condition, DocStore, Live, PatchOp, QueryPage, QueryRequest, ReplicatedWrite, ScanPage, ScanRequest, StoredDoc, WriteKind,
+    WriteOp,
 };
 use rondine::{Error, Result, SortKey, Timestamp};
 use serde_json::{json, Value};
@@ -554,6 +555,28 @@ impl DocStore for FirestoreDocs {
         found.truncate(limit);
         let cursor = if more { found.last().map(|(_, sort, name)| encode_cursor(sort, name)) } else { None };
         Ok(QueryPage { items: found.into_iter().map(|(d, _, _)| d).collect(), cursor })
+    }
+
+    /// In the order of the document names. Expired documents are left out here, so a page can come out short.
+    async fn scan(&self, req: ScanRequest) -> Result<ScanPage> {
+        let collection = self.bindings.table(&req.table)?.to_owned();
+        let limit = req.limit.clamp(1, rondine::limits::MAX_QUERY_LIMIT);
+        let mut sq = json!({ "from": [{ "collectionId": collection }], "orderBy": [order("__name__", false)], "limit": limit });
+        if let Some(c) = &req.cursor {
+            let bad = || Error::invalid("malformed cursor");
+            let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(c).map_err(|_| bad())?;
+            let name = String::from_utf8(bytes).map_err(|_| bad())?;
+            if !name.starts_with(&self.fs.name(&collection, "")) {
+                return Err(Error::invalid("cursor belongs to a different query"));
+            }
+            sq["startAt"] = json!({ "values": [reference(&name)], "before": false });
+        }
+        let rows = self.fs.run_query(sq).await.map_err(fs_err)?;
+        let cursor = rows.last().filter(|_| rows.len() == limit).map(|d| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(&d.name));
+        let now = now();
+        let expired = |f: &Fields| get_int(f, EXP_MS).is_some_and(|e| e <= now.as_millis());
+        let items = rows.iter().filter(|d| !expired(&d.fields)).map(|d| doc_from_fields(&d.fields)).collect::<Result<Vec<_>>>()?;
+        Ok(ScanPage { items, cursor })
     }
 
     async fn apply_replicated(&self, w: ReplicatedWrite) -> Result<bool> {

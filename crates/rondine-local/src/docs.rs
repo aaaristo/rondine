@@ -3,7 +3,7 @@ use crate::db::{hex, lock, sql, unhex, Db};
 use async_trait::async_trait;
 use rondine::entity::{Hlc, Meta};
 use rondine::limits::TOMBSTONE_TTL;
-use rondine::store::{BatchSize, Condition, DocStore, Live, PatchOp, QueryPage, QueryRequest, ReplicatedWrite, StoredDoc, WriteKind, WriteOp};
+use rondine::store::{BatchSize, Condition, DocStore, Live, PatchOp, QueryPage, QueryRequest, ReplicatedWrite, ScanPage, ScanRequest, StoredDoc, WriteKind, WriteOp};
 use rondine::{Error, Result, SortKey, Timestamp};
 use rusqlite::types::Value as SqlValue;
 use rusqlite::{params, params_from_iter, OptionalExtension, Transaction};
@@ -415,6 +415,28 @@ impl DocStore for SqliteDocStore {
         let applied = self.apply_replicated_tx(&tx, &write)?;
         tx.commit().map_err(sql)?;
         Ok(applied)
+    }
+
+    async fn scan(&self, req: ScanRequest) -> Result<ScanPage> {
+        let limit = req.limit.clamp(1, rondine::limits::MAX_QUERY_LIMIT);
+        let mut args = vec![SqlValue::Text(req.table.clone()), SqlValue::Integer(self.clock.now().as_millis())];
+        // tombstones have an expiry too: that of the tombstone
+        let mut text = format!("SELECT {} FROM docs WHERE tbl = ? AND (expires_at IS NULL OR expires_at > ?)", cols(""));
+        if let Some(c) = &req.cursor {
+            args.extend(decode_cursor(c, 2)?.into_iter().map(SqlValue::Text));
+            text += " AND (pk, sk) > (?, ?)";
+        }
+        text += &format!(" ORDER BY pk, sk LIMIT {}", limit + 1);
+        let rows: Vec<Row> = {
+            let conn = lock(&self.db);
+            let mut stmt = conn.prepare(&text).map_err(sql)?;
+            let mapped = stmt.query_map(params_from_iter(args.iter()), Row::read).map_err(sql)?;
+            mapped.collect::<rusqlite::Result<_>>().map_err(sql)?
+        };
+        let more = rows.len() > limit;
+        let items = rows.into_iter().take(limit).map(Row::into_doc).collect::<Result<Vec<_>>>()?;
+        let cursor = items.last().filter(|_| more).map(|d| encode_cursor(&[&d.pk, &d.sk]));
+        Ok(ScanPage { items, cursor })
     }
 
     async fn query(&self, q: QueryRequest) -> Result<QueryPage> {

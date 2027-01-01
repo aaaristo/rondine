@@ -1,0 +1,1100 @@
+//! `rondine export` and `rondine import`: copying an app's documents and files to another target.
+//!
+//! The app does the copying, inside its cloud. The command only sends it [`Ask`]s through [`crate::operate`]:
+//! each is a short step that says where the next one goes on, so a copy that stopped continues when the command
+//! runs again. [`export`] and [`import`] are the loops of the command, over any [`Target`].
+//!
+//! An export is a folder in one of the app's buckets:
+//!
+//! ```text
+//! <name>/manifest.json                   what was exported, and how far it got
+//! <name>/tables/<table>/000001.jsonl     one document per line ([`Line`])
+//! <name>/files/<bucket>/<key>            a file as it is (`--with-files`, or put there by hand)
+//! ```
+//!
+//! An import writes every line with [`DocStore::apply_replicated`], under the version the line has, so it can be
+//! repeated and never replaces a newer document. Data from elsewhere needs only `{"body": {..}}` per line: the
+//! keys and index entries come from the entity's code. See `docs/design/export-import.md`.
+
+use crate::app::App;
+use crate::blob::{BlobStore, ByteRange, PresignMethod};
+use crate::ctx::Ctx;
+use crate::encrypted::Seal;
+use crate::entity::{Hlc, Meta, TableDescriptor};
+use crate::error::{Error, ErrorKind, Result};
+use crate::fetch::FetchRequest;
+use crate::http::{HeaderMap, HeaderValue, Method};
+use crate::limits::{MAX_DOC_BYTES, MAX_KEY_BYTES};
+use crate::store::{ReplicatedWrite, ScanRequest, StoredDoc};
+use crate::time::Timestamp;
+use crate::upload::UploadAt;
+use async_trait::async_trait;
+use bytes::Bytes;
+use futures::StreamExt;
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
+use std::time::Duration;
+
+/// The name of the operation in [`crate::operate::Operation`].
+pub const OPERATION: &str = "transfer";
+/// The version of the format, in the manifest.
+pub const FORMAT: u32 = 1;
+/// Tables that are never copied: a run is driven by timers and messages, which stay behind.
+pub const LEFT_OUT: [&str; 2] = ["workflow-runs", "job-runs"];
+/// The origin of a line that has none.
+pub const IMPORT_ORIGIN: &str = "import";
+/// How long the URLs are valid that a source hands out.
+const URL_LIFE: Duration = Duration::from_secs(6 * 3600);
+
+// ------------------------------------------------------------------ the format
+
+/// One document in a `.jsonl` file. Only `body` is needed, or `pk`, `sk` and `deleted` for a deleted one.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct Line {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pk: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sk: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub body: Option<Value>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub deleted: bool,
+    /// `<milliseconds>-<counter>`: the version the document had where it came from.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<String>,
+    /// `2027-01-01T10:00:00.000Z`, or milliseconds since 1970.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub updated_at: Option<Value>,
+}
+
+impl Line {
+    pub fn of(doc: &StoredDoc) -> Line {
+        let deleted = doc.meta.deleted || doc.body.is_none();
+        Line {
+            pk: Some(doc.pk.clone()),
+            sk: Some(doc.sk.clone()),
+            body: if deleted { None } else { doc.body.clone() },
+            deleted,
+            version: Some(format!("{}-{}", doc.meta.version.millis, doc.meta.version.counter)),
+            origin: Some(doc.meta.origin.clone()),
+            updated_at: Some(doc.meta.updated_at.to_string().into()),
+        }
+    }
+
+    fn version(&self) -> Result<Option<Hlc>> {
+        let Some(text) = &self.version else { return Ok(None) };
+        let parsed = text.rsplit_once('-').and_then(|(ms, c)| Some(Hlc { millis: ms.parse().ok()?, counter: c.parse().ok()? }));
+        parsed.map(Some).ok_or_else(|| Error::invalid(format!("`{text}` is not a version such as `1800000000000-0`")))
+    }
+
+    fn updated_at(&self) -> Result<Option<Timestamp>> {
+        match &self.updated_at {
+            None => Ok(None),
+            Some(Value::Number(n)) => Ok(n.as_i64().map(Timestamp::from_millis)),
+            Some(Value::String(s)) => Timestamp::parse_rfc3339(s).map(Some).ok_or_else(|| Error::invalid(format!("`{s}` is not a time such as `2027-01-01T10:00:00Z`"))),
+            Some(other) => Err(Error::invalid(format!("`{other}` is not a time"))),
+        }
+    }
+}
+
+/// How far the export of one table is.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct TableState {
+    /// The files written so far: `000001.jsonl` up to this number.
+    pub parts: u32,
+    pub docs: u64,
+    pub bytes: u64,
+    pub done: bool,
+    /// Where the scan goes on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cursor: Option<String>,
+}
+
+/// How far the copy of one bucket into the export is (`--with-files`).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct FilesState {
+    pub files: u64,
+    pub bytes: u64,
+    pub done: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cursor: Option<String>,
+}
+
+/// `<name>/manifest.json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Manifest {
+    pub format: u32,
+    pub app: String,
+    pub name: String,
+    pub started_at: Timestamp,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finished_at: Option<Timestamp>,
+    /// Only documents changed at or after this moment are in it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub since: Option<Timestamp>,
+    pub tables: BTreeMap<String, TableState>,
+    /// The app's buckets that an import copies.
+    pub buckets: Vec<String>,
+    /// The state of each bucket's copy below `files/`; empty without `--with-files`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub files: BTreeMap<String, FilesState>,
+    /// Fingerprints of the encryption keys, by number; empty if no table has encrypted fields.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub keys: BTreeMap<u32, String>,
+}
+
+impl Manifest {
+    pub fn with_files(&self) -> bool {
+        !self.files.is_empty()
+    }
+}
+
+/// The key of a table's file with this number.
+pub fn part_key(name: &str, table: &str, number: u32) -> String {
+    format!("{name}/tables/{table}/{number:06}.jsonl")
+}
+
+fn tables_prefix(name: &str, table: &str) -> String {
+    format!("{name}/tables/{table}/")
+}
+
+/// Where the files of a bucket are in an export.
+pub fn files_prefix(name: &str, bucket: &str) -> String {
+    format!("{name}/files/{bucket}/")
+}
+
+fn manifest_key(name: &str) -> String {
+    format!("{name}/manifest.json")
+}
+
+fn check_name(name: &str) -> Result<()> {
+    let ok = !name.is_empty() && name.len() <= 100 && name.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b)) && !name.starts_with('.');
+    if ok { Ok(()) } else { Err(Error::invalid(format!("`{name}` can't be the name of an export: use letters, digits, `-`, `_` and `.`"))) }
+}
+
+// ------------------------------------------------------------------- the steps
+
+/// How much one step does. The defaults are for a real app; tests use small ones.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Step {
+    /// A step ends after this time, and the answer says where the next one goes on.
+    pub seconds: u64,
+    /// A file of documents is closed at this size.
+    pub part_bytes: usize,
+    /// Documents per page of a scan.
+    pub page: usize,
+    /// The most pages of a scan in a step.
+    pub pages: usize,
+    /// The most lines of an import in a step.
+    pub lines: usize,
+    /// Files are copied in pieces of this size, which is also the memory it takes.
+    pub chunk_bytes: u64,
+    /// Documents written at the same time.
+    pub writes: usize,
+}
+
+impl Default for Step {
+    fn default() -> Self {
+        Step { seconds: 12, part_bytes: 4 << 20, page: 500, pages: usize::MAX, lines: usize::MAX, chunk_bytes: 8 << 20, writes: 16 }
+    }
+}
+
+/// Where a step reads from.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Source {
+    /// A URL that another app signed: `GET`, with `Range`.
+    Url(String),
+    /// A file in one of this app's buckets.
+    Own { bucket: String, key: String },
+}
+
+/// A file to copy.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileItem {
+    /// Its key at the destination.
+    pub key: String,
+    pub size: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content_type: Option<String>,
+    pub source: Source,
+}
+
+/// A large file that a step didn't finish.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Resume {
+    /// Which of the step's files.
+    pub index: usize,
+    pub upload: String,
+    pub next_part: u32,
+}
+
+/// What the command asks the app. Every variant is one step, and can be repeated.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "ask", rename_all = "snake_case")]
+pub enum Ask {
+    /// Starts an export, or finds the one with this name. Answer: [`Manifest`].
+    Begin {
+        bucket: String,
+        name: String,
+        tables: Option<Vec<String>>,
+        buckets: Option<Vec<String>>,
+        since: Option<Timestamp>,
+        with_files: bool,
+        /// Forget what an export with this name has done.
+        restart: bool,
+    },
+    /// Writes more of a table. Answer: [`TableState`].
+    ExportTable { bucket: String, name: String, table: String, #[serde(default)] step: Step },
+    /// Copies more of a bucket into the export. Answer: [`FilesState`].
+    ExportFiles { bucket: String, name: String, from: String, #[serde(default)] step: Step },
+    /// Writes the manifest with all states, finished if everything is. Answer: [`Manifest`].
+    Finish { bucket: String, name: String },
+    /// Answer: the [`Manifest`], or `null` for a folder without one.
+    Show { bucket: String, name: String },
+    /// The files of a table in an export. Answer: [`Listing`].
+    Parts { bucket: String, name: String, table: String, cursor: Option<String>, presign: bool },
+    /// The files of a bucket below a prefix. Answer: [`Listing`].
+    Files { bucket: String, prefix: String, cursor: Option<String>, limit: usize, presign: bool },
+    /// Whether this app can take an import: the same encryption keys, and the tables and buckets. Answer: [`Checked`].
+    Check { keys: BTreeMap<u32, String>, tables: Option<Vec<String>>, buckets: Option<Vec<String>> },
+    /// Writes the lines of one file from `from_line` on. Answer: [`PartDone`].
+    ImportPart {
+        table: String,
+        source: Source,
+        from_line: usize,
+        /// The version of lines that have none, in milliseconds.
+        begun: i64,
+        #[serde(default)]
+        step: Step,
+    },
+    /// Copies files into a bucket. Answer: [`FilesDone`].
+    ImportFiles {
+        bucket: String,
+        files: Vec<FileItem>,
+        /// Also copy a file that is there with the same size.
+        all: bool,
+        resume: Option<Resume>,
+        #[serde(default)]
+        step: Step,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Listed {
+    pub key: String,
+    pub size: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content_type: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct Listing {
+    pub items: Vec<Listed>,
+    pub cursor: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Checked {
+    /// The tables this app can import into.
+    pub tables: Vec<String>,
+    pub buckets: Vec<String>,
+    /// This app's clock, in milliseconds.
+    pub now: i64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct PartDone {
+    /// Lines that were written.
+    pub applied: u64,
+    /// Lines that the table already had in this version or a newer one.
+    pub unchanged: u64,
+    /// `None`: the file is done.
+    pub next_line: Option<usize>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct FilesDone {
+    pub copied: u64,
+    pub skipped: u64,
+    pub bytes: u64,
+    pub resume: Option<Resume>,
+}
+
+fn answer<T: Serialize>(value: T) -> Result<Value> {
+    Ok(serde_json::to_value(value)?)
+}
+
+/// Does one step. [`App::handle_operation`] calls it, after the adapter checked who asks.
+pub(crate) async fn handle(app: &App, ctx: &Ctx, input: Value) -> Result<Value> {
+    let ask: Ask = serde_json::from_value(input).map_err(|e| Error::invalid(format!("not a step of an export or import: {e}")))?;
+    let w = Work { app, ctx, blobs: ctx.platform().blobs() };
+    match ask {
+        Ask::Begin { bucket, name, tables, buckets, since, with_files, restart } => answer(w.begin(&bucket, &name, tables, buckets, since, with_files, restart).await?),
+        Ask::ExportTable { bucket, name, table, step } => answer(w.export_table(&bucket, &name, &table, step).await?),
+        Ask::ExportFiles { bucket, name, from, step } => answer(w.export_files(&bucket, &name, &from, step).await?),
+        Ask::Finish { bucket, name } => answer(w.finish(&bucket, &name).await?),
+        Ask::Show { bucket, name } => {
+            w.export_bucket(&bucket)?;
+            check_name(&name)?;
+            match w.manifest(&bucket, &name).await? {
+                Some(m) => answer(w.with_states(&bucket, m).await?),
+                None => Ok(Value::Null),
+            }
+        }
+        Ask::Parts { bucket, name, table, cursor, presign } => {
+            w.export_bucket(&bucket)?;
+            check_name(&name)?;
+            let mut found = w.list(&bucket, &tables_prefix(&name, &table), cursor, 20, presign).await?;
+            found.items.retain(|i| i.key.ends_with(".jsonl"));
+            answer(found)
+        }
+        Ask::Files { bucket, prefix, cursor, limit, presign } => {
+            w.bucket(&bucket)?;
+            answer(w.list(&bucket, &prefix, cursor, limit.clamp(1, 1000), presign).await?)
+        }
+        Ask::Check { keys, tables, buckets } => answer(w.check(keys, tables, buckets).await?),
+        Ask::ImportPart { table, source, from_line, begun, step } => answer(w.import_part(&table, &source, from_line, begun, step).await?),
+        Ask::ImportFiles { bucket, files, all, resume, step } => {
+            w.bucket(&bucket)?;
+            answer(w.copy_files(&bucket, &files, all, resume, ctx.now() + Duration::from_secs(step.seconds), step).await?)
+        }
+    }
+}
+
+struct Work<'a> {
+    app: &'a App,
+    ctx: &'a Ctx,
+    blobs: Arc<dyn BlobStore>,
+}
+
+impl Work<'_> {
+    fn bucket(&self, name: &str) -> Result<()> {
+        match self.app.bucket_descriptors().iter().any(|b| b.name == name) {
+            true => Ok(()),
+            false => Err(Error::invalid(format!("the app `{}` has no bucket `{name}`", self.app.name()))),
+        }
+    }
+
+    /// The bucket with exports: one the app declares, like any other.
+    fn export_bucket(&self, name: &str) -> Result<()> {
+        self.bucket(name).map_err(|e| Error::invalid(format!("{}; declare one for exports with `#[derive(Bucket)]` and `.bucket::<..>()`, and deploy", e.message())))
+    }
+
+    fn table(&self, name: &str) -> Result<&TableDescriptor> {
+        let found = self.app.table_descriptors().iter().find(|t| t.name == name);
+        found.ok_or_else(|| Error::invalid(format!("the app `{}` has no table `{name}`", self.app.name())))
+    }
+
+    /// The tables an export or import is about, unless others are named.
+    fn tables(&self) -> Vec<String> {
+        self.app.table_descriptors().iter().map(|t| t.name.to_owned()).filter(|t| !LEFT_OUT.contains(&t.as_str())).collect()
+    }
+
+    async fn json<T: DeserializeOwned>(&self, bucket: &str, key: &str) -> Result<Option<T>> {
+        let Some(blob) = self.blobs.get(bucket, key).await? else { return Ok(None) };
+        serde_json::from_slice(&blob.bytes).map(Some).map_err(|e| Error::invalid(format!("{bucket}/{key} is not what an export has there: {e}")))
+    }
+
+    async fn put_json<T: Serialize>(&self, bucket: &str, key: &str, value: &T) -> Result<()> {
+        self.blobs.put(bucket, key, serde_json::to_vec_pretty(value)?.into(), Some("application/json".into())).await.map(|_| ())
+    }
+
+    async fn manifest(&self, bucket: &str, name: &str) -> Result<Option<Manifest>> {
+        let found: Option<Manifest> = self.json(bucket, &manifest_key(name)).await?;
+        match found {
+            Some(m) if m.format != FORMAT => Err(Error::invalid(format!("{bucket}/{name} has the format {}, and this version of Rondine reads {FORMAT}", m.format))),
+            m => Ok(m),
+        }
+    }
+
+    async fn started(&self, bucket: &str, name: &str) -> Result<Manifest> {
+        self.export_bucket(bucket)?;
+        check_name(name)?;
+        self.manifest(bucket, name).await?.ok_or_else(|| Error::not_found(format!("no export `{name}` in the bucket `{bucket}`")))
+    }
+
+    fn table_state_key(name: &str, table: &str) -> String {
+        format!("{name}/state/tables/{table}.json")
+    }
+
+    fn files_state_key(name: &str, bucket: &str) -> String {
+        format!("{name}/state/files/{bucket}.json")
+    }
+
+    /// The manifest with the states that the steps keep in files of their own, so that two can run at once.
+    async fn with_states(&self, bucket: &str, mut m: Manifest) -> Result<Manifest> {
+        for (table, state) in m.tables.iter_mut() {
+            if let Some(s) = self.json(bucket, &Self::table_state_key(&m.name, table)).await? {
+                *state = s;
+            }
+        }
+        for (from, state) in m.files.iter_mut() {
+            if let Some(s) = self.json(bucket, &Self::files_state_key(&m.name, from)).await? {
+                *state = s;
+            }
+        }
+        Ok(m)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn begin(&self, bucket: &str, name: &str, tables: Option<Vec<String>>, buckets: Option<Vec<String>>, since: Option<Timestamp>, with_files: bool, restart: bool) -> Result<Manifest> {
+        self.export_bucket(bucket)?;
+        check_name(name)?;
+        let tables = tables.unwrap_or_else(|| self.tables());
+        for t in &tables {
+            self.table(t)?;
+        }
+        let buckets = match buckets {
+            Some(named) => named,
+            None => self.app.bucket_descriptors().iter().map(|b| b.name.to_owned()).filter(|b| b != bucket).collect(),
+        };
+        for b in &buckets {
+            self.bucket(b)?;
+            if b == bucket {
+                return Err(Error::invalid(format!("`{bucket}` has the export itself, so it can't be copied")));
+            }
+        }
+        let same = |m: &Manifest| {
+            m.tables.keys().eq(tables.iter().collect::<BTreeSet<_>>()) && m.buckets == buckets && m.since == since && m.with_files() == with_files
+        };
+        match self.manifest(bucket, name).await? {
+            Some(m) if !restart && same(&m) => return self.with_states(bucket, m).await,
+            Some(_) if !restart => {
+                return Err(Error::conflict(format!("the export `{name}` was started with other tables, buckets or options; repeat those, or use `--restart` or another `--name`")));
+            }
+            Some(old) => {
+                // what an import reads is counted in the states, so files that stay behind don't matter
+                for table in old.tables.keys() {
+                    self.blobs.delete(bucket, &Self::table_state_key(name, table)).await?;
+                }
+                for from in old.files.keys() {
+                    self.blobs.delete(bucket, &Self::files_state_key(name, from)).await?;
+                }
+            }
+            None => {}
+        }
+        let mut keys = BTreeMap::new();
+        let encrypted: Vec<&'static str> = tables.iter().filter_map(|t| self.table(t).ok()).flat_map(|t| t.encrypted.iter().copied()).collect();
+        if !encrypted.is_empty() {
+            keys = Seal::new(self.ctx.platform().clone(), &["-"]).fingerprints().await?;
+        }
+        let m = Manifest {
+            format: FORMAT,
+            app: self.app.name().to_owned(),
+            name: name.to_owned(),
+            started_at: self.ctx.now(),
+            finished_at: None,
+            since,
+            tables: tables.into_iter().map(|t| (t, TableState::default())).collect(),
+            files: if with_files { buckets.iter().map(|b| (b.clone(), FilesState::default())).collect() } else { BTreeMap::new() },
+            buckets,
+            keys,
+        };
+        self.put_json(bucket, &manifest_key(name), &m).await?;
+        Ok(m)
+    }
+
+    async fn export_table(&self, bucket: &str, name: &str, table: &str, step: Step) -> Result<TableState> {
+        let m = self.started(bucket, name).await?;
+        if !m.tables.contains_key(table) {
+            return Err(Error::invalid(format!("the export `{name}` doesn't have the table `{table}`")));
+        }
+        let state_key = Self::table_state_key(name, table);
+        let mut state: TableState = self.json(bucket, &state_key).await?.unwrap_or_default();
+        let docs = self.ctx.platform().docs();
+        let deadline = self.ctx.now() + Duration::from_secs(step.seconds);
+        let mut pages = 0;
+        while !state.done {
+            let (mut file, mut count, mut cursor) = (Vec::new(), 0u64, state.cursor.clone());
+            let end = loop {
+                let page = docs.scan(ScanRequest { table: table.to_owned(), cursor, limit: step.page.max(1) }).await?;
+                pages += 1;
+                for doc in page.items.iter().filter(|d| m.since.is_none_or(|since| d.meta.updated_at >= since)) {
+                    serde_json::to_writer(&mut file, &Line::of(doc))?;
+                    file.push(b'\n');
+                    count += 1;
+                }
+                cursor = page.cursor;
+                if cursor.is_none() {
+                    break true;
+                }
+                if file.len() >= step.part_bytes || pages >= step.pages || self.ctx.now() >= deadline {
+                    break false;
+                }
+            };
+            // The file first, then the state: a step that is repeated writes the same file again.
+            if !file.is_empty() {
+                state.bytes += file.len() as u64;
+                self.blobs.put(bucket, &part_key(name, table, state.parts + 1), file.into(), Some("application/x-ndjson".into())).await?;
+                state.parts += 1;
+            }
+            state.docs += count;
+            state.cursor = cursor;
+            state.done = end;
+            self.put_json(bucket, &state_key, &state).await?;
+            if pages >= step.pages || self.ctx.now() >= deadline {
+                break;
+            }
+        }
+        Ok(state)
+    }
+
+    async fn export_files(&self, bucket: &str, name: &str, from: &str, step: Step) -> Result<FilesState> {
+        let m = self.started(bucket, name).await?;
+        if !m.files.contains_key(from) {
+            return Err(Error::invalid(format!("the export `{name}` doesn't copy the files of `{from}`")));
+        }
+        let state_key = Self::files_state_key(name, from);
+        let mut state: FilesState = self.json(bucket, &state_key).await?.unwrap_or_default();
+        let deadline = self.ctx.now() + Duration::from_secs(step.seconds);
+        let prefix = files_prefix(name, from);
+        while !state.done {
+            let page = self.blobs.list(from, "", state.cursor.clone(), 20).await?;
+            let files: Vec<FileItem> = page
+                .items
+                .iter()
+                .map(|f| FileItem { key: format!("{prefix}{}", f.key), size: f.size, content_type: f.content_type.clone(), source: Source::Own { bucket: from.to_owned(), key: f.key.clone() } })
+                .collect();
+            // a page is finished in one go, however long it takes: the state has no place inside a page
+            let mut resume = None;
+            loop {
+                let done = self.copy_files(bucket, &files, true, resume, self.ctx.now() + Duration::from_secs(step.seconds), step).await?;
+                resume = done.resume;
+                if resume.is_none() {
+                    break;
+                }
+            }
+            state.files += files.len() as u64;
+            state.bytes += files.iter().map(|f| f.size).sum::<u64>();
+            state.cursor = page.cursor;
+            state.done = state.cursor.is_none();
+            self.put_json(bucket, &state_key, &state).await?;
+            if self.ctx.now() >= deadline || step.pages == 1 {
+                break;
+            }
+        }
+        Ok(state)
+    }
+
+    async fn finish(&self, bucket: &str, name: &str) -> Result<Manifest> {
+        let mut m = self.started(bucket, name).await?;
+        m = self.with_states(bucket, m).await?;
+        if m.finished_at.is_none() && m.tables.values().all(|t| t.done) && m.files.values().all(|f| f.done) {
+            m.finished_at = Some(self.ctx.now());
+        }
+        self.put_json(bucket, &manifest_key(name), &m).await?;
+        Ok(m)
+    }
+
+    async fn list(&self, bucket: &str, prefix: &str, cursor: Option<String>, limit: usize, presign: bool) -> Result<Listing> {
+        let page = self.blobs.list(bucket, prefix, cursor, limit).await?;
+        let mut items = Vec::with_capacity(page.items.len());
+        for f in page.items {
+            let url = match presign {
+                true => Some(self.blobs.presign(bucket, &f.key, PresignMethod::Get, URL_LIFE).await?.url),
+                false => None,
+            };
+            items.push(Listed { key: f.key, size: f.size, content_type: f.content_type, url });
+        }
+        Ok(Listing { items, cursor: page.cursor })
+    }
+
+    async fn check(&self, keys: BTreeMap<u32, String>, tables: Option<Vec<String>>, buckets: Option<Vec<String>>) -> Result<Checked> {
+        for t in tables.iter().flatten() {
+            self.table(t)?;
+        }
+        for b in buckets.iter().flatten() {
+            self.bucket(b)?;
+        }
+        if !keys.is_empty() {
+            let own = Seal::new(self.ctx.platform().clone(), &["-"]).fingerprints().await?;
+            let other: Vec<String> = keys.iter().filter(|(n, print)| own.get(n) != Some(print)).map(|(n, _)| n.to_string()).collect();
+            if !other.is_empty() {
+                return Err(Error::precondition_failed(format!(
+                    "the encryption key{} {} of this target {} not the one the export was made with, so its encrypted fields could never be read here; copy the keys with `--copy-keys`",
+                    if other.len() == 1 { "" } else { "s" },
+                    other.join(", "),
+                    if other.len() == 1 { "is" } else { "are" },
+                )));
+            }
+        }
+        let buckets = self.app.bucket_descriptors().iter().map(|b| b.name.to_owned()).collect();
+        Ok(Checked { tables: self.tables(), buckets, now: self.ctx.now().as_millis() })
+    }
+
+    /// The whole of a source, which is at most a file of documents.
+    async fn read(&self, source: &Source) -> Result<Bytes> {
+        match source {
+            Source::Url(url) => Ok(self.fetch(url, None).await?.1),
+            Source::Own { bucket, key } => {
+                self.bucket(bucket)?;
+                let found = self.blobs.get(bucket, key).await?;
+                Ok(found.ok_or_else(|| Error::not_found(format!("no file {bucket}/{key}")))?.bytes)
+            }
+        }
+    }
+
+    /// `GET`, with a range; the status and the body.
+    async fn fetch(&self, url: &str, range: Option<(u64, u64)>) -> Result<(u16, Bytes)> {
+        let mut headers = HeaderMap::new();
+        if let Some((start, end)) = range {
+            let value = HeaderValue::from_str(&format!("bytes={start}-{}", end - 1)).map_err(|e| Error::internal(e.to_string()))?;
+            headers.insert("range", value);
+        }
+        let req = FetchRequest {
+            method: Method::GET,
+            url: url.to_owned(),
+            headers,
+            body: Bytes::new(),
+            timeout: Duration::from_secs(100),
+            follow_redirects: false,
+            service: None,
+            // whoever has the URL can read the file
+            confidential: true,
+            public_only: false,
+        };
+        let res = self.ctx.platform().fetch(req).await?;
+        match res.status.as_u16() {
+            s @ (200 | 206) => Ok((s, res.body)),
+            s @ (401 | 403) => Err(Error::unavailable(format!("the source refused its own URL with HTTP {s}; it may have expired, so run the command again"))),
+            s => Err(Error::unavailable(format!("the source answered with HTTP {s}"))),
+        }
+    }
+
+    async fn piece(&self, source: &Source, start: u64, end: u64, size: u64) -> Result<Bytes> {
+        let bytes = match source {
+            Source::Url(url) => match self.fetch(url, Some((start, end))).await? {
+                (206, body) => body,
+                // a server that ignores the range
+                (_, body) if body.len() as u64 == size => body.slice(start as usize..end as usize),
+                _ => return Err(Error::unavailable("the source doesn't answer with the part of the file that was asked for")),
+            },
+            Source::Own { bucket, key } => {
+                let found = self.blobs.get_range(bucket, key, ByteRange::From { start, end: Some(end) }).await?;
+                found.ok_or_else(|| Error::not_found(format!("no file {bucket}/{key}")))?.bytes
+            }
+        };
+        match bytes.len() as u64 == end - start {
+            true => Ok(bytes),
+            false => Err(Error::unavailable(format!("the source sent {} bytes of a file instead of {}; it may have changed", bytes.len(), end - start))),
+        }
+    }
+
+    async fn import_part(&self, table: &str, source: &Source, from_line: usize, begun: i64, step: Step) -> Result<PartDone> {
+        if LEFT_OUT.contains(&table) {
+            return Err(Error::invalid(format!("`{table}` is never imported: its runs wouldn't go on here")));
+        }
+        let desc = self.table(table)?;
+        let bytes = self.read(source).await?;
+        let text = std::str::from_utf8(&bytes).map_err(|_| Error::invalid("the file is not UTF-8 text"))?;
+        let seal = Seal::new(self.ctx.platform().clone(), desc.encrypted);
+        let docs = self.ctx.platform().docs();
+        let deadline = self.ctx.now() + Duration::from_secs(step.seconds);
+        let mut done = PartDone::default();
+        let mut lines = text.lines().enumerate().skip(from_line).filter(|(_, l)| !l.trim().is_empty()).peekable();
+        let mut taken = 0;
+        while lines.peek().is_some() {
+            let batch: Vec<(usize, &str)> = lines.by_ref().take(step.writes.max(1)).collect();
+            taken += batch.len();
+            let writes = batch.iter().map(|(n, line)| {
+                let (seal, docs) = (&seal, &docs);
+                async move {
+                    let write = self.to_write(desc, seal, line, begun).await.map_err(|e| Error::new(e.kind(), format!("line {}: {}", n + 1, e.message())))?;
+                    docs.apply_replicated(write).await
+                }
+            });
+            for applied in futures::future::join_all(writes).await {
+                match applied? {
+                    true => done.applied += 1,
+                    false => done.unchanged += 1,
+                }
+            }
+            if let Some((next, _)) = lines.peek() {
+                if taken >= step.lines || self.ctx.now() >= deadline {
+                    done.next_line = Some(*next);
+                    break;
+                }
+            }
+        }
+        Ok(done)
+    }
+
+    /// A line as a write, with the keys, index entries and expiry that this app's entity gives its body.
+    async fn to_write(&self, desc: &TableDescriptor, seal: &Seal, line: &str, begun: i64) -> Result<ReplicatedWrite> {
+        let line: Line = serde_json::from_str(line).map_err(|e| Error::invalid(format!("not a document: {e}")))?;
+        let version = line.version()?.unwrap_or(Hlc { millis: begun, counter: 0 });
+        let mut meta = Meta {
+            etag: format!("{}-{}", version.millis, version.counter),
+            version,
+            origin: line.origin.clone().unwrap_or_else(|| IMPORT_ORIGIN.to_owned()),
+            updated_at: line.updated_at()?.unwrap_or(Timestamp::from_millis(version.millis)),
+            deleted: false,
+            trace: None,
+        };
+        let table = desc.name.to_owned();
+        let Some(mut body) = line.body.filter(|_| !line.deleted) else {
+            let (Some(pk), Some(sk)) = (line.pk, line.sk) else { return Err(Error::invalid("a deleted document needs `pk` and `sk`")) };
+            meta.deleted = true;
+            return Ok(ReplicatedWrite { table, pk, sk, body: None, meta, indexes: Vec::new(), expires_at: None });
+        };
+        if !body.is_object() {
+            return Err(Error::invalid("`body` is not an object"));
+        }
+        // the entity reads values, so what is encrypted is opened for it, which needs this target to have the key
+        let mut read = StoredDoc { pk: line.pk.clone().unwrap_or_default(), sk: line.sk.clone().unwrap_or_default(), body: Some(body.clone()), meta: meta.clone() };
+        seal.open(&table, [&mut read]).await?;
+        let keys = (desc.keys.0)(read.body.as_ref().unwrap_or(&Value::Null))?;
+        for (name, given, own) in [("pk", &line.pk, &keys.pk), ("sk", &line.sk, &keys.sk)] {
+            if given.as_ref().is_some_and(|g| g != own) {
+                return Err(Error::invalid(format!("`{name}` is `{}`, and the body gives `{own}`", given.as_deref().unwrap_or_default())));
+            }
+        }
+        if keys.pk.is_empty() || keys.pk.len() > MAX_KEY_BYTES || keys.sk.len() > MAX_KEY_BYTES {
+            return Err(Error::invalid(format!("a key is empty or longer than {MAX_KEY_BYTES} bytes")));
+        }
+        seal.seal_stored(&table, &keys.pk, &keys.sk, &mut body).await?;
+        let size = serde_json::to_vec(&body)?.len() + keys.pk.len() + keys.sk.len();
+        if size > MAX_DOC_BYTES {
+            return Err(Error::limit_exceeded(format!("the document is {size} bytes, the portable limit is {MAX_DOC_BYTES}")));
+        }
+        Ok(ReplicatedWrite { table, pk: keys.pk, sk: keys.sk, body: Some(body), meta, indexes: keys.indexes, expires_at: keys.expires_at })
+    }
+
+    /// Copies files into `bucket`, small ones whole and large ones as an upload in parts, until the time is over.
+    async fn copy_files(&self, bucket: &str, files: &[FileItem], all: bool, resume: Option<Resume>, deadline: Timestamp, step: Step) -> Result<FilesDone> {
+        let chunk = step.chunk_bytes.max(crate::limits::MIN_PART_BYTES);
+        let mut done = FilesDone::default();
+        let first = resume.as_ref().map_or(0, |r| r.index);
+        let mut resume = resume;
+        for (index, file) in files.iter().enumerate().skip(first) {
+            crate::names::validate_blob_key(&file.key).map_err(Error::invalid)?;
+            if let Source::Own { bucket, .. } = &file.source {
+                self.bucket(bucket)?;
+            }
+            let going = resume.take();
+            if going.is_none() {
+                if self.ctx.now() >= deadline && index > first {
+                    // nothing of it is started: the next step begins with it
+                    done.resume = Some(Resume { index, upload: String::new(), next_part: 0 });
+                    return Ok(done);
+                }
+                let there = if all { None } else { self.blobs.head(bucket, &file.key).await? };
+                if there.is_some_and(|t| t.size == file.size) {
+                    done.skipped += 1;
+                    continue;
+                }
+            }
+            if file.size <= chunk {
+                let bytes = match file.size {
+                    0 => Bytes::new(),
+                    size => self.piece(&file.source, 0, size, size).await?,
+                };
+                self.blobs.put(bucket, &file.key, bytes, file.content_type.clone()).await?;
+            } else {
+                let (upload, mut number) = match going.filter(|g| !g.upload.is_empty()) {
+                    Some(g) => (g.upload, g.next_part),
+                    None => (self.blobs.create_upload(bucket, &file.key, file.content_type.clone()).await?, 1),
+                };
+                let at = UploadAt { bucket, key: &file.key, id: &upload };
+                let parts = file.size.div_ceil(chunk) as u32;
+                while number <= parts {
+                    let start = (number as u64 - 1) * chunk;
+                    let bytes = self.piece(&file.source, start, (start + chunk).min(file.size), file.size).await?;
+                    self.blobs.put_part(at, number, bytes).await?;
+                    number += 1;
+                    if number <= parts && self.ctx.now() >= deadline {
+                        done.resume = Some(Resume { index, upload, next_part: number });
+                        return Ok(done);
+                    }
+                }
+                let mut stored = self.blobs.parts(at).await?;
+                stored.sort_by_key(|p| p.number);
+                self.blobs.complete_upload(at, &stored).await?;
+            }
+            done.copied += 1;
+            done.bytes += file.size;
+        }
+        Ok(done)
+    }
+}
+
+// --------------------------------------------------------- the command's loops
+
+/// An app that takes [`Ask`]s: a deployed one, through [`crate::operate`].
+#[async_trait]
+pub trait Target: Send + Sync {
+    async fn ask(&self, ask: Ask) -> Result<Value>;
+}
+
+async fn ask<T: DeserializeOwned>(target: &dyn Target, ask: Ask) -> Result<T> {
+    let answer = target.ask(ask).await?;
+    serde_json::from_value(answer).map_err(|e| Error::unavailable(format!("the app answered something else than this version of Rondine expects: {e}")))
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ExportOptions {
+    pub bucket: String,
+    pub name: String,
+    pub tables: Option<Vec<String>>,
+    pub buckets: Option<Vec<String>>,
+    pub since: Option<Timestamp>,
+    pub with_files: bool,
+    pub restart: bool,
+    /// Tables and buckets at the same time.
+    pub parallel: usize,
+    pub step: Step,
+}
+
+/// Runs an export to its end, or goes on with the one of this name. `say` gets a line for each step.
+pub async fn export(target: &dyn Target, o: &ExportOptions, say: &(dyn Fn(String) + Sync)) -> Result<Manifest> {
+    let (bucket, name) = (o.bucket.clone(), o.name.clone());
+    let begin = Ask::Begin { bucket: bucket.clone(), name: name.clone(), tables: o.tables.clone(), buckets: o.buckets.clone(), since: o.since, with_files: o.with_files, restart: o.restart };
+    let m: Manifest = ask(target, begin).await?;
+    if m.finished_at.is_some() {
+        say(format!("the export `{name}` is complete already; `--restart` makes it again"));
+        return Ok(m);
+    }
+    let tables = m.tables.iter().filter(|(_, s)| !s.done).map(|(table, _)| {
+        let (bucket, name, table) = (bucket.clone(), name.clone(), table.clone());
+        Box::pin(async move {
+            loop {
+                let s: TableState = ask(target, Ask::ExportTable { bucket: bucket.clone(), name: name.clone(), table: table.clone(), step: o.step }).await?;
+                say(format!("{table}: {} documents in {} files{}", s.docs, s.parts, if s.done { ", done" } else { "" }));
+                if s.done {
+                    return Ok::<_, Error>(());
+                }
+            }
+        }) as futures::future::BoxFuture<'_, Result<()>>
+    });
+    let files = m.files.iter().filter(|(_, s)| !s.done).map(|(from, _)| {
+        let (bucket, name, from) = (bucket.clone(), name.clone(), from.clone());
+        Box::pin(async move {
+            loop {
+                let s: FilesState = ask(target, Ask::ExportFiles { bucket: bucket.clone(), name: name.clone(), from: from.clone(), step: o.step }).await?;
+                say(format!("{from}: {} files, {} bytes{}", s.files, s.bytes, if s.done { ", done" } else { "" }));
+                if s.done {
+                    return Ok::<_, Error>(());
+                }
+            }
+        }) as futures::future::BoxFuture<'_, Result<()>>
+    });
+    let jobs: Vec<_> = tables.chain(files).collect();
+    let mut running = futures::stream::iter(jobs).buffer_unordered(o.parallel.max(1));
+    while let Some(done) = running.next().await {
+        done?;
+    }
+    ask(target, Ask::Finish { bucket, name }).await
+}
+
+/// What an import has done, kept where the command runs. Without it an import starts over, which only takes longer.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct Progress {
+    /// The version of lines without one, in milliseconds: the destination's time when the import began.
+    pub begun: Option<i64>,
+    /// When the export was started that this is about. Another one with the same name starts the import over.
+    pub export: Option<i64>,
+    /// The keys of the files of documents that are done.
+    pub parts: BTreeSet<String>,
+    /// Per bucket: the cursor after the last page of files that is done; `None` inside: the bucket is done.
+    pub files: BTreeMap<String, Option<String>>,
+}
+
+/// Where [`Progress`] is kept.
+pub trait Keeps: Send + Sync {
+    fn load(&self) -> Progress;
+    fn save(&self, progress: &Progress);
+}
+
+/// Keeps nothing.
+impl Keeps for () {
+    fn load(&self) -> Progress {
+        Progress::default()
+    }
+    fn save(&self, _: &Progress) {}
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ImportOptions {
+    /// The bucket with the export: the source's with a source, else the destination's own.
+    pub bucket: String,
+    pub name: String,
+    pub tables: Option<Vec<String>>,
+    pub buckets: Option<Vec<String>>,
+    pub no_files: bool,
+    /// Also copy files that are there with the same size.
+    pub all_files: bool,
+    pub parallel: usize,
+    pub step: Step,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Summary {
+    pub applied: u64,
+    pub unchanged: u64,
+    pub files: u64,
+    pub files_skipped: u64,
+    pub bytes: u64,
+}
+
+/// What is in an export, before anything is written: its manifest if it has one.
+pub async fn show(target: &dyn Target, bucket: &str, name: &str) -> Result<Option<Manifest>> {
+    ask(target, Ask::Show { bucket: bucket.to_owned(), name: name.to_owned() }).await
+}
+
+/// Imports an export into `dest`. With a `source`, the export is in the source's bucket and the files come from
+/// the source's buckets, all by URLs that the source signs. Without one, everything is in `dest`'s own bucket.
+pub async fn import(dest: &dyn Target, source: Option<&dyn Target>, o: &ImportOptions, keeps: &dyn Keeps, say: &(dyn Fn(String) + Sync)) -> Result<Summary> {
+    let has = source.unwrap_or(dest);
+    let manifest = show(has, &o.bucket, &o.name).await?;
+    if let Some(m) = &manifest {
+        if m.finished_at.is_none() {
+            return Err(Error::precondition_failed(format!("the export `{}` isn't complete; run `rondine export` again first", o.name)));
+        }
+    }
+    let known = |all: Option<Vec<String>>, chosen: &Option<Vec<String>>| chosen.clone().or(all);
+    let tables = known(manifest.as_ref().map(|m| m.tables.keys().cloned().collect()), &o.tables);
+    let buckets = if o.no_files { Some(Vec::new()) } else { known(manifest.as_ref().filter(|_| source.is_some()).map(|m| m.buckets.clone()), &o.buckets) };
+    let keys = manifest.as_ref().map(|m| m.keys.clone()).unwrap_or_default();
+    let checked: Checked = ask(dest, Ask::Check { keys, tables: tables.clone(), buckets: buckets.clone() }).await?;
+    let tables = tables.unwrap_or(checked.tables);
+    // without a source the export is in one of the destination's buckets, which is not data
+    let buckets = buckets.unwrap_or_else(|| checked.buckets.into_iter().filter(|b| *b != o.bucket).collect());
+
+    let mut progress = keeps.load();
+    let export = manifest.as_ref().map(|m| m.started_at.as_millis());
+    if progress.export != export {
+        progress = Progress { export, ..Progress::default() };
+    }
+    let begun = *progress.begun.get_or_insert(checked.now);
+    let state = std::sync::Mutex::new((progress, Summary::default()));
+    let update = |f: &mut dyn FnMut(&mut Progress, &mut Summary)| {
+        let mut s = state.lock().unwrap_or_else(|p| p.into_inner());
+        let (progress, summary) = &mut *s;
+        f(progress, summary);
+        keeps.save(progress);
+    };
+    update(&mut |_, _| {});
+
+    let (state, update, manifest) = (&state, &update, &manifest);
+    let table_jobs = tables.iter().map(|table| {
+        Box::pin(async move {
+            let count = manifest.as_ref().and_then(|m| m.tables.get(table)).map(|t| t.parts);
+            let mut cursor = None;
+            loop {
+                let list = Ask::Parts { bucket: o.bucket.clone(), name: o.name.clone(), table: table.clone(), cursor, presign: source.is_some() };
+                let page: Listing = ask(has, list).await?;
+                for part in page.items {
+                    // a file beyond the ones the manifest counts is left from an export before a restart
+                    let number: Option<u32> = part.key.rsplit('/').next().and_then(|f| f.strip_suffix(".jsonl")).and_then(|n| n.parse().ok());
+                    if count.is_some_and(|c| number.is_none_or(|n| n > c)) {
+                        continue;
+                    }
+                    if state.lock().unwrap_or_else(|p| p.into_inner()).0.parts.contains(&part.key) {
+                        continue;
+                    }
+                    let from = match (&part.url, source) {
+                        (Some(url), Some(_)) => Source::Url(url.clone()),
+                        _ => Source::Own { bucket: o.bucket.clone(), key: part.key.clone() },
+                    };
+                    let mut from_line = 0;
+                    loop {
+                        let step = Ask::ImportPart { table: table.clone(), source: from.clone(), from_line, begun, step: o.step };
+                        let done: PartDone = ask(dest, step).await.map_err(|e| Error::new(e.kind(), format!("{}: {}", part.key, e.message())))?;
+                        update(&mut |p, s| {
+                            s.applied += done.applied;
+                            s.unchanged += done.unchanged;
+                            if done.next_line.is_none() {
+                                p.parts.insert(part.key.clone());
+                            }
+                        });
+                        match done.next_line {
+                            Some(next) => from_line = next,
+                            None => break,
+                        }
+                    }
+                    say(format!("{table}: {} done", part.key.rsplit('/').next().unwrap_or_default()));
+                }
+                cursor = page.cursor;
+                if cursor.is_none() {
+                    return Ok::<_, Error>(());
+                }
+            }
+        }) as futures::future::BoxFuture<'_, Result<()>>
+    });
+    let file_jobs = buckets.iter().map(|bucket| {
+        Box::pin(async move {
+            let kept = state.lock().unwrap_or_else(|p| p.into_inner()).0.files.get(bucket).cloned();
+            let mut cursor = match kept {
+                Some(None) => return Ok(()),
+                Some(cursor) => cursor,
+                None => None,
+            };
+            // from the source's bucket of the same name, or from the export's folder for it
+            let (from, prefix) = match source {
+                Some(_) => (bucket.clone(), String::new()),
+                None => (o.bucket.clone(), files_prefix(&o.name, bucket)),
+            };
+            loop {
+                let list = Ask::Files { bucket: from.clone(), prefix: prefix.clone(), cursor, limit: 50, presign: source.is_some() };
+                let page: Listing = ask(has, list).await?;
+                let files: Vec<FileItem> = page
+                    .items
+                    .into_iter()
+                    .map(|f| FileItem {
+                        key: f.key[prefix.len()..].to_owned(),
+                        size: f.size,
+                        content_type: f.content_type,
+                        source: match f.url {
+                            Some(url) => Source::Url(url),
+                            None => Source::Own { bucket: from.clone(), key: f.key },
+                        },
+                    })
+                    .collect();
+                let mut resume = None;
+                loop {
+                    let step = Ask::ImportFiles { bucket: bucket.clone(), files: files.clone(), all: o.all_files, resume, step: o.step };
+                    let done: FilesDone = ask(dest, step).await?;
+                    update(&mut |_, s| {
+                        s.files += done.copied;
+                        s.files_skipped += done.skipped;
+                        s.bytes += done.bytes;
+                    });
+                    resume = done.resume;
+                    if resume.is_none() {
+                        break;
+                    }
+                }
+                cursor = page.cursor;
+                update(&mut |p, _| {
+                    p.files.insert(bucket.clone(), cursor.clone());
+                });
+                say(format!("{bucket}: {} files{}", files.len(), if cursor.is_none() { ", done" } else { "" }));
+                if cursor.is_none() {
+                    return Ok::<_, Error>(());
+                }
+            }
+        }) as futures::future::BoxFuture<'_, Result<()>>
+    });
+    let jobs: Vec<_> = table_jobs.chain(file_jobs).collect();
+    let mut running = futures::stream::iter(jobs).buffer_unordered(o.parallel.max(1));
+    while let Some(done) = running.next().await {
+        done?;
+    }
+    drop(running);
+    let summary = state.lock().unwrap_or_else(|p| p.into_inner()).1;
+    Ok(summary)
+}
+
+/// Whether an error may pass if the step is repeated.
+pub fn passes(e: &Error) -> bool {
+    e.kind() == ErrorKind::Unavailable
+}

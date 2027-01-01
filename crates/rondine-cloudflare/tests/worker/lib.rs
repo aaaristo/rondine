@@ -92,6 +92,9 @@ impl DocStore for TrackingDocs {
         self.touch(&w.table, &w.pk);
         self.inner.apply_replicated(w).await
     }
+    async fn scan(&self, req: rondine::store::ScanRequest) -> Result<rondine::store::ScanPage> {
+        self.inner.scan(req).await
+    }
 }
 
 /// Counts messages sent through the harness.

@@ -598,6 +598,9 @@ impl DocStore for Docs {
     async fn apply_replicated(&self, write: ReplicatedWrite) -> Result<bool> {
         self.inner.apply_replicated(write).await
     }
+    async fn scan(&self, req: crate::store::ScanRequest) -> Result<crate::store::ScanPage> {
+        self.inner.scan(req).await
+    }
     async fn patch(&self, op: PatchOp) -> Result<StoredDoc> {
         let started = self.w.platform.now();
         let copy = op.clone();

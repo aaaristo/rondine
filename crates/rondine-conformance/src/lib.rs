@@ -227,6 +227,7 @@ checks![
     sign_in,
     on_behalf_of,
     mcp_server,
+    docs_scan,
 ];
 
 /// Results of a suite run.

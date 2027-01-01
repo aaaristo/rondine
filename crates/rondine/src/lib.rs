@@ -53,6 +53,7 @@ pub mod stream;
 pub mod table;
 pub mod time;
 pub mod tool;
+pub mod transfer;
 pub mod upload;
 pub mod watch;
 
