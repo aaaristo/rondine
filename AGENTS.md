@@ -402,7 +402,8 @@ with `.mcp([GITHUB])`, all in one call. `ctx.mcp(GITHUB).call("get_issue", json!
 `json::<T>()` and `failed`: a tool that fails is an answer, not an error. For a model of `rondine-models`:
 `let tools = ctx.toolbox([GITHUB]).await?.keep(|server, tool| ..);`, then `tools.offer(ask).run(10, |call| tools.run(call))`.
 - Everything from a server is untrusted, descriptions included. Limit a model to the tools it needs with `keep`, and check
-  `tools.wanted(&call)?` before one that changes something. `tool.read_only` is only what the server says.
+  `tools.wanted(&call)?` before one that changes something. `tool.read_only` is only what the server says. If somebody accepted a tool
+  from `client.tools()`, run it with `client.call_exactly(&tool, input)`: a `Conflict` if the server has changed it since.
 - A call isn't repeated after an error: it may have run. Do that only if it's safe, and in workflows call tools in a step.
 - For servers that users add, with the address and the key in a table: `AddedServer::new(&owner, &name, &url).key(&encrypted)`, where
   `owner` is whose server it is and `encrypted` an `Encrypted<String>`. It goes wherever a constant does; register `.mcp([])` if there
