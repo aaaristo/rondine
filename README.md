@@ -599,7 +599,7 @@ oidc("https://login.microsoftonline.com/<tenant>/v2.0").audience("<client ID of 
     .exchange(entra_on_behalf_of("<client ID of orders>", "ORDERS_CLIENT_SECRET").app("billing", "api://<client ID of billing>/.default"))
 ```
 
-- Set the client's password with `rondine secret set prod ORDERS_CLIENT_SECRET`.
+- Set the client's password with `rondine secret set prod ORDERS_CLIENT_SECRET`. On Azure and Cloudflare this needs the first `rondine up`.
 - Keycloak needs version 26.2, "Standard token exchange" turned on for the client of orders, and an audience mapper for billing there.
 - With Entra ID, `user.id()` is different in every app. Use `user.claim::<String>("oid")` to recognise a user in both.
 - `PreconditionFailed` means that the user has to sign in again.
@@ -1172,6 +1172,9 @@ App::new("desk").endpoints(endpoints![create_ticket, delete_ticket]).mcp_server(
 - `.mcp_server(McpEndpoint::new("/mcp").title("..").instructions(".."))` describes the whole server.
 - Every request needs a token for this app. A client without one learns where to sign in. If your sign-in service wants a scope for
   that, add it: `.sign_in(oidc("https://..").audience("desk").scopes(&["api://desk/access"]))`.
+- With Entra ID, add the address of the server, such as `https://desk.acme.com/mcp`, as another "Application ID URI" of the app
+  registration. Otherwise it refuses MCP clients with `AADSTS9010010`. Clients can't register themselves there: give them the client ID of
+  a registration.
 
 The [design](docs/design/mcp.md#the-app-as-a-server) has the details.
 
@@ -1214,7 +1217,8 @@ Env::new().var("EMAIL_RECEIPTS", "Acme <orders@acme.com>")
 
 Cloudflare's service is a beta, and needs its Workers Paid plan and a domain that uses its DNS.
 
-`rondine preview` says what a person has to do first, such as adding DNS records for the domain, or leaving the sandbox of Amazon SES. The
+`rondine preview` looks up the DNS records of the sender's domain, and the sandbox of Amazon SES, and says what a person still has to do. It
+never changes them. The
 [design](https://github.com/aaaristo/rondine/blob/main/docs/design/email.md) compares the providers.
 
 **Against sending twice:** neither provider takes an ID that would protect against it, and a handler can run more than once. If an email

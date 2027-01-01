@@ -333,26 +333,37 @@ impl Setting {
         let from = Address::parse(text).map_err(|e| format!("the sender's address is not valid: {e}. It has to be like `Acme <orders@acme.com>`"))?;
         Ok(Setting { from: Some(from) })
     }
+}
 
-    /// What a person does once before these emails arrive. Rondine can't see whether it is done. `region` is the target's.
-    pub fn to_do(&self, own: Option<&str>, region: &str) -> Vec<String> {
-        let Some(domain) = self.from.as_ref().map(Address::domain) else { return Vec::new() };
-        let by = Sender::of(own);
-        if by == Sender::Ses {
-            return vec![
-                format!("in Amazon SES in {region}, verify the domain `{domain}` or its parent, by creating the CNAME records it shows"),
-                format!("in Amazon SES in {region}, request production access: until then it only delivers to verified addresses, 200 emails a day"),
-            ];
-        }
-        let mut all = vec![
-            format!("in Cloudflare, onboard the domain `{domain}` under Email Service > Email Sending. It has to use Cloudflare's DNS"),
-            "in Cloudflare, have the Workers Paid plan: without it, only addresses that were verified in the account get emails".to_owned(),
+/// Something that a person does once before emails arrive.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToDo {
+    /// The DNS records of the sender's domain.
+    Domain,
+    /// Leaving the sandbox of Amazon SES.
+    Sandbox,
+    /// The plan of the Cloudflare account.
+    Plan,
+    /// The API token for Cloudflare.
+    Token,
+}
+
+/// What a person does once before emails from `domain` arrive, in general. `region` is the target's.
+pub fn to_do(by: Sender, domain: &str, region: &str) -> Vec<(ToDo, String)> {
+    if by == Sender::Ses {
+        return vec![
+            (ToDo::Domain, format!("in Amazon SES in {region}, verify the domain `{domain}` or its parent, by creating the CNAME records it shows")),
+            (ToDo::Sandbox, format!("in Amazon SES in {region}, request production access: until then it only delivers to verified addresses, 200 emails a day")),
         ];
-        if by.needs_key() {
-            all.push("in Cloudflare, create an API token with the permission Email Sending Edit for this account only: it is the mailer's key".to_owned());
-        }
-        all
     }
+    let mut all = vec![
+        (ToDo::Domain, format!("in Cloudflare, onboard the domain `{domain}` under Email Service > Email Sending. It has to use Cloudflare's DNS")),
+        (ToDo::Plan, "in Cloudflare, have the Workers Paid plan: without it, only addresses that were verified in the account get emails".to_owned()),
+    ];
+    if by.needs_key() {
+        all.push((ToDo::Token, "in Cloudflare, create an API token with the permission Email Sending Edit for this account only: it is the mailer's key".to_owned()));
+    }
+    all
 }
 
 /// Whether a mailer with this setting works without its key on a target of this provider.
@@ -478,7 +489,7 @@ mod tests {
         assert!(keyless("orders@acme.com", "aws") && keyless("orders@acme.com", "cloudflare") && keyless("orders@acme.com", "local") && keyless("local", "gcp"));
         assert!(!keyless("orders@acme.com", "gcp"));
         assert_eq!(senders(["A <b@acme.com>", "a@acme.com", "b@acme.com", "local"]), ["a@acme.com", "b@acme.com"]);
-        let steps = |p: &str| Setting::parse("orders@mail.acme.com").unwrap().to_do(own_service(p), "eu-west-1").join("\n");
+        let steps = |p: &str| to_do(by(p), "mail.acme.com", "eu-west-1").into_iter().map(|(_, step)| step + "\n").collect::<String>();
         assert!(steps("aws").contains("SES in eu-west-1, verify the domain `mail.acme.com`") && !steps("aws").contains("Cloudflare"));
         assert!(!steps("cloudflare").contains("API token") && steps("gcp").contains("API token"));
         assert!(is_account("0123456789abcdef0123456789abcdef") && !is_account("") && !is_account("0123456789abcdef0123456789abcde/"));
