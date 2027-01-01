@@ -113,3 +113,60 @@ async fn without_a_model() {
     assert_eq!((answer.text().unwrap().as_str(), turns.len()), ("The tool answered: order 7 is on its way", 3));
     assert_eq!(ctx.embed(STRONG, &["a"]).await.unwrap_err().kind(), ErrorKind::Internal);
 }
+
+/// A server on this computer, which a user of the app adds: only where the environment allows it.
+#[tokio::test]
+async fn a_server_on_this_computer() {
+    let public_only = Arc::new(Mutex::new(Vec::new()));
+    let build = |allow: bool| {
+        let (seen, play) = (public_only.clone(), server(desk()));
+        let handler = move |req: rondine::fetch::FetchRequest| {
+            seen.lock().unwrap().push(req.public_only);
+            play(req)
+        };
+        LocalRuntime::builder(app()).allow_local_servers(allow).fetch_handler(handler).build().unwrap()
+    };
+    let here = AddedServer::new("acme", "mine", "http://localhost:9000/mcp");
+    assert!(here.check().is_err());
+
+    let rt = build(false);
+    assert!(here.check_on(rt.ctx()).is_err());
+    assert_eq!(rt.ctx().mcp(&here).tools().await.unwrap_err().kind(), ErrorKind::Invalid);
+    assert!(public_only.lock().unwrap().is_empty());
+
+    let rt = build(true);
+    here.check_on(rt.ctx()).unwrap();
+    assert_eq!(rt.ctx().mcp(&here).tools().await.unwrap().len(), 3);
+    assert_eq!(std::mem::take(&mut *public_only.lock().unwrap()), [false]);
+    // all others stay as they were, this network included
+    let far = AddedServer::new("acme", "far", "https://desk.example/mcp");
+    assert_eq!(rt.ctx().mcp(&far).tools().await.unwrap().len(), 3);
+    assert_eq!(std::mem::take(&mut *public_only.lock().unwrap()), [true]);
+    for near in ["http://192.168.1.5/mcp", "https://10.0.0.1/mcp", "http://desk.example/mcp", "http://localhost.desk.example/mcp"] {
+        let near = AddedServer::new("acme", "near", near);
+        assert!(near.check_on(rt.ctx()).is_err() && rt.ctx().mcp(&near).tools().await.is_err());
+    }
+}
+
+/// With a clock of the test's own, trying again takes no time; otherwise this takes seconds.
+#[tokio::test]
+async fn a_test_does_not_wait_for_another_try() {
+    let asked = Arc::new(Mutex::new(Vec::new()));
+    let seen = asked.clone();
+    let rt = LocalRuntime::builder(app())
+        .secret("DESK_KEY", "k")
+        .secret("MODEL_KEY", "m")
+        .manual_clock(rondine::Timestamp::from_millis(1_800_000_000_000))
+        .fetch_handler(move |req| {
+            seen.lock().unwrap().push(req.url);
+            async { Err(Error::unavailable("nobody is there")) }
+        })
+        .build()
+        .unwrap();
+    let started = std::time::Instant::now();
+    assert_eq!(rt.ctx().model(STRONG).user("Hi").await.unwrap_err().kind(), ErrorKind::Unavailable);
+    assert_eq!(rt.ctx().mcp(DESK).tools().await.unwrap_err().kind(), ErrorKind::Unavailable);
+    let asked = asked.lock().unwrap();
+    assert!(asked.iter().filter(|u| u.contains("anthropic")).count() == 3 && asked.iter().filter(|u| u.contains("desk")).count() == 3, "{asked:?}");
+    assert!(started.elapsed() < std::time::Duration::from_secs(1), "{:?}", started.elapsed());
+}

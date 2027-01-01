@@ -406,7 +406,8 @@ with `.mcp([GITHUB])`, all in one call. `ctx.mcp(GITHUB).call("get_issue", json!
 - A call isn't repeated after an error: it may have run. Do that only if it's safe, and in workflows call tools in a step.
 - For servers that users add, with the address and the key in a table: `AddedServer::new(&owner, &name, &url).key(&encrypted)`, where
   `owner` is whose server it is and `encrypted` an `Encrypted<String>`. It goes wherever a constant does; register `.mcp([])` if there
-  are no constants. Call `.check()` when somebody enters one. Never build such a server with `ctx.fetch`.
+  are no constants. Call `.check_on(&ctx)` when somebody enters one. Never build such a server with `ctx.fetch`. Its address must be on the
+  public internet; for one on this computer, such as `http://localhost:9000/mcp`, the deploy crate says `local::target().allow_local_servers()`.
 - For a user: `ctx.mcp(CRM).on_behalf_of(&user).call(..)`, or `Server::from(CRM).on_behalf_of(&user)` in a toolbox. Only if the server
   trusts the app's own sign-in service, and the caller's `oidc(..).exchange(..)` has `.mcp("crm", "crm-api")`: ask for the audience. Not
   for an `AddedServer`. Never send a user's token or ID yourself.
@@ -469,7 +470,7 @@ Always take the ID from the `User`, never from the path or body, and check in th
 Every cloud environment needs `Env::sign_in(oidc("https://issuer").audience("shop-api"))` with the issuer and audience of the
 user's OpenID Connect service: ask for them, don't make them up. Local environments without it have test users: in tests
 `RawRequest::get("/me").bearer(&rt.test_token("ada"))`, or `rt.test_token_with("ada", json!({ "email": "a@example.com" }))`;
-with `rondine start`, `curl -X POST localhost:8700/_rondine/test-token -d '{"sub":"ada"}'`.
+with `rondine start`, `curl -X POST localhost:8700/_rondine/test-token -d '{"sub":"ada"}'`, which answers with the token as plain text.
 
 **Extractors:** `Ctx`, `Path`, `Query`, `Json`, `HeaderMap`, `LastEventId`, `RawRequest`, `User`, `Option<User>`.
 **Responses:** `Json`, `Created`, `NoContent`, `Redirect`, `Sse`, `RawResponse`.
@@ -494,6 +495,9 @@ start within 120 s.
 
 - **Filters, scans, joins, aggregates and full-text search.** Every query needs a partition key, on
   the table or on an index. Add an index for each access pattern; keep counts with `patch().add()`.
+  A small table that is always listed completely, such as members or settings, gets a partition key with a single value:
+  `#[derive(.., KeyPart)] #[serde(rename_all = "snake_case")] pub enum Every { Member }`, a field `every: Every`, and
+  `query(Member::partition(&Every::Member)).stream()`. That is fine for some thousand entries with few writes per second.
 - **Transactions across partitions or tables.** Use `batch` within one partition; otherwise use
   change handlers and queues with idempotent steps.
 - **Old values in change handlers.** You get the latest version, and quick intermediate versions can

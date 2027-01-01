@@ -158,6 +158,9 @@ fn one(p: &Project, d: &Value) {
                 println!("    extensions of {name}: {}", x.join(", "));
             }
         }
+        for s in crate::cloud::missing_locally(p, d, name) {
+            println!("    note: the secret `{s}` has no value on this computer; set it with `rondine secret set {name} {s}`");
+        }
         if let (Some(issuer), Some(audience)) = (e["sign_in"]["issuer"].as_str(), e["sign_in"]["audience"].as_str()) {
             println!("    sign-in: {issuer} for `{audience}`");
         }

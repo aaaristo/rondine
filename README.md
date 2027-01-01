@@ -524,8 +524,11 @@ Env::new().sign_in(oidc("https://issuer").audience("shop-api"))
 Without `.sign_in(..)`, a local environment has test users, and `rondine start` hands out their tokens:
 
 ```sh
-curl -X POST localhost:8700/_rondine/test-token -d '{"sub":"ada","email":"ada@example.com"}'
+TOKEN=$(curl -X POST localhost:8700/_rondine/test-token -d '{"sub":"ada","email":"ada@example.com"}')
+curl localhost:8700/my/notes -H "Authorization: Bearer $TOKEN"
 ```
+
+The answer is the token and nothing else, as plain text.
 
 In tests, use `RawRequest::get("/my/notes").bearer(&rt.test_token("ada"))`. Test users don't exist in the cloud. The
 details are in [`sign-in.md`](https://github.com/aaaristo/rondine/blob/main/docs/design/sign-in.md).
@@ -1205,6 +1208,11 @@ let (answer, turns) = ask.run(10, |call| tools.run(call)).await?;
   `ctx.mcp(AddedServer::new(&c.customer, &c.name, &c.url).key(&c.key))`, with the key in an
   [encrypted field](#encrypted-fields). Such an address must use HTTPS and be on the public internet, also after its name
   is resolved. On Cloudflare that last check isn't possible.
+  These requests go out directly, also if the system has a proxy, because a proxy would resolve the name itself.
+  To try a server on your own computer with `rondine start`, allow it for that environment with `local::target().allow_local_servers()`, and check what
+  somebody enters with `server.check_on(&ctx)`.
+- `rondine_mcp::prelude` has the types `AddedServer`, `McpServer`, `McpTool`, `Server`, `ToolAnswer` and `Toolbox`, and `rondine_models::prelude`
+  has `Answer`, `Effort`, `File`, `Model`, `Piece`, `Stop`, `Tool`, `ToolCall` and `Turn`. If your app has a type with such a name, import what you need one by one.
 - With more than 30 tools, the model gets two instead: `find_tools`, a search by words, and `call_tool`.
 - An environment can have another address: `Env::new().var("MCP_GITHUB", "https://..").secret("GITHUB_TOKEN")`.
 - What a server sends is untrusted. Rondine limits its size and removes hidden characters, but text can still contain

@@ -605,10 +605,12 @@ pub mod local {
         pub regions: u32,
         /// Port of the first region; the others use the next ports.
         pub port: u16,
+        #[serde(skip_serializing_if = "std::ops::Not::not")]
+        pub local_servers: bool,
     }
 
     pub fn target() -> LocalTarget {
-        LocalTarget { name: "local".to_owned(), regions: 1, port: 8700 }
+        LocalTarget { name: "local".to_owned(), regions: 1, port: 8700, local_servers: false }
     }
 
     impl LocalTarget {
@@ -618,6 +620,12 @@ pub mod local {
         }
         pub fn port(mut self, port: u16) -> Self {
             self.port = port;
+            self
+        }
+        /// Lets users of the app add MCP servers that run on this computer, such as `http://localhost:9000/mcp`, to try them while
+        /// you develop. Everywhere else an added server has to be on the public internet.
+        pub fn allow_local_servers(mut self) -> Self {
+            self.local_servers = true;
             self
         }
         pub fn name(mut self, name: &str) -> Self {

@@ -38,6 +38,7 @@ pub struct LocalPlatform {
     pub(crate) pieces: crate::pieces::LocalPieces,
     /// No OpenID Connect service is set up, so the one in [`crate::test_users`] is.
     pub(crate) test_users: bool,
+    pub(crate) local_servers: bool,
     /// The name of this app.
     pub(crate) app: String,
     /// Other apps running in this process (tests).
@@ -94,6 +95,15 @@ impl Platform for LocalPlatform {
     }
     fn sleep(&self, d: Duration) -> BoxFuture<'static, ()> {
         Box::pin(tokio::time::sleep(d))
+    }
+    fn pause(&self, d: Duration) -> BoxFuture<'static, ()> {
+        match self.clock {
+            Clock::System => self.sleep(d),
+            Clock::Manual(_) => Box::pin(tokio::task::yield_now()),
+        }
+    }
+    fn allows_localhost(&self) -> bool {
+        self.local_servers
     }
     fn var(&self, name: &str) -> Option<String> {
         self.vars

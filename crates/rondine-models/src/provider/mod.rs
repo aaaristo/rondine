@@ -292,7 +292,7 @@ async fn send(ctx: &Ctx, model: Model, setting: &Setting, path: &str, body: &Val
         let after = ctx.now().as_millis() - sent.as_millis();
         rondine::warn!(ctx, "asking the model again", attempt = attempt, after_ms = after, wait_ms = wait.as_millis() as u64, error = e.to_string());
         attempt += 1;
-        ctx.platform().sleep(wait).await;
+        ctx.platform().pause(wait).await;
     }
 }
 

@@ -64,6 +64,7 @@ pub struct LocalBuilder {
     vars: HashMap<String, String>,
     fetch_handler: Option<crate::platform::FetchHandler>,
     fetch_handlers_at: Vec<(String, crate::platform::FetchHandler)>,
+    local_servers: bool,
     emails_as_in: Option<&'static str>,
     called_apps: HashMap<String, LocalRuntime>,
     on_log: Option<crate::platform::LogHandler>,
@@ -90,6 +91,12 @@ impl LocalBuilder {
         Fut: std::future::Future<Output = Result<rondine::fetch::FetchResponse>> + Send + 'static,
     {
         self.fetch_handler = Some(Arc::new(move |req| Box::pin(handler(req))));
+        self
+    }
+    /// Lets users add MCP servers on this computer, which is refused otherwise: what `local::target().allow_local_servers()` does for
+    /// `rondine start`.
+    pub fn allow_local_servers(mut self, allow: bool) -> Self {
+        self.local_servers = allow;
         self
     }
     /// Like [`fetch_handler`](Self::fetch_handler), only for addresses that begin with `address`, such as `https://api.acme.com/`. So a test can
@@ -152,7 +159,8 @@ impl LocalBuilder {
         self.region = region.into();
         self
     }
-    /// Use a manual clock starting at `start`; move it with [`LocalRuntime::advance`].
+    /// Use a manual clock starting at `start`; move it with [`LocalRuntime::advance`]. Pauses before something is tried again take no time
+    /// then, such as those of `rondine-models` and `rondine-mcp`.
     pub fn manual_clock(mut self, start: Timestamp) -> Self {
         self.clock = Clock::manual(start);
         self
@@ -250,6 +258,7 @@ impl LocalBuilder {
             secrets: self.secrets,
             secrets_file: self.secrets_file,
             fetch_handler: self.fetch_handler,
+            local_servers: self.local_servers,
             app: self.app.name().to_owned(),
             called_apps: self.called_apps,
             on_log: self.on_log,
@@ -363,6 +372,7 @@ impl LocalRuntime {
             vars: HashMap::new(),
             fetch_handler: None,
             fetch_handlers_at: Vec::new(),
+            local_servers: false,
             emails_as_in: None,
             called_apps: HashMap::new(),
             on_log: None,

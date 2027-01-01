@@ -65,7 +65,13 @@ impl AddedServer {
 
     /// What is wrong with it, without sending anything: to tell whoever enters it. Every use checks it again.
     pub fn check(&self) -> Result<()> {
-        self.0.check()
+        self.0.check(false)
+    }
+
+    /// The same where the app runs now: with `local::target().allow_local_servers()`, `rondine start` also accepts a server on your
+    /// own computer, such as `http://localhost:9000/mcp`. In a cloud there is no difference.
+    pub fn check_on(&self, ctx: &Ctx) -> Result<()> {
+        self.0.check(self.0.is_here(ctx))
     }
 }
 
@@ -144,6 +150,11 @@ impl Spec {
         matches!(self.at, At::Added { .. })
     }
 
+    /// Whether a user added a server on this computer, and that is allowed.
+    pub fn is_here(&self, ctx: &Ctx) -> bool {
+        matches!(&self.at, At::Added { url, .. } if ctx.platform().allows_localhost() && public_address::is_localhost(url))
+    }
+
     /// The kind of an error in its settings. With a constant the app is wrong, and its users don't get to see it.
     pub fn fault(&self) -> ErrorKind {
         if self.is_added() { ErrorKind::Invalid } else { ErrorKind::Internal }
@@ -157,7 +168,7 @@ impl Spec {
                 Ok(url)
             }
             At::Added { url, .. } => {
-                self.check()?;
+                self.check(self.is_here(ctx))?;
                 Ok(url.clone())
             }
         }
@@ -198,13 +209,15 @@ impl Spec {
         self.key.as_ref().filter(|_| self.user.is_none()).and_then(|(h, _)| h.as_deref())
     }
 
-    pub fn check(&self) -> Result<()> {
+    pub fn check(&self, here: bool) -> Result<()> {
         check_parts(&self.name, self.key.as_ref().and_then(|(h, _)| h.as_deref()), self.timeout)?;
         if let At::Added { owner, url } = &self.at {
             if owner.is_empty() || owner.len() > 256 {
                 return Err(Error::invalid("the owner of an MCP server must have 1 to 256 characters"));
             }
-            public_address::check_url(url)?;
+            if !here {
+                public_address::check_url(url)?;
+            }
         }
         Ok(())
     }
