@@ -31,7 +31,7 @@ The account is required: every command checks that you are signed in to it.
 | `.suffix(s)` | Appended to generated resource names |
 | `.role_arn(arn)` | Run functions as this existing IAM role |
 | `.vpc(..)` | Run in an existing VPC |
-| `.keep_logs(30.days())` | How long CloudWatch keeps the logs; forever otherwise |
+| `.keep_logs(30.days())` | How long CloudWatch keeps the logs; 7 days otherwise |
 | `.secret_ref(name, secret)` | Use an existing Secrets Manager secret |
 | `.bind::<Bucket>(..)`, `.bind_table::<Entity>(..)` | Use an existing S3 bucket or DynamoDB table |
 

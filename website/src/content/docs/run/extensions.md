@@ -7,18 +7,18 @@ When an app needs something Rondine doesn't set up, add it yourself in the deplo
 extension is part of `rondine preview`, `up` and `down`:
 
 ```rust
-impl Extension for LogRetention {
-    fn name(&self) -> &str { "log-retention" }
+impl Extension for ErrorAlarm {
+    fn name(&self) -> &str { "error-alarm" }
     fn plan(&self, cx: &ExtensionCtx) -> ExtensionResult<Vec<Step>> { /* what would change */ }
     fn apply(&self, cx: &ExtensionCtx) -> ExtensionResult<()> { /* create or update it */ }
     fn down(&self, cx: &ExtensionCtx, delete_data: bool) -> ExtensionResult<()> { /* remove it */ }
 }
 
-aws::target("aws").account("..").region("eu-north-1").extension(LogRetention::days(30))
+aws::target("aws").account("..").region("eu-north-1").extension(ErrorAlarm::over(5))
 ```
 
 `cx` knows the real names (`cx.table::<Order>()?`, `cx.function()?`) and runs `aws`, `az` or `gcloud`
-for the right account and region: `cx.cloud(&["logs", "describe-log-groups"])?`. `fn vars` gives the
+for the right account and region: `cx.cloud(&["cloudwatch", "describe-alarms"])?`. `fn vars` gives the
 app values it reads with `ctx.var(..)`. The complete example is in
 [`extensions.rs`](https://github.com/aaaristo/rondine/blob/main/examples/orders-deploy/src/extensions.rs).
 

@@ -108,7 +108,9 @@ target account and applies only the differences.
 rondine down test       # removes the deployment; data is kept
 ```
 
-With `--delete-data` it also deletes tables, buckets, queues and secrets, with everything in them.
+With `--delete-data` it also deletes tables, buckets, queues and secrets, with everything in them, also those that only
+an earlier version of the app declared. It names these before it asks. On Cloudflare, and for collections in a Firestore
+database that apps share, it only lists them, because a name alone doesn't prove whose data it is.
 
 ## Next
 

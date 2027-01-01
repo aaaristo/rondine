@@ -30,7 +30,7 @@ The subscription is required. Each app, environment and target has a resource gr
 | `.resource_group(name)` | The name of the resource group |
 | `.app_registration(name)` | Protect a [private app](/build/calling-apps/) with Entra ID instead of function keys |
 | `.application_insights(id)`, `.no_logs()` | Where logs go |
-| `.keep_logs(30.days())` | 4 to 730 days; 90 otherwise |
+| `.keep_logs(30.days())` | How long logs are kept, 4 to 730 days; 7 otherwise |
 | `.network(..)` | Use an existing subnet, and private endpoints |
 | `.identity(..)` | Use an existing user-assigned managed identity |
 | `.secret_ref(name, secret)` | Use an existing Key Vault secret |

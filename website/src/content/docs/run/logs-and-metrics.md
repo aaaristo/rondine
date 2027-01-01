@@ -41,8 +41,8 @@ sends them to one you already have, and `.no_logs()` keeps none.
 
 | | Logs are kept | Change it with |
 |---|---|---|
-| AWS | forever | `aws::target("aws").keep_logs(30.days())` |
-| Azure | 90 days | `azure::target("azure-eu").keep_logs(30.days())` |
+| AWS | 7 days | `aws::target("aws").keep_logs(30.days())` |
+| Azure | 7 days | `azure::target("azure-eu").keep_logs(30.days())` |
 | Google Cloud | 30 days | the `_Default` log bucket, for the whole project |
 | Cloudflare | up to 7 days | |
 
