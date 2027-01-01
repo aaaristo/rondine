@@ -30,12 +30,18 @@ let (answer, turns) = ask.run(10, |call| tools.run(call)).await?;
   `ctx.mcp(AddedServer::new(&c.customer, &c.name, &c.url).key(&c.key))`, with the key in an
   [encrypted field](/build/tables/#encrypted-fields). Such an address must use HTTPS and be on the public internet, also after its name
   is resolved. On Cloudflare that last check isn't possible.
+  These requests go out directly, also if the system has a proxy, because a proxy would resolve the name itself.
+  To try a server on your own computer with `rondine start`, allow it for that environment with `local::target().allow_local_servers()`, and check what
+  somebody enters with `server.check_on(&ctx)`.
 - With more than 30 tools, the model gets two instead: `find_tools`, a search by words, and `call_tool`.
 - An environment can have another address: `Env::new().var("MCP_GITHUB", "https://..").secret("GITHUB_TOKEN")`.
 - What a server sends is untrusted. Rondine limits its size and removes hidden characters, but text can still contain
   instructions for the model. Give a model only the tools it needs with `keep`, and ask a person before a tool changes
   something: `tools.wanted(&call)` says which one a call is for.
 - A call is never repeated on its own, because only you know whether that is safe.
+- In tests, play the server with `rondine_mcp::testing`:
+  `.fetch_handler_at("https://desk.example/mcp", server([tool("get_ticket", |input| Ok(json!({ "id": input["id"] })))]))`. An `Err` is a
+  tool that ran and failed. It works next to a fake [model](/connect/models/).
 
 ## MCP for a user
 

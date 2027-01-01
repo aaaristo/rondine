@@ -46,6 +46,35 @@ Cloudflare's documentation, and with embedding models.
 These models only work on their own cloud, so give your local environment another one. In an environment with
 several clouds, a target can have its own: `aws::target("aws-eu").var("MODEL_ASSISTANT", "bedrock:<model>")`.
 
+## A list of models
+
+If whoever deploys the app should decide how many models there are, declare a list instead. The environment fills it:
+
+```rust
+const TEAM: ModelList = ModelList::new("team", "strong = anthropic:claude-opus-5-6").key("MODEL_KEY");
+
+App::new("helper").model_list(TEAM)
+
+// the environment
+Env::new()
+    .var("MODELS_TEAM", "strong = bedrock:eu.anthropic.claude-opus-5-5, open = openai:<model>@https://openrouter.ai/api/v1 (OPENROUTER_KEY)")
+    .secret("OPENROUTER_KEY")
+
+// in a handler
+let all = ctx.models(TEAM).list().await?;                 // to choose from: `name()`, and `is()` for what it is now
+let chosen = ctx.models(TEAM).get(&role.model).await?;    // by a name that you stored
+let answer = ctx.model(chosen).user(&text).await?;
+```
+
+- There are commas or line breaks between the models. Each has the settings from above, with a name in front. Without a name, it is called like its
+  setting. A target can have a list of its own.
+- In parentheses is the secret with its key, if it isn't the one that the app declared. Only the environment provides it: the app's code doesn't change.
+- `rondine up` allows the app to use each listed model of the cloud, and no other.
+- If a later deployment takes a model out of the list, `get` is a `NotFound` for its name. Only you know what is right then: take another one,
+  or ask somebody to choose again. The same name can stand for another model after a deployment.
+
+## What a question can have
+
 - `.stream()` gives the answer while the model writes it; `examples/chat` sends it on to the browser. When the
   reader goes away, the request to the model ends too.
 - `.schema(json_schema)` and `answer.json::<T>()` for answers with a fixed structure.
@@ -56,7 +85,28 @@ several clouds, a target can have its own: `aws::target("aws-eu").var("MODEL_ASS
   neither. On Bedrock only Claude gets PDFs.
 - `ctx.embed(MODEL, &texts)` gives one vector for each text. Vectors of different models can't be compared,
   so a cloud's own embedding model isn't portable: on another cloud you would have to compute all vectors again.
-- In tests, `testing::answers([Say::text("Hello!")])` answers instead of a model.
+- Without a key, while you develop: `.var("MODEL_ASSISTANT", "fake:any")` on a local environment repeats the question, gives the
+  smallest JSON that fits a schema, and calls a tool for a line such as `/find_order {"id": 7}` in the question.
+
+## In tests
+
+`testing::model` answers instead of a model. It sees the question, so the order doesn't matter when several agents ask:
+
+```rust
+use rondine_models::testing::{self, Say};
+
+LocalRuntime::builder(app())
+    .secret("MODEL_KEY", "test")
+    .fetch_handler(testing::model(|q| match q.results().next() {
+        Some(found) => Say::text(format!("It is {found}.")).usage(900, 50),   // tokens, if your app has a limit
+        None => Say::tool("find_order", json!({ "id": 7 })),
+    }))
+```
+
+`q` has the model's name, the system prompt, the whole conversation, the tools and the schema. `testing::answers([..])` is shorter if the order is
+known. To play other services as well, add `.fetch_handler_at("https://api.acme.com/", |req| ..)` for each address.
+
+## Time and tokens
 
 An answer may take up to 14 minutes, but a handler has its own [limit](/look-up/limits/): stream it, give the
 endpoint a `timeout`, or ask in a message handler or a workflow step. How many tokens each answer took is in

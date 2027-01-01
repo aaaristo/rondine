@@ -30,8 +30,11 @@ Env::new().sign_in(oidc("https://issuer").audience("shop-api"))
 Without `.sign_in(..)`, a local environment has test users, and `rondine start` hands out their tokens:
 
 ```sh
-curl -X POST localhost:8700/_rondine/test-token -d '{"sub":"ada","email":"ada@example.com"}'
+TOKEN=$(curl -X POST localhost:8700/_rondine/test-token -d '{"sub":"ada","email":"ada@example.com"}')
+curl localhost:8700/my/notes -H "Authorization: Bearer $TOKEN"
 ```
+
+The answer is the token and nothing else, as plain text.
 
 In tests, use `RawRequest::get("/my/notes").bearer(&rt.test_token("ada"))`. Test users don't exist in the cloud. The
 details are in [`sign-in.md`](https://github.com/aaaristo/rondine/blob/main/docs/design/sign-in.md).

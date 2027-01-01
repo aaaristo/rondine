@@ -66,7 +66,9 @@ async fn stale_tasks_are_closed() {
 | Long jobs | `rt.drain_jobs().await?`, `rt.kill_jobs()` |
 | Fan-out | `.on_piece(..)`, `.pieces_at_once(10)` |
 | Emails | `rt.emails()?` |
-| Models | `testing::answers([Say::text("Hello!")])` |
+| Models | `.fetch_handler(rondine_models::testing::model(\|q\| Say::text("Hello!")))` |
+| MCP servers | `.fetch_handler_at("https://desk.example/mcp", rondine_mcp::testing::server([tool("get_ticket", ..)]))` |
+| Other services | `.fetch_handler_at("https://api.acme.com/", \|req\| ..)` for each address |
 
 `rondine start --chaos` adds duplicate and delayed deliveries to a local run.
 
