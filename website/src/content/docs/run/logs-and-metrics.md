@@ -43,7 +43,7 @@ sends them to one you already have, and `.no_logs()` keeps none.
 |---|---|---|
 | AWS | 7 days | `aws::target("aws").keep_logs(30.days())` |
 | Azure | 7 days | `azure::target("azure-eu").keep_logs(30.days())` |
-| Google Cloud | 30 days | the `_Default` log bucket, for the whole project |
+| Google Cloud | 7 days, all logs of the project | `gcp::target("gcp").keep_logs(30.days())` |
 | Cloudflare | up to 7 days | |
 
 `rondine down` leaves the logs on AWS and Azure; `--delete-data` deletes them too.

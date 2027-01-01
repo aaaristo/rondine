@@ -23,7 +23,7 @@ The app code is the same on every cloud. These are the differences you can notic
 | | AWS | Azure | Google Cloud | Cloudflare |
 |---|---|---|---|---|
 | Memory | 128 to 10240 MB | 512, 2048 or 4096 MB | 512 to 32768 MB | always 128 MB |
-| Logs are kept | 7 days | 7 days | 30 days | up to 7 days |
+| Logs are kept | 7 days | 7 days | 7 days | up to 7 days |
 | Backups of tables | 1 to 35 days | 7 or 30 days | 7 days | history of up to 30 days |
 | Restore | into a copy | into a copy | into a copy | in place, with `rollback` |
 | Email sent by | Amazon SES | Cloudflare | Cloudflare | Cloudflare |

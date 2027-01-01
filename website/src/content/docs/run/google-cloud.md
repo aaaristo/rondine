@@ -33,6 +33,7 @@ The project is required.
 | `.service_account(email)` | Use this service account |
 | `.cpu_idle(false)` | Bill instances for as long as they run |
 | `.startup_cpu_boost(false)` | No extra CPU while instances start |
+| `.keep_logs(30.days())` | How long the project keeps its logs, also those of other programs; 7 days otherwise |
 | `.secret_ref(name, secret)` | Use an existing Secret Manager secret |
 | `.bind::<Bucket>(..)` | Use an existing Cloud Storage bucket |
 
