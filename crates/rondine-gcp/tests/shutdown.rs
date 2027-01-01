@@ -53,6 +53,9 @@ struct Program(Child, u16);
 
 impl Program {
     fn start() -> Self {
+        // a program that another test starts meanwhile would hold this port for a moment, and answer in place of ours
+        static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let starting = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
         let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
         let child = Command::new(std::env::current_exe().unwrap())
             .args(["--exact", "program", "--nocapture"])
@@ -61,6 +64,7 @@ impl Program {
             .env("TOKIO_WORKER_THREADS", "1")
             .spawn()
             .unwrap();
+        drop(starting);
         let program = Program(child, port);
         for _ in 0..500 {
             if std::net::TcpStream::connect(("127.0.0.1", port)).is_ok() {

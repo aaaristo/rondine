@@ -425,6 +425,9 @@ mod process {
 
     impl Program {
         fn start(name: &str) -> Self {
+            // a program that another test starts meanwhile would hold this port for a moment, and answer in place of ours
+            static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
+            let starting = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
             let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
             let dir = Folder::new(name);
             let child = Command::new(std::env::current_exe().unwrap())
@@ -433,6 +436,7 @@ mod process {
                 .env("RONDINE_DATA_DIR", &dir.0)
                 .spawn()
                 .unwrap();
+            drop(starting);
             let program = Program(child, port, dir);
             for _ in 0..500 {
                 if std::net::TcpStream::connect(("127.0.0.1", port)).is_ok() {
