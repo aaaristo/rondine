@@ -69,12 +69,28 @@ const ORIGIN: &str = "https://rondine.example.com";
 /// With what servers and proxies like to change.
 const KEY: &str = "a folder/b+c%20ü.txt";
 
-/// Tries everything in a new bucket named `name`, and deletes it again. For each need, says what is wrong. Fails if the bucket
-/// can't be created or deleted.
-pub async fn check(client: &Client, name: &str) -> Result<Vec<(Need, std::result::Result<(), String>)>> {
+/// What [`check`] found.
+#[derive(Debug)]
+pub struct Found {
+    /// What is wrong, for each need.
+    pub needs: Vec<(Need, std::result::Result<(), String>)>,
+    /// The bucket it couldn't delete again, and why.
+    pub left: Option<(String, Error)>,
+}
+
+/// Tries everything in a new bucket, and deletes it again. Its name starts with `prefix`, which has up to 50 characters. Fails
+/// if the bucket can't be created.
+pub async fn check(client: &Client, prefix: &str) -> Result<Found> {
+    let mut b = [0u8; 6];
+    getrandom::getrandom(&mut b).map_err(|e| Error::internal(e.to_string()))?;
+    let name = &format!("{prefix}-{}", b.iter().map(|x| format!("{x:02x}")).collect::<String>());
     buckets::create(client, name).await?;
     let store = S3BlobStore::new(client.clone(), Arc::new(HashMap::from([(name.to_owned(), name.to_owned())])));
-    let mut out = Vec::new();
+    // some servers let their owner create a bucket that exists
+    if !store.list(name, "", None, 1).await?.items.is_empty() {
+        return Err(Error::conflict(format!("the bucket `{name}` exists already")));
+    }
+    let mut needs = Vec::new();
     for need in Need::ALL {
         let tried = match need {
             Need::Links => links(&store, name).await,
@@ -83,10 +99,12 @@ pub async fn check(client: &Client, name: &str) -> Result<Vec<(Need, std::result
             Need::UploadsExpire => uploads_expire(client, name).await,
             Need::Backups => backups(client, &store, name).await,
         };
-        out.push((need, tried.map_err(|e| e.message().to_owned())));
+        needs.push((need, tried.map_err(|e| e.message().to_owned())));
     }
-    buckets::delete(client, name).await?;
-    Ok(out)
+    // an upload that failed halfway; if this fails, deleting the bucket says so
+    let _ = store.abort_started_before(name, None).await;
+    let left = buckets::delete(client, name).await.err().map(|e| (name.to_owned(), e));
+    Ok(Found { needs, left })
 }
 
 fn ensure(ok: bool, why: impl FnOnce() -> String) -> Result<()> {

@@ -3944,7 +3944,7 @@ dependencies = [
 
 [[package]]
 name = "rondine-s3"
-version = "0.0.15"
+version = "0.0.16"
 dependencies = [
  "async-trait",
  "aws-sdk-s3",

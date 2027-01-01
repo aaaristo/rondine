@@ -75,7 +75,7 @@ Outside AWS, both `request_checksum_calculation` and `response_checksum_validati
 SDK's default checksums are refused by some compatible stores.
 
 "S3-compatible" varies, so `rondine preview` tests the storage instead of trusting a list of providers
-(`rondine_s3::check`). It does so in a new bucket, which it deletes again: the test changes the settings of the bucket
+(`rondine_s3::check`). It does so in a new bucket with a random name, which it deletes again: the test changes the settings of the bucket
 and leaves files there, and before the first `up` the app's own buckets don't exist. So the key must be allowed to
 create buckets.
 

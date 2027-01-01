@@ -171,7 +171,12 @@ pub async fn empty_versions(s3: &Client, name: &str) -> Result<()> {
     use aws_sdk_s3::types::{Delete, ObjectIdentifier};
     let mut seen = BTreeSet::new();
     loop {
-        let page = s3.list_object_versions().bucket(name).send().await.map_err(err("ListObjectVersions"))?;
+        let page = match s3.list_object_versions().bucket(name).send().await {
+            Ok(page) => page,
+            // a server that keeps no versions
+            Err(e) if e.code() == Some("NotImplemented") || e.raw_response().is_some_and(|r| matches!(r.status().as_u16(), 405 | 501)) => return Ok(()),
+            Err(e) => return Err(err("ListObjectVersions")(e)),
+        };
         let versions = page.versions().iter().map(|v| (v.key(), v.version_id()));
         let markers = page.delete_markers().iter().map(|v| (v.key(), v.version_id()));
         let mut ids = Vec::new();
