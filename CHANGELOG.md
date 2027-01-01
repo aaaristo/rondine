@@ -4,6 +4,34 @@ All notable changes to this project are documented in this file. All crates shar
 
 ## [Unreleased]
 
+## [0.0.17](https://github.com/aaaristo/rondine/compare/v0.0.16...v0.0.17) - 2027-01-01
+
+### Added
+
+- several apps in one project: `rondine_deploy::run(Project::new().app(shop::app()).app(billing::app().private()), environments())`. `rondine start` runs all of them, and `rondine up` deploys all of them, called apps first. Apps can call each other in a circle, a failed `up` continues where it stopped, and `--app` limits a command to one app. On Google Cloud, each new app of such a project gets its own Firestore database, because access can't be limited to single tables there; `.shared_database()` keeps an app in `(default)`, the only one with a free quota. Tested on real accounts on all four clouds ([#59](https://github.com/aaaristo/rondine/pull/59))
+- default values of variables for single clouds: `.var_or("GROUP_MB", "300").var_on(Cloud::Cloudflare, "GROUP_MB", "32")`, for apps that others deploy too. `rondine describe` shows which value a target gets, and why. Not yet tested on real accounts ([#62](https://github.com/aaaristo/rondine/pull/62))
+- calling another app on behalf of a user: `ctx.app("billing").on_behalf_of(&user).post("/invoices")`. The called app takes a `User` as usual, and has to be `.private()`. The user's own token is never forwarded: the sign-in service exchanges it, with `token_exchange(..)` (RFC 8693) or `entra_on_behalf_of(..)` (Entra ID). Tested on real accounts on all four clouds with Entra ID ([#51](https://github.com/aaaristo/rondine/pull/51))
+- *(mcp)* an app as an MCP server: `#[endpoint(.., mcp)]` makes an endpoint a tool, and `App::mcp_server("/mcp")` serves them, with sign-in. Tested on real accounts on all four clouds, and with Claude Code ([#56](https://github.com/aaaristo/rondine/pull/56))
+- *(mcp)* calling an MCP server on behalf of a user: `ctx.mcp(CRM).on_behalf_of(&user)`, also in a toolbox ([#55](https://github.com/aaaristo/rondine/pull/55))
+- *(mcp)* servers that are added while the app runs, for example by a customer: `AddedServer::new(owner, name, url).key(..)`. Their addresses have to be on the public internet ([#50](https://github.com/aaaristo/rondine/pull/50))
+- `ctx.fetch(..).public_only()` refuses private and local addresses, for addresses that come from users, such as webhooks. On Cloudflare only the address itself is checked, not what its name leads to ([#50](https://github.com/aaaristo/rondine/pull/50))
+- graceful shutdown in the local runtime and on Google Cloud: running requests and handlers finish, for up to 6 seconds on Cloud Run, and event streams close between two events, so that clients continue elsewhere ([#49](https://github.com/aaaristo/rondine/pull/49))
+- *(cli)* `rondine preview` and `up` look up the DNS records for email and the sandbox of Amazon SES, and show what is missing, with the record to add ([#58](https://github.com/aaaristo/rondine/pull/58))
+
+### Changed
+
+- **breaking:** structs of the manifest, the sign-in settings and `FetchRequest` have new fields, and `RecordState` has the new variant `Recommended`. Code that only uses the builder methods doesn't notice
+- **breaking:** *(mcp)* `Client::server()` is now `Client::name()` ([#50](https://github.com/aaaristo/rondine/pull/50))
+- the deploy protocol is now 8, 9 for projects with several apps, and 10 for apps with `var_on`: update the `rondine` command together with `rondine-deploy`
+
+### Fixed
+
+- *(aws)* a deployment that takes longer than 15 minutes no longer ends with "Missing Region" when you signed in with `aws login` ([#60](https://github.com/aaaristo/rondine/pull/60))
+- *(gcp)* a long deployment no longer ends with "not signed in to Google Cloud" when gcloud's stored token runs out ([#61](https://github.com/aaaristo/rondine/pull/61))
+- *(gcp)* `rondine up` right after `rondine down --delete-data` waits until Firestore releases the name of the deleted database, instead of failing. Apps with queues or calls to other apps still need another environment name for about 7 days, because Google Cloud keeps the names of deleted tasks queues that long ([#64](https://github.com/aaaristo/rondine/pull/64))
+- *(cloudflare)* an app can call another Worker of the same account by its address, for example an MCP server; before, it got a 404 ([#60](https://github.com/aaaristo/rondine/pull/60))
+- with `RONDINE_LOG_PAYLOADS_UNTIL`, an answer that repeats the credentials of its request no longer puts them into the log ([#55](https://github.com/aaaristo/rondine/pull/55))
+
 ## [0.0.16](https://github.com/aaaristo/rondine/compare/v0.0.15...v0.0.16) - 2027-01-01
 
 ### Added

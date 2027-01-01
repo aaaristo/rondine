@@ -21,9 +21,12 @@ Other types: `perf`, `refactor`, `docs`, `test`, `build`, `ci`, `chore`, `revert
    changelog, if there is something to release: a `feat`, `fix`, `perf`, `revert` or breaking change.
    Edit the changelog there if you like.
 2. Merge it when you want to release. `.github/workflows/release.yml` sees a version without a tag and
-   runs the whole CI, including the four conformance suites.
+   runs the whole CI, including the four conformance suites, and builds the `rondine` command for macOS, Linux and Windows
+   (`binaries.yml`).
 3. Approve the `crates-io` deployment when GitHub asks. The crates are published, then the tag and the
-   GitHub release are created.
+   GitHub release are created, with the programs, their checksums and `scripts/install.sh`.
+
+An older run that still waits for approval holds up the next one. `gh run list --status waiting` shows it; cancel it.
 
 If publishing stops halfway, re-run the failed job: versions already published are skipped. A published
 version can't be deleted or replaced, only yanked.
