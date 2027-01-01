@@ -1,7 +1,7 @@
 # Design: services, and `rondine add` later
 
 **Status:** proposal of 2027-01-01, nothing is built. It builds on [several apps in one project](several-apps.md), which has to be
-merged first. "To decide" marks what is open.
+merged first.
 
 ## Summary
 
@@ -51,14 +51,17 @@ The project sets them like those of its own apps:
 A service should work without any setting. That needs defaults that differ per kind of target, because limits differ: Gheppio
 uses groups of 300 MB on AWS and 32 MB on Cloudflare, and sets that in its own deploy crate today.
 
-**To decide:** how an app declares such a default, so that whoever adds the service doesn't have to know it. Proposal:
+**Decided: the service declares its own defaults,** in its app, so that whoever adds it doesn't have to know them:
 
 ```rust
 App::new("gheppio").var_or("GHEPPIO_GROUP_MB", "300").var_on(Cloud::Cloudflare, "GHEPPIO_GROUP_MB", "32")
 ```
 
-It is the first place where an app crate names a cloud. The alternative is a function of the service that the deploy crate
-calls, such as `gheppio::service()`, which returns the app with `.on_target(..)` settings; that needs `rondine-deploy` in the service.
+- It is the only place where an app crate names a cloud. That is meant for services: their author carries this knowledge, so
+  that nobody else has to. An ordinary app keeps such differences in its deploy crate.
+- The order, narrowest last: `var_or`, then `var_on` for the target's cloud, then what the project sets with `.set_var(..)`.
+- `describe` shows where a value comes from. The local runtime uses the plain default.
+- The exact names are open: `Cloud` and `var_on` are a sketch.
 
 ## Versions
 
@@ -84,7 +87,7 @@ Not covered: the protocol between the `rondine` command and the deploy crate. It
 ## Build order
 
 1. Several apps in one project.
-2. Defaults per kind of target, as decided above.
+2. Defaults per cloud that an app declares.
 3. Gheppio follows the convention. An example project uses it, with a test that searches through both apps on the local runtime.
 4. A page in the documentation: what a service is, how to add one, how to write one.
 5. Version `0.1.0` with the compatibility check.
