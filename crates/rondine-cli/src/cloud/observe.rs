@@ -1,12 +1,13 @@
 //! What a deployed app does: `rondine status`, `logs`, `metrics` and `workflows`.
 
 use super::env::Env;
-use super::now;
+use super::{now, AppCtx};
 use super::plan::confirm;
 use super::release::Manifests;
 use super::target::target_ctx;
 use crate::logs;
 use crate::metrics;
+use crate::solution::list;
 use serde_json::Value;
 
 pub(super) fn status(rt: &tokio::runtime::Runtime, app: &str, env: &Env<'_>) -> Result<(), String> {
@@ -30,6 +31,31 @@ pub(super) fn status(rt: &tokio::runtime::Runtime, app: &str, env: &Env<'_>) -> 
         }
         Ok(())
     })
+}
+
+/// A list shows the runs of every app that has such runs; anything else is about one run, and so about one app.
+pub(super) fn operate_all(rt: &tokio::runtime::Runtime, apps: &[AppCtx<'_>], asked: &dyn super::Asks) -> Result<(), String> {
+    if let [only] = apps {
+        return operate(rt, &only.m.name, &only.env, asked);
+    }
+    let has = |a: &&AppCtx<'_>| a.manifest["schedules"].as_array().is_some_and(|s| s.iter().any(|s| s["name"] == asked.schedule()));
+    let with: Vec<&AppCtx<'_>> = apps.iter().filter(has).collect();
+    match &with[..] {
+        [] => Err("no app of this project has such runs".to_owned()),
+        [one] => operate(rt, &one.m.name, &one.env, asked),
+        _ if !asked.is_list() => Err(format!("a run belongs to one app; choose {} with `--app`", list(with.iter().map(|a| a.m.name.as_str())))),
+        _ => {
+            let mut failed = Vec::new();
+            for a in &with {
+                a.heading();
+                if let Err(e) = operate(rt, &a.m.name, &a.env, asked) {
+                    println!("  {e}");
+                    failed.push(a.m.name.as_str());
+                }
+            }
+            if failed.is_empty() { Ok(()) } else { Err(format!("cannot read the runs of {}", list(failed))) }
+        }
+    }
 }
 
 pub(super) fn operate(rt: &tokio::runtime::Runtime, app: &str, env: &Env<'_>, asked: &dyn super::Asks) -> Result<(), String> {
@@ -115,40 +141,43 @@ pub(super) fn metrics(rt: &tokio::runtime::Runtime, manifest: &Value, app: &str,
     })
 }
 
-pub(super) fn logs(rt: &tokio::runtime::Runtime, app: &str, env: &Env<'_>, o: logs::Options) -> Result<(), String> {
+pub(super) fn logs(rt: &tokio::runtime::Runtime, apps: &[AppCtx<'_>], o: logs::Options) -> Result<(), String> {
     let level = o.level.as_deref().map(logs::parse_level).transpose()?;
     let trace = o.trace.as_deref().map(logs::parse_trace).transpose()?;
     let start = now() - logs::parse_since(&o.since)?;
     rt.block_on(async {
         let mut targets = Vec::new();
-        for t in &env.targets {
-            let t = target_ctx(app, env, t, None).await?;
+        let wide = apps.iter().map(|a| a.m.name.len()).max().unwrap_or(0);
+        for (a, t) in apps.iter().flat_map(|a| a.env.targets.iter().map(move |t| (a, t))) {
+            let t = target_ctx(&a.m.name, &a.env, t, None).await?;
+            // the first column of every line
+            let name = if a.several { format!("{:<wide$}  {}", a.m.name, t.target()) } else { t.target().to_owned() };
             if t.keeps_logs() {
-                targets.push(t);
+                targets.push((name, t));
             } else {
-                eprintln!("{}: logs are turned off (`.no_logs()`)", t.target());
+                eprintln!("{name}: logs are turned off (`.no_logs()`)");
             }
         }
         if targets.is_empty() {
             return Err("no target of this environment keeps logs".to_owned());
         }
-        let width = targets.iter().map(|t| t.target().len()).max().unwrap_or(0);
+        let width = targets.iter().map(|(name, _)| name.len()).max().unwrap_or(0);
         let (mut printer, mut since, mut first) = (logs::Printer::default(), start, true);
         let look = async {
             loop {
                 let (mut lines, mut failed) = (Vec::new(), 0);
                 let at = now();
-                for t in &targets {
+                for (name, t) in &targets {
                     match t.logs(&rondine::log::Query { since, trace: trace.clone() }, at).await {
                         Ok(found) => {
                             if found.len() >= rondine::log::MAX_STORED {
-                                eprintln!("{}: only {} lines are shown; use a shorter --since or --trace", t.target(), found.len());
+                                eprintln!("{}: only {} lines are shown; use a shorter --since or --trace", name, found.len());
                             }
-                            lines.extend(found.into_iter().map(|l| (t.target().to_owned(), l)));
+                            lines.extend(found.into_iter().map(|l| (name.clone(), l)));
                         }
                         // one cloud's trouble doesn't hide the lines of the others
                         Err(e) => {
-                            eprintln!("{}: {e}", t.target());
+                            eprintln!("{name}: {e}");
                             failed += 1;
                         }
                     }

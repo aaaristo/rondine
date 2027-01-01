@@ -1,11 +1,11 @@
 //! Builds, saved releases, and whether one fits an environment.
 
-use super::env::{select, target_var, Env, Provider};
+use super::env::{only_env, select, target_var, Env, Provider};
 use super::secrets::without_unneeded_keys;
-use super::{s, Selection};
-use crate::describe::describe;
+use super::s;
 use crate::project::Project;
 use crate::release::{self, Files, Release};
+use crate::solution::{self, Member};
 use rondine::assets::AssetSet;
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
@@ -21,8 +21,23 @@ pub(super) struct Built {
     pub(super) assets: Option<Arc<AssetSet>>,
 }
 
-/// Compiles the app once for each provider and saves the result as a release.
-pub(super) fn build_release(p: &Project, d: &Value, providers: &BTreeSet<Provider>) -> Result<Release, String> {
+/// Compiles the apps and saves the result as one release: an app alone as today, several as a project's. Returns its id.
+pub(super) fn build_releases(p: &Project, apps: &[(&Member, BTreeSet<Provider>)]) -> Result<(String, std::path::PathBuf), String> {
+    let mut built = Vec::new();
+    for (m, providers) in apps {
+        built.push(compile(&m.p, &m.d, providers)?);
+    }
+    let store = release::store(&p.root);
+    let (id, dir) = match &built[..] {
+        [one] => (one.id.clone(), one.save(&store)?),
+        several => release::save_project(&store, several)?,
+    };
+    println!("rondine: release {id} saved in {}", dir.display());
+    Ok((id, dir))
+}
+
+/// Compiles an app once for each provider.
+fn compile(p: &Project, d: &Value, providers: &BTreeSet<Provider>) -> Result<Release, String> {
     // first, because a missing folder should not cost a build
     let web = d["assets"].as_str().map(|dir| crate::assets::read(&p.root, dir)).transpose()?;
     let mut out = BTreeMap::new();
@@ -43,10 +58,7 @@ pub(super) fn build_release(p: &Project, d: &Value, providers: &BTreeSet<Provide
     if let Some(files) = web {
         out.insert(crate::assets::PROVIDER.to_owned(), files);
     }
-    let release = Release::new(d["manifest"].clone(), out);
-    let dir = release.save(&release::store(&p.root))?;
-    println!("rondine: release {} saved in {}", release.id, dir.display());
-    Ok(release)
+    Ok(Release::new(d["manifest"].clone(), out))
 }
 
 /// The executable's file name inside a release.
@@ -105,21 +117,26 @@ pub(super) fn check_release(release: &Release, app: &str, env: &Env<'_>) -> Resu
 }
 
 /// `rondine build`: one release for the providers of `env`, or of every environment.
-pub fn build(p: &Project, env: Option<String>) -> Result<(), String> {
-    let d = describe(p)?;
-    let names: Vec<String> = match env {
-        Some(e) => vec![e],
-        None => d["environments"].as_array().into_iter().flatten().filter_map(|e| e["name"].as_str().map(str::to_owned)).collect(),
-    };
-    let mut providers = BTreeSet::new();
-    for name in names {
-        providers.extend(select(&p.root, &d, &Selection { env: Some(name), target: None })?.providers());
+pub fn build(p: &Project, env: Option<String>, app: Option<&str>) -> Result<(), String> {
+    let sol = solution::read(p, app)?;
+    let mut apps = Vec::new();
+    for m in sol.chosen() {
+        let names: Vec<String> = match &env {
+            Some(e) => vec![e.clone()],
+            None => m.d["environments"].as_array().into_iter().flatten().filter_map(|e| e["name"].as_str().map(str::to_owned)).collect(),
+        };
+        let mut providers = BTreeSet::new();
+        for name in names {
+            providers.extend(select(&p.root, &m.d, &only_env(&name))?.providers());
+        }
+        if providers.is_empty() {
+            return Err("nothing to build: only local targets".to_owned());
+        }
+        apps.push((m, providers));
     }
-    if providers.is_empty() {
-        return Err("nothing to build: only local targets".to_owned());
-    }
-    let release = build_release(p, &d, &providers)?;
-    println!("deploy it with: rondine up <env> --artifact {}", release.id);
+    let (id, _) = build_releases(p, &apps)?;
+    let only = app.filter(|_| sol.several).map(|a| format!(" --app {a}")).unwrap_or_default();
+    println!("deploy it with: rondine up <env>{only} --artifact {id}");
     Ok(())
 }
 

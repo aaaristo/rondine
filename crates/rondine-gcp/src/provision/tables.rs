@@ -158,7 +158,7 @@ pub(super) async fn plan_tables(c: &Clients, x: &Target<'_>, m: &ManifestSpec, s
 }
 
 /// What is missing on the database: backups (always 7 days here) and deletion protection. Both are
-/// only ever turned on, because other apps in the project share the database.
+/// only ever turned on, because other apps in the project may share the database.
 fn missing_protection(t: &TargetSpec, db: &Value) -> Vec<(&'static str, &'static str)> {
     let mut out = Vec::new();
     if t.backup_days.is_some_and(|d| d > 0) && db["pointInTimeRecoveryEnablement"] != "POINT_IN_TIME_RECOVERY_ENABLED" {
@@ -189,7 +189,7 @@ pub(super) async fn ensure_database(c: &Clients, x: &Target<'_>) -> Result<()> {
     if database(c, x).await?.is_some() {
         return Ok(());
     }
-    let url = format!("{}/v1/projects/{}/databases?databaseId=(default)", c.apis.firestore, x.project);
+    let url = format!("{}/v1/projects/{}/databases?databaseId={}", c.apis.firestore, x.project, x.n.database());
     let body = json!({ "type": "FIRESTORE_NATIVE", "locationId": x.t.region, "concurrencyMode": "OPTIMISTIC" });
     if let Some(op) = create(c, &url, &body, "create Firestore database").await? {
         wait_op(&c.rest, &format!("{}/v1", c.apis.firestore), op, "create Firestore database").await?;
