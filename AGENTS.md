@@ -502,7 +502,8 @@ start within 120 s.
 - **Middleware.** To know the user, take a `User` (see "User sign-in"). Check other credentials in the handler;
   `examples/orders` has a webhook that does.
 - **Roles, sign-in pages, accounts, passwords and session cookies.** The OpenID Connect service has the accounts and the
-  pages; the client sends its token in the `Authorization` header. A call to another app doesn't pass the user on.
+  pages; the client sends its token in the `Authorization` header. A call to another app passes the user on only
+  with `.on_behalf_of(&user)`.
 - **One domain for several clouds, buying domains, WAF rules.** `.domain(..)` is for one target.
 - **Data replication between clouds.** Only local regions replicate today.
 
