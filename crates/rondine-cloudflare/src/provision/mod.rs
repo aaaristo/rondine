@@ -63,6 +63,7 @@ pub mod domain;
 pub mod front;
 mod function;
 mod jobs;
+mod leftovers;
 mod logs;
 mod metrics;
 mod queues;
@@ -75,6 +76,7 @@ mod target;
 mod uploads;
 
 pub use api::{Api, Part};
+pub use leftovers::{leftovers, Leftover};
 pub use logs::logs;
 pub use metrics::metrics;
 pub use build::{Bundle, Tools};

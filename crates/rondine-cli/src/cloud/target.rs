@@ -393,6 +393,28 @@ impl TargetCtx {
         }
     }
 
+    /// Data that the app no longer declares: what `down --delete-data` deletes too, and what only looks like the app's.
+    pub(super) async fn leftovers(&self, m: &Manifests) -> Result<(Vec<String>, Vec<String>), String> {
+        macro_rules! names {
+            ($list:expr) => {
+                $list.iter().map(|l| format!("{} {}", l.kind, l.physical)).collect()
+            };
+        }
+        Ok(match self {
+            TargetCtx::Aws(t, c) => {
+                let l = rondine_aws::provision::leftovers(c, t, &m.aws).await.map_err(s)?;
+                (names!(l.ours), names!(l.unsure))
+            }
+            // the whole resource group goes
+            TargetCtx::Azure(..) => Default::default(),
+            TargetCtx::Gcp(t, c) => {
+                let l = rondine_gcp::provision::leftovers(c, t, &m.gcp).await.map_err(s)?;
+                (names!(l.ours), names!(l.unsure))
+            }
+            TargetCtx::Cloudflare(t, c) => (Vec::new(), names!(rondine_cloudflare::provision::leftovers(c, t, &m.cloudflare).await.map_err(s)?)),
+        })
+    }
+
     pub(super) async fn data_locked(&self, m: &Manifests) -> Result<bool, String> {
         match self {
             TargetCtx::Aws(t, c) => rondine_aws::provision::data_locked(c, t, &m.aws).await.map_err(s),

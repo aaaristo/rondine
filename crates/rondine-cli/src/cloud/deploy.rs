@@ -348,6 +348,7 @@ pub(super) fn down(rt: &tokio::runtime::Runtime, sol: &Solution, all: &[AppCtx<'
         } else {
             "its triggers and its extensions (data is kept)"
         };
+        let (mut ours, mut unsure) = (Vec::new(), Vec::new());
         // every target is checked before anything is removed from any of them
         if delete_data {
             let mut locked = env.lock_data() == Some(true);
@@ -364,6 +365,14 @@ pub(super) fn down(rt: &tokio::runtime::Runtime, sol: &Solution, all: &[AppCtx<'
                     env.name
                 ));
             }
+            for a in &apps {
+                for t in &a.env.targets {
+                    let ctx = target_ctx(&a.m.name, &a.env, t, None).await?;
+                    let (mine, other) = ctx.leftovers(&manifests(a, t)?).await?;
+                    ours.extend(mine.iter().map(|l| format!("{}: {l}", ctx.target())));
+                    unsure.extend(other.iter().map(|l| format!("{}: {l}", ctx.target())));
+                }
+            }
         }
         for line in still_called(sol, &calls, &apps).await? {
             println!("{line}");
@@ -373,6 +382,7 @@ pub(super) fn down(rt: &tokio::runtime::Runtime, sol: &Solution, all: &[AppCtx<'
         } else {
             println!("This removes the app, {what} of environment `{}`.", env.name);
         }
+        print!("{}", left_over(&ours, &unsure));
         // `--yes` is not enough to delete the data of a production environment
         let must_ask = !yes || (delete_data && env.production);
         if must_ask && !confirm(&format!("Type `{}` to continue:", env.name), &env.name) {
@@ -405,6 +415,20 @@ async fn take_down(a: &AppCtx<'_>, manifests: &impl Fn(&AppCtx<'_>, &Value) -> R
     Ok(())
 }
 
+/// What `down --delete-data` says about data that the app no longer declares.
+fn left_over(ours: &[String], unsure: &[String]) -> String {
+    let mut out = String::new();
+    for (list, about) in [
+        (ours, "Also deleted, although the code no longer declares it:"),
+        (unsure, "NOT deleted. The names look like this app's, but it isn't certain. If you don't need it, delete it yourself:"),
+    ] {
+        if !list.is_empty() {
+            out += &format!("{about}\n  {}\n", list.join("\n  "));
+        }
+    }
+    out
+}
+
 /// For `down --app`: the deployed apps that stay and call one that goes.
 async fn still_called(sol: &Solution, calls: &[Vec<usize>], going: &[&AppCtx<'_>]) -> Result<Vec<String>, String> {
     let mut out = Vec::new();
@@ -425,6 +449,13 @@ async fn still_called(sol: &Solution, calls: &[Vec<usize>], going: &[&AppCtx<'_>
 mod tests {
     use super::*;
     use crate::cloud::plan::StepView;
+
+    #[test]
+    fn data_that_is_no_longer_declared_is_named() {
+        assert_eq!(left_over(&[], &[]), "");
+        let said = left_over(&["aws: table orders-prod-aws-old".into()], &["edge: bucket orders-prod-edge-old".into()]);
+        assert!(said.starts_with("Also deleted") && said.contains("\n  aws: table orders-prod-aws-old\nNOT deleted"), "{said}");
+    }
 
     #[test]
     fn an_app_that_comes_first_is_not_missing() {

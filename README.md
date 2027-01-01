@@ -239,6 +239,12 @@ and the prices.
   a profile with a role that you assume.
 - **Cloudflare login:** Rondine finds the account by the zone. If you use `cf`, add `.cloudflare_account("…")`.
 
+### Deleting the data
+
+`rondine down <env> --delete-data` also deletes tables, buckets, queues and secrets that an earlier version of the app
+declared, and names them before it asks. On Cloudflare, and for collections in a Firestore database that apps share, a
+name alone doesn't prove whose data it is: there it only lists them, and you delete them yourself.
+
 ### Production data
 
 Mark an environment with `Env::new().production()` and Rondine protects its data:

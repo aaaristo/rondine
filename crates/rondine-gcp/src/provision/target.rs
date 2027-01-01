@@ -8,7 +8,8 @@ use super::image::{self, ContainerImage};
 use super::permissions::{allow_database, apply_permissions, delete_permissions, ensure_service_account, plan_access, plan_models_role, plan_service_accounts, uses_vertex};
 use super::jobs;
 use super::uploads::{apply_uploads, plan_uploads};
-use super::queues::{apply_push_subscriptions, apply_queues, delete_push_subscriptions, delete_queues, plan_orphan_topics, plan_queues};
+use super::leftovers::{self, Leftovers};
+use super::queues::{apply_push_subscriptions, apply_queues, delete_push_subscriptions, delete_queues, plan_queues};
 use super::restore;
 use super::schedules::{apply_schedules, check_cron, delete_schedules, plan_schedules};
 use super::secrets::{apply_secrets, delete_secrets, plan_secrets};
@@ -373,7 +374,8 @@ pub async fn plan(c: &Clients, t: &TargetSpec, m: &ManifestSpec, artifact_hash: 
     jobs::plan(c, &x, m, artifact_hash, &mut steps).await?;
     plan_trigger(c, &x, m, &mut steps).await?;
     plan_schedules(c, &x, m, &mut steps).await?;
-    plan_orphan_topics(c, &x, m, &enabled, &mut steps).await?;
+    let left = leftovers::find(c, &x, m, false).await?;
+    steps.extend(left.ours.iter().filter(|l| l.kind != "subscription").map(|l| step(l.kind, "no longer declared", &l.physical, Change::Orphan)));
     plan_access(c, &x, m, &mut steps).await?;
 
     if let Some(change) = lock_change(t.lock_data, is_locked(repository_labels(c, &x).await?.as_ref())) {
@@ -529,12 +531,14 @@ pub(super) async fn delete_labeled(c: &Clients, t: &TargetSpec, url: &str, kind:
 pub async fn down(c: &Clients, t: &TargetSpec, m: &ManifestSpec, delete_data: bool, log: &(dyn Fn(String) + Sync)) -> Result<()> {
     let mut settled = t.clone();
     let x = identity(c, t).await?;
+    let mut left = Leftovers::default();
     if delete_data {
         let labels = repository_labels(c, &x).await?;
         check_unlocked(t, is_locked(labels.as_ref()))?;
         // what is there decides, not what the code says now
         let own = labels.is_some_and(|l| l.get(restore::DATABASE).is_some_and(|d| d == "own"));
         settled.database = if own { Database::Own } else { Database::Project };
+        left = leftovers::find(c, &x.beside(&settled), m, true).await?;
     }
 
     // schedules
@@ -561,9 +565,9 @@ pub async fn down(c: &Clients, t: &TargetSpec, m: &ManifestSpec, delete_data: bo
     } else {
         delete_tables(c, &x, m, log).await?;
     }
-    delete_buckets(c, &x, m, log).await?;
-    delete_queues(c, &x, m, log).await?;
-    delete_secrets(c, &x, m, log).await?;
+    delete_buckets(c, &x, m, &left, log).await?;
+    delete_queues(c, &x, m, &left, log).await?;
+    delete_secrets(c, &x, m, &left, log).await?;
     delete_repository(c, &x, log).await?;
     Ok(())
 }
