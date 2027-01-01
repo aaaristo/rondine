@@ -299,6 +299,9 @@ target.
 - [ ] An endpoint that takes more than 30 and less than 120 seconds.
 - [ ] `up` with a zone in Route 53, and with DNS elsewhere, from start to end.
 - [ ] `down`: turning off and deleting a distribution takes minutes.
+- [x] Credentials from `aws login` can't request a certificate: ACM answers "Caller is not authorized to perform action in KMS",
+  in every Region and also for an administrator. [Others saw it too](https://github.com/hashicorp/terraform-provider-aws/issues/52055).
+  With a role that was assumed from the same sign-in it works.
 - [ ] Which permissions the deploying role needs.
 
 **Azure**

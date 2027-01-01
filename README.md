@@ -231,6 +231,8 @@ and the prices.
   calls from your other Rondine apps: let them use the domain, with `callee_url`.
 - **Slow answers:** an answer must start within 120 seconds on AWS, and within 100 on Cloudflare or behind it, also for
   endpoints with a longer `timeout`. Send a stream, or start a job.
+- **AWS login:** ACM refuses a certificate to credentials from `aws login`, even for an administrator. To set up a domain, use
+  a profile with a role that you assume.
 - **Cloudflare login:** Rondine finds the account by the zone. If you use `cf`, add `.cloudflare_account("…")`.
 
 ### Production data
