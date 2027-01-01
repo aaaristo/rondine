@@ -1,5 +1,5 @@
 //! Builds the deployable binary for a cloud provider: a generated wrapper crate (the app plus
-//! exactly one adapter), compiled for Linux in a container so no cross toolchain is needed.
+//! exactly one adapter), compiled for Linux, see [`crate::toolchain`], or in a container.
 //! AWS Lambda runs arm64; Azure Functions Flex Consumption and Cloud Run run amd64.
 
 use crate::project::{Project, Source};
@@ -8,8 +8,8 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-/// Pinned, so the same code gives the same program until this line changes. `RONDINE_BUILD_IMAGE`
-/// overrides it, for apps that need a newer Rust.
+/// For builds in a container. Pinned, so the same code gives the same program until this line changes.
+/// `RONDINE_BUILD_IMAGE` overrides it, for apps that need a newer Rust.
 const IMAGE: &str = "rust:1.100.1-alpine";
 
 fn write_if_changed(path: &Path, contents: &str) -> Result<(), String> {
@@ -122,13 +122,33 @@ fn builder_image(base: &str, platform: &str) -> Result<String, String> {
     Ok(tag)
 }
 
+/// Whether to build in a container: when asked to with `RONDINE_BUILD=docker` or an image, or when Rust isn't from rustup.
+fn in_container() -> bool {
+    std::env::var_os("RONDINE_BUILD_IMAGE").is_some() || std::env::var("RONDINE_BUILD").is_ok_and(|b| b == "docker") || !crate::toolchain::available()
+}
+
 /// Compiles the app for `provider` (`aws`, `azure`, `gcp` or [`CONTAINER`]) and returns the static executable.
 pub fn binary(p: &Project, provider: &str) -> Result<Vec<u8>, String> {
-    let platform = if provider == "aws" { "linux/arm64" } else { "linux/amd64" };
+    let arm = provider == "aws";
     let dir = wrapper(p, provider)?;
+    let app = p.member.as_ref().map_or(String::new(), |app| format!(" `{app}`"));
+    let release = if in_container() {
+        in_docker(p, provider, if arm { "linux/arm64" } else { "linux/amd64" }, &dir, &app)?
+    } else {
+        // one folder for all clouds, so that they share what they have in common
+        let arch = if arm { "aarch64" } else { "x86_64" };
+        crate::toolchain::build(&dir, &p.root, &p.target_dir.join("rondine-linux"), arch, &format!("{app} for {provider}"))
+            .map_err(|e| format!("the {provider} build failed; {e}"))?
+    };
+    let bin = release.join(p.wrapper_name(provider));
+    std::fs::read(&bin).map_err(|e| format!("cannot read {}: {e}", bin.display()))
+}
+
+/// Compiles the crate in `dir` in a container. Returns the folder with the program.
+fn in_docker(p: &Project, provider: &str, platform: &str, dir: &Path, app: &str) -> Result<PathBuf, String> {
     let docker_ok = Command::new("docker").arg("info").stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok_and(|s| s.success());
     if !docker_ok {
-        return Err(format!("building for {provider} needs Docker (to compile for {platform}); start Docker and retry"));
+        return Err(format!("building for {provider} needs Rust from https://rustup.rs, or Docker (to compile for {platform}); install one of them, or start Docker, and retry"));
     }
     let base = std::env::var("RONDINE_BUILD_IMAGE").unwrap_or_else(|_| IMAGE.to_owned());
     let image = builder_image(&base, platform)?;
@@ -142,17 +162,15 @@ pub fn binary(p: &Project, provider: &str) -> Result<Vec<u8>, String> {
         .arg("-e")
         .arg(format!("CARGO_TARGET_DIR={}", target_dir.display()))
         .arg("-w")
-        .arg(&dir)
+        .arg(dir)
         .arg(&image)
         .args(["cargo", "build", "--release"]);
-    let what = p.member.as_ref().map_or(String::new(), |app| format!(" `{app}`"));
-    eprintln!("rondine: building{what} for {provider} ({platform}, in {base})…");
+    eprintln!("rondine: building{app} for {provider} ({platform}, in {base})…");
     let status = cmd.status().map_err(|e| format!("cannot run docker: {e}"))?;
     if !status.success() {
         return Err(format!("the {provider} build failed"));
     }
-    let bin = target_dir.join("release").join(p.wrapper_name(provider));
-    std::fs::read(&bin).map_err(|e| format!("cannot read {}: {e}", bin.display()))
+    Ok(target_dir.join("release"))
 }
 
 /// The Lambda package: `bootstrap` in a zip, plus the code hash.

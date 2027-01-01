@@ -17,6 +17,7 @@ mod project;
 mod release;
 mod solution;
 mod start;
+mod toolchain;
 mod workflows;
 
 use clap::{Parser, Subcommand};
@@ -242,6 +243,9 @@ enum SecretCmd {
 }
 
 fn main() -> ExitCode {
+    if let Some(done) = toolchain::as_compiler() {
+        return done;
+    }
     let cli = Cli::parse();
     let (deploy, app) = (cli.deploy, cli.app);
     let project = || project::discover(deploy.as_deref());
