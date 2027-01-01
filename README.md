@@ -122,6 +122,8 @@ enforced locally, and tests need no cloud account.
 | `rondine logs <env> [--since 2h] [--level error] [--trace <id>] [--run <id>] [--follow]` | Shows the log lines of every target, in order of time |
 | `rondine jobs list <env>` | Shows the runs of long jobs; `show`, `again`, `cancel` and `clean` work on one |
 | `rondine workflows list <env>` | Shows the runs of durable workflows; `show`, `pause`, `resume`, `retry` and `cancel` work on one |
+| `rondine export <env> --bucket <bucket> [--since 2h] [--with-files]` | The app copies its documents into one of its buckets, one JSON document per line; see [the design](docs/design/export-import.md) |
+| `rondine import <env> --from <env> --bucket <bucket> --name <name>` | The app writes an export into its tables with the versions kept, and copies the files, also from another cloud. Without `--from`, it reads its own bucket |
 | `rondine restore <env> --to "2026-12-28 14:00"` | Restores the tables, as they were then (UTC), into a new copy |
 | `rondine repoint <env> --data <copy>` | Makes the app use a restored copy; `--data original` goes back |
 | `rondine rollback <env> --to "2026-12-28 14:00"` | Cloudflare: takes the live tables back in place; `--undo` reverses it |

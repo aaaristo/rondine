@@ -15,6 +15,7 @@ mod release;
 mod restore;
 mod secrets;
 mod target;
+pub mod transfer;
 
 use crate::describe::describe;
 use crate::logs;

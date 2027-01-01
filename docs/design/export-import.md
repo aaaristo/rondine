@@ -1,7 +1,7 @@
 # Design: export and import
 
-**Status:** 2027-01-01. A proposal; nothing is built. "To check" marks what I have read in the code or the
-documentation but not tried.
+**Status:** 2027-01-01. Built as described here, and tested locally and against the emulators; the last section
+says what wasn't tested. "To check" marks what I have read in the code or the documentation but not tried.
 
 ## Summary
 
@@ -15,7 +15,7 @@ rondine import prod --bucket exports --name legacy       # data that someone put
   `rondine::operate`, as `rondine workflows` does, and the app reads and writes inside its cloud. For another cloud,
   the source app signs URLs and the destination app fetches them, so the bytes go from cloud to cloud and never
   through the computer with the command.
-- **Every request is one short step** of at most 15 seconds, and says where the next one goes on. The command repeats
+- **Every request is one short step** of about 12 seconds, and says where the next one goes on. The command repeats
   until nothing is left. Stopped at any point, the same command continues.
 - **An import keeps versions.** Every document is written with `apply_replicated`, with the version it had. So an
   import can be repeated, two imports can overlap, and a document that is newer at the destination stays.
@@ -91,6 +91,7 @@ An export is a folder in a bucket:
 <name>/manifest.json                    format 1, app, tables with their state, buckets, fingerprints of the keys
 <name>/tables/<table>/000001.jsonl      one document per line, about 4 MB per file
 <name>/files/<bucket>/<key>             a file, as it is; only with `export --with-files`, or put there by hand
+<name>/state/                           how far each table and bucket is, while the export runs; an import ignores it
 ```
 
 A line:
@@ -151,24 +152,29 @@ so it can be read at the destination if the destination has **the same keys unde
 - `import` compares them before anything else, and stops if one differs or is missing.
 - `import --copy-keys` copies the keys first: the command reads them at the source and stores them at the
   destination, as `rondine up` already does between the targets of one environment. It asks, because it replaces
-  the key that `up` made there, and values written there before become unreadable. Refused if the destination's
-  table already has documents. Not possible from Cloudflare, whose secrets can't be read.
+  the key that `up` made there, and values written there before become unreadable. It doesn't look whether the
+  destination has such values. Not possible from Cloudflare, whose secrets can't be read. A local destination has
+  to be restarted to read the keys.
 - A plain value in an encrypted field, as in data from elsewhere, is encrypted with the destination's key.
 
 ## 7. Limits
 
 - **Size:** documents up to 400 KB as everywhere. Files up to the 950 GB of uploads in parts, copied in ranges of
   8 MB, so the app needs 8 MB of memory for it.
-- **Time:** one step is at most 15 seconds, inside the 25 seconds of a request. `--parallel 4` runs so many tables and
+- **Time:** one step is about 12 seconds, inside the 25 seconds of a request. `--parallel 4` runs so many tables and
   files at once. Within one table there is one reader; DynamoDB's parallel scan isn't used. How long a table of
   10 GB takes isn't measured.
 - **Cost:** the export reads every document once and stores it a second time until the folder is deleted, which the
   command doesn't do. The import writes every document once, with its index entries and its change record. Between
   clouds the source's cloud bills the traffic out. A table with a fixed capacity can be throttled for the app too;
   use `--parallel 1`.
-- **After a failure:** the export's state is in its manifest, and a part is written before the state moves on, so a
-  repeated step writes the same part again. The import remembers finished parts in `.rondine/transfers/` on the
-  computer with the command. Without that file it starts over, which is slower and changes nothing.
+- **After a failure:** the export's state is in `<name>/state/`, one file per table, and a part is written before
+  the state moves on, so a repeated step writes the same part again. The manifest gets the states at the end, and
+  an import refuses an export that isn't complete. The import remembers finished parts, and where a part or a large
+  file was cut off, in `.rondine/transfers/` on the computer with the command, and deletes the file when it is
+  complete. Without that file it starts over, which is slower and changes nothing. The command repeats a step five
+  times if the app can't be reached. An upload in parts that was cut off and never continued stays at the
+  destination until its cloud removes it, 7 days at most.
 
 ## 8. Rights
 
@@ -195,7 +201,8 @@ endpoints refuses that.
 - `rondine::transfer`: the steps, in the core, with no cloud in it. Local gets `operate` over HTTP with a ticket in a
   file, which it doesn't have today.
 - `rondine export` and `rondine import`, with `--from`, `--since`, `--with-files`, `--tables`, `--buckets`,
-  `--parallel`, `--all-files`, `--copy-keys`.
+  `--parallel`, `--all-files`, `--copy-keys`, and also `--restart` (export), `--no-files`, `--from-target` and
+  `--yes` (import). In a local environment `--target` names a region, such as `local-b`.
 - Tests with two local apps: all of it from one to the other; a stop after every step, then continuing; data from
   elsewhere; encrypted fields with the same key and with another one.
 - Not tested, because there are no accounts: every real cloud, the rights above, `--copy-keys` outside local, and

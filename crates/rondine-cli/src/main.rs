@@ -212,6 +212,75 @@ enum Cmd {
         #[command(subcommand)]
         cmd: SecretCmd,
     },
+    /// Copy an app's documents into one of its buckets, one JSON document per line. The app does the copying.
+    Export {
+        env: Option<String>,
+        #[arg(long)]
+        target: Option<String>,
+        /// A bucket of the app that takes the export.
+        #[arg(long)]
+        bucket: String,
+        /// The folder in the bucket; the same name goes on with an export that stopped.
+        #[arg(long)]
+        name: Option<String>,
+        /// Only documents changed since then: a time such as 2027-01-01T10:00:00Z, or how far back, such as 2h.
+        #[arg(long)]
+        since: Option<String>,
+        /// Also copy the files of the buckets into the export, to carry it somewhere by hand.
+        #[arg(long)]
+        with_files: bool,
+        /// Only these tables, separated by commas.
+        #[arg(long, value_delimiter = ',')]
+        tables: Option<Vec<String>>,
+        /// Only the files of these buckets, separated by commas.
+        #[arg(long, value_delimiter = ',')]
+        buckets: Option<Vec<String>>,
+        /// Tables and buckets at the same time.
+        #[arg(long, default_value_t = 4)]
+        parallel: usize,
+        /// Forget what an export of this name has done, and make it again.
+        #[arg(long)]
+        restart: bool,
+    },
+    /// Write an export into an app, keeping the version of each document. Run it again to go on, or to catch up.
+    Import {
+        env: Option<String>,
+        #[arg(long)]
+        target: Option<String>,
+        /// The environment that has the export and the files. Without it, the export is in a bucket of `env` itself.
+        #[arg(long)]
+        from: Option<String>,
+        /// The target of `--from`, if it has more than one.
+        #[arg(long)]
+        from_target: Option<String>,
+        /// The bucket with the export.
+        #[arg(long)]
+        bucket: String,
+        /// The folder in the bucket.
+        #[arg(long)]
+        name: String,
+        /// Only these tables, separated by commas.
+        #[arg(long, value_delimiter = ',')]
+        tables: Option<Vec<String>>,
+        /// Only the files of these buckets, separated by commas.
+        #[arg(long, value_delimiter = ',')]
+        buckets: Option<Vec<String>>,
+        /// Documents only.
+        #[arg(long)]
+        no_files: bool,
+        /// Also copy files that are there with the same size.
+        #[arg(long)]
+        all_files: bool,
+        /// First store the source's encryption keys in the destination.
+        #[arg(long)]
+        copy_keys: bool,
+        /// Tables and buckets at the same time.
+        #[arg(long, default_value_t = 4)]
+        parallel: usize,
+        /// Don't ask.
+        #[arg(long)]
+        yes: bool,
+    },
     /// Sign in to every account an environment deploys to, and check it is the declared one.
     Login {
         env: Option<String>,
@@ -287,6 +356,17 @@ fn main() -> ExitCode {
         }
         Cmd::Down { env, target, delete_data, yes } => {
             cloud_cmd(cli.deploy, cloud::Command::Down { yes, delete_data }, Some(env), target)
+        }
+        Cmd::Export { env, target, bucket, name, since, with_files, tables, buckets, parallel, restart } => project::discover(cli.deploy.as_deref()).and_then(|p| {
+            let o = cloud::transfer::Export { bucket, name, since, with_files, tables, buckets, parallel, restart };
+            cloud::transfer::export(&p, cloud::Selection { env, target }, o)
+        }),
+        Cmd::Import { env, target, from, from_target, bucket, name, tables, buckets, no_files, all_files, copy_keys, parallel, yes } => {
+            project::discover(cli.deploy.as_deref()).and_then(|p| {
+                let from = from.map(|env| cloud::Selection { env: Some(env), target: from_target });
+                let o = cloud::transfer::Import { from, bucket, name, tables, buckets, no_files, all_files, copy_keys, parallel, yes };
+                cloud::transfer::import(&p, cloud::Selection { env, target }, o)
+            })
         }
         Cmd::Login { env, target } => cloud_cmd(cli.deploy, cloud::Command::Login, env, target),
         Cmd::Secret { cmd: SecretCmd::Set { env, name, target } } => {
