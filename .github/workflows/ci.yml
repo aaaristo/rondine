@@ -267,7 +267,7 @@ jobs:
           secret() { kubectl --context kind-rondine -n rondine-system get secret files -o "go-template={{index .data \"$1\" | base64decode}}"; }
           key="$(secret access-key):$(secret secret-key)"
           echo "::add-mask::$key"
-          RONDINE_TEST_FILES="$(secret public-endpoint)" RONDINE_TEST_FILES_KEY="$key" cargo test -p rondine-s3 --locked --test conformance -- --nocapture in_cluster 2>&1 | tee files.log
+          RONDINE_TEST_FILES="$(secret public-endpoint)" RONDINE_TEST_FILES_KEY="$key" cargo test -p rondine-s3 --locked --test conformance -- --nocapture --ignored in_cluster 2>&1 | tee files.log
           if grep -q 'skipped: set RONDINE_TEST' files.log || ! grep -q '2 passed' files.log; then exit 1; fi
           $rondine cluster down --local --yes
           if kind get clusters | grep -x rondine; then exit 1; fi

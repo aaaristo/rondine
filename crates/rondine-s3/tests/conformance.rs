@@ -170,12 +170,14 @@ fn in_cluster() -> Option<Storage> {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a cluster made by `rondine cluster up`"]
 async fn in_cluster_conformance() {
     let Some(s) = in_cluster() else { return };
     conformance(s).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a cluster made by `rondine cluster up`"]
 async fn in_cluster_can_do_everything() {
     let Some(s) = in_cluster() else { return };
     can_do(s, &[]).await;
