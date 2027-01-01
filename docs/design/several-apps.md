@@ -188,8 +188,11 @@ them, so several apps fit without a change, and there is no project name anywher
   same local folders. A newer CLI reads the older protocol, so old deploy crates keep working.
 - **From one app to several:** the first app keeps all its resources. Its next `up` can show new code, because it is compiled in
   another folder, and the role on Google Cloud described above. No table, bucket, queue, secret or address changes.
-- A new version of Rondine always changes the program, so `preview` says "new code" after *any* update. "No changes" therefore
-  means: with the same release, the new CLI plans nothing.
+- **After an update of Rondine,** `preview` compares the hash of the compiled program, as today:
+  - Only the `rondine` command is new: no changes. The app is still compiled with the version in its `Cargo.lock`, from the same
+    wrapper. (The exception is a release that also changes the pinned Rust image.)
+  - The app's `rondine` crates are new too: one change, "new code" on the function, because Rondine is compiled into the
+    program. Tables, buckets, queues, secrets, rights and settings show no changes because of this work.
 
 ## Inside
 
@@ -227,7 +230,7 @@ Still open then: where services are published, which older versions an adapter s
 |---|---|
 | Order, groups, failed and continued `up`, `down` | Unit tests with a fake cloud that can fail at any step |
 | The same with real provisioning code | The CLI against LocalStack: two apps up, one made to fail, continued, then down |
-| A single app shows no changes | `up` with the CLI of `main`, then `preview` of the same release with the new one, on LocalStack. Also: same protocol answer and same wrapper files as before, byte for byte |
+| A single app shows no changes | `up` with the CLI of `main`, then `preview` with the new one, on LocalStack: no changes with the same release, and at most "new code" with new crates. Also: same protocol answer and same wrapper files as before, byte for byte |
 | The example | `examples/shop`, `examples/billing` and `examples/shop-deploy`: a test that calls through both, and `rondine start` in CI |
 | Google Cloud's database and condition | Requests checked against a fake API. The emulator has no IAM |
 | The adapters | The conformance suites |
