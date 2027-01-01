@@ -50,7 +50,8 @@ impl Harness for Postgres {
     }
     async fn http(&self, req: RawRequest) -> Option<Result<HttpTrace>> {
         let started = Instant::now();
-        let res = self.app.handle_http(&self.ctx, req).await;
+        // as every client sends it
+        let res = self.app.handle_http(&self.ctx, req.header("host", "app.example.com")).await;
         Some(rondine_conformance::trace(started, res).await)
     }
 }

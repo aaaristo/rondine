@@ -41,15 +41,16 @@ CREATE TABLE changes (
     part BYTEA NOT NULL, tbl TEXT NOT NULL, pk TEXT NOT NULL, sk TEXT NOT NULL, body TEXT, meta TEXT NOT NULL
 ) WITH (autovacuum_vacuum_scale_factor = 0.02);
 CREATE INDEX changes_part ON changes (part, seq);
--- The tables whose changes are kept, because some version of the app that runs has a handler for them.
-CREATE TABLE watched (tbl TEXT PRIMARY KEY);
+-- What the versions of the app that run have handlers for, where there can be several: `change` has the table as its `target`, and
+-- `message` the queue for new files. The changes of other tables aren't kept.
+CREATE TABLE handlers (kind TEXT NOT NULL, target TEXT NOT NULL, name TEXT NOT NULL, PRIMARY KEY (kind, target, name));
 -- One row for each partition that has changes: they are delivered one after the other.
 CREATE TABLE feeds (
     part BYTEA PRIMARY KEY, tbl TEXT NOT NULL, attempts INT NOT NULL DEFAULT 0, free_at BIGINT NOT NULL, holder TEXT
 ) WITH (autovacuum_vacuum_scale_factor = 0.02);
 CREATE INDEX feeds_due ON feeds (free_at, tbl);
 CREATE TABLE failed_changes (
-    seq BIGINT PRIMARY KEY, tbl TEXT NOT NULL, pk TEXT NOT NULL, sk TEXT NOT NULL, error TEXT NOT NULL, failed_at BIGINT NOT NULL
+    seq BIGINT PRIMARY KEY, tbl TEXT NOT NULL, pk TEXT NOT NULL, sk TEXT NOT NULL, body TEXT, meta TEXT NOT NULL, error TEXT NOT NULL, failed_at BIGINT NOT NULL
 );
 CREATE TABLE messages (
     id TEXT PRIMARY KEY, queue TEXT NOT NULL, body BYTEA NOT NULL,
@@ -151,6 +152,12 @@ impl Db {
         self.conn().await?.query_typed(sql, params).await.map_err(err)
     }
 
+    /// Runs one statement that must not run twice. `Err(None)`: the connection was lost, and nobody knows whether it ran.
+    pub(crate) async fn query_once(&self, sql: &str, params: &[Param<'_>]) -> std::result::Result<Vec<Row>, Option<Error>> {
+        let c = self.conn().await.map_err(Some)?;
+        c.query_typed(sql, params).await.map_err(|e| if c.is_closed() { None } else { Some(err(e)) })
+    }
+
     pub(crate) async fn begin(&self) -> Result<Tx> {
         const BEGIN: &str = "BEGIN ISOLATION LEVEL READ COMMITTED";
         for _ in 0..self.stale() {
@@ -166,7 +173,7 @@ impl Db {
     }
 
     /// How many connections of the pool can have been cut without anyone noticing, as after a failover.
-    fn stale(&self) -> usize {
+    pub(crate) fn stale(&self) -> usize {
         self.pool.status().size
     }
 }

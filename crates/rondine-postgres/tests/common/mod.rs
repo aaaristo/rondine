@@ -56,6 +56,18 @@ impl Database {
         db
     }
 
+    /// Who connects, where to, and the name of the database.
+    pub fn address(&self) -> ((String, String), String) {
+        let (rest, name) = self.url.rsplit_once('/').unwrap();
+        let (who, host) = rest.rsplit_once('@').unwrap();
+        ((who.to_owned(), host.to_owned()), name.to_owned())
+    }
+
+    /// The same one, but reached at `url`.
+    pub fn by(&self, url: &str) -> Database {
+        Database { url: url.to_owned(), direct: self.direct.clone() }
+    }
+
     /// Without PgBouncer, to look at the tables.
     pub async fn direct(&self) -> Client {
         connect(&self.direct).await

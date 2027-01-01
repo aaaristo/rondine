@@ -463,11 +463,15 @@ resources, and lets only the owner connect. What one app can take from the other
   forgotten. A change that failed 5 times is set aside, and the later ones go on.
 - **Only changes that somebody wants** are kept: those of tables with an `#[on_change]` handler. The database knows which ones,
   because every process names its handlers when it starts. So an old version also keeps changes that only the new one handles.
-- **Two versions work side by side** during a deploy. Each takes only changes, messages and schedules it has a handler for.
-  When no process of the old version runs any more, the deploy calls `settle`: schedules get their new times, and what the new
-  version has no handler for is forgotten. Messages and changes that no version has taken for 7 days become dead letters or are dropped.
-  One case is left: if both versions handle a table and only the new one has a second handler for it, the old one delivers a
-  change without it.
+- **Two versions work side by side** during a deploy. Each takes only messages and schedules it has a handler for. Several handlers can
+  want the same change or new file, so a version leaves those of a table, or all new files, alone if it lacks a handler that any
+  other version has for them. They wait for the other version or for the end of the deploy.
+- **Every deploy ends with `settle`,** also one that changed nothing, and one that failed: then the version that stays calls it.
+  It makes that version the only one that counts. Schedules get their new times, and changes that it has no handler for are deleted.
+  Without it, changes and new files can wait forever, and a schedule keeps its old time. Messages that no version
+  has taken for 7 days become dead letters.
+- **If both versions know a queue,** `max_attempts` of the one that takes the message counts.
+- **A change handler that hangs** keeps the later handlers of its table from getting that change, because they run one after the other.
 - **Partitions are hashes.** An index entry has at most 2704 bytes, and the keys of an index entry and its document up to 4092.
   So indexes use a SHA-256 of the table and the partition key, and only sort keys as they are.
 - **Sort order.** Declare key columns `COLLATE "C"`. A language's collation would sort keys differently from the other targets.
@@ -478,7 +482,7 @@ resources, and lets only the owner connect. What one app can take from the other
   `rondine-gcp/src/outbox.rs` does. Renew leases for long handlers, in
   a task of its own, because a handler that computes keeps its own task from running. A handler has as long as on the clouds: 9
   minutes, and 14 for a schedule. Then it is ended, and that counts as a failed attempt. One that can't be ended, because it never waits for
-  anything, loses its lease.
+  anything, loses its lease. A failed renewal is tried again after 2 s, and a handler ends 5 s before its lease does.
 - **Count an attempt when the message is taken**, so one that crashes the pod still reaches the dead letters.
 - **Nothing that lasts longer than a transaction**, because of PgBouncer: no session-level locks, no `LISTEN` and no prepared
   statements. `pg_advisory_xact_lock` is fine.
@@ -690,7 +694,7 @@ files, first from `server` to `k8s`. Encrypted fields only stay readable if the 
 | 5. Shared parts: `rondine cluster up`, with Knative and Postgres, and `--local` | It works on a new cluster and on one that has Knative, and can be repeated. Each row of the table for `zones` gives the stated copies |
 | 6. Creating clusters with their storage: Infomaniak and DigitalOcean | Against fake APIs in CI, then once on real accounts: created, changed, found again without a state file, and deleted with nothing left that costs money |
 | 7. Files in the cluster | The conformance checks for files pass, and losing a node loses no file |
-| 8. `k8s` target | `up`, `preview`, `down` work on a real cluster, and two apps can't read each other's data |
+| 8. `k8s` target | `up`, `preview`, `down` work on a real cluster, changes and schedules go on after a failed `up`, and two apps can't read each other's data |
 | 9. Settings | Every option appears in `preview`, can be removed again, and a patch can't take over what Rondine owns |
 | 10. Dispatcher and sleeping | A sleeping app wakes for a request, a delayed message and a schedule. Killing the dispatcher loses nothing |
 | 11. Calls and long jobs | One app calls another private one, others are refused, and a job survives a deploy of its app |

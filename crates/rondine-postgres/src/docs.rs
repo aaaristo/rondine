@@ -203,7 +203,7 @@ impl PgDocs {
                INSERT INTO changes (part, tbl, pk, sk, body, meta)
                SELECT $1, $2, $3, v.sk, v.body, v.meta
                FROM unnest($4::text[], $5::text[], $6::text[]) WITH ORDINALITY AS v (sk, body, meta, n)
-               WHERE EXISTS (SELECT 1 FROM watched WHERE tbl = $2) ORDER BY v.n RETURNING 1)
+               WHERE EXISTS (SELECT 1 FROM handlers WHERE kind = 'change' AND target = $2) ORDER BY v.n RETURNING 1)
              INSERT INTO feeds (part, tbl, free_at) SELECT $1, $2, {} WHERE EXISTS (SELECT 1 FROM new) ON CONFLICT DO NOTHING",
             self.db.sql_now()
         );

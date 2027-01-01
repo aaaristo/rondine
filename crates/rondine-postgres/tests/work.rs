@@ -6,7 +6,7 @@ use common::Database;
 use rondine::field;
 use rondine::prelude::*;
 use rondine::store::{Condition, DocStore, QueryRequest, WriteKind, WriteOp};
-use rondine::{ErrorKind, SortKey};
+use rondine::{BlobRef, ErrorKind, SortKey};
 use rondine_fetch::server::Stop;
 use rondine_local::LocalRuntime;
 use rondine_postgres::{Db, Kind, PgDocs, PgQueue, Worker};
@@ -130,6 +130,34 @@ async fn other_task(_: Ctx, _: OtherTask) -> Result<()> {
     Ok(())
 }
 
+#[on_change]
+async fn also_counted(_: Ctx, change: Change<Counter>) -> Result<()> {
+    if let Change::Upsert(c) = change {
+        see(&format!("{} also", c.place), c.n);
+    }
+    Ok(())
+}
+
+#[derive(Bucket)]
+#[bucket(name = "pictures")]
+struct Pictures;
+
+#[derive(Bucket)]
+#[bucket(name = "papers")]
+struct Papers;
+
+#[on_upload(Pictures)]
+async fn picture(_: Ctx, file: BlobRef) -> Result<()> {
+    see(&file.key, 1);
+    Ok(())
+}
+
+#[on_upload(Papers)]
+async fn paper(_: Ctx, file: BlobRef) -> Result<()> {
+    see(&file.key, 2);
+    Ok(())
+}
+
 /// The version before, which has other handlers.
 fn old_app() -> App {
     App::new("work").tables(tables![Counter, Other]).on_change(other_changed).on_message(other_task)
@@ -146,6 +174,10 @@ struct Process {
 impl Process {
     async fn start(database: &Database) -> Self {
         Self::with(database, app(), None).await
+    }
+
+    fn worker_with(&self, change: impl FnOnce(Worker) -> Worker) -> Worker {
+        change(Worker::new(Arc::new(app()), self.ctx.clone(), self.db.clone(), true))
     }
 
     /// With another limit for the handlers than that of Rondine.
@@ -635,20 +667,139 @@ async fn an_old_version_leaves_the_work_of_the_new_one() {
     assert_eq!(seen("rolling"), [0]);
     assert_eq!(seen("rolling-task").len(), 1);
 
-    // now a deploy that removes the handlers: what still waits goes after a week, and nothing new is kept
+    // now a deploy that removes the handlers: changes go at once, messages become dead letters after a week
     new.ctx.table::<Counter>().insert(&counter("removed", "n", "")).await.unwrap();
     new.ctx.send(Task { name: "removed-task".into(), hang: 0, block_ms: 0 }).await.unwrap();
     old.worker.settle().await.unwrap();
-    assert_eq!((count("schedules").await, count("watched").await), (0, 1));
+    assert_eq!((count("schedules").await, count("handlers").await), (0, 1));
+    assert_eq!((count("changes").await, count("feeds").await), (0, 0), "nobody wants them any more");
     old.ctx.table::<Counter>().insert(&counter("removed", "later", "")).await.unwrap();
-    assert_eq!(count("changes").await, 1);
+    assert_eq!(count("changes").await, 0);
     old.db.advance(Duration::from_secs(6 * 24 * 3600));
     assert_eq!(old.drain().await, 0);
     old.db.advance(Duration::from_secs(24 * 3600));
-    assert_eq!(old.drain().await, 2);
-    assert_eq!((count("changes").await, count("feeds").await, count("messages").await), (0, 0, 0));
+    assert_eq!(old.drain().await, 1);
+    assert_eq!(count("messages").await, 0);
     let dead = PgQueue::new(old.db.clone()).dead_letters(10).await.unwrap();
     assert!(dead.len() == 1 && dead[0].attempts == 0 && dead[0].error.contains("no version"), "{dead:?}");
+}
+
+/// The old version has a handler for the same table, and for the same queue of new files, but the new one has another one too.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_old_version_leaves_what_a_second_handler_wants() {
+    let Some(database) = common::database().await else { return };
+    let base = || App::new("work").tables(tables![Counter]).on_change(counted).on_upload(picture);
+    let old = Process::with(&database, base(), None).await;
+    let file = async |bucket: &str, key: &str| {
+        let message = rondine::arrivals::message(&[BlobRef { bucket: bucket.into(), key: key.into() }]);
+        old.ctx.platform().queues().send(rondine::arrivals::QUEUE, message, Duration::ZERO).await.unwrap();
+    };
+    let t = old.ctx.table::<Counter>();
+    t.insert(&counter("second", "a", "")).await.unwrap();
+    file("pictures", "second-before").await;
+    assert_eq!(old.drain().await, 2, "alone, it does everything");
+
+    let new = Process::with(&database, base().on_change(also_counted).on_upload(paper), None).await;
+    t.insert(&Counter { n: 1, ..counter("second", "b", "") }).await.unwrap();
+    file("papers", "second-paper").await;
+    file("pictures", "second-picture").await;
+    // another start of the old one changes nothing
+    old.worker.announce().await.unwrap();
+    assert_eq!(old.drain().await, 0);
+    assert_eq!(new.drain().await, 3);
+    assert_eq!((seen("second"), seen("second also")), (vec![0, 1], vec![1]));
+    assert_eq!((seen("second-paper"), seen("second-picture")), (vec![2], vec![1]));
+
+    // the deploy failed: the old version stays, and says so
+    t.insert(&Counter { n: 2, ..counter("second", "c", "") }).await.unwrap();
+    assert_eq!(old.drain().await, 0);
+    old.worker.settle().await.unwrap();
+    assert_eq!(old.drain().await, 1);
+    assert_eq!(seen("second"), [0, 1, 2]);
+}
+
+/// A way to the database that can be closed, or lose the answer to a statement.
+struct Way {
+    url: String,
+    open: tokio::sync::watch::Sender<bool>,
+    /// The connection ends before the answer to the next statement that has this in it.
+    lose: Arc<Mutex<Option<&'static str>>>,
+}
+
+impl Way {
+    async fn to(database: &Database) -> Self {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let (to, name) = database.address();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("{}@{}/{name}", to.0, listener.local_addr().unwrap());
+        let (open, lose) = (tokio::sync::watch::Sender::new(true), Arc::new(Mutex::new(None::<&'static str>)));
+        let (opened, losing) = (open.subscribe(), lose.clone());
+        tokio::spawn(async move {
+            while let Ok((mut here, _)) = listener.accept().await {
+                let (mut opened, losing, to) = (opened.clone(), losing.clone(), to.1.clone());
+                tokio::spawn(async move {
+                    if !*opened.borrow() {
+                        return;
+                    }
+                    let mut there = tokio::net::TcpStream::connect(to).await.unwrap();
+                    let (mut a, mut b, mut lost) = (vec![0; 65536], vec![0; 65536], false);
+                    loop {
+                        tokio::select! {
+                            n = here.read(&mut a) => {
+                                let Ok(n @ 1..) = n else { return };
+                                lost |= losing.lock().unwrap().take_if(|what| String::from_utf8_lossy(&a[..n]).contains(*what)).is_some();
+                                if there.write_all(&a[..n]).await.is_err() { return }
+                            }
+                            n = there.read(&mut b) => {
+                                let Ok(n @ 1..) = n else { return };
+                                if lost || here.write_all(&b[..n]).await.is_err() { return }
+                            }
+                            _ = async { drop(opened.wait_for(|open| !open).await) } => return,
+                        }
+                    }
+                });
+            }
+        });
+        Way { url, open, lose }
+    }
+}
+
+/// A process that took a message and never heard of it: the message isn't left to wait, and no attempt is lost.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lost_answer_costs_no_attempt() {
+    let Some(database) = common::database().await else { return };
+    let way = Way::to(&database).await;
+    let p = Process::start(&database.by(&way.url)).await;
+    p.ctx.send(Task { name: "lost-answer".into(), hang: 0, block_ms: 0 }).await.unwrap();
+    *way.lose.lock().unwrap() = Some("UPDATE messages SET attempts");
+    assert_eq!(p.drain().await, 1);
+    assert!(way.lose.lock().unwrap().is_none(), "no answer was lost");
+    assert_eq!(seen("lost-answer").len(), 1);
+}
+
+/// Without the database, a handler ends before others can take its work. A short loss changes nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_handler_ends_with_its_lease() {
+    const LEASE: Duration = Duration::from_secs(6);
+    let Some(database) = common::database().await else { return };
+    let way = Way::to(&database).await;
+    let p = Process::start(&database.by(&way.url)).await;
+    p.ctx.send(Task { name: "cut-off".into(), hang: 9, block_ms: 0 }).await.unwrap();
+    let worker = p.worker_with(|w| w.with_lease(LEASE));
+    let run = tokio::spawn(async move { worker.run_one(Kind::Message, &Stop::never()).await });
+    until("the start", async || seen("cut-off").len() == 1).await;
+    // no renewal at the first try, after 2 s
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    way.open.send_replace(false);
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    way.open.send_replace(true);
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    assert!(!run.is_finished(), "a short loss ended the handler");
+    way.open.send_replace(false);
+    let started = Instant::now();
+    let _ = tokio::time::timeout(LEASE, run).await.expect("it goes on without a lease").unwrap();
+    assert!(started.elapsed() < LEASE);
+    assert_eq!(RUNNING.lock().unwrap()["cut-off"], 0);
 }
 
 /// A schedule whose time changed gets the new one when the deploy is over, whoever started last.
