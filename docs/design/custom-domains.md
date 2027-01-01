@@ -308,16 +308,17 @@ target.
 - [x] What Azure answers when the DNS records are missing: it refuses the hostname. `up` prints the records and says to run it again.
 - [ ] The renewal of the certificate.
 - [ ] The top of a zone.
-- [x] A stream of 14 minutes, directly.
-- [ ] The same through the Worker.
+- [x] A stream of 14 minutes, directly and through the Worker.
 - [x] Behind the Worker the app doesn't see its domain or the visitor's address: Azure replaces `x-forwarded-host` with its
   own name and `x-forwarded-for` with one address.
 
 **Google Cloud**
 
 - [x] A domain mapping for a service that was created with version 2 of the API: Google accepts it.
-- [x] A stream of 14 minutes through the Worker.
-- [ ] The same through a mapping.
+- [x] A stream of 14 minutes, through a mapping and through the Worker.
+- [x] How long the certificate of a mapping takes: 56 minutes. Google's check of the domain failed at first and is repeated
+  about every 15 minutes.
+- [x] Without a CDN in front, an `x-forwarded-host` that the visitor made up reaches the app. Rondine doesn't use it.
 - [x] `up` and `down` behind the Worker: 4 minutes and 35 seconds.
 - [ ] What the API answers for a domain that isn't verified.
 - [ ] Whether a service account can be a verified owner, for CI.
