@@ -103,7 +103,7 @@ async fn start() -> Option<Fake> {
     controller();
     // what a test that was interrupted has left
     let left = ClusterSpec { name: "own".into(), context: std::env::var("RONDINE_TEST_CLUSTER").ok(), ..Default::default() };
-    Cluster::connect(left).await.unwrap().down(log).await.unwrap();
+    Cluster::connect(left).await.unwrap().down(true, log).await.unwrap();
     for (i, n) in lines(&["get", "nodes", "-l", "!node-role.kubernetes.io/control-plane", "-o", r#"jsonpath={range .items[*]}{.metadata.name}{"\n"}{end}"#]).iter().enumerate() {
         k(&["label", "node", n, &format!("topology.kubernetes.io/zone=az-{}", i + 1), "--overwrite"]);
         Kind::take_back(n);

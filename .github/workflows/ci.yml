@@ -229,7 +229,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        test: [a_cluster_from_one_node_to_three_zones, a_cluster_that_has_knative, a_cluster_in_three_zones, a_cluster_without_zones_and_its_storage, local]
+        test: [a_cluster_from_one_node_to_three_zones, a_cluster_that_has_knative, a_cluster_in_three_zones, a_cluster_without_zones_and_its_storage, files_survive_a_node, local]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with: { persist-credentials: false }
@@ -262,6 +262,13 @@ jobs:
           kubectl --context kind-rondine apply -f crates/rondine-k8s/tests/hello.yaml
           kubectl --context kind-rondine wait ksvc/hello --for=condition=Ready --timeout=120s
           curl -sSf -m 20 http://hello.default.localhost:8080/ | grep 'Directory listing'
+          # the files of apps, as a browser reaches them
+          echo '127.0.0.1 files.localhost' | sudo tee -a /etc/hosts
+          secret() { kubectl --context kind-rondine -n rondine-system get secret files -o "go-template={{index .data \"$1\" | base64decode}}"; }
+          key="$(secret access-key):$(secret secret-key)"
+          echo "::add-mask::$key"
+          RONDINE_TEST_FILES="$(secret public-endpoint)" RONDINE_TEST_FILES_KEY="$key" cargo test -p rondine-s3 --locked --test conformance -- --nocapture in_cluster 2>&1 | tee files.log
+          if grep -q 'skipped: set RONDINE_TEST' files.log || ! grep -q '2 passed' files.log; then exit 1; fi
           $rondine cluster down --local --yes
           if kind get clusters | grep -x rondine; then exit 1; fi
       - name: What the cluster was doing

@@ -12,7 +12,7 @@
 //! }
 //! ```
 //!
-//! `rondine cluster up` then installs Knative with its gateway, and PostgreSQL.
+//! `rondine cluster up` then installs Knative with its gateway, PostgreSQL, and a storage for files if you ask for [`in_cluster`].
 //!
 //! At some providers, Rondine creates the cluster too: `k8s::cluster("own").on(k8s::digitalocean("fra1"))`.
 
@@ -21,7 +21,7 @@ use serde_json::json;
 
 /// A cluster: one that exists, with [`context`](Cluster::context), or one that Rondine creates, with [`on`](Cluster::on).
 pub fn cluster(name: &str) -> Cluster {
-    Cluster { name: name.to_owned(), context: None, on: None, region: None, zones: None, domain: None, postgres: Postgres::default() }
+    Cluster { name: name.to_owned(), context: None, on: None, region: None, zones: None, domain: None, postgres: Postgres::default(), storage: None }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -33,6 +33,7 @@ pub struct Cluster {
     zones: Option<Vec<String>>,
     domain: Option<String>,
     postgres: Postgres,
+    storage: Option<Storage>,
 }
 
 /// A new cluster at [DigitalOcean](https://www.digitalocean.com/products/kubernetes), in a region such as `fra1`. Its nodes are
@@ -130,6 +131,11 @@ impl Cluster {
         self.postgres = change(self.postgres);
         self
     }
+    /// Where the files of apps go: to [`s3`], or to [`in_cluster`].
+    pub fn storage(mut self, storage: impl Into<Storage>) -> Self {
+        self.storage = Some(storage.into());
+        self
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize)]
@@ -148,6 +154,72 @@ impl Postgres {
     pub fn storage_class(mut self, name: &str) -> Self {
         self.storage_class = Some(name.to_owned());
         self
+    }
+}
+
+/// A storage that speaks the protocol of S3, such as `https://s3.example.com`. `rondine cluster up` takes its key from
+/// `RONDINE_STORAGE_ACCESS_KEY` and `RONDINE_STORAGE_SECRET_KEY`, and the cluster keeps it. `rondine cluster preview` tries what the
+/// storage can do, in a new bucket that it deletes again, so the key has to be allowed to create buckets.
+pub fn s3(endpoint: &str) -> S3 {
+    S3 { endpoint: endpoint.trim_end_matches('/').to_owned(), region: "us-east-1".into() }
+}
+
+/// A storage that Rondine installs in the cluster, for places that have none. With three nodes or more, every file is on two of them,
+/// in different zones if there are three. The files are only as safe as the cluster: there is no copy outside.
+pub fn in_cluster() -> InCluster {
+    InCluster { disk_gb: None, storage_class: None }
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Storage {
+    S3(S3),
+    InCluster(InCluster),
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct S3 {
+    endpoint: String,
+    region: String,
+}
+
+impl S3 {
+    /// What the storage calls its region. Without this, `us-east-1`, which many accept.
+    pub fn region(mut self, region: &str) -> Self {
+        self.region = region.to_owned();
+        self
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct InCluster {
+    disk_gb: Option<u32>,
+    storage_class: Option<String>,
+}
+
+impl InCluster {
+    /// The disk of each copy, 50 GB otherwise. With three nodes or more there are three disks with two copies of every file, so they hold one
+    /// and a half times as much. They can grow later if the storage class allows it, but not shrink.
+    pub fn disk_gb(mut self, gb: u32) -> Self {
+        self.disk_gb = Some(gb);
+        self
+    }
+    /// The storage class of the disks, instead of the cluster's default. It can't be changed later.
+    pub fn storage_class(mut self, name: &str) -> Self {
+        self.storage_class = Some(name.to_owned());
+        self
+    }
+}
+
+impl From<S3> for Storage {
+    fn from(s: S3) -> Self {
+        Storage::S3(s)
+    }
+}
+
+impl From<InCluster> for Storage {
+    fn from(s: InCluster) -> Self {
+        Storage::InCluster(s)
     }
 }
 
@@ -201,7 +273,18 @@ fn errors(clusters: &[Cluster]) -> Vec<String> {
         if c.domain.as_ref().is_some_and(|d| !d.contains('.') || d.len() > 253 || !d.split('.').all(label)) {
             error(c, "`.domain(..)` is a name such as `apps.example.com`".into());
         }
-        if c.postgres.disk_gb == Some(0) {
+        let files = match &c.storage {
+            Some(Storage::InCluster(s)) => s.disk_gb,
+            Some(Storage::S3(s)) => {
+                let host = s.endpoint.strip_prefix("https://").or(s.endpoint.strip_prefix("http://")).unwrap_or_default();
+                if host.is_empty() || host.contains(['/', '?', '@']) {
+                    error(c, "`s3(..)` is the address of the storage without a bucket, such as `https://s3.example.com`".into());
+                }
+                None
+            }
+            None => None,
+        };
+        if c.postgres.disk_gb == Some(0) || files == Some(0) {
             error(c, "`.disk_gb(0)` is no disk".into());
         }
     }
@@ -240,6 +323,19 @@ mod tests {
         let c = cluster("x").context("prod");
         assert_eq!(errors(&[c.clone(), c.clone()]), ["cluster `x`: there is another one of the same name"]);
         assert_eq!(errors(&[c.zones(Vec::<String>::new())]).len(), 1);
+    }
+
+    #[test]
+    fn storage_is_somewhere_else_or_in_the_cluster() {
+        let c = || cluster("x").context("prod");
+        let json = |c: Cluster| serde_json::to_value(c).unwrap()["storage"].clone();
+        assert_eq!(json(c().storage(s3("https://s3.example.com/").region("gva2"))), json!({ "s3": { "endpoint": "https://s3.example.com", "region": "gva2" } }));
+        assert_eq!(json(c().storage(in_cluster().disk_gb(100))), json!({ "in_cluster": { "disk_gb": 100, "storage_class": null } }));
+        assert!(errors(&[c().storage(s3("http://10.0.0.5:9000"))]).is_empty());
+        for wrong in ["s3.example.com", "https://s3.example.com/bucket", "https://key@s3.example.com"] {
+            assert_eq!(errors(&[c().storage(s3(wrong))]).len(), 1, "{wrong}");
+        }
+        assert_eq!(errors(&[c().storage(in_cluster().disk_gb(0))]).len(), 1);
     }
 
     #[test]

@@ -2,10 +2,14 @@
 //! labels of its nodes. The tests take it in turns, and each leaves it as empty as it was.
 #![cfg(feature = "provision")]
 
-use rondine_k8s::provision::{Change, Cluster, ClusterSpec, Plan};
+use rondine::blob::{BlobStore, PresignMethod};
+use rondine_k8s::provision::{Change, Cluster, ClusterSpec, Plan, StorageSpec};
 use rondine_postgres::Db;
+use rondine_s3::{buckets, S3BlobStore, Storage};
 use std::collections::{BTreeMap, BTreeSet};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 const SYSTEM: &str = "rondine-system";
@@ -200,13 +204,14 @@ async fn clean() {
     }
     k(&["delete", "namespace", "shop", "--ignore-not-found"]);
     k(&["-n", SYSTEM, "delete", "pod", "writer", "--ignore-not-found"]);
+    k(&["-n", SYSTEM, "delete", "service", "files-test", "--ignore-not-found"]);
     if try_k(&["get", "crd", "services.serving.knative.dev"]).is_ok() {
         k(&["delete", "ksvc", "--all", "--wait"]);
     }
     if try_k(&["get", "crd", "databases.postgresql.cnpg.io"]).is_ok() {
-        k(&["delete", "database", "-A", "--all"]);
+        k(&["delete", "database", "-A", "-l", "!rondine/part"]);
     }
-    Cluster::connect(spec(&[])).await.unwrap().down(log).await.unwrap();
+    Cluster::connect(spec(&[])).await.unwrap().down(true, log).await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -291,19 +296,19 @@ async fn a_cluster_from_one_node_to_three_zones() {
 
     // ---- down: not while somebody uses it, and then nothing is left
     let cluster = Cluster::connect(moved).await.unwrap();
-    assert!(cluster.plan_down().await.unwrap_err().contains("default/hello"));
+    assert!(cluster.plan_down(false).await.unwrap_err().contains("default/hello"));
     k(&["delete", "ksvc", "hello"]);
     k(&["create", "namespace", "shop"]);
     k(&["label", "namespace", "shop", "rondine/app=shop"]);
-    assert!(cluster.plan_down().await.unwrap_err().contains("still has apps, in the namespaces shop"));
+    assert!(cluster.plan_down(false).await.unwrap_err().contains("still has apps, in the namespaces shop"));
     k(&["delete", "namespace", "shop"]);
     apply(&format!("apiVersion: postgresql.cnpg.io/v1\nkind: Database\nmetadata: {{ name: shop, namespace: {SYSTEM} }}\nspec: {{ name: shop, owner: rondine, cluster: {{ name: postgres }} }}\n"));
-    assert!(cluster.plan_down().await.unwrap_err().contains("shop"));
+    assert!(cluster.plan_down(false).await.unwrap_err().contains("shop"));
     k(&["-n", SYSTEM, "delete", "database", "shop"]);
     // a service deleted only now still has an ingress, which its controller has to end
     an_app_answers();
     k(&["delete", "ksvc", "hello"]);
-    cluster.down(log).await.unwrap();
+    cluster.down(false, log).await.unwrap();
     nothing_left(&context);
 }
 
@@ -363,7 +368,7 @@ async fn a_cluster_that_has_knative() {
     let domains = k(&["-n", "knative-serving", "get", "cm", "config-domain", "-o", "jsonpath={.data}"]);
     assert!(domains.contains("theirs.example.com") && !domains.contains("apps.example.com"), "{domains}");
 
-    Cluster::connect(spec).await.unwrap().down(log).await.unwrap();
+    Cluster::connect(spec).await.unwrap().down(true, log).await.unwrap();
     k(&["wait", "ksvc/theirs", "--for=condition=Ready", "--timeout=60s"]);
     assert!(try_k(&["get", "namespace", SYSTEM]).is_err() && try_k(&["get", "namespace", "cnpg-system"]).is_err());
     k(&["delete", "ksvc", "--all", "--wait"]);
@@ -376,4 +381,255 @@ async fn a_cluster_that_has_knative() {
 
 async fn up_foreign(spec: &ClusterSpec) {
     Cluster::connect(spec.clone()).await.unwrap().apply(true, log).await.unwrap();
+}
+
+// ---- files in the cluster
+
+fn secret_of(name: &str, key: &str) -> String {
+    k(&["-n", SYSTEM, "get", "secret", name, "-o", &format!("go-template={{{{index .data \"{key}\" | base64decode}}}}")])
+}
+
+/// The address of a node that the tests never stop.
+fn safe_node() -> String {
+    k(&["get", "nodes", "-l", "node-role.kubernetes.io/control-plane", "-o", "jsonpath={.items[0].status.addresses[0].address}"])
+}
+
+/// Says which version of which file it is. Most are small, and some have half a megabyte.
+fn content(key: &str, version: u32) -> Vec<u8> {
+    let line = format!("{key}:{version}\n");
+    line.repeat(1 + (version as usize * 7919) % if version % 50 == 0 { 40_000 } else { 2_000 }).into_bytes()
+}
+
+/// Writes files as several apps would, some of them again and again, and remembers what was confirmed.
+struct Files {
+    store: Arc<S3BlobStore>,
+    confirmed: Arc<Mutex<BTreeMap<String, u32>>>,
+    failed: Arc<Mutex<u32>>,
+    stop: Arc<AtomicBool>,
+    writers: Vec<tokio::task::JoinHandle<()>>,
+}
+
+const BUCKET: &str = "shop-photos";
+
+impl Files {
+    async fn start() -> Files {
+        apply(&format!("apiVersion: v1\nkind: Service\nmetadata: {{ name: files-test, namespace: {SYSTEM} }}\nspec: {{ type: NodePort, selector: {{ app: files }}, ports: [{{ port: 8333, nodePort: 31333 }}] }}\n"));
+        let storage = Storage::new(format!("http://{}:31333", safe_node()), secret_of("files", "region"), secret_of("files", "access-key"), secret_of("files", "secret-key"));
+        let client = storage.client();
+        for n in 0.. {
+            match buckets::claim(&client, BUCKET).await {
+                Ok(true) => break,
+                e => assert!(n < 30, "{e:?}"),
+            }
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+        let names = BTreeMap::from([(BUCKET.to_owned(), BUCKET.to_owned())]).into_iter().collect::<std::collections::HashMap<_, _>>();
+        let store = S3BlobStore::new(client, Arc::new(names)).with_links_at(&secret_of("files", "public-endpoint"));
+        Files { store: Arc::new(store), confirmed: Arc::default(), failed: Arc::default(), stop: Arc::default(), writers: Vec::new() }
+    }
+
+    fn write(&mut self) {
+        for w in 0..6 {
+            let (store, confirmed, failed, stop) = (self.store.clone(), self.confirmed.clone(), self.failed.clone(), self.stop.clone());
+            self.writers.push(tokio::spawn(async move {
+                // also the numbers of another round
+                let first = confirmed.lock().unwrap().len() as u32;
+                for n in first.. {
+                    if stop.load(Ordering::Relaxed) {
+                        return;
+                    }
+                    let key = if n % 3 == 0 { format!("{w}/again {}", n % 10) } else { format!("{w}/{n}") };
+                    let put = store.put(BUCKET, &key, content(&key, n).into(), Some("text/plain".into()));
+                    // one that fails may still be there
+                    match tokio::time::timeout(Duration::from_secs(20), put).await {
+                        Ok(Ok(_)) => drop(confirmed.lock().unwrap().insert(key, n)),
+                        _ => *failed.lock().unwrap() += 1,
+                    }
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            }));
+        }
+    }
+
+    async fn stop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        for w in std::mem::take(&mut self.writers) {
+            w.await.unwrap();
+        }
+        self.stop.store(false, Ordering::Relaxed);
+    }
+
+    /// Every confirmed file is there and whole, in the confirmed version or a later one.
+    async fn verify(&self, when: &str) {
+        let all = self.confirmed.lock().unwrap().clone();
+        let mut wrong = Vec::new();
+        for (key, version) in &all {
+            let mut last = String::new();
+            for _ in 0..10 {
+                let get = tokio::time::timeout(Duration::from_secs(20), self.store.get(BUCKET, key)).await;
+                last = match get {
+                    Ok(Ok(Some(b))) => {
+                        let text = String::from_utf8_lossy(&b.bytes);
+                        let found = text.lines().next().and_then(|l| l.strip_prefix(&format!("{key}:"))?.parse::<u32>().ok());
+                        match found {
+                            Some(v) if v >= *version && b.bytes == content(key, v) => {
+                                last = String::new();
+                                break;
+                            }
+                            v => format!("version {v:?} instead of {version}, {} bytes", b.bytes.len()),
+                        }
+                    }
+                    Ok(Ok(None)) => "gone".to_owned(),
+                    Ok(Err(e)) => e.to_string(),
+                    Err(_) => "no answer".to_owned(),
+                };
+                // what is gone stays gone, but a node that is down can take a moment to notice
+                tokio::time::sleep(Duration::from_secs(3)).await;
+            }
+            if !last.is_empty() {
+                wrong.push(format!("{key}: {last}"));
+            }
+        }
+        eprintln!("{when}: {} files fine, {} wrong, {} writes failed", all.len() - wrong.len(), wrong.len(), self.failed.lock().unwrap());
+        assert!(wrong.is_empty(), "{when}: {wrong:#?}");
+        assert!(all.len() > 100, "{when}: only {} files", all.len());
+    }
+}
+
+fn curl(link: &rondine::blob::PresignedRequest, more: &[&str]) -> String {
+    // the gateway is at a port of the node here, and the name has no DNS entry
+    let (host, path) = link.url.strip_prefix("http://").unwrap().split_once('/').unwrap();
+    let url = format!("http://{}:31080/{path}", safe_node());
+    let out = Command::new("curl").args(["-sS", "-m", "30", "--noproxy", "*", "-X", &link.method, "-H", &format!("host: {host}"), "-w", " %{http_code}"]).args(more).arg(&url).output().unwrap();
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+fn docker(args: &[&str]) {
+    assert!(Command::new("docker").args(args).stdout(Stdio::null()).status().unwrap().success(), "docker {args:?}");
+}
+
+/// Asks past S3, in the way of SeaweedFS itself.
+const ASK: &str = "echo s3.bucket.list | timeout 20 weed shell -master=files-0.files-pods.rondine-system.svc.cluster.local:9333 2>&1; for p in 9333/dir/assign 8888/buckets/; do timeout 5 wget -qO- http://files-0.files-pods.rondine-system.svc.cluster.local:$p; done; true";
+
+#[tokio::test(flavor = "multi_thread")]
+async fn files_survive_a_node() {
+    if context().is_none() {
+        return;
+    }
+    clean().await;
+    let with_files = |zones: &[&str]| ClusterSpec { storage: Some(StorageSpec::InCluster { disk_gb: Some(1), storage_class: None }), ..spec(zones) };
+
+    // ---- one node
+    let one = with_files(&["az-1"]);
+    up(&one).await;
+    nothing_to_do(&one).await;
+    let secrets = || k(&["-n", SYSTEM, "get", "secret", "files", "-o", "jsonpath={.data}"]);
+    let before = secrets();
+    let mut files = Files::start().await;
+    // more buckets than a disk has room for if each of them took several pieces of it
+    let many: Vec<String> = (0..12).map(|n| format!("many-{n}")).collect();
+    let names = many.iter().map(|b| (b.clone(), b.clone())).collect::<std::collections::HashMap<_, _>>();
+    let client = Storage::new(format!("http://{}:31333", safe_node()), secret_of("files", "region"), secret_of("files", "access-key"), secret_of("files", "secret-key")).client();
+    let others = S3BlobStore::new(client.clone(), Arc::new(names));
+    for b in &many {
+        buckets::create(&client, b).await.unwrap();
+        others.put(b, "x", b.clone().into_bytes().into(), None).await.unwrap();
+    }
+
+    // ---- links work from outside, through the gateway, and only as they are
+    let minute = Duration::from_secs(60);
+    let put = files.store.presign(BUCKET, "from outside/ü+1.txt", PresignMethod::Put, minute).await.unwrap();
+    assert!(put.url.starts_with("http://files.apps.example.com/"), "{}", put.url);
+    assert_eq!(curl(&put, &["--data-binary", "hello"]), " 200");
+    let get = files.store.presign(BUCKET, "from outside/ü+1.txt", PresignMethod::Get, minute).await.unwrap();
+    assert_eq!(curl(&get, &[]), "hello 200");
+    let mut other = get.clone();
+    other.url = other.url.replace("1.txt", "2.txt");
+    assert!(curl(&other, &[]).ends_with(" 403"));
+
+    // ---- a pod without the certificate gets nothing
+    let image = k(&["-n", SYSTEM, "get", "sts", "files", "-o", "jsonpath={.spec.template.spec.containers[0].image}"]);
+    assert!(k(&["-n", SYSTEM, "exec", "files-0", "--", "sh", "-c", ASK]).contains(BUCKET));
+    k(&["run", "stranger", &format!("--image={image}"), "--restart=Never", "--command", "--", "sh", "-c", ASK]);
+    k(&["wait", "pod/stranger", "--for=jsonpath={.status.phase}=Succeeded", "--timeout=120s"]);
+    let got = k(&["logs", "stranger"]);
+    k(&["delete", "pod", "stranger"]);
+    assert!(!got.contains(BUCKET) && !got.contains("\"fid\""), "{got}");
+
+    // ---- three zones, while files are written
+    files.write();
+    let three = with_files(&["az-1", "az-2", "az-3"]);
+    up(&three).await;
+    nothing_to_do(&three).await;
+    assert_eq!(secrets(), before, "keys and passwords are made once");
+    let zones_of = |nodes: Vec<String>| nodes.iter().map(|n| zones()[n].clone()).collect::<BTreeSet<_>>();
+    assert_eq!(zones_of(nodes_of(SYSTEM, "app=files")).len(), 3);
+
+    // ---- the node with the primary of PostgreSQL dies
+    let dead = nodes_of(SYSTEM, "cnpg.io/cluster=postgres,cnpg.io/instanceRole=primary")[0].clone();
+    eprintln!("{dead} dies");
+    docker(&["kill", &dead]);
+    tokio::time::sleep(Duration::from_secs(100)).await;
+    files.stop().await;
+    files.verify("without a node").await;
+    docker(&["start", &dead]);
+    k(&["wait", "node", &dead, "--for=condition=Ready", "--timeout=180s"]);
+    k(&["-n", SYSTEM, "rollout", "status", "sts/files", "--timeout=180s"]);
+
+    // ---- a zone is taken away: the files that were there get a second copy somewhere else
+    files.write();
+    let moved = with_files(&["az-2", "az-3", "az-4"]);
+    let p = plan(&moved).await.unwrap();
+    assert!(p.steps.iter().any(|s| s.kind == "files" && s.change.to_string().contains("moves, out of zone az-1")), "{:#?}", p.steps);
+    up(&moved).await;
+    nothing_to_do(&moved).await;
+    files.stop().await;
+    assert_eq!(zones_of(nodes_of(SYSTEM, "app=files")), ["az-2", "az-3", "az-4"].map(str::to_owned).into());
+    files.verify("in other zones").await;
+    for b in &many {
+        assert_eq!(others.get(b, "x").await.unwrap().unwrap().bytes, b.as_bytes());
+    }
+
+    // ---- nothing with files in it goes by mistake
+    let none = ClusterSpec { storage: None, ..moved.clone() };
+    assert!(plan(&none).await.unwrap_err().contains(BUCKET));
+    let cluster = Cluster::connect(moved).await.unwrap();
+    assert!(cluster.plan_down(false).await.unwrap_err().contains(BUCKET));
+    for b in many.iter().map(String::as_str).chain([BUCKET]) {
+        buckets::delete(&client, b).await.unwrap();
+    }
+    k(&["-n", SYSTEM, "delete", "service", "files-test"]);
+    up(&none).await;
+    nothing_to_do(&none).await;
+    assert!(try_k(&["-n", SYSTEM, "get", "sts", "files"]).is_err() && k(&["-n", SYSTEM, "get", "pvc", "-l", "app=files", "-o", "name"]).is_empty());
+
+    // ---- a storage that was there before
+    let _ = Command::new("docker").args(["rm", "-f", "rondine-test-s3"]).output();
+    docker(&["run", "-d", "--name", "rondine-test-s3", "--network", "kind", "-e", "AWS_ACCESS_KEY_ID=theirs", "-e", "AWS_SECRET_ACCESS_KEY=their-secret", &image, "server", "-s3", "-dir=/data", "-volume.max=100", "-master.volumeSizeLimitMB=64"]);
+    let ip = Command::new("docker").args(["inspect", "-f", "{{.NetworkSettings.Networks.kind.IPAddress}}", "rondine-test-s3"]).output().unwrap();
+    let endpoint = format!("http://{}:8333", String::from_utf8_lossy(&ip.stdout).trim());
+    let outside = ClusterSpec { storage: Some(StorageSpec::S3 { endpoint: endpoint.clone(), region: "us-east-1".into() }), ..none.clone() };
+    assert!(plan(&outside).await.unwrap_err().contains("set RONDINE_STORAGE_ACCESS_KEY and RONDINE_STORAGE_SECRET_KEY"));
+    std::env::set_var("RONDINE_STORAGE_ACCESS_KEY", "theirs");
+    std::env::set_var("RONDINE_STORAGE_SECRET_KEY", "wrong");
+    assert!(plan(&outside).await.unwrap_err().contains(&endpoint));
+    std::env::set_var("RONDINE_STORAGE_SECRET_KEY", "their-secret");
+    for n in 0.. {
+        match plan(&outside).await {
+            Ok(p) => {
+                assert!(p.steps.iter().any(|s| s.kind == "files" && s.physical == endpoint), "{:#?}", p.steps);
+                break;
+            }
+            Err(e) => assert!(n < 30, "{e}"),
+        }
+        tokio::time::sleep(Duration::from_secs(2)).await;
+    }
+    up(&outside).await;
+    // from now on the cluster has the key
+    std::env::remove_var("RONDINE_STORAGE_ACCESS_KEY");
+    std::env::remove_var("RONDINE_STORAGE_SECRET_KEY");
+    nothing_to_do(&outside).await;
+    assert_eq!((secret_of("files", "endpoint"), secret_of("files", "secret-key")), (endpoint, "their-secret".to_owned()));
+    docker(&["rm", "-f", "rondine-test-s3"]);
+    cluster.down(false, log).await.unwrap();
 }

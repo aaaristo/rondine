@@ -1,6 +1,6 @@
 # Design: `server` and `k8s` targets
 
-**Status:** proposal, 2026-12-30. The [build order](#build-order) says what is built. The `server::`, `k8s::target` and storage APIs are
+**Status:** proposal, 2026-12-30. The [build order](#build-order) says what is built. The `server::`, `k8s::target` and Azure storage APIs are
 sketches. Statements about the code refer to commit `96c259c`, except those about long jobs and fan-out. Knative
 and many apps per cluster were added on 2026-12-31. On 2027-01-01, `k8s` moved
 before `server`, and has to work without outside services.
@@ -65,7 +65,7 @@ your own hardware has nothing until you install it. So storage is a setting of t
 ```rust
 k8s::target("ik").storage(s3("https://…").region("…"))   // the default
 k8s::target("aks").storage(azure_blob("account"))
-k8s::target("onprem").storage(in_cluster())               // for your own hardware
+k8s::cluster("onprem").storage(k8s::in_cluster())         // for your own hardware, shared by its apps
 ```
 
 **`rondine-s3`** is a crate of its own, which `rondine-aws` uses too. It also has the settings of buckets: CORS,
@@ -93,20 +93,43 @@ queue. It is slower than events, and its cost grows with the number of files. On
 `preview` says so when an app would hardly ever sleep.
 
 **`in_cluster()` is part of the first version,** because a cluster in your own data centre often has no object storage.
-`rondine cluster up` then installs one, and the apps use it like any other through `rondine-s3`. Candidates, to be compared with the table
-above and by losing a node:
+`rondine cluster up` then installs one, and the apps use it like any other through `rondine-s3`.
 
-| | Licence | Known so far |
+#### Files in the cluster
+
+`in_cluster()` installs **[SeaweedFS](https://github.com/seaweedfs/seaweedfs)**, with its list of files in the shared PostgreSQL. It was compared with
+[RustFS](https://github.com/rustfs/rustfs) on 2027-01-01, on kind with three nodes in three zones, while eight clients wrote files:
+
+| | RustFS 1.1.0, three pods | SeaweedFS 4.60, three pods, two copies of each file |
 |---|---|---|
-| [SeaweedFS](https://github.com/seaweedfs/seaweedfs) | Apache-2.0 | Has a Helm chart |
-| [RustFS](https://github.com/rustfs/rustfs) | Apache-2.0 | Lists versioning and events as available |
-| [Ceph](https://github.com/rook/rook), with Rook | Apache-2.0 for Rook | The most to operate; a good choice where it runs already |
+| A node dies | No pause, nothing lost | A pause of 25 seconds, or 80 if PostgreSQL's primary was on it. Nothing lost |
+| A node hangs for a minute | No pause, nothing lost | A pause as long as the node hangs. Nothing lost |
+| One node after the other is down | 19 of 1,345 files unreadable two minutes later, even with repair set to its fastest | All 904 files fine |
+| A disk is lost, after another node was down | Of 4,301 files, 357 were missing and **53 came back in an older version**, without an error | Copied anew within 90 seconds, then all 2,508 files fine without another node |
+| From one node to three | Not possible with the same data | While files are written, without a failed write |
 
-[MinIO](https://github.com/minio/minio) is no longer maintained. [Garage](https://garagehq.deuxfleurs.fr/documentation/reference-manual/s3-compatibility/)
-has no versioning, so `.backups()` wouldn't work.
+A pause is better than an old version that nobody notices, so SeaweedFS it is. RustFS would be the better one if it repaired what a node missed. Not
+tried: [Ceph](https://github.com/rook/rook) with Rook, which is the most to operate. [MinIO](https://github.com/minio/minio) is no longer maintained, and
+[Garage](https://garagehq.deuxfleurs.fr/documentation/reference-manual/s3-compatibility/) has no versioning, so `.backups()` wouldn't work.
 
-Presigned links have to work from a browser, so this storage needs an address outside the cluster too. Its data
-and Postgres's backups must not be lost together: in production, `preview` asks for a second place for backups.
+- **As many copies as the rest.** With three nodes or more there are three pods, and every file is on two of them, in different zones if there are
+  three. With fewer nodes there is one of each. Growing happens by itself, as with Postgres; going back isn't supported.
+- **The list of files is in PostgreSQL,** in a database of its own. So there is still one system that decides what was confirmed, and files pause when
+  it does, which the apps do too.
+- **SeaweedFS repairs nothing unless it is told to.** Every minute it gets the task to make missing copies, and to delete uploads that nobody
+  completed after 7 days. A confirmed file has been written to the disk of both pods, not only to their memory.
+- **Only S3 is open.** The other ports need a certificate that only the pods have; without that, any pod in the cluster could read and change
+  files. Inside the cluster, S3 itself isn't encrypted.
+- **It sends nothing to its makers,** which it would by default.
+- **An address outside,** `files.<domain>`, because links have to work from a browser. It goes through Knative's gateway without a `DomainMapping`:
+  that would change the host name, which is part of a link's signature. An app can't have the name `files` then. Without a domain, `preview` says that links only work inside.
+- **One key can be limited to one app's buckets,** so two apps can't read each other's files. Tried by hand, with everything from listing to copying; each
+  app gets its key with the [`k8s` target](#cluster-and-apps).
+- **The files are only in this cluster.** `preview` says so. Backups of Postgres must not be lost together with them, so they need a second place.
+- **Taking it away** is refused while it has buckets; `rondine cluster down --delete-data` deletes them too.
+
+`.storage(s3("https://…").region("…"))` uses one that is there already. `cluster up` takes its key from `RONDINE_STORAGE_ACCESS_KEY` and
+`RONDINE_STORAGE_SECRET_KEY`, and keeps it in the cluster.
 
 ### Graceful shutdown
 
@@ -277,7 +300,7 @@ fn main() {
         .zones(["az-1", "az-2", "az-3"])
         .domain("apps.example.com")
         .postgres(|p| p.disk_gb(50))
-        .storage(s3("https://…").region("…"))])        // comes with step 7
+        .storage(k8s::s3("https://…").region("…"))])
 }
 ```
 
@@ -679,7 +702,7 @@ Some rules don't allow a cloud, or any connection to the outside. This is what a
 
 | Rondine | In your own cluster | State |
 |---|---|---|
-| Files | [`in_cluster()`](#file-storage) | To build |
+| Files | [`in_cluster()`](#files-in-the-cluster) | Works today |
 | Sign-in | Any OpenID Connect service, such as Keycloak | Works today |
 | Language models | `openai:<model>@https://…` with a server of your own that offers OpenAI's API | Should work today; to test and document |
 | Email | Your own mail server by SMTP, with a new provider `smtp` in `rondine-email` | To build. Amazon SES and Cloudflare are the only ones today |
@@ -735,7 +758,7 @@ files, first from `server` to `k8s`. Encrypted fields only stay readable if the 
 | 4. Postgres documents, changes, queues | Done: conformance passes, and concurrent writers see changes in order |
 | 5. Shared parts: `rondine cluster up`, with Knative and Postgres, and `--local` | Done: it works on a new cluster and on one that has Knative, and can be repeated. Each row of the table for `zones` gives the stated copies. Only on kind; not yet with a provider's load balancer and disks |
 | 6. Creating clusters with their storage: Infomaniak and DigitalOcean | Against fake APIs in CI, then once on real accounts: created, changed, found again without a state file, and deleted with nothing left that costs money |
-| 7. Files in the cluster | The conformance checks for files pass, and losing a node loses no file |
+| 7. Files in the cluster | Done: the conformance checks for files pass, and losing a node loses no file. Only on kind |
 | 8. `k8s` target | `up`, `preview`, `down` work on a real cluster, changes and schedules go on after a failed `up`, and two apps can't read each other's data |
 | 9. Settings | Every option appears in `preview`, can be removed again, and a patch can't take over what Rondine owns |
 | 10. Dispatcher and sleeping | A sleeping app wakes for a request, a delayed message and a schedule. Killing the dispatcher loses nothing |
@@ -751,7 +774,6 @@ Step 2 is useful on its own. Step 4 carries the most risk, and needs only a plai
 
 ## Open questions
 
-- Which storage does `in_cluster()` install?
 - Should `server` and `k8s` share the Postgres adapter, with SQLite only for local use? This design says no, because
   SQLite needs no second service and Litestream makes backup simple.
 - Should a whole cluster also be able to use an existing Postgres, not only a single app? Managed

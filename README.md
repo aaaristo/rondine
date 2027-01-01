@@ -1442,7 +1442,7 @@ Schedules use 5-field cron in UTC, and idle SSE streams get a keep-alive every 1
 | `crates/rondine-deploy` | Topology in Rust: targets, bindings to existing infrastructure, replication links, leaders, extensions |
 | `crates/rondine-cli` | The `rondine` command |
 | `crates/rondine-postgres` | Documents, change feed, queues and schedules in PostgreSQL, for the adapters |
-| `crates/rondine-k8s` | Kubernetes: creates clusters, and installs what their apps share |
+| `crates/rondine-k8s` | Kubernetes: creates clusters, and installs what their apps share, also a storage for files |
 | `crates/rondine-s3` | Files in Amazon S3 and compatible servers, for the adapters |
 | `crates/rondine-aws` | AWS adapter: Lambda, DynamoDB with streams, S3, SQS, EventBridge Scheduler, Secrets Manager; plus its provisioner |
 | `crates/rondine-azure` | Azure adapter: Functions Flex Consumption (custom handler), Cosmos DB, Blob Storage, Storage Queues, timer triggers, Key Vault; plus its provisioner |

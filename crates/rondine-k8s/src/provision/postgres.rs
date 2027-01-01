@@ -5,6 +5,7 @@ use super::parts::CLUSTER;
 use super::placement::{Node, Placement, Spread};
 use super::{Result, NAMESPACE};
 use serde_json::{json, Value};
+use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 use std::time::Duration;
 
 const API: &str = "postgresql.cnpg.io/v1";
@@ -19,7 +20,7 @@ pub(super) fn cluster() -> Ref {
 pub(super) struct Instance {
     pub(super) name: String,
     /// The ID of its disk. A new instance can get the name of one that is gone.
-    disk: String,
+    pub(super) disk: String,
     pub(super) node: Option<String>,
     pub(super) primary: bool,
 }
@@ -65,10 +66,16 @@ pub(super) async fn instances(api: &Api) -> Result<Vec<Instance>> {
 }
 
 async fn healthy(api: &Api, log: fn(String)) -> Result<()> {
+    let asked = AtomicU32::new(0);
     api.wait("PostgreSQL", 900, log, || async {
         let c = api.get(&cluster()).await?.unwrap_or_default();
         let (phase, ready) = (c["status"]["phase"].as_str().unwrap_or("starting"), c["status"]["readyInstances"].as_u64().unwrap_or(0));
         let wanted = c["spec"]["instances"].as_u64().unwrap_or(1);
+        if let Some(primary) = c["status"]["currentPrimary"].as_str().filter(|_| ready > 0 && ready < wanted && asked.fetch_add(1, Relaxed) % 10 == 9) {
+            // a new instance begins with a checkpoint, for which PostgreSQL otherwise takes more than four minutes while there are writes.
+            // If this fails, it only takes longer
+            let _ = api.exec(NAMESPACE, primary, "psql -U postgres -c CHECKPOINT").await;
+        }
         Ok((phase != HEALTHY || ready != wanted).then(|| format!("{phase}, {ready} of {wanted} instances ready")))
     })
     .await

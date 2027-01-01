@@ -121,14 +121,15 @@ fn costs(w: &Wanted, offers: &Offers, prices: Option<Prices>, spec: &ClusterSpec
     let (Some(p), Some(node)) = (prices, price) else {
         return Ok(format!("Costs money from the first hour: the control plane, {min} to {max} nodes, a load balancer, disks and storage. Rondine doesn't know the prices of {title}; look them up before you go on."));
     };
-    let disks = f64::from(placement(&w.pools)?.instances() * super::parts::disk_gb(spec)) * p.disk_gb;
+    let place = placement(&w.pools)?;
+    let disks = f64::from(place.instances() * super::parts::disk_gb(spec) + super::files::disks_gb(spec, &place)) * p.disk_gb;
     let control_plane = if w.ha { p.control_plane } else { 0.0 };
     let fixed = control_plane + p.load_balancer + disks + p.storage;
     let c = p.currency;
     let total = |n: u32| fixed + node * f64::from(n);
     let more = if max > min { format!(" Up to {c}{:.0} if apps need all {max} nodes.", total(max)) } else { String::new() };
     Ok(format!(
-        "About {c}{:.0} a month, from the first hour: {min} nodes {c}{:.0}, control plane {c}{control_plane:.0}, load balancer {c}{:.0}, disks of PostgreSQL {c}{disks:.0}, storage {c}{:.0}.{more} Without tax, traffic and what the apps store.",
+        "About {c}{:.0} a month, from the first hour: {min} nodes {c}{:.0}, control plane {c}{control_plane:.0}, load balancer {c}{:.0}, disks {c}{disks:.0}, storage {c}{:.0}.{more} Without tax, traffic and what the apps store.",
         total(min),
         node * f64::from(min),
         p.load_balancer,
@@ -510,7 +511,7 @@ impl Hosted {
         if let Some(f) = &found {
             if Self::has_content(f) {
                 let inside = self.inside(f, None).await?;
-                out.steps = inside.plan_down().await?.steps;
+                out.steps = inside.plan_down(delete_data).await?.steps;
                 self.unused(&inside).await?;
             }
             for l in self.provider.leftovers(f).await? {
@@ -552,7 +553,7 @@ impl Hosted {
                     let inside = self.inside(&f, None).await?;
                     self.unused(&inside).await?;
                     inside.release_disks().await?;
-                    inside.down(log).await?;
+                    inside.down(delete_data, log).await?;
                     inside.costs_nothing(log).await?;
                 }
                 let leftovers: Vec<Leftover> = self.provider.leftovers(&f).await?;

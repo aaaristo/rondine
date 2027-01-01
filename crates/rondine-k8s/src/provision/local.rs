@@ -1,7 +1,7 @@
 //! A test cluster on this computer, made with [kind](https://kind.sigs.k8s.io).
 
 use super::parts::LOCAL_NODE_PORT;
-use super::{ClusterSpec, Result};
+use super::{ClusterSpec, Result, StorageSpec};
 use std::process::Stdio;
 use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
@@ -13,7 +13,7 @@ pub const PORT: u16 = 8080;
 pub const DOMAIN: &str = "localhost";
 
 pub fn spec() -> ClusterSpec {
-    ClusterSpec { name: NAME.into(), context: Some(format!("kind-{NAME}")), region: Some("local".into()), domain: Some(DOMAIN.into()), local: true, ..Default::default() }
+    ClusterSpec { name: NAME.into(), context: Some(format!("kind-{NAME}")), region: Some("local".into()), domain: Some(DOMAIN.into()), storage: Some(StorageSpec::InCluster { disk_gb: None, storage_class: None }), local: true, ..Default::default() }
 }
 
 async fn kind(args: &[&str], input: &str) -> Result<String> {
