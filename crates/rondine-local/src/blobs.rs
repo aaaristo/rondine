@@ -115,17 +115,27 @@ impl SqliteBlobStore {
     /// `record`: append to the blob outbox so the change replicates (false for replicated writes).
     pub fn put_inner(&self, bucket: &str, key: &str, bytes: Bytes, content_type: Option<String>, record: bool) -> Result<BlobInfo> {
         let etag = hex(&Sha256::digest(&bytes))[..32].to_owned();
-        let data: Option<Vec<u8>> = match self.path(bucket, key) {
-            Some(p) => {
+        let mut data = None;
+        let mut written = None;
+        match (self.path(bucket, key), &self.dir) {
+            (Some(p), Some(dir)) => {
                 if let Some(parent) = p.parent() {
                     std::fs::create_dir_all(parent).map_err(io)?;
                 }
-                std::fs::write(&p, &bytes).map_err(io)?;
-                None
+                // somebody may be reading the file: it is replaced as a whole. No bucket has a name like this folder's
+                let tmp = dir.join(".new");
+                std::fs::create_dir_all(&tmp).map_err(io)?;
+                static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                let tmp = tmp.join(format!("{}-{}", std::process::id(), NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
+                std::fs::write(&tmp, &bytes).map_err(io)?;
+                written = Some((tmp, p));
             }
-            None => Some(bytes.to_vec()),
-        };
+            _ => data = Some(bytes.to_vec()),
+        }
         let conn = lock(&self.db);
+        if let Some((tmp, p)) = written {
+            std::fs::rename(&tmp, &p).inspect_err(|_| drop(std::fs::remove_file(&tmp))).map_err(io)?;
+        }
         conn
             .execute(
                 "INSERT INTO blobs (bucket, key, size, etag, content_type, updated_at, data) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
@@ -323,5 +333,27 @@ impl BlobStore for SqliteBlobStore {
         let conn = lock(&self.db);
         Self::check_upload(&conn, at)?;
         Self::drop_upload(&conn, at.id)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nobody_reads_half_a_file() {
+        let dir = std::env::temp_dir().join(format!("rondine-blobs-{}", std::process::id()));
+        let store = SqliteBlobStore::new(crate::db::open(None).unwrap(), Some(dir.clone()), Clock::System, Presigner::new(vec![1], String::new()), Vec::new());
+        let put = |b: u8| store.put_inner("files", "a/b.json", vec![b; 300_000].into(), None, false).unwrap();
+        put(0);
+        std::thread::scope(|s| {
+            let writer = s.spawn(|| (1..200).for_each(|n| drop(put(n))));
+            while !writer.is_finished() {
+                let now = std::fs::read(dir.join("files/a/b.json")).unwrap();
+                assert!(now.len() == 300_000 && now.iter().all(|b| *b == now[0]), "{} bytes", now.len());
+            }
+        });
+        assert_eq!(std::fs::read_dir(dir.join(".new")).unwrap().count(), 0);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }
