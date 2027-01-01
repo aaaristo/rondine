@@ -71,6 +71,8 @@ Serverless on your own cluster, with the same app code: for almost any provider,
 require it. Apps sleep when nobody uses them and start again when there is work, with [Knative](https://knative.dev). Everything can
 run without an outside service: documents, queues, files, sign-in, language models and email.
 
+Where a provider offers managed Kubernetes, Rondine can create the cluster too, first at Infomaniak and DigitalOcean.
+
 After that, a single server, for the lowest cost, with continuous backup.
 
 Unlike on the clouds, the machines themselves cost money while idle, and you look after them.

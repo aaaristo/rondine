@@ -510,18 +510,59 @@ only of this one. Backups can go to S3, Azure Blob or Google Cloud Storage.
 
 ### Creating the cluster
 
-Rondine installs into a cluster that exists. Creating one is a feature of its own, in this order:
+Nobody should have to learn a provider's console before the first deployment. So Rondine can also create the cluster, where the
+provider offers **managed Kubernetes** and runs the control plane itself:
 
-1. **A test cluster on a laptop,** with `rondine cluster up --local`, for trying the target and for its tests. It is part of the first version.
-2. **Later, one provider,** the one that somebody really uses. `zones` then also says where the nodes go, and `preview` shows the
-   monthly price.
-3. **More providers as extensions,** so that others can add theirs.
+```rust
+k8s::cluster("own").on(infomaniak("dc4-a")).zones(["az-1", "az-2", "az-3"])
+k8s::cluster("own").on(digitalocean("fra1"))
+k8s::cluster("own").context("our-data-center")       // bring your own: Rondine only installs into it
+```
 
-It comes later because every provider has its own API for networks, nodes and access, and because creating isn't the end of it:
-clusters need upgrades, more nodes and repairs. AWS, Azure and Google Cloud aren't a goal here, since Rondine runs there without a
-cluster. In your own data centre, there is usually no API for machines, so you bring the cluster.
+`rondine cluster up` creates the cluster if there is none, then installs the shared parts. `rondine cluster up --local` creates a test
+cluster on a laptop. In your own data centre you bring the cluster, and so does everyone whose provider has no managed Kubernetes:
+running a control plane on bare machines is out of scope.
 
-OpenTofu knows many providers already, but it keeps a state file, which Rondine avoids. To consider only if adapters of our own are too much work.
+**Rules**
+
+- **It costs money from the first hour.** `preview` shows the price per month, or says that it doesn't know it. `cluster up` asks before it
+  creates anything.
+- **Sizes and numbers of nodes have defaults,** which can be changed.
+- **`cluster down` refuses** while there are apps or data.
+- **If there is no cluster yet,** `rondine up` names the command that is missing, so that an agent can go on by itself.
+- **`preview` says what the cluster survives.** With a provider without zones, `.zones(..)` is an error, and the sentence is "Survives the loss
+  of one node, not of the data centre". It then suggests keeping backups in another one.
+
+**What a provider's adapter does**
+
+| Task | |
+|---|---|
+| Options | Regions, zones, Kubernetes versions, machine sizes, and prices if the API has them |
+| Find | The cluster by its name, as there is no state file. Labels where they exist |
+| Create | Name, version, region, highly available control plane if it is an option |
+| Node groups | One per zone, with a minimum and a maximum of nodes |
+| Access | A new kubeconfig each time, never saved. Some expire |
+| Delete | With the disks and load balancers that Kubernetes created, which otherwise go on costing money |
+
+**Ten providers compared,** on 2027-01-01. Read in the API descriptions of DigitalOcean, OVH and Exoscale and in the Terraform
+documentation of all ten; no API was called. All of them create, find, change and delete clusters and node groups, and hand out a kubeconfig.
+
+| | Nodes in several zones | To note |
+|---|---|---|
+| Infomaniak | Yes, one zone per node group | No labels for clusters |
+| Scaleway | Yes, one zone per node group | Can delete disks and load balancers with the cluster |
+| STACKIT | Yes, a list per node group | |
+| OVH | Yes, one zone per node group | Only with the `standard` plan, in some regions, and with a private network and gateway |
+| IONOS | To check whether its zones are separate buildings | Needs a data centre first. Cores and memory instead of a machine size |
+| DigitalOcean | No: [all nodes are in one data centre](https://docs.digitalocean.com/products/kubernetes/details/limits/) | The kubeconfig expires after 7 days by default. Can delete disks and load balancers too |
+| Exoscale | No, one zone per cluster | |
+| Akamai, Vultr, UpCloud | No field for it found | On Vultr, a highly available control plane is an option |
+
+**Infomaniak and DigitalOcean come first,** because they are opposites: one has zones, the other doesn't. If the same six tasks fit both,
+they should fit most others, which can come as extensions. AWS, Azure and Google Cloud aren't a goal, since Rondine runs
+there without a cluster.
+
+OpenTofu knows all these providers, but it keeps a state file, which Rondine avoids.
 
 ### Without outside services
 
@@ -584,17 +625,18 @@ files, first from `server` to `k8s`. Encrypted fields only stay readable if the 
 | 3. `rondine-s3` | The conformance checks for files pass on AWS and two other providers |
 | 4. Postgres documents, changes, queues | Conformance passes, and concurrent writers see changes in order |
 | 5. Shared parts: `rondine cluster up`, with Knative and Postgres, and `--local` | It works on a new cluster and on one that has Knative, and can be repeated. Each row of the table for `zones` gives the stated copies |
-| 6. Files in the cluster | The conformance checks for files pass, and losing a node loses no file |
-| 7. `k8s` target | `up`, `preview`, `down` work on a real cluster, and two apps can't read each other's data |
-| 8. Settings | Every option appears in `preview`, can be removed again, and a patch can't take over what Rondine owns |
-| 9. Dispatcher and sleeping | A sleeping app wakes for a request, a delayed message and a schedule. Killing the dispatcher loses nothing |
-| 10. Calls and long jobs | One app calls another private one, others are refused, and a job survives a deploy of its app |
-| 11. Without outside services: SMTP, own registry and certificates | An app with files, sign-in, a model and email works in a cluster that can't reach the internet |
-| 12. Restore of one app | Its data goes back, and the other apps notice nothing |
-| 13. Loss of an AZ | One AZ is cut off under load: no acknowledged write lost, no change out of order |
-| 14. `server` target, with calls and long jobs | `up`, `preview`, `down` work, and a lost machine is recovered from S3 |
+| 6. Creating clusters: Infomaniak and DigitalOcean | Against fake APIs in CI, then once on real accounts: created, changed, found again without a state file, and deleted with nothing left that costs money |
+| 7. Files in the cluster | The conformance checks for files pass, and losing a node loses no file |
+| 8. `k8s` target | `up`, `preview`, `down` work on a real cluster, and two apps can't read each other's data |
+| 9. Settings | Every option appears in `preview`, can be removed again, and a patch can't take over what Rondine owns |
+| 10. Dispatcher and sleeping | A sleeping app wakes for a request, a delayed message and a schedule. Killing the dispatcher loses nothing |
+| 11. Calls and long jobs | One app calls another private one, others are refused, and a job survives a deploy of its app |
+| 12. Without outside services: SMTP, own registry and certificates | An app with files, sign-in, a model and email works in a cluster that can't reach the internet |
+| 13. Restore of one app | Its data goes back, and the other apps notice nothing |
+| 14. Loss of an AZ | One AZ is cut off under load: no acknowledged write lost, no change out of order |
+| 15. `server` target, with calls and long jobs | `up`, `preview`, `down` work, and a lost machine is recovered from S3 |
 
-Creating clusters at a provider comes after these steps.
+Steps 7 to 14 don't need step 6, so it can be built at the same time.
 
 Step 2 is useful on its own. Step 4 carries the most risk, and needs only a plain Postgres.
 
