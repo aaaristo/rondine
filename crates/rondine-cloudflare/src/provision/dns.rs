@@ -5,7 +5,9 @@
 
 use std::collections::HashMap;
 use std::hash::{BuildHasher, Hasher, RandomState};
-use std::net::{IpAddr, SocketAddr};
+use std::future::Future;
+use std::net::{Ipv4Addr, SocketAddr};
+use std::pin::Pin;
 use std::sync::Mutex;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -19,6 +21,8 @@ const PATIENCE: Duration = Duration::from_millis(800);
 const SERVERS: usize = 3;
 /// How many delegations and aliases a name can have.
 const MAX_HOPS: usize = 12;
+/// How often finding a name server can need another one that has to be found first.
+const MAX_DEPTH: u8 = 3;
 /// Some of the [root servers](https://www.iana.org/domains/root/servers): c, f, k and l.
 const ROOTS: [[u8; 4]; 4] = [[192, 33, 4, 12], [192, 5, 5, 241], [193, 0, 14, 129], [199, 7, 83, 42]];
 
@@ -34,13 +38,14 @@ pub enum Kind {
 /// What a record says.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Data {
+    A(Ipv4Addr),
     /// Where an alias leads.
     Cname(String),
     Ns(String),
     Mx(u16, String),
     /// Its strings in one text.
     Txt(String),
-    /// Anything else, such as an address.
+    /// Anything else.
     Other,
 }
 
@@ -57,6 +62,8 @@ struct Answer {
     records: Records,
     /// The part "authority": where a zone is delegated to.
     authority: Records,
+    /// The addresses of these name servers, often.
+    additional: Records,
 }
 
 // --------------------------------------------------------------- messages
@@ -116,6 +123,7 @@ fn name_at(msg: &[u8], mut at: usize) -> Option<(String, usize)> {
 fn data(msg: &[u8], kind: usize, at: usize, length: usize) -> Option<Data> {
     let raw = msg.get(at..at + length)?;
     Some(match kind {
+        1 => Data::A(<[u8; 4]>::try_from(raw).ok()?.into()),
         2 => Data::Ns(name_at(msg, at)?.0),
         5 => Data::Cname(name_at(msg, at)?.0),
         15 => Data::Mx(number(raw, 0)? as u16, name_at(msg, at + 2)?.0),
@@ -156,12 +164,13 @@ fn answer(msg: &[u8], question: &[u8]) -> Option<Answer> {
     }
     let (authoritative, truncated, code) = (head[2] & 4 != 0, head[2] & 2 != 0, head[3] & 15);
     if truncated {
-        return Some(Answer { authoritative, truncated, code, records: Vec::new(), authority: Vec::new() });
+        return Some(Answer { authoritative, truncated, code, records: Vec::new(), authority: Vec::new(), additional: Vec::new() });
     }
     let mut at = end;
     let records_ = records(msg, number(msg, 6)?, &mut at)?;
     let authority = records(msg, number(msg, 8)?, &mut at)?;
-    Some(Answer { authoritative, truncated, code, records: records_, authority })
+    let additional = records(msg, number(msg, 10)?, &mut at)?;
+    Some(Answer { authoritative, truncated, code, records: records_, authority, additional })
 }
 
 // -------------------------------------------------------------- one server
@@ -223,6 +232,11 @@ pub struct Dns {
     zones: Mutex<HashMap<String, Vec<SocketAddr>>>,
 }
 
+struct Found {
+    exists: bool,
+    records: Vec<Data>,
+}
+
 fn is_in(name: &str, zone: &str) -> bool {
     zone.is_empty() || name == zone || name.strip_suffix(zone).is_some_and(|n| n.ends_with('.'))
 }
@@ -240,14 +254,20 @@ impl Dns {
     /// The records of this type at `name`, also where an alias leads to; none if there is nothing. An error says why
     /// nobody could tell.
     pub async fn records(&self, name: &str, kind: Kind) -> Result<Vec<Data>, String> {
-        let found = timeout_at(self.until, self.follow(name, kind)).await;
+        let found = self.look_up(name, kind).await?;
+        Ok(found.records)
+    }
+
+    async fn look_up(&self, name: &str, kind: Kind) -> Result<Found, String> {
+        let found = timeout_at(self.until, self.follow(name.trim_end_matches('.').to_ascii_lowercase(), kind, 0)).await;
         found.unwrap_or_else(|_| Err("the name servers took too long to answer".to_owned()))
     }
 
-    /// The closest zone that contains `name`. One without a dot, such as `com`, means that nobody has the domain.
-    pub async fn zone(&self, name: &str) -> Result<String, String> {
-        self.records(name, Kind::Ns).await?;
-        Ok(self.closest(name).0)
+    /// The closest zone that contains `name`, and whether `name` itself exists. A zone without a dot, such as `com`,
+    /// means that nobody has the domain.
+    pub async fn zone(&self, name: &str) -> Result<(String, bool), String> {
+        let found = self.look_up(name, Kind::Ns).await?;
+        Ok((self.closest(name).0, found.exists))
     }
 
     fn closest(&self, name: &str) -> (String, Vec<SocketAddr>) {
@@ -256,30 +276,49 @@ impl Dns {
         best.map(|(z, s)| (z.clone(), s.clone())).unwrap_or_default()
     }
 
-    async fn follow(&self, name: &str, kind: Kind) -> Result<Vec<Data>, String> {
-        let mut name = name.trim_end_matches('.').to_ascii_lowercase();
-        for _ in 0..MAX_HOPS {
-            let (zone, servers) = self.closest(&name);
-            let (port, a) = self.ask_any(&zone, &servers, &name, kind).await?;
-            if let Some((below, hosts)) = delegated(&a, &name, &zone) {
-                let servers = addresses(&hosts, port).await;
-                if servers.is_empty() {
-                    return Err(format!("the name servers of {below} have no address"));
+    /// `depth` grows when this is about a name server that another question needs.
+    fn follow<'a>(&'a self, mut name: String, kind: Kind, depth: u8) -> Pin<Box<dyn Future<Output = Result<Found, String>> + Send + 'a>> {
+        Box::pin(async move {
+            for _ in 0..MAX_HOPS {
+                let (zone, servers) = self.closest(&name);
+                let (port, a) = self.ask_any(&zone, &servers, &name, kind).await?;
+                if let Some((below, hosts)) = delegated(&a, &name, &zone) {
+                    let servers = self.addresses(&hosts, &zone, &a.additional, port, depth).await;
+                    if servers.is_empty() {
+                        return Err(format!("the name servers of {below} can't be found"));
+                    }
+                    self.zones.lock().unwrap_or_else(|e| e.into_inner()).insert(below, servers);
+                    continue;
                 }
-                self.zones.lock().unwrap_or_else(|e| e.into_inner()).insert(below, servers);
-                continue;
+                let exists = a.code == 0;
+                let here: Vec<Data> = a.records.into_iter().filter(|(n, _)| *n == name).map(|(_, d)| d).collect();
+                let alias = here.iter().find_map(|d| match d {
+                    Data::Cname(to) if kind != Kind::Cname => Some(to.clone()),
+                    _ => None,
+                });
+                match alias {
+                    Some(to) => name = to,
+                    None => return Ok(Found { exists, records: here }),
+                }
             }
-            let here: Vec<Data> = a.records.into_iter().filter(|(n, _)| *n == name).map(|(_, d)| d).collect();
-            let alias = here.iter().find_map(|d| match d {
-                Data::Cname(to) if kind != Kind::Cname => Some(to.clone()),
-                _ => None,
-            });
-            match alias {
-                Some(to) => name = to,
-                None => return Ok(here),
+            Err("there are too many aliases or delegations".to_owned())
+        })
+    }
+
+    /// One address of each of the first servers. `zone` sent them, and can only speak for names of its own. The
+    /// computer's resolver isn't asked: waiting for it can't be stopped.
+    async fn addresses(&self, hosts: &[String], zone: &str, sent: &Records, port: u16, depth: u8) -> Vec<SocketAddr> {
+        let address = |d: &Data| if let Data::A(ip) = d { Some(SocketAddr::from((*ip, port))) } else { None };
+        let known = hosts.iter().filter(|h| is_in(h, zone)).filter_map(|h| sent.iter().filter(|(n, _)| n == h).find_map(|(_, d)| address(d)));
+        let mut out: Vec<SocketAddr> = known.take(SERVERS).collect();
+        if out.is_empty() && depth < MAX_DEPTH {
+            for host in hosts.iter().take(SERVERS) {
+                if let Ok(found) = self.follow(host.clone(), Kind::A, depth + 1).await {
+                    out.extend(found.records.iter().find_map(address));
+                }
             }
         }
-        Err("there are too many aliases or delegations".to_owned())
+        out
     }
 
     /// The first useful answer of a zone's servers, and the port it came from.
@@ -313,22 +352,6 @@ fn delegated(a: &Answer, name: &str, zone: &str) -> Option<(String, Vec<String>)
     });
     let hosts = hosts.collect();
     Some((below, hosts))
-}
-
-/// One address of each of the first servers. That the computer's resolver remembers these is fine.
-async fn addresses(hosts: &[String], port: u16) -> Vec<SocketAddr> {
-    let mut out = Vec::new();
-    for host in hosts {
-        let Ok(found) = tokio::net::lookup_host((host.as_str(), port)).await else { continue };
-        let found: Vec<IpAddr> = found.map(|a| a.ip()).collect();
-        if let Some(ip) = found.iter().find(|ip| ip.is_ipv4()).or(found.first()) {
-            out.push((*ip, port).into());
-        }
-        if out.len() == SERVERS {
-            break;
-        }
-    }
-    out
 }
 
 #[cfg(test)]

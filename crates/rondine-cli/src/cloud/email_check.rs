@@ -1,11 +1,11 @@
 //! Looks up whether a domain is ready to send: its DNS records, and what Amazon SES says about it. Something that
 //! couldn't be looked up is never reported as missing or as fine.
 
-use super::emails::{Sending, Ses};
+use super::emails::{Readers, Sending, Ses};
 use futures::future::{join, join3, join_all};
 use rondine::email::{to_do, Sender, ToDo};
 use rondine::front::{zones, Record, RecordState};
-use rondine_aws::provision::email::{account, identity, Identity};
+use rondine_aws::provision::email::{Identity, Reader};
 use rondine_cloudflare::provision::dns::{Data, Dns, Kind};
 
 /// The servers and the SPF record that [Cloudflare](https://developers.cloudflare.com/email-service/configuration/domains/)
@@ -38,6 +38,8 @@ pub(super) struct Findings {
     pub(super) steps: Vec<String>,
     pub(super) records: Vec<Record>,
     pub(super) unknown: Vec<Unknown>,
+    /// The service has nothing at all for the domain.
+    new: bool,
 }
 
 impl Findings {
@@ -62,33 +64,35 @@ fn general(by: Sender, domain: &str, region: &str, which: ToDo) -> Vec<String> {
 }
 
 /// Checks everything about one domain at the same time.
-pub(super) async fn check_domain(domain: &str, s: &Sending<'_>, dns: &Dns) -> Findings {
-    // also finds the name servers once, for all the others
-    let zone = dns.zone(domain).await;
+pub(super) async fn check_domain(domain: &str, s: &Sending<'_>, readers: &Readers<'_>, dns: &Dns) -> Findings {
+    let public = async {
+        // also finds the name servers once, for the others
+        let (zone, exists) = match dns.zone(domain).await {
+            Ok(found) => found,
+            Err(why) => {
+                let by_cloudflare = if s.cloudflare { cloudflare_unknown(domain, &why) } else { Findings::default() };
+                return (by_cloudflare, dmarc_unknown(domain, &why), None);
+            }
+        };
+        if !zone.contains('.') {
+            let step = format!("the domain `{domain}` doesn't exist in the public DNS: check its name, or register it");
+            return (Findings { steps: vec![step], ..Default::default() }, Findings::default(), None);
+        }
+        let by_cloudflare = async { if s.cloudflare { cloudflare(domain, dns).await } else { Findings::default() } };
+        let (by_cloudflare, policy) = join(by_cloudflare, dmarc(domain, dns)).await;
+        (by_cloudflare, policy, (!exists && zone != domain).then_some(zone))
+    };
+    let by_ses = join_all(s.ses.iter().filter_map(|ses| Some(check_ses(domain, ses, readers.get(&ses.at)?, dns))));
+    let ((by_cloudflare, policy, nothing_in), by_ses) = join(public, by_ses).await;
     let mut all = Findings::default();
-    let nobody_has_it = zone.as_ref().is_ok_and(|z| !z.contains('.'));
-    if nobody_has_it {
-        all.steps.push(format!("the domain `{domain}` doesn't exist in the public DNS: check its name, or register it"));
+    // a part of `example.com` and a name that nobody registered below `co.za` look the same
+    if let Some(zone) = nothing_in.filter(|_| by_cloudflare.new || by_ses.iter().any(|f| f.new)) {
+        all.steps.push(format!("`{domain}` doesn't exist in the public DNS yet. If nobody has `{zone}` but its registry, check the name, or register it first"));
     }
-    let by_cloudflare = async {
-        match (&zone, s.cloudflare && !nobody_has_it) {
-            (Ok(_), true) => cloudflare(domain, dns).await,
-            (Err(why), true) => cloudflare_unknown(domain, why),
-            _ => Findings::default(),
-        }
-    };
-    let policy = async {
-        match &zone {
-            Ok(_) if nobody_has_it => Findings::default(),
-            Ok(_) => dmarc(domain, dns).await,
-            Err(why) => dmarc_unknown(domain, why),
-        }
-    };
-    let (by_ses, by_cloudflare, policy) = join3(join_all(s.ses.iter().map(|ses| check_ses(domain, ses, dns))), by_cloudflare, policy).await;
-    let onboarding = by_cloudflare.records.len() == CLOUDFLARE_RECORDS;
     for f in by_ses {
         all.add(f);
     }
+    let onboarding = by_cloudflare.new;
     all.add(by_cloudflare);
     if onboarding && policy.records.iter().any(|r| r.state == RecordState::Recommended) {
         all.steps.push(format!("before that, add the DMARC record below if other services send emails from {domain} too: without one, Cloudflare adds `p=reject`, and theirs can be refused"));
@@ -192,7 +196,7 @@ async fn cloudflare(domain: &str, dns: &Dns) -> Findings {
         f.steps.push(format!("in Cloudflare, the records below are missing or wrong, so emails can be refused. Email Sending > Settings shows them for `{domain}`"));
         f.unknown.iter_mut().for_each(|u| u.steps.clear());
     }
-    Findings { records, ..f }
+    Findings { new: records.len() == CLOUDFLARE_RECORDS, records, ..f }
 }
 
 // -------------------------------------------------------------- Amazon SES
@@ -202,59 +206,100 @@ fn is_name(text: &str) -> bool {
     !text.is_empty() && text.len() <= 253 && text.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
 }
 
-async fn check_ses(domain: &str, ses: &Ses<'_>, dns: &Dns) -> Findings {
-    let (region, c) = (ses.region.as_str(), ses.clients);
-    let names = zones(domain);
-    let domains = join_all(names.iter().map(|n| identity(c, n)));
-    let addresses = join_all(ses.addresses.iter().map(|a| identity(c, a)));
-    let (domains, addresses, account) = join3(domains, addresses, account(c)).await;
-    let general = |which| general(Sender::Ses, domain, region, which);
+/// Whether an account can send to everybody in a Region.
+pub(super) async fn check_account(region: &str, ses: &Reader<'_>) -> Findings {
+    let general = || general(Sender::Ses, "", region, ToDo::Sandbox);
     let mut f = Findings::default();
-    let what = |what: &str| format!("{what} in Amazon SES in {region}");
-
-    let failed = domains.iter().find_map(|d| d.as_ref().err());
-    let known: Vec<(&str, &Identity)> = names.iter().zip(&domains).filter_map(|(n, d)| Some((*n, d.as_ref().ok()?.as_ref()?))).collect();
-    let verified: Vec<&Identity> = addresses.iter().filter_map(|a| a.as_ref().ok()?.as_ref()).filter(|a| a.verified).collect();
-    match known.first() {
-        // the closest one has the settings that count
-        Some((name, id)) => {
-            let can_send = known.iter().any(|(_, id)| id.verified);
-            f.add(dkim_of(name, id, can_send, region, dns).await);
-        }
-        None => match failed {
-            Some(why) => f.unknown.push(Unknown { what: what(&format!("the domain {domain}")), why: why.clone(), steps: general(ToDo::Domain) }),
-            None if verified.len() == ses.addresses.len() => {
-                f.steps.push(format!("in Amazon SES in {region}, add the domain `{domain}` or its parent too: only the sender's address is verified, so its emails have no DKIM signature of the domain, and can be refused"));
-            }
-            None => f.steps.push(format!("in Amazon SES in {region}, add the domain `{domain}` or its parent as an identity. It then shows three CNAME records, and `rondine preview` checks them")),
-        },
-    }
-    match account {
+    match ses.account().await {
         Ok(a) => {
             if !a.production {
-                f.steps.extend(general(ToDo::Sandbox));
+                f.steps.extend(general());
             }
             if !a.sending {
                 f.steps.push(format!("in Amazon SES in {region}, sending is switched off for this account: see its Account dashboard"));
             }
         }
-        Err(why) => f.unknown.push(Unknown { what: what("the sandbox"), why, steps: general(ToDo::Sandbox) }),
+        Err(why) => f.unknown.push(Unknown { what: "whether it is still in the sandbox".to_owned(), why, steps: general() }),
     }
-    // the settings of an address win over those of its domain
-    let mut senders: Vec<&str> = verified.iter().filter_map(|a| a.mail_from.as_deref()).collect();
-    if verified.len() < ses.addresses.len() {
-        senders.extend(known.first().and_then(|(_, id)| id.mail_from.as_deref()));
+    f
+}
+
+/// What SES has for a sender's domain.
+enum Domain<'a> {
+    /// The closest verified one, whose settings count, or else the closest one.
+    Known(&'a str, Identity),
+    Nothing,
+    /// SES didn't say it for this name, so any other answer would be a guess.
+    Unknown(&'a str, String),
+}
+
+async fn closest<'a>(domain: &'a str, ses: &Reader<'_>) -> Domain<'a> {
+    let mut waiting = None;
+    for name in zones(domain) {
+        match ses.identity(name).await {
+            Ok(Some(id)) if id.verified => return Domain::Known(name, id),
+            Ok(Some(id)) => {
+                waiting.get_or_insert((name, id));
+            }
+            Ok(None) => {}
+            Err(why) => return Domain::Unknown(name, why),
+        }
+    }
+    waiting.map_or(Domain::Nothing, |(name, id)| Domain::Known(name, id))
+}
+
+async fn check_ses(domain: &str, at: &Ses<'_>, ses: &Reader<'_>, dns: &Dns) -> Findings {
+    let region = at.at.1.as_str();
+    let found = closest(domain, ses).await;
+    // a verified address has its own settings; the others have those of the domain
+    let (mut own, mut others, mut failed) = (Vec::new(), false, None);
+    for address in &at.addresses {
+        match ses.identity(address).await {
+            Ok(Some(id)) if id.verified => own.push(id),
+            Ok(_) => others = true,
+            Err(why) => failed = Some(why),
+        }
+    }
+    let steps = || general(Sender::Ses, domain, region, ToDo::Domain);
+    let address = |why, steps| Unknown { what: format!("the sender's address in Amazon SES in {region}"), why, steps };
+    let mut f = Findings::default();
+    let mut senders: Vec<(&str, &str)> = own.iter().filter_map(|id| Some((id.mail_from.as_deref()?, id.mail_from_status.as_str()))).collect();
+    match &found {
+        Domain::Known(name, id) => {
+            f.add(dkim_of(name, id, region, dns).await);
+            if others {
+                senders.extend(id.mail_from.as_deref().map(|m| (m, id.mail_from_status.as_str())));
+            }
+            if id.signing && own.iter().any(|a| !a.signing) {
+                // the documentation doesn't say what SES answers for an address that only inherits the setting
+                let why = "SES says that its DKIM signatures are off, which may only mean that it has no setting of its own".to_owned();
+                let step = format!("in Amazon SES in {region}, switch them on for the sender's address, if somebody switched them off");
+                f.unknown.push(Unknown { what: format!("whether emails from the sender's address at {domain} are signed"), why, steps: vec![step] });
+            }
+            f.unknown.extend(failed.map(|why| address(why, Vec::new())));
+        }
+        Domain::Unknown(name, why) => f.unknown.push(Unknown { what: format!("the domain {name} in Amazon SES in {region}"), why: why.clone(), steps: steps() }),
+        Domain::Nothing => match failed {
+            Some(why) => f.unknown.push(address(why, steps())),
+            None if !others => {
+                f.steps.push(format!("in Amazon SES in {region}, add the domain `{domain}` or its parent too: only the sender's address is verified, so its emails have no DKIM signature of the domain, and can be refused"));
+            }
+            None => {
+                f.new = true;
+                f.steps.push(format!("in Amazon SES in {region}, add the domain `{domain}` or its parent as an identity. It then shows three CNAME records, and `rondine preview` checks them"));
+            }
+        },
     }
     senders.sort_unstable();
     senders.dedup();
-    for more in join_all(senders.into_iter().filter(|n| is_name(n)).map(|n| mail_from(n, region, dns))).await {
+    for more in join_all(senders.into_iter().filter(|(n, _)| is_name(n)).map(|(n, status)| mail_from(n, status, region, dns))).await {
         f.add(more);
     }
     f
 }
 
 /// The DKIM records of an identity, which are also what verifies it.
-async fn dkim_of(name: &str, id: &Identity, can_send: bool, region: &str, dns: &Dns) -> Findings {
+async fn dkim_of(name: &str, id: &Identity, region: &str, dns: &Dns) -> Findings {
     let mut f = Findings::default();
     let tokens: Vec<&str> = id.tokens.iter().map(String::as_str).filter(|t| is_name(t)).collect();
     if tokens.is_empty() {
@@ -281,13 +326,13 @@ async fn dkim_of(name: &str, id: &Identity, can_send: bool, region: &str, dns: &
         (_, Some(why)) => {
             let seen = id.dkim == "SUCCESS";
             let why = if seen { format!("{why}. Amazon SES says that it found them") } else { why };
-            let steps = if seen && can_send { Vec::new() } else { general(Sender::Ses, name, region, ToDo::Domain) };
+            let steps = if seen && id.verified { Vec::new() } else { general(Sender::Ses, name, region, ToDo::Domain) };
             f.unknown.push(Unknown { what: format!("the DKIM records of {name} for Amazon SES in {region}"), why, steps });
         }
-        (false, None) if !can_send => f.steps.push(format!("{} until the DKIM records below are right", verify())),
+        (false, None) if !id.verified => f.steps.push(format!("{} until the DKIM records below are right", verify())),
         (false, None) => f.steps.push(format!("the DKIM records of `{name}` for Amazon SES in {region} are not right, so emails can be refused")),
-        (true, None) if !can_send && id.dkim == "FAILED" => f.steps.push(format!("{}. Its DNS records are right now, but SES no longer looks: start the verification again", verify())),
-        (true, None) if !can_send => f.steps.push(format!("{} yet. Its DNS records are right; SES can take up to 72 hours to see them", verify())),
+        (true, None) if id.dkim == "FAILED" => f.steps.push(format!("in Amazon SES in {region}, start the DKIM verification of `{name}` again. Its DNS records are right now, but SES no longer looks for them")),
+        (true, None) if !id.verified => f.steps.push(format!("{} yet. Its DNS records are right; SES can take up to 72 hours to see them", verify())),
         (true, None) => {}
     }
     if !id.signing {
@@ -313,7 +358,7 @@ fn dkim_alias(at: &str, found: &[Data], token: &str, zone: Option<&str>) -> Opti
 }
 
 /// SES only needs these two with a custom MAIL FROM domain.
-async fn mail_from(name: &str, region: &str, dns: &Dns) -> Findings {
+async fn mail_from(name: &str, status: &str, region: &str, dns: &Dns) -> Findings {
     let (mx, txt) = join(dns.records(name, Kind::Mx), dns.records(name, Kind::Txt)).await;
     let mut f = Findings::default();
     let want = format!("feedback-smtp.{region}.amazonses.com");
@@ -331,6 +376,11 @@ async fn mail_from(name: &str, region: &str, dns: &Dns) -> Findings {
     }
     if let Ok(found) = &txt {
         f.records.extend(spf(name, found, SES_SPF));
+    }
+    if status == "FAILED" {
+        f.steps.push(format!("in Amazon SES in {region}, set the MAIL FROM domain `{name}` again once its DNS records are right: SES no longer looks for them, and doesn't use it"));
+    } else if matches!(status, "PENDING" | "TEMPORARY_FAILURE") && f.records.is_empty() && f.unknown.is_empty() {
+        f.steps.push(format!("in Amazon SES in {region}, the MAIL FROM domain `{name}` isn't in use yet. Its DNS records are right; SES can take up to 72 hours to see them"));
     }
     f
 }

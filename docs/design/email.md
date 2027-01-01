@@ -137,7 +137,8 @@ sends one email through a real binding, which only keeps it there.
 ## What `preview` checks
 
 Each sending domain once, whatever number of targets and mailers use it; Amazon SES once per account and region. Everything runs at the same
-time and ends after 5 seconds.
+time and ends after 5 seconds. Only SES is asked for one thing after the other, as it takes
+[one request per second](https://docs.aws.amazon.com/ses/latest/dg/quotas.html); a 429 is repeated within that time.
 
 | | Records | Missing or wrong |
 |---|---|---|
@@ -154,8 +155,14 @@ time and ends after 5 seconds.
 - **The content counts, not that there is an answer,** because a wildcard record answers for every name. Two SPF records on one name are an
   error, and so are two DMARC records.
 - **Answers come from strangers:** they have at most 16 KiB, and only printable ASCII characters get out of the DNS client.
-- **SES identities:** the address, its domain and each parent domain are asked for. The DKIM records of the closest domain count,
-  as [its settings win](https://docs.aws.amazon.com/ses/latest/dg/creating-identities.html). If only the address is verified, the domain doesn't sign, and `preview` says so.
+- **SES identities:** the domain, then its parents, up to the first verified one: [its settings count](https://docs.aws.amazon.com/ses/latest/dg/creating-identities.html).
+  Only if none is verified, the closest one shows what to add. If one can't be read, the rest would be a guess, so that is "could not check". A
+  verified address has its own settings. If only the address is verified, the domain doesn't sign, and `preview` says so.
+- **To check:** what `GetEmailIdentity` says about DKIM signatures for an address that only inherits them. If it says "off" while the
+  domain signs, `preview` says that it can't tell.
+- **SES stops looking** for DKIM and MAIL FROM records after 72 hours. `preview` then says to start again, also if the DNS is right by now.
+- **A name that doesn't exist** below a zone can be a new part of a domain, or one that nobody registered, as in `acme.co.za`. DNS
+  doesn't show which, so `preview` mentions both.
 - **Cloudflare adds `p=reject`** when it onboards a domain without a DMARC record. If that record is missing too, `preview` says to add
   one with `p=none` first, if other services send as the domain.
 - **Not visible:** the Workers Paid plan and the API token's permission. `preview` still prints these two as a reminder.

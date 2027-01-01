@@ -8,6 +8,7 @@ use std::net::{SocketAddr, TcpListener, UdpSocket};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
+const A: u8 = 1;
 const MX: u8 = 15;
 const TXT: u8 = 16;
 const CNAME: u8 = 5;
@@ -29,6 +30,8 @@ struct Zone {
     mode: Mode,
     /// A zone that it says another server has, until it was asked once.
     refers: Option<String>,
+    /// Whether it also says the address of that server.
+    glue: bool,
     /// The questions, and whether they came over TCP.
     asked: Vec<(String, u8, bool)>,
 }
@@ -66,7 +69,12 @@ impl Zone {
         }
         if let Some(zone) = self.refers.take() {
             (out[2], out[9]) = (0x80, 1);
-            out.extend(record(&zone, 2, &labels("127.0.0.1")));
+            let host = if self.glue { format!("ns.{zone}") } else { "ns.other.com".to_owned() };
+            out.extend(record(&zone, 2, &labels(&host)));
+            if self.glue {
+                out[11] = 1;
+                out.extend(record(&host, A, &[127, 0, 0, 1]));
+            }
             return Some(out);
         }
         let wildcard = name.split_once('.').map(|(_, rest)| format!("*.{rest}")).unwrap_or_default();
@@ -107,7 +115,7 @@ impl FakeDns {
         for (name, kind, data) in records {
             map.entry(((*name).to_owned(), *kind)).or_default().push(data.clone());
         }
-        let zone = Arc::new(Mutex::new(Zone { records: map, mode: Mode::Fine, refers: None, asked: Vec::new() }));
+        let zone = Arc::new(Mutex::new(Zone { records: map, mode: Mode::Fine, refers: None, glue: true, asked: Vec::new() }));
         // the same port for both
         let (tcp, udp) = (0..50)
             .find_map(|_| {
@@ -159,6 +167,8 @@ impl FakeDns {
 
 struct FakeSes {
     clients: Clients,
+    /// How many of the next requests get a 429.
+    busy: Arc<Mutex<usize>>,
     asked: Arc<Mutex<Vec<String>>>,
 }
 
@@ -169,6 +179,8 @@ fn fake_ses(answers: &[(&str, u16, Value)]) -> FakeSes {
     let endpoint = format!("http://{}", listener.local_addr().unwrap());
     let asked = Arc::new(Mutex::new(Vec::new()));
     let log = asked.clone();
+    let busy = Arc::new(Mutex::new(0));
+    let refuse = busy.clone();
     std::thread::spawn(move || {
         for mut s in listener.incoming().flatten() {
             let (mut head, mut buf) = (Vec::new(), [0; 4096]);
@@ -183,8 +195,14 @@ fn fake_ses(answers: &[(&str, u16, Value)]) -> FakeSes {
             let (method, path) = (first.next().unwrap_or_default().to_owned(), first.next().unwrap_or_default().to_owned());
             assert!(head.to_ascii_lowercase().contains("/eu-west-1/ses/aws4_request"), "{head}");
             log.lock().unwrap().push(format!("{method} {path}"));
-            let (status, body) = answers.get(&path).cloned().unwrap_or((404, "{}".into()));
+            let (mut status, body) = answers.get(&path).cloned().unwrap_or((404, "{}".into()));
+            let mut left = refuse.lock().unwrap();
+            if *left > 0 {
+                (*left, status) = (*left - 1, 429);
+            }
+            drop(left);
             let error = match status {
+                429 => "X-Amzn-ErrorType: TooManyRequestsException\r\n",
                 404 => "X-Amzn-ErrorType: NotFoundException:http://internal.amazon.com/\r\n",
                 403 => "X-Amzn-ErrorType: AccessDeniedException\r\n",
                 _ => "",
@@ -199,7 +217,7 @@ fn fake_ses(answers: &[(&str, u16, Value)]) -> FakeSes {
         .credentials_provider(aws_credential_types::provider::SharedCredentialsProvider::new(key))
         .endpoint_url(endpoint)
         .build();
-    FakeSes { clients: Clients::new(&sdk, true), asked }
+    FakeSes { clients: Clients::new(&sdk, true), busy, asked }
 }
 
 fn account(production: bool) -> Value {
@@ -245,7 +263,7 @@ async fn by_cloudflare(domain: &str, dns: &Dns) -> String {
 }
 
 async fn by_ses(domain: &str, ses: &FakeSes, dns: &Dns) -> String {
-    let one = Ses { account: "1".into(), region: "eu-west-1".into(), clients: &ses.clients, addresses: BTreeSet::from([format!("orders@{domain}")]) };
+    let one = Ses { at: ("1".into(), "eu-west-1".into()), clients: &ses.clients, addresses: BTreeSet::from([format!("orders@{domain}")]) };
     let all = BTreeMap::from([(domain.to_owned(), Sending { ses: vec![one], ..Default::default() })]);
     report(&all, dns).await.join("\n")
 }
@@ -350,10 +368,22 @@ async fn a_parent_domain_counts() {
     let dns = FakeDns::new(&ses_records());
     let ses = fake_ses(&[("account", 200, account(true)), ("identities/acme.com", 200, identity(true, "SUCCESS"))]);
     assert_eq!(by_ses("shop.acme.com", &ses, &dns.client()).await, "");
-    // a closer identity has its own records
-    let ses = fake_ses(&[("account", 200, account(true)), ("identities/acme.com", 200, identity(true, "SUCCESS")), ("identities/shop.acme.com", 200, identity(false, "PENDING"))]);
+    // a closer one that isn't verified changes nothing: SES uses the settings of the parent
+    let mut parent = identity(true, "SUCCESS");
+    parent["MailFromAttributes"] = json!({ "MailFromDomain": "bounce.acme.com", "MailFromDomainStatus": "PENDING" });
+    let closer = |verified| ("identities/shop.acme.com", 200, identity(verified, "PENDING"));
+    let ses = fake_ses(&[("account", 200, account(true)), ("identities/acme.com", 200, parent.clone()), closer(false)]);
     let got = by_ses("shop.acme.com", &ses, &dns.client()).await;
-    assert!(got.contains("aaa._domainkey.shop.acme.com") && !got.contains("is not verified"), "{got}");
+    assert!(!got.contains("_domainkey") && got.contains("10 feedback-smtp.eu-west-1.amazonses.com"), "{got}");
+    // a verified one does, and the parent isn't even asked for
+    let ses = fake_ses(&[("account", 200, account(true)), ("identities/acme.com", 200, parent), closer(true)]);
+    let got = by_ses("shop.acme.com", &ses, &dns.client()).await;
+    assert!(got.contains("aaa._domainkey.shop.acme.com") && !got.contains("feedback-smtp"), "{got}");
+    assert!(!ses.asked.lock().unwrap().contains(&"GET /v2/email/identities/acme.com".to_owned()));
+    // without a verified one, the closest shows what to add
+    let ses = fake_ses(&[("account", 200, account(true)), ("identities/acme.com", 200, identity(false, "PENDING")), closer(false)]);
+    let got = by_ses("shop.acme.com", &ses, &dns.client()).await;
+    assert!(got.contains("`shop.acme.com` is not verified") && !got.contains("_domainkey.acme.com"), "{got}");
     // Cloudflare's records are for the sender's domain itself
     let got = by_cloudflare("shop.acme.com", &FakeDns::new(&cloudflare_records()).client()).await;
     assert!(got.contains("cf-bounce._domainkey.shop.acme.com") && !got.contains("_dmarc"), "{got}");
@@ -380,7 +410,7 @@ emails from acme.com:
     let got = by_ses("acme.com", &fake_ses(&[fine.clone(), pending.clone()]), &all.client()).await;
     assert!(got.contains("72 hours") && !got.contains("CNAME"), "{got}");
     let got = by_ses("acme.com", &fake_ses(&[fine.clone(), ("identities/acme.com", 200, identity(false, "FAILED"))]), &all.client()).await;
-    assert!(got.contains("start the verification again"), "{got}");
+    assert!(got.contains("start the DKIM verification of `acme.com` again"), "{got}");
     let got = by_ses("acme.com", &fake_ses(&[("account", 200, account(false)), ("identities/acme.com", 200, identity(true, "SUCCESS"))]), &all.client()).await;
     assert!(got.contains("request production access") && got.lines().count() == 3, "{got}");
 
@@ -407,13 +437,23 @@ async fn reads_an_own_key_from_a_text_record() {
 #[tokio::test]
 async fn spf_only_matters_for_a_custom_mail_from_domain() {
     let mut custom = identity(true, "SUCCESS");
-    custom["MailFromAttributes"] = json!({ "MailFromDomain": "bounce.acme.com", "MailFromDomainStatus": "PENDING", "BehaviorOnMxFailure": "USE_DEFAULT_VALUE" });
-    let ses = fake_ses(&[("account", 200, account(true)), ("identities/acme.com", 200, custom)]);
+    custom["MailFromAttributes"] = json!({ "MailFromDomain": "bounce.acme.com", "MailFromDomainStatus": "SUCCESS", "BehaviorOnMxFailure": "USE_DEFAULT_VALUE" });
+    let with = |status: &str| {
+        let mut id = custom.clone();
+        id["MailFromAttributes"]["MailFromDomainStatus"] = json!(status);
+        fake_ses(&[("account", 200, account(true)), ("identities/acme.com", 200, id)])
+    };
+    let ses = with("SUCCESS");
     let mut records = ses_records();
     let got = by_ses("acme.com", &ses, &FakeDns::new(&records).client()).await;
     assert!(got.contains("10 feedback-smtp.eu-west-1.amazonses.com") && got.contains("v=spf1 include:amazonses.com ~all") && got.matches("add it").count() == 2, "{got}");
     records.extend([("bounce.acme.com", MX, mx(10, "feedback-smtp.eu-west-1.amazonses.com")), ("bounce.acme.com", TXT, txt("v=spf1 include:amazonses.com ~all"))]);
     assert_eq!(by_ses("acme.com", &ses, &FakeDns::new(&records).client()).await, "");
+    // right records are not enough if SES doesn't use the domain
+    let got = by_ses("acme.com", &with("FAILED"), &FakeDns::new(&records).client()).await;
+    assert!(got.contains("set the MAIL FROM domain `bounce.acme.com` again") && !got.contains("add it"), "{got}");
+    let got = by_ses("acme.com", &with("PENDING"), &FakeDns::new(&records).client()).await;
+    assert!(got.contains("isn't in use yet") && got.contains("72 hours"), "{got}");
     records.push(("bounce.acme.com", MX, mx(20, "mail.acme.com")));
     let got = by_ses("acme.com", &ses, &FakeDns::new(&records).client()).await;
     assert!(got.contains("several MX records"), "{got}");
@@ -450,11 +490,13 @@ async fn without_permission_it_says_which_one() {
     let ses = fake_ses(&[no("account"), no("identities/acme.com"), no("identities/orders%40acme.com")]);
     let got = by_ses("acme.com", &ses, &dns.client()).await;
     let want = "
+Amazon SES in eu-west-1 (account 1):
+  ? could not check whether it is still in the sandbox: this sign-in lacks the permission `ses:GetAccount`
+    a person does this once: in Amazon SES in eu-west-1, request production access: until then it only delivers to verified addresses, 200 emails a day
+
 emails from acme.com:
   ? could not check the domain acme.com in Amazon SES in eu-west-1: this sign-in lacks the permission `ses:GetEmailIdentity`
-    a person does this once: in Amazon SES in eu-west-1, verify the domain `acme.com` or its parent, by creating the CNAME records it shows
-  ? could not check the sandbox in Amazon SES in eu-west-1: this sign-in lacks the permission `ses:GetAccount`
-    a person does this once: in Amazon SES in eu-west-1, request production access: until then it only delivers to verified addresses, 200 emails a day";
+    a person does this once: in Amazon SES in eu-west-1, verify the domain `acme.com` or its parent, by creating the CNAME records it shows";
     assert_eq!(got, want);
     // only one of the two
     let ses = fake_ses(&[no("account"), ("identities/acme.com", 200, identity(true, "SUCCESS"))]);
@@ -470,6 +512,16 @@ async fn finds_the_servers_of_a_zone() {
     let dns = FakeDns::new(&cloudflare_records());
     dns.zone.lock().unwrap().refers = Some("acme.com".into());
     assert_eq!(by_cloudflare("acme.com", &Dns::starting_at("com", vec![dns.at], LIMIT)).await, "");
+    // its server has a name in another zone, and nobody sent the address
+    let mut records = cloudflare_records();
+    records.push(("ns.other.com", A, vec![127, 0, 0, 1]));
+    let dns = FakeDns::new(&records);
+    (dns.zone.lock().unwrap().refers, dns.zone.lock().unwrap().glue) = (Some("acme.com".into()), false);
+    assert_eq!(by_cloudflare("acme.com", &Dns::starting_at("com", vec![dns.at], LIMIT)).await, "");
+    assert!(dns.zone.lock().unwrap().asked.contains(&("ns.other.com".into(), A, false)));
+    // nobody has this one, as far as anybody can tell
+    let got = by_cloudflare("acme.co.za", &Dns::starting_at("co.za", vec![FakeDns::new(&[]).at], LIMIT)).await;
+    assert!(got.contains("  ! `acme.co.za` doesn't exist in the public DNS yet. If nobody has `co.za` but its registry"), "{got}");
     // nobody has this one
     let got = by_cloudflare("acme.com", &Dns::starting_at("com", vec![FakeDns::new(&[]).at], LIMIT)).await;
     assert!(got.contains("the domain `acme.com` doesn't exist") && got.lines().count() == 3, "{got}");
@@ -501,7 +553,67 @@ async fn every_domain_and_provider_once() {
     let mut asked = dns.zone.lock().unwrap().asked.clone();
     asked.retain(|(name, ..)| name.starts_with("cf-bounce") || name.starts_with("_dmarc"));
     assert_eq!(asked.len(), 4, "{asked:?}");
+    // each of the two accounts: itself, the domain and two addresses
     assert_eq!(ses.asked.lock().unwrap().len(), 8);
     assert!(sendings(&json!({ "emails": [] }), &env, &targets).is_empty() && sendings(&json!({}), &env, &targets).is_empty());
     assert!(report(&BTreeMap::new(), &dns.client()).await.is_empty());
+}
+
+#[tokio::test]
+async fn amazon_ses_is_asked_again_if_it_is_busy() {
+    let dns = FakeDns::new(&ses_records());
+    let ses = fake_ses(&[("account", 200, account(true)), ("identities/acme.com", 200, identity(true, "SUCCESS"))]);
+    *ses.busy.lock().unwrap() = 2;
+    assert_eq!(by_ses("acme.com", &ses, &dns.client()).await, "");
+    assert_eq!(ses.asked.lock().unwrap().len(), 5);
+    // never in time: nothing is known, and nothing is called missing
+    *ses.busy.lock().unwrap() = usize::MAX;
+    let start = Instant::now();
+    let got = by_ses("acme.com", &ses, &dns.client()).await;
+    assert!(start.elapsed() < LIMIT && got.matches("only takes one request per second").count() == 2 && !got.contains("  ! "), "{got}");
+}
+
+#[tokio::test]
+async fn two_domains_share_what_amazon_ses_said() {
+    let dns = FakeDns::new(&ses_records());
+    let ses = fake_ses(&[("account", 200, account(false)), ("identities/acme.com", 200, identity(true, "SUCCESS"))]);
+    let of = |domain: &str| {
+        let one = Ses { at: ("1".into(), "eu-west-1".into()), clients: &ses.clients, addresses: BTreeSet::from([format!("orders@{domain}")]) };
+        (domain.to_owned(), Sending { ses: vec![one], ..Default::default() })
+    };
+    let got = report(&BTreeMap::from([of("a.acme.com"), of("b.acme.com")]), &dns.client()).await.join("\n");
+    assert!(got.matches("request production access").count() == 1 && !got.contains("emails from"), "{got}");
+    let asked = ses.asked.lock().unwrap();
+    for path in ["account", "identities/acme.com"] {
+        assert_eq!(asked.iter().filter(|a| **a == format!("GET /v2/email/{path}")).count(), 1, "{asked:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_failed_question_is_never_an_answer() {
+    let dns = FakeDns::new(&ses_records());
+    let fine = ("account", 200, account(true));
+    let parent = ("identities/acme.com", 200, identity(true, "SUCCESS"));
+    // the closer one could have other settings than the parent
+    let ses = fake_ses(&[fine.clone(), parent.clone(), ("identities/shop.acme.com", 500, json!({}))]);
+    let got = by_ses("shop.acme.com", &ses, &dns.client()).await;
+    assert!(got.contains("? could not check the domain shop.acme.com in Amazon SES in eu-west-1: `ses:GetEmailIdentity` failed with 500") && !got.contains("  ! "), "{got}");
+    // perhaps the address is verified, so the domain may not be needed
+    let ses = fake_ses(&[fine.clone(), ("identities/orders%40acme.com", 500, json!({}))]);
+    let got = by_ses("acme.com", &ses, &dns.client()).await;
+    assert!(got.contains("? could not check the sender's address") && !got.contains("  ! "), "{got}");
+    let ses = fake_ses(&[fine, parent, ("identities/orders%40acme.com", 500, json!({}))]);
+    let got = by_ses("acme.com", &ses, &dns.client()).await;
+    assert!(got.contains("? could not check the sender's address") && got.lines().count() == 3, "{got}");
+}
+
+#[tokio::test]
+async fn says_if_an_address_may_not_be_signed() {
+    let mut address = json!({ "IdentityType": "EMAIL_ADDRESS", "VerifiedForSendingStatus": true, "DkimAttributes": { "SigningEnabled": false } });
+    let dns = FakeDns::new(&ses_records());
+    let ses = |a: &Value| fake_ses(&[("account", 200, account(true)), ("identities/acme.com", 200, identity(true, "SUCCESS")), ("identities/orders%40acme.com", 200, a.clone())]);
+    let got = by_ses("acme.com", &ses(&address), &dns.client()).await;
+    assert!(got.contains("? could not check whether emails from the sender's address at acme.com are signed") && !got.contains("orders@"), "{got}");
+    address["DkimAttributes"]["SigningEnabled"] = json!(true);
+    assert_eq!(by_ses("acme.com", &ses(&address), &dns.client()).await, "");
 }
