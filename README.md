@@ -1214,7 +1214,8 @@ Env::new().var("EMAIL_RECEIPTS", "Acme <orders@acme.com>")
 
 Cloudflare's service is a beta, and needs its Workers Paid plan and a domain that uses its DNS.
 
-`rondine preview` says what a person has to do first, such as adding DNS records for the domain, or leaving the sandbox of Amazon SES. The
+`rondine preview` looks up the DNS records of the sender's domain, and the sandbox of Amazon SES, and says what a person still has to do. It
+never changes them. The
 [design](https://github.com/aaaristo/rondine/blob/main/docs/design/email.md) compares the providers.
 
 **Against sending twice:** neither provider takes an ID that would protect against it, and a handler can run more than once. If an email

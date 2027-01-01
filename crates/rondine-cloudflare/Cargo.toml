@@ -27,7 +27,7 @@ hmac = "0.12.1"
 sha2 = "0.10.9"
 reqwest = { version = "0.12.28", default-features = false, features = ["rustls-tls-webpki-roots", "json", "multipart"], optional = true }
 getrandom = { version = "0.2.17", optional = true }
-tokio = { version = "1.55.0", features = ["net", "time"], optional = true }
+tokio = { version = "1.55.0", features = ["io-util", "net", "time"], optional = true }
 rondine-fetch = { workspace = true, features = ["images"], optional = true }
 
 # The runtime only exists inside a Worker.

@@ -13,6 +13,7 @@ mod cron;
 mod backup;
 mod buckets;
 pub mod domain;
+pub mod email;
 mod function;
 mod jobs;
 mod lock;
