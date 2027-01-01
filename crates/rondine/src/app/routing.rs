@@ -23,6 +23,11 @@ impl App {
         endpoint.map_or(crate::limits::RESPONSE_DEADLINE, |e| e.timeout)
     }
 
+    /// The longest of all endpoints' deadlines: what a server that stops should wait for running requests.
+    pub fn longest_deadline(&self) -> Duration {
+        self.endpoints.iter().map(|e| e.timeout).fold(crate::limits::RESPONSE_DEADLINE, Duration::max)
+    }
+
     /// Routes and runs an HTTP request. Also answers browsers' preflight requests and adds the
     /// CORS headers for the websites the environment allows (see [`crate::cors`]).
     pub async fn handle_http(&self, ctx: &Ctx, req: RawRequest) -> RawResponse {

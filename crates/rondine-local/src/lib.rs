@@ -31,7 +31,7 @@ pub use pieces::{Fate, PieceStart};
 pub use platform::LocalPlatform;
 pub use runtime::{DeadLetter, DrainReport, LocalBuilder, LocalRuntime, Peer};
 
-use rondine::App;
+use rondine::{App, Error};
 use std::net::SocketAddr;
 
 /// Serves `app` locally. Configuration comes from the environment (the CLI sets it):
@@ -44,7 +44,10 @@ use std::net::SocketAddr;
 /// - `RONDINE_CHAOS`: `1` for duplicate and delayed deliveries and replication lag
 /// - `RONDINE_SECRETS_FILE`: JSON object of secrets (default `.rondine/secrets.local.json`)
 ///
-/// Exits the process on error.
+/// On SIGTERM it stops as [`LocalRuntime::serve_until`] describes, and waits as long as the app's slowest endpoint may
+/// take. Ctrl+C ends it at once.
+///
+/// Always exits the process.
 pub fn run(app: App) {
     let port: u16 = std::env::var("RONDINE_PORT").ok().and_then(|p| p.parse().ok()).unwrap_or(8700);
     let region = std::env::var("RONDINE_REGION").unwrap_or_else(|_| "local".to_owned());
@@ -90,10 +93,15 @@ pub fn run(app: App) {
         if sends_email {
             println!("rondine-local: emails are kept, not sent: http://{addr}{}", emails::PAGE);
         }
-        runtime.serve(addr).await
+        let limit = runtime.app().longest_deadline();
+        let stop = rondine_fetch::server::sigterm("rondine-local", limit).map_err(|e| Error::internal(format!("cannot listen for SIGTERM: {e}")))?;
+        let listener = serve::listen(addr).await?;
+        runtime.serve_until(listener, stop, limit).await
     });
     if let Err(e) = result {
         eprintln!("rondine-local: {e}");
         std::process::exit(1);
     }
+    // without waiting for threads that a handler or a job holds
+    std::process::exit(0);
 }
