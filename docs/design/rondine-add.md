@@ -1,141 +1,115 @@
-# Design: `rondine add`
+# Design: services, and `rondine add` later
 
 **Status:** proposal of 2027-01-01, nothing is built. It builds on [several apps in one project](several-apps.md), which has to be
 merged first. "To decide" marks what is open.
 
 ## Summary
 
-```text
-$ rondine add gheppio
+A service is a Rondine app that somebody else wrote, such as [Gheppio](https://github.com/aaaristo/gheppio) for search. It runs in
+your project's environments like your own apps: same accounts, regions and targets, its own function, tables and rights.
 
-gheppio 0.0.6   search by words and by meaning
-  from          crates.io, github.com/aaaristo/gheppio
-  runs on       local, AWS, Cloudflare
-  may access    only its own tables, files and queues
-  settings      GHEPPIO_GROUP_MB (300 on AWS, 32 on Cloudflare), GHEPPIO_FAN_OUT (32)
+With several apps in one project, adding one takes two lines, and nothing new in Rondine:
 
-Add it? [Y/n]
+```sh
+cargo add gheppio -p deploy
+```
+```rust
+Project::new()
+    .app(shop::app())                  // App::new("shop").calls("gheppio")
+    .app(gheppio::app().private())
 ```
 
-A service is a Rondine app that somebody else wrote, and that runs in your project's environments like your own apps: same
-accounts, regions and targets, its own function, tables and rights. Your app calls it over HTTP:
+`start`, `preview`, `up`, `down`, `status` and `logs` then treat it as one more app, with its tables, queues, secrets, and
+[jobs with their own image](../../README.md#long-jobs).
+
+So the first version is **a convention, a documentation page and an example,** not a command. What it needs from Rondine is a
+promise about versions. A command `rondine add` comes later, if people ask for it.
+
+## What a service is
+
+- **A published crate with a function that returns its `App`,** named like the app: crate `gheppio`, `gheppio::app()`,
+  `App::new("gheppio")`. The CLI finds an app's crate by that name.
+- **Its program is the same for everyone.** What differs between projects arrives through variables, secrets, or the service's
+  own API. A library that needs files of your project at build time stays a library: `cargo add`, and an app of your own.
+- **It is private.** The cloud checks which app is calling, as for every private app. A service has no password of its own for
+  callers. A handler can take the checked name of the caller, to keep the data of each calling app apart.
+- **It says which targets were tested,** in its README.
+- **It can read the data that its older versions wrote.** Rondine doesn't run migrations.
+
+How a service is built, tested and published is up to its author.
+
+## Settings
+
+The project sets them like those of its own apps:
 
 ```rust
-App::new("shop").calls("gheppio")                                   // you write this line: it gives a right
-ctx.app("gheppio").post("/indexes/products/search").json(&q).await?;
+.app(gheppio::app().private()
+    .set_var("GHEPPIO_FAN_OUT", "16")
+    .in_env("prod", |g| g.memory_mb(2048)))
 ```
 
-- **A developer doesn't have to know how the service is built or deployed.** `start`, `preview`, `up`, `down`, `status` and
-  `logs` treat it as one more app of the project.
-- **A service is always private.** The cloud checks which app is calling, as for every private app. A service doesn't have a
-  password of its own for callers.
-- **How a service is built and published is up to its author.** Rondine only says what it expects to find.
+A service should work without any setting. That needs defaults that differ per kind of target, because limits differ: Gheppio
+uses groups of 300 MB on AWS and 32 MB on Cloudflare, and sets that in its own deploy crate today.
 
-## What `add` writes
+**To decide:** how an app declares such a default, so that whoever adds the service doesn't have to know it. Proposal:
 
-One line in the project's `Cargo.toml`:
-
-```toml
-[workspace.metadata.rondine.services]
-gheppio = "0.0.6"
+```rust
+App::new("gheppio").var_or("GHEPPIO_GROUP_MB", "300").var_on(Cloud::Cloudflare, "GHEPPIO_GROUP_MB", "32")
 ```
 
-A tool can change a settings file safely, but not Rust code. The several-apps design sketches
-`Project::new().service("billing", "1.4.0")` in the deploy crate instead. **To decide:** which of the two. Settings that
-differ from the defaults need a place too, for each environment:
+It is the first place where an app crate names a cloud. The alternative is a function of the service that the deploy crate
+calls, such as `gheppio::service()`, which returns the app with `.on_target(..)` settings; that needs `rondine-deploy` in the service.
 
-```toml
-gheppio = { version = "0.0.6", vars = { GHEPPIO_FAN_OUT = "16" } }
-```
+## Versions
 
-`rondine update gheppio` changes the version, and `preview` shows what that means. `rondine remove gheppio` removes the line.
-The data stays in the cloud until `down` is told to delete it.
+Added this way, a service is compiled in the project's build, so both must agree on one version of Rondine.
 
-## What a service has to be
+- Cargo treats every `0.0.x` as incompatible with the next. A service that asks for `0.0.12` isn't combined with a project on
+  `0.0.16`; both versions are built, and their types don't fit.
+- **From `0.1.0` on, Rondine follows semantic versioning with a promise:** nothing breaks inside `0.1`; a breaking change is
+  `0.2`. A service says `rondine = "0.1"` and works with every later `0.1` release.
+- The release tool checks it: `cargo-semver-checks` through release-plz, so that a breaking change without its mark stops the release.
+- Until `0.1.0`, a service can say `rondine = ">=0.0.12, <0.1"`. It works as long as nothing it uses has changed.
 
-| | Required |
-|---|---|
-| A crate with a function that returns its `App` | Yes |
-| A description, in the crate's `Cargo.toml` | Yes |
-| Ready-made builds | No |
+Not covered: the protocol between the `rondine` command and the deploy crate. It belongs to the project, not to the service.
 
-```toml
-[package.metadata.rondine.service]
-app = "gheppio::app"                 # the function
-about = "search by words and by meaning"
-targets = ["local", "aws", "cloudflare"]
-
-[package.metadata.rondine.service.vars]
-GHEPPIO_GROUP_MB = { default = "300", cloudflare = "32", about = "size of a group of documents" }
-GHEPPIO_FAN_OUT = { default = "32" }
-```
-
-The rest is already in the app's manifest: tables, buckets, queues, jobs, secrets, calls and the Rondine version.
-
-- **`targets`** are the ones the author tested. `add` refuses when an environment of the project uses another one, and says which.
-- **Variables can have another default per target,** because limits differ. Gheppio uses groups of 300 MB on AWS and 32 MB on
-  Cloudflare today.
-- **Secrets** of a service are listed by `add`, and `up` refuses while one is missing, as for an app.
-
-## Three existing projects
-
-Each asks for something different.
+## The three existing projects
 
 | Project | What it needs |
 |---|---|
-| [Gheppio](https://github.com/aaaristo/gheppio): a crate with `app()`, two variables, a model file | Only the description. This is the first version |
-| [Calamo](https://github.com/aaaristo/calamo): today `calamo::service("pdf", &TEMPLATES)` compiles your templates in, so its program differs for every project | An API in Calamo to create, read, replace and delete templates while it runs. Then it is a plain service too. That work belongs to Calamo, not to `add` |
-| A service with a long job and its own image, such as one that runs a browser | `add` has to build or fetch the job's image for each target |
-
-**A service's program has to be the same for everyone.** What differs between projects arrives through variables, secrets or the
-service's own API. A library that needs files of your project at build time stays a library: `cargo add`, and an app of your own.
-
-## Where the program comes from
-
-1. **First version: compiled from crates.io.** `add` downloads the crate, and `start` and `up` build it with a small generated
-   deploy crate, in a folder of its own under `target/`. It is slow the first time and needs Docker for most clouds, like any app.
-2. **Later: a git address or a folder,** for private services.
-3. **Last, optional: ready-made builds.** A release per version and target, with checksums and a signature, at a place that the
-   description names. Nothing is compiled then. `up --artifact` already deploys a release that was built elsewhere.
-
-Apps never share a process or a library, so a service can use another version of Rondine than the project. What has to match is
-the deploy protocol between the `rondine` command and the service's deploy crate.
-
-**To decide:** which older versions the command supports. Proposal for now: only services on the same minor version as the
-command; `add` says when a service is too old. The three projects above use 0.0.9, 0.0.12 and 0.0.15 today.
-
-## Who may use what
-
-- The cloud checks the calling app. A handler of the service can take the checked name of the caller, so a service can keep
-  the data of each calling app apart: an index name, or stored logins, per app.
-- A service can act for a signed-in user with [`on_behalf_of`](sign-in.md).
-- **To decide:** whether `add` should show the rights a service asks for beyond its own resources, such as outbound calls or
-  extensions, and require a yes for each.
-
-## Updates
-
-A service has to be able to read the data that its older versions wrote. Rondine doesn't run migrations. `update` to a version
-whose description says `reads_from = "0.1"` or newer is allowed; anything else is refused with the reason.
-
-## Out of scope
-
-- A registry or a list of services to search. `add` takes a crate name, later an address.
-- Services that run somewhere else than in the project's own accounts.
-- Sharing one deployed service between several projects. Today an app of another project is found by name with `callee(..)`.
+| [Gheppio](https://github.com/aaaristo/gheppio) | The version range, and defaults per target in the app instead of its deploy crate |
+| [Calamo](https://github.com/aaaristo/calamo) | Today `calamo::service("pdf", &TEMPLATES)` compiles your templates in. It needs an API to create, read, replace and delete templates while it runs; then it is a service |
+| A service that runs a browser in a long job | Nothing from Rondine: `up` already creates a job's image. The caller's identity instead of a token of its own |
 
 ## Build order
 
-1. The description, and `add`, `update` and `remove` for a plain service from crates.io, with `start` and the local tests.
-2. `preview`, `up` and `down` on every target, with variables per target.
-3. Gheppio gets its description and is the first service. An example project uses it.
-4. Calamo as a service, once it has its API for templates.
-5. Jobs with their own image.
-6. Ready-made builds.
+1. Several apps in one project.
+2. Defaults per kind of target, as decided above.
+3. Gheppio follows the convention. An example project uses it, with a test that searches through both apps on the local runtime.
+4. A page in the documentation: what a service is, how to add one, how to write one.
+5. Version `0.1.0` with the compatibility check.
 
-## Tests
+## Later: `rondine add`
 
-- A project with one app and one service from a local folder that stands in for crates.io: `start`, a call through both, `test`.
-- `add` refuses a target that the service doesn't support, and a Rondine version that is too old.
-- A variable with another default per target arrives in the right environment.
-- `remove` keeps the data, and `down` deletes it.
-- An existing project without services shows no changes in `preview`.
+A command is worth building when one of these is needed:
+
+| | Why a command |
+|---|---|
+| Nothing to compile | Ready-made builds per version and target, with checksums and a signature. `up --artifact` already deploys a release built elsewhere |
+| A service on another major version of Rondine than the project | It is then built on its own, and only meets the project over HTTP, which several apps already allow |
+| A check before adding | Shows the service's targets, settings and rights, and refuses an environment it doesn't support |
+
+It would write one line to the project's `Cargo.toml`, because a tool can change a settings file safely, but not Rust code:
+
+```toml
+[workspace.metadata.rondine.services]
+gheppio = "0.3"
+```
+
+with `rondine update` and `rondine remove` next to it; `remove` keeps the data until `down` is told to delete it.
+
+## Out of scope
+
+- A registry or a list of services to search.
+- Services that run somewhere else than in the project's own accounts.
+- Sharing one deployed service between several projects. An app of another project is found by name with `callee(..)` today.
