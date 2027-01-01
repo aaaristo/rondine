@@ -72,7 +72,7 @@ its time if a tool is missing in it, or if the server says that the headers don'
 A call needs the list too: the new version wants some inputs repeated as headers, and the tool's schema says which ones. It also
 means that a name a model made up never reaches the server.
 
-The table holds no key and no session.
+The table holds no key and no session. Some services have a key in their address, so it only has a hash of that.
 
 ## Many tools
 
