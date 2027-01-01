@@ -457,7 +457,7 @@ pub async fn apply(c: &Clients, t: &TargetSpec, m: &ManifestSpec, artifact: &Art
         ensure_repository(c, &x).await?;
         restore::note_database(c, &x).await?;
     }
-    ensure_database(c, &x).await?;
+    ensure_database(c, &x, log).await?;
     protect_database(c, &x, log).await?;
     ensure_collections(c, &x, m, log).await?;
     apply_buckets(c, &x, m, log).await?;
