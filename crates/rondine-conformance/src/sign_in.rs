@@ -9,6 +9,8 @@ use base64::Engine as _;
 use p256::ecdsa::signature::Signer;
 use p256::ecdsa::{Signature, SigningKey};
 use rondine::blob::BlobStore;
+use rondine::calls::{CALLS_VAR, PRIVATE_VAR};
+use rondine::exchange::{Exchange, Way, RENEW_BEFORE, USER_TOKEN_HEADER};
 use rondine::fetch::{FetchRequest, FetchResponse};
 use rondine::prelude::*;
 use rondine::queue::QueueStore;
@@ -51,6 +53,22 @@ pub(super) async fn rn_issuer(ctx: Ctx) -> Json<Value> {
     Json(ctx.var(SIGN_IN_VAR).and_then(|v| serde_json::from_str(&v).ok()).unwrap_or_default())
 }
 
+/// Calls another app, which has this endpoint too, on behalf of the user.
+#[endpoint(GET "/rn/on-behalf/{how}")]
+pub(super) async fn rn_on_behalf(ctx: Ctx, user: User, Path(how): Path<String>) -> Json<Value> {
+    let other = |name: &str| ctx.app(name).on_behalf_of(&user).get("/rn/user");
+    let done = match how.as_str() {
+        "later" => other(OTHER).send_later().await.map(|()| None),
+        "by-hand" => ctx.app(OTHER).get("/rn/user").header("Rondine-User-Token", "x").await.map(Some),
+        "by-hand-later" => ctx.app(OTHER).get("/rn/user").header(USER_TOKEN_HEADER, "x").send_later().await.map(|()| None),
+        name => other(name).await.map(Some),
+    };
+    Json(match done {
+        Ok(res) => json!({ "status": res.map(|r| r.status.as_u16()) }),
+        Err(e) => json!({ "kind": e.kind().name(), "message": e.message() }),
+    })
+}
+
 // ---------------------------------------------------------------- the issuer
 
 /// A key pair for `ES256`, made from its number. They are only for tests.
@@ -80,7 +98,7 @@ fn public(kid: &str, n: u8) -> Value {
 
 /// The configuration of the issuer at `url`, which calls itself `name`.
 fn about(url: &str, name: &str) -> Value {
-    json!({ "issuer": name, "jwks_uri": format!("{url}/keys") })
+    json!({ "issuer": name, "jwks_uri": format!("{url}/keys"), "token_endpoint": format!("{url}/token") })
 }
 
 /// What a harness's HTTP server at `origin` (such as `http://127.0.0.1:1234`) answers to a `GET` of `path`: an OpenID
@@ -100,13 +118,14 @@ pub fn sign_in_setting(origin: &str) -> String {
 }
 
 fn setting(issuer: &str) -> String {
-    serde_json::to_string(&Config { issuer: issuer.to_owned(), audience: AUDIENCE.to_owned() }).expect("it serializes")
+    serde_json::to_string(&Config { issuer: issuer.to_owned(), audience: AUDIENCE.to_owned(), exchange: None }).expect("it serializes")
 }
 
 /// The adapter's platform with this issuer instead of the network, and a clock that can be moved.
 struct WithIssuer {
     inner: Arc<dyn Platform>,
     setting: Option<String>,
+    vars: Vec<(&'static str, String)>,
     state: Mutex<State>,
 }
 
@@ -119,16 +138,24 @@ struct State {
     asked: u32,
     ahead: Duration,
     log: String,
+    /// What it says to the exchange of a token, instead of a good answer.
+    instead: Option<(StatusCode, Value)>,
+    /// The exchanges that it was asked for, and the calls to other apps.
+    exchanges: Vec<FetchRequest>,
+    calls: Vec<(String, FetchRequest)>,
 }
 
 impl WithIssuer {
     fn new(h: &dyn Harness, setting: Option<String>) -> Arc<Self> {
+        Self::with_vars(h, setting, Vec::new())
+    }
+    fn with_vars(h: &dyn Harness, setting: Option<String>, vars: Vec<(&'static str, String)>) -> Arc<Self> {
         let rsa = json!({ "kty": "RSA", "alg": "RS256", "kid": "rsa", "n": RSA_MODULUS, "e": "AQAB" });
         // one for encryption and one of an unknown type, as services publish them too
         let others = [json!({ "kty": "RSA", "use": "enc", "kid": "1", "n": RSA_MODULUS, "e": "AQAB" }), json!({ "kty": "new", "kid": "1" })];
         let keys = others.into_iter().chain([public("1", 1), rsa]).collect();
-        let state = State { keys, name: ISSUER, down: false, asked: 0, ahead: Duration::ZERO, log: String::new() };
-        Arc::new(WithIssuer { inner: h.ctx().platform().clone(), setting, state: Mutex::new(state) })
+        let state = State { keys, name: ISSUER, down: false, asked: 0, ahead: Duration::ZERO, log: String::new(), instead: None, exchanges: Vec::new(), calls: Vec::new() };
+        Arc::new(WithIssuer { inner: h.ctx().platform().clone(), setting, vars, state: Mutex::new(state) })
     }
     fn state(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(|p| p.into_inner())
@@ -158,7 +185,10 @@ impl WithIssuer {
 
 impl Platform for WithIssuer {
     fn var(&self, name: &str) -> Option<String> {
-        if name == SIGN_IN_VAR { self.setting.clone() } else { self.inner.var(name) }
+        if name == SIGN_IN_VAR {
+            return self.setting.clone();
+        }
+        self.vars.iter().find(|(n, _)| *n == name).map(|(_, v)| v.clone()).or_else(|| self.inner.var(name))
     }
     fn now(&self) -> Timestamp {
         self.inner.now() + self.state().ahead
@@ -173,9 +203,22 @@ impl Platform for WithIssuer {
             Some("/keys") => Some(json!({ "keys": s.keys })),
             _ => None,
         };
+        let exchanged = (req.url.strip_prefix(ISSUER) == Some("/token")).then(|| {
+            s.exchanges.push(req.clone());
+            s.instead.clone().unwrap_or_else(|| {
+                let n = s.exchanges.len();
+                let now = (self.inner.now() + s.ahead).as_millis() / 1000;
+                let token = sign(head("1"), &json!({ "iss": ISSUER, "aud": OTHER_AUDIENCE, "sub": "ada", "exp": now + 300, "n": n }), 1);
+                (StatusCode::OK, json!({ "access_token": token, "token_type": "Bearer", "expires_in": 300 }))
+            })
+        });
         let answer = match body {
             _ if s.down => Err(Error::unavailable("the issuer is down")),
             Some(body) => Ok(FetchResponse { status: StatusCode::OK, headers: HeaderMap::new(), body: body.to_string().into() }),
+            None if exchanged.is_some() => {
+                let (status, body) = exchanged.unwrap_or_default();
+                Ok(FetchResponse { status, headers: HeaderMap::new(), body: body.to_string().into() })
+            }
             None => Err(Error::internal(format!("nobody should ask for {}", req.url))),
         };
         // long enough for other requests to come in between
@@ -210,7 +253,14 @@ impl Platform for WithIssuer {
         self.inner.sleep(d)
     }
     fn secret<'a>(&'a self, name: &'a str) -> BoxFuture<'a, Result<String>> {
+        if name == CLIENT_SECRET.0 {
+            return Box::pin(async { Ok(CLIENT_SECRET.1.to_owned()) });
+        }
         self.inner.secret(name)
+    }
+    fn call(&self, address: &str, req: FetchRequest) -> BoxFuture<'static, Result<FetchResponse>> {
+        self.state().calls.push((address.to_owned(), req));
+        Box::pin(async { Ok(FetchResponse { status: StatusCode::OK, headers: HeaderMap::new(), body: "{}".into() }) })
     }
 }
 
@@ -423,6 +473,178 @@ async fn setup(h: &dyn Harness) -> std::result::Result<(), String> {
     Ok(())
 }
 
+const OTHER: &str = "rn-other";
+const OTHER_AUDIENCE: &str = "rn-other-api";
+/// Its characters have to be written differently in a form.
+const CLIENT_SECRET: (&str, &str) = ("RN_CLIENT_SECRET", "s3cr:t +/%");
+
+pub(super) async fn on_behalf_of(h: Arc<dyn Harness>) -> R {
+    exchange(&*h).await?;
+    exchange_refused(&*h).await?;
+    called(&*h).await?;
+    Ok(Outcome::Passed)
+}
+
+/// The setting of an app that calls [`OTHER`] on behalf of a user.
+fn exchanging(way: Way) -> String {
+    let exchange = Exchange { way, client_id: "rn:client".to_owned(), client_secret: CLIENT_SECRET.0.to_owned(), ..Default::default() };
+    let config = Config { issuer: ISSUER.to_owned(), audience: AUDIENCE.to_owned(), exchange: None };
+    serde_json::to_string(&config.exchange(exchange.app(OTHER, OTHER_AUDIENCE).app("rn-plain", "plain"))).expect("it serializes")
+}
+
+fn calling(h: &dyn Harness, way: Way) -> Arc<WithIssuer> {
+    let addresses = json!({ OTHER: "cloud:other", "rn-plain": "https://plain.example.com", "rn-unset": "cloud:unset" });
+    WithIssuer::with_vars(h, Some(exchanging(way)), vec![(CALLS_VAR, addresses.to_string())])
+}
+
+impl Instance {
+    async fn on_behalf(&self, how: &str, token: &str) -> std::result::Result<Value, String> {
+        let res = self.get(&format!("/rn/on-behalf/{how}"), &format!("Bearer {token}")).await;
+        ensure!(res.status == StatusCode::OK, "`{how}` answered {}", res.status);
+        res.body_json().map_err(e2s)
+    }
+}
+
+fn form(req: &FetchRequest) -> Map<String, Value> {
+    serde_urlencoded::from_bytes::<Vec<(String, String)>>(&req.body).unwrap_or_default().into_iter().map(|(k, v)| (k, v.into())).collect()
+}
+
+async fn exchange(h: &dyn Harness) -> std::result::Result<(), String> {
+    let p = calling(h, Way::TokenExchange);
+    let app = Instance::new(&p);
+    let token = p.token("1", 1, json!({}));
+    let sent = |p: &WithIssuer| {
+        let s = p.state();
+        let all = s.calls.iter().map(|(_, r)| r.headers.get(USER_TOKEN_HEADER).and_then(|v| v.to_str().ok()).unwrap_or_default().to_owned());
+        (s.exchanges.len(), all.collect::<Vec<_>>())
+    };
+
+    ensure!(app.on_behalf(OTHER, &token).await? == json!({ "status": 200 }), "a call on behalf of a user failed");
+    let (asked, tokens) = sent(&p);
+    ensure!(asked == 1 && tokens.len() == 1 && !tokens[0].is_empty() && tokens[0] != token, "the user's own token was forwarded, or none");
+    {
+        let s = p.state();
+        let (to, call) = &s.calls[0];
+        ensure!(to == "cloud:other" && call.headers.values().all(|v| v.to_str().is_ok_and(|v| !v.contains(&token))), "the user's own token is in the call");
+        ensure!(!format!("{:?}", call.headers).contains(&tokens[0]), "the token is not marked as sensitive");
+        let asked = &s.exchanges[0];
+        ensure!(asked.confidential && !asked.follow_redirects && asked.method == Method::POST, "the exchange may be logged or redirected");
+        let basic = asked.headers.get("authorization").and_then(|v| v.to_str().ok()).and_then(|v| v.strip_prefix("Basic ")).unwrap_or_default();
+        let basic = base64::engine::general_purpose::STANDARD.decode(basic).map_err(|e| e.to_string())?;
+        ensure!(basic == b"rn%3Aclient:s3cr%3At+%2B%2F%25", "the client is `{}`", String::from_utf8_lossy(&basic));
+        let access = "urn:ietf:params:oauth:token-type:access_token";
+        let expected = json!({ "grant_type": "urn:ietf:params:oauth:grant-type:token-exchange", "subject_token": token, "subject_token_type": access, "requested_token_type": access, "audience": OTHER_AUDIENCE });
+        ensure!(Value::from(form(asked)) == expected, "the form is {:?}", form(asked).keys().collect::<Vec<_>>());
+    }
+
+    // kept for this token of this user, until shortly before it expires
+    app.on_behalf(OTHER, &token).await?;
+    let (asked, tokens) = sent(&p);
+    ensure!(asked == 1 && tokens[1] == tokens[0], "the exchanged token wasn't kept");
+    app.on_behalf(OTHER, &p.token("1", 1, json!({ "sub": "eve" }))).await?;
+    let (asked, tokens) = sent(&p);
+    ensure!(asked == 2 && tokens[2] != tokens[0], "another user got the token");
+    p.advance(Duration::from_secs(300) - RENEW_BEFORE + Duration::from_secs(1));
+    app.on_behalf(OTHER, &token).await?;
+    ensure!(sent(&p).0 == 3, "a token that is about to expire was used");
+
+    // what never leaves the app
+    for (how, kind, why) in [("later", "invalid", "send_later"), ("by-hand", "invalid", "by hand"), ("by-hand-later", "invalid", "by hand"), ("rn-plain", "internal", "by its address"), ("rn-unset", "internal", ".exchange(..)")] {
+        let got = app.on_behalf(how, &token).await?;
+        ensure!(got["kind"].as_str().is_some_and(|k| k.eq_ignore_ascii_case(kind)) && got["message"].as_str().is_some_and(|m| m.contains(why)), "`{how}` got {got}");
+    }
+    ensure!(p.state().calls.len() == 4 && p.state().exchanges.len() == 3, "a refused call was sent");
+    let log = p.state().log.clone();
+    for secret in [&token, &tokens[0], CLIENT_SECRET.1] {
+        ensure!(!log.contains(secret), "a token or the secret is in the log");
+    }
+
+    // Entra ID asks in another way
+    let p = calling(h, Way::EntraOnBehalfOf);
+    let token = p.token("1", 1, json!({}));
+    ensure!(Instance::new(&p).on_behalf(OTHER, &token).await? == json!({ "status": 200 }), "the way of Entra ID failed");
+    let asked = p.state().exchanges[0].clone();
+    let expected = json!({ "grant_type": "urn:ietf:params:oauth:grant-type:jwt-bearer", "requested_token_use": "on_behalf_of", "assertion": token, "scope": OTHER_AUDIENCE, "client_id": "rn:client", "client_secret": CLIENT_SECRET.1 });
+    ensure!(Value::from(form(&asked)) == expected && !asked.headers.contains_key("authorization"), "the form for Entra ID is {:?}", form(&asked).keys().collect::<Vec<_>>());
+    Ok(())
+}
+
+async fn exchange_refused(h: &dyn Harness) -> std::result::Result<(), String> {
+    let p = calling(h, Way::TokenExchange);
+    let app = Instance::new(&p);
+    let token = p.token("1", 1, json!({}));
+    let good = |aud: Value| json!({ "access_token": sign(head("1"), &json!({ "aud": aud, "sub": "ada", "exp": FAR }), 1), "token_type": "Bearer" });
+    let error = |code: &str| json!({ "error": code, "error_description": "about-the-secret" });
+    let (ok, bad, denied) = (StatusCode::OK, StatusCode::BAD_REQUEST, StatusCode::UNAUTHORIZED);
+    for (what, status, body, kind) in [
+        ("the same token", ok, json!({ "access_token": token, "token_type": "Bearer" }), "internal"),
+        ("for another app", ok, good(json!("third")), "internal"),
+        ("for this app too", ok, good(json!([OTHER_AUDIENCE, AUDIENCE])), "internal"),
+        ("not a bearer token", ok, json!({ "access_token": good(json!(OTHER_AUDIENCE))["access_token"], "token_type": "N_A" }), "internal"),
+        ("no token", ok, json!({}), "internal"),
+        ("wrong client", denied, error("invalid_client"), "internal"),
+        ("sign in again", bad, error("invalid_grant"), "preconditionfailed"),
+        ("signed out", bad, error("invalid_request"), "preconditionfailed"),
+        ("wrong audience", bad, error("invalid_target"), "internal"),
+        ("agree first", bad, error("interaction_required"), "preconditionfailed"),
+        ("busy", StatusCode::TOO_MANY_REQUESTS, json!({}), "unavailable"),
+        ("broken", StatusCode::BAD_GATEWAY, error("invalid_grant"), "unavailable"),
+        ("a code with a secret", bad, error(&format!("about-the-secret {token}")), "internal"),
+    ] {
+        p.state().instead = Some((status, body));
+        let got = app.on_behalf(OTHER, &token).await?;
+        let found = got["kind"].as_str().unwrap_or_default().replace('_', "");
+        ensure!(found.eq_ignore_ascii_case(kind), "{what}: got {got}");
+        ensure!(!got.to_string().contains("about-the-secret") && !got.to_string().contains(&token), "{what}: the error says too much");
+    }
+    ensure!(p.state().calls.is_empty(), "the other app was called without a good token");
+    // the user's token ran out while the handler was working is the same as one that is refused here
+    p.advance(Duration::from_secs(630));
+    let asked = p.state().exchanges.len();
+    let got = app.on_behalf(OTHER, &token).await?;
+    ensure!(got["message"].as_str().is_some_and(|m| m.contains("has expired")) && p.state().exchanges.len() == asked, "an expired token: {got}");
+    Ok(())
+}
+
+/// The called app.
+async fn called(h: &dyn Harness) -> std::result::Result<(), String> {
+    let private = WithIssuer::with_vars(h, Some(setting(ISSUER)), vec![(PRIVATE_VAR, "1".to_owned())]);
+    let public = WithIssuer::with_vars(h, Some(setting(ISSUER)), vec![(PRIVATE_VAR, "0".to_owned())]);
+    let now = private.time();
+    let token = |with: Value| private.token("1", 1, with);
+    for (what, p, user_token, authorization, expected) in [
+        ("a good one", &private, Some(token(json!({}))), None, Some("ada")),
+        ("next to the calling app's own", &private, Some(token(json!({}))), Some("its-own".to_owned()), Some("ada")),
+        ("without the header", &private, None, Some(token(json!({}))), Some("ada")),
+        ("for another app", &private, Some(token(json!({ "aud": OTHER_AUDIENCE }))), None, None),
+        ("expired", &private, Some(token(json!({ "exp": now - 90 }))), None, None),
+        ("a user without a token", &private, Some("ada".to_owned()), None, None),
+        ("an empty one", &private, Some(String::new()), Some(token(json!({}))), None),
+        ("forged", &private, Some(private.token("1", 9, json!({}))), None, None),
+        ("to an app that anybody can call", &public, Some(token(json!({}))), None, None),
+        ("the same with a good token of its own", &public, Some(token(json!({}))), Some(token(json!({}))), None),
+    ] {
+        let app = Instance::new(p);
+        for path in ["/rn/user", "/rn/visitor"] {
+            let mut req = RawRequest::get(path);
+            if let Some(t) = &user_token {
+                req = req.header(USER_TOKEN_HEADER, t);
+            }
+            if let Some(t) = &authorization {
+                req = req.bearer(t);
+            }
+            let res = app.app.handle_http(&app.ctx, req).await;
+            let body: Value = res.body_json().map_err(e2s)?;
+            ensure!(res.status.as_u16() == if expected.is_some() { 200 } else { 401 } && body["id"].as_str() == expected, "{what}: {path} answered {}", res.status);
+        }
+        if let Some(t) = user_token.filter(|t| t.len() > 20) {
+            ensure!(!p.state().log.contains(&t), "{what}: the token is in the log");
+        }
+    }
+    ensure!(public.state().log.contains("isn't private"), "the log doesn't say why");
+    Ok(())
+}
+
 /// The same from outside: the header arrives, and the keys come from a real request.
 pub(super) async fn check_tokens<F, Fut>(send: &F) -> std::result::Result<(), String>
 where
@@ -449,5 +671,8 @@ where
         ensure!(t.status == StatusCode::UNAUTHORIZED, "{what} got {}", t.status);
         ensure!(t.headers.contains_key("www-authenticate"), "{what}: `www-authenticate` got lost");
     }
+    // nobody checked which app this is. The good token next to it shows that the header arrived
+    let t = send(RawRequest::get("/rn/user").bearer(&good).header(USER_TOKEN_HEADER, &good)).await.map_err(e2s)?;
+    ensure!(t.status == StatusCode::UNAUTHORIZED, "a stranger with a user got {}", t.status);
     Ok(())
 }

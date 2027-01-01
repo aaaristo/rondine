@@ -369,6 +369,7 @@ async fn ask(base: &str) -> Option<u16> {
         follow_redirects: false,
         service: None,
         confidential: false,
+        public_only: false,
     };
     rondine_fetch::fetch(req).await.ok().map(|r| r.status.as_u16())
 }

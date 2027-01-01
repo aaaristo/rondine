@@ -97,6 +97,7 @@ async fn fetch_stream(req: FetchRequest, via: Via) -> Result<FetchStream> {
 
 /// Sends the request and waits until its answer starts.
 async fn start(req: FetchRequest, signal: worker::AbortSignal, via: Via) -> Result<(StatusCode, HeaderMap, worker::Response)> {
+    req.check_address()?;
     let what = format!("fetch {}", req.url);
     let failed = |e: worker::Error| Error::unavailable(format!("{what}: {e}"));
     let headers = worker::Headers::new();
@@ -107,7 +108,7 @@ async fn start(req: FetchRequest, signal: worker::AbortSignal, via: Via) -> Resu
     let mut init = worker::RequestInit::new();
     init.with_method(worker::Method::from(req.method.as_str().to_owned()))
         .with_headers(headers)
-        .with_redirect(if req.follow_redirects { worker::RequestRedirect::Follow } else { worker::RequestRedirect::Manual });
+        .with_redirect(if req.follow_redirects && !req.public_only { worker::RequestRedirect::Follow } else { worker::RequestRedirect::Manual });
     if !req.body.is_empty() {
         init.with_body(Some(js_sys::Uint8Array::from(&req.body[..]).into()));
     }

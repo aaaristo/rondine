@@ -464,7 +464,8 @@ dead-letter queue. A few things to know:
 - `table.get_many(&keys)`: up to 100 documents in one call, in order.
 - `bucket.head(key)`, `bucket.get_range(key, 0..4096)`, `bucket.get_last(key, 1024)`; presigned
   GETs honour `Range` too.
-- `ctx.fetch(Method::POST, url).json(&body).await?`: outbound HTTP that also works on Workers.
+- `ctx.fetch(Method::POST, url).json(&body).await?`: outbound HTTP that also works on Workers. Add `.public_only()` if
+  a user entered the address, so that it can't lead into the cloud's own network.
   In tests, `LocalRuntime::builder(app).fetch_handler(..)` answers instead of the network.
 - `Env::new().allow_origins(["https://app.acme.com"])` in the deploy crate: lets a website call the
   API from a browser (CORS) and use presigned URLs, on every target.
@@ -572,6 +573,38 @@ switching. Such an app accepts about 13 callers, and calls to it can't carry an 
 header of their own.
 
 In tests, `LocalRuntime::builder(orders).called_app("billing", billing_runtime)` connects two apps.
+
+### On behalf of a user
+
+If an endpoint of billing takes a `User`, orders can call it for the user it is working for:
+
+```rust
+#[endpoint(POST "/orders")]
+async fn order(ctx: Ctx, user: User, Json(order): Json<NewOrder>) -> ApiResult<Created<Invoice>> {
+    let res = ctx.app("billing").on_behalf_of(&user).post("/invoices").json(&order).await?;
+    Ok(Created(res.error_for_status()?.json()?))
+}
+```
+
+Billing checks which app calls, and its own `.sign_in(..)` checks for which user. So billing has to be `.private()`. Orders never forwards
+the user's token: the sign-in service exchanges it for one that is only for billing. Say how in the deploy crate of orders:
+
+```rust
+// OAuth 2.0 Token Exchange (RFC 8693): Keycloak and others
+oidc("https://id.acme.com/realms/shop").audience("orders-api")
+    .exchange(token_exchange("orders-api", "ORDERS_CLIENT_SECRET").app("billing", "billing-api"))
+
+// Microsoft Entra ID has its own way, and wants a scope instead of the audience
+oidc("https://login.microsoftonline.com/<tenant>/v2.0").audience("<client ID of orders>")
+    .exchange(entra_on_behalf_of("<client ID of orders>", "ORDERS_CLIENT_SECRET").app("billing", "api://<client ID of billing>/.default"))
+```
+
+- Set the client's password with `rondine secret set prod ORDERS_CLIENT_SECRET`.
+- Keycloak needs version 26.2, "Standard token exchange" turned on for the client of orders, and an audience mapper for billing there.
+- With Entra ID, `user.id()` is different in every app. Use `user.claim::<String>("oid")` to recognise a user in both.
+- `PreconditionFailed` means that the user has to sign in again.
+- It doesn't work with `.send_later()` yet, because the token could expire in the queue.
+- Test users work too, in tests and between apps with `rondine start`.
 
 ## Many pieces at the same time
 
@@ -1089,6 +1122,10 @@ let (answer, turns) = ask.run(10, |call| tools.run(call)).await?;
 - It is a client for servers with an HTTP address, in the current version of MCP and the older ones. The app signs in with its own
   key; access for each user is [designed](docs/design/mcp.md#access-per-user), but not built.
 - The list of tools is kept in a table, for as long as the server allows. `ctx.mcp(GITHUB).refresh()` asks again.
+- If your customers bring their own servers, the address and the key are data:
+  `ctx.mcp(AddedServer::new(&c.customer, &c.name, &c.url).key(&c.key))`, with the key in an
+  [encrypted field](#encrypted-fields). Such an address must use HTTPS and be on the public internet, also after its name
+  is resolved. On Cloudflare that last check isn't possible.
 - With more than 30 tools, the model gets two instead: `find_tools`, a search by words, and `call_tool`.
 - An environment can have another address: `Env::new().var("MCP_GITHUB", "https://..").secret("GITHUB_TOKEN")`.
 - What a server sends is untrusted. Rondine limits its size and removes hidden characters, but text can still contain

@@ -24,6 +24,7 @@ pub mod email;
 pub mod encrypted;
 pub mod entity;
 pub mod error;
+pub mod exchange;
 pub mod fan_out;
 pub mod fetch;
 pub mod front;
@@ -41,6 +42,7 @@ pub mod otel;
 pub mod patch;
 #[doc(hidden)]
 pub mod pauses;
+pub mod public_address;
 pub mod queue;
 pub mod resource;
 pub mod restore;

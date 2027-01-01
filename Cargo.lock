@@ -3929,6 +3929,7 @@ dependencies = [
  "rondine-workflows",
  "serde",
  "serde_json",
+ "serde_urlencoded",
 ]
 
 [[package]]
@@ -4064,6 +4065,7 @@ dependencies = [
  "rondine-models",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "tokio",
 ]
 

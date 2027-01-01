@@ -118,7 +118,7 @@ async fn send(method: Method, url: &str, headers: &[(&str, &str)], body: Bytes) 
         all.insert(HeaderName::from_bytes(k.as_bytes()).map_err(|e| invalid(&e))?, HeaderValue::from_str(v).map_err(|e| invalid(&e))?);
     }
     let timeout = Duration::from_secs(60);
-    rondine_fetch::fetch(FetchRequest { method, url: url.to_owned(), headers: all, body, timeout, follow_redirects: false, service: None, confidential: true }).await
+    rondine_fetch::fetch(FetchRequest { method, url: url.to_owned(), headers: all, body, timeout, follow_redirects: false, public_only: false, service: None, confidential: true }).await
 }
 
 /// What a client does with a link.

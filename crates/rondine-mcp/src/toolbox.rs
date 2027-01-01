@@ -40,19 +40,24 @@ struct Entry {
 /// What a model wants to do, from [`Toolbox::wanted`].
 #[derive(Debug, Clone, PartialEq)]
 pub struct Wanted<'a> {
-    /// The name of the [`McpServer`](crate::McpServer).
-    pub server: &'static str,
+    /// The name of the server.
+    pub server: &'a str,
     pub tool: &'a McpTool,
     pub input: Value,
 }
 
 impl Toolbox {
     pub(crate) async fn new(clients: Vec<Client>) -> Result<Self> {
+        for (i, c) in clients.iter().enumerate() {
+            if clients[..i].iter().any(|o| o.name() == c.name() && *o.link.server != *c.link.server) {
+                return Err(Error::invalid(format!("two MCP servers of a toolbox are named `{}`", c.name())));
+            }
+        }
         let lists = futures::future::try_join_all(clients.iter().map(Client::list)).await?;
         let mut entries: Vec<Entry> = Vec::new();
         for (client, list) in lists.iter().enumerate() {
             for tool in &list.tools {
-                let name = model_name(clients[client].server().name, &tool.name);
+                let name = model_name(clients[client].name(), &tool.name);
                 // the same server twice
                 if !entries.iter().any(|e| e.name == name) {
                     entries.push(Entry { client, name, tool: tool.clone() });
@@ -66,7 +71,7 @@ impl Toolbox {
     /// find or call the others.
     pub fn keep(mut self, f: impl Fn(&str, &McpTool) -> bool) -> Self {
         let clients = &self.clients;
-        self.entries.retain(|e| f(clients[e.client].server().name, &e.tool));
+        self.entries.retain(|e| f(clients[e.client].name(), &e.tool));
         self
     }
 
@@ -95,7 +100,7 @@ impl Toolbox {
             return self.entries.iter().map(|e| Tool::new(&e.name, about(&e.tool), e.tool.input.clone())).collect();
         }
         let count = |i: usize| self.entries.iter().filter(|e| e.client == i).count();
-        let servers: Vec<String> = self.clients.iter().enumerate().filter(|(i, _)| count(*i) > 0).map(|(i, c)| format!("{} ({})", c.server().name, count(i))).collect();
+        let servers: Vec<String> = self.clients.iter().enumerate().filter(|(i, _)| count(*i) > 0).map(|(i, c)| format!("{} ({})", c.name(), count(i))).collect();
         vec![
             Tool::new(
                 FIND,
@@ -149,7 +154,7 @@ impl Toolbox {
         if !input.is_object() {
             return Err(Error::invalid("the input of the tool has to be an object"));
         }
-        Ok(Some(Wanted { server: self.clients[e.client].server().name, tool: &e.tool, input }))
+        Ok(Some(Wanted { server: self.clients[e.client].name(), tool: &e.tool, input }))
     }
 
     /// Runs what the model wants, for [`Ask::run`]. An error is for the model too: `Invalid` if the tool says that
@@ -158,13 +163,13 @@ impl Toolbox {
         let Some(w) = self.wanted(&call)? else {
             return Ok(self.find(call.input["query"].as_str().unwrap_or_default()));
         };
-        let client = self.clients.iter().find(|c| c.server().name == w.server).ok_or_else(|| Error::internal("a tool without its server"))?;
+        let client = self.clients.iter().find(|c| c.name() == w.server).ok_or_else(|| Error::internal("a tool without its server"))?;
         let answer = client.call(&w.tool.name, w.input).await?;
         if answer.failed { Err(answer.error()) } else { Ok(answer.text()) }
     }
 
     fn find(&self, query: &str) -> String {
-        let all = self.entries.iter().map(|e| (self.clients[e.client].server().name, &e.tool));
+        let all = self.entries.iter().map(|e| (self.clients[e.client].name(), &e.tool));
         let (mut found, mut size) = (Vec::new(), 0);
         for e in search::find(query, all, FOUND).into_iter().map(|i| &self.entries[i]) {
             size += crate::list::size(&e.tool);
