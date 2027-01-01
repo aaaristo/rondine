@@ -4,7 +4,8 @@
 
 use super::backup::{self, Protection};
 use super::function::{function_change, function_env, function_info, function_url, mappings};
-use super::lock::{check_unlocked, data_resources, set_data_lock, DataResource};
+use super::leftovers::{self, Leftovers};
+use super::lock::{any_locked, check_unlocked, set_data_lock};
 use super::permissions::{delete_role, ensure_role, function_policy, LAMBDA_TRUST};
 use super::scaling::{compute_of, instances_fit};
 use super::schedules::apply_schedules;
@@ -235,11 +236,11 @@ pub async fn plan(c: &Clients, t: &TargetSpec, m: &ManifestSpec, artifact_hash: 
     schedules::plan(c, t, m, &n, &mut steps).await?;
 
     // orphans: ours by name prefix and tags, no longer declared
-    let prefix = format!("{}-", n.base);
-    tables::plan_orphans(c, m, &n, &prefix, &mut steps).await?;
-    queues::plan_orphans(c, m, &n, &prefix, &mut steps).await?;
+    tables::plan_orphans(c, m, &n, &mut steps).await?;
+    let left = leftovers::find(c, t, m, &account, false).await?;
+    steps.extend(left.ours.iter().map(|l| step(l.kind, "no longer declared", &l.physical, Change::Orphan)));
 
-    lock::plan(c, t, m, &n, &account, &mut steps).await?;
+    lock::plan(c, t, m, &n, &account, &left, &mut steps).await?;
     Ok(Plan { account, steps })
 }
 
@@ -273,7 +274,8 @@ pub async fn apply(c: &Clients, t: &TargetSpec, m: &ManifestSpec, artifact: &Art
     }
     uploads::apply(c, t, m, &n, &account, queue_urls.get(rondine::arrivals::QUEUE), log).await?;
     if let Some(on) = t.lock_data {
-        set_data_lock(c, t, m, &account, on, log).await?;
+        let left = leftovers::find(c, t, m, &account, false).await?;
+        set_data_lock(c, t, m, &account, &left, on, log).await?;
     }
     let mut protected = false;
     for tb in &m.tables {
@@ -378,8 +380,10 @@ where
 /// unless `delete_data` is set. Only resources tagged for this app, env and target are touched.
 pub async fn down(c: &Clients, t: &TargetSpec, m: &ManifestSpec, delete_data: bool, log: &(dyn Fn(String) + Sync)) -> Result<()> {
     let account = identity(c, t).await?;
+    let mut left = Leftovers::default();
     if delete_data {
-        let locked = data_resources(c, t, m, &account).await?.iter().any(DataResource::locked);
+        left = leftovers::find(c, t, m, &account, true).await?;
+        let locked = any_locked(c, t, m, &account, &left).await?;
         check_unlocked(t, locked)?;
     }
     let n = Names::new(t);
@@ -399,10 +403,10 @@ pub async fn down(c: &Clients, t: &TargetSpec, m: &ManifestSpec, delete_data: bo
     if logs::delete(c, &logs::group(&n)).await? {
         log(format!("logs {} (deleted)", logs::group(&n)));
     }
-    tables::delete(c, t, m, log).await?;
-    buckets::delete(c, t, m, &n, &account, log).await?;
-    queues::delete(c, t, m, &n, log).await?;
-    secrets::delete(c, t, m, &n, log).await?;
+    tables::delete(c, t, m, &left, log).await?;
+    buckets::delete(c, t, m, &n, &account, &left, log).await?;
+    queues::delete(c, t, m, &n, &left, log).await?;
+    secrets::delete(c, t, m, &n, &left, log).await?;
     Ok(())
 }
 

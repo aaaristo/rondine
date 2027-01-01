@@ -191,8 +191,8 @@ pub mod aws {
             self.bindings.push(Binding { resource: ResourceRef::of::<T>(), existing: json!({ "table": t.0 }) });
             self
         }
-        /// How long CloudWatch keeps the app's logs: `.keep_logs(30.days())`. AWS keeps them forever
-        /// otherwise, and offers only some periods, such as 1, 7, 14, 30, 90 or 365 days.
+        /// How long CloudWatch keeps the app's logs: `.keep_logs(30.days())`; 7 days otherwise.
+        /// AWS offers only some periods, such as 1, 7, 14, 30, 90 or 365 days. A shorter period deletes older logs.
         pub fn keep_logs(mut self, keep: std::time::Duration) -> Self {
             self.log_days = Some(days(keep));
             self
@@ -361,7 +361,7 @@ pub mod azure {
             self
         }
         /// How long the Application Insights resource that Rondine creates keeps logs, 4 to 730 days:
-        /// `.keep_logs(30.days())`. Azure keeps them for 90 days otherwise; longer costs more.
+        /// `.keep_logs(30.days())`; 7 days otherwise. A shorter period deletes older logs.
         pub fn keep_logs(mut self, keep: std::time::Duration) -> Self {
             self.log_days = Some(days(keep));
             self
@@ -473,6 +473,7 @@ pub mod gcp {
         /// A generated Worker on Cloudflare has the domain and forwards to the app.
         pub behind_cloudflare: bool,
         pub cloudflare_account: Option<String>,
+        pub log_days: Option<u32>,
         /// See [`AppSettings::shared_database`](crate::AppSettings::shared_database).
         #[serde(skip_serializing_if = "std::ops::Not::not")]
         pub shared_database: bool,
@@ -494,6 +495,7 @@ pub mod gcp {
             domain: None,
             behind_cloudflare: false,
             cloudflare_account: None,
+            log_days: None,
             shared_database: false,
         }
     }
@@ -515,6 +517,13 @@ pub mod gcp {
         }
         pub fn service_account(mut self, email: &str) -> Self {
             self.service_account = Some(email.to_owned());
+            self
+        }
+        /// How long the project keeps its logs, 1 to 3650 days: `.keep_logs(30.days())`; 7 days otherwise.
+        /// Google Cloud has one period for **all logs of the project**, also those of other programs.
+        /// A shorter period deletes older logs. Without this, a period other than Google's own 30 days stays.
+        pub fn keep_logs(mut self, keep: std::time::Duration) -> Self {
+            self.log_days = Some(days(keep));
             self
         }
         /// Uses an existing GCS bucket for bucket `B`.
@@ -605,10 +614,12 @@ pub mod local {
         pub regions: u32,
         /// Port of the first region; the others use the next ports.
         pub port: u16,
+        #[serde(skip_serializing_if = "std::ops::Not::not")]
+        pub local_servers: bool,
     }
 
     pub fn target() -> LocalTarget {
-        LocalTarget { name: "local".to_owned(), regions: 1, port: 8700 }
+        LocalTarget { name: "local".to_owned(), regions: 1, port: 8700, local_servers: false }
     }
 
     impl LocalTarget {
@@ -618,6 +629,12 @@ pub mod local {
         }
         pub fn port(mut self, port: u16) -> Self {
             self.port = port;
+            self
+        }
+        /// Lets users of the app add MCP servers that run on this computer, such as `http://localhost:9000/mcp`, to try them while
+        /// you develop. Everywhere else an added server has to be on the public internet.
+        pub fn allow_local_servers(mut self) -> Self {
+            self.local_servers = true;
             self
         }
         pub fn name(mut self, name: &str) -> Self {

@@ -25,6 +25,8 @@ const MAX_WAIT: Duration = Duration::from_secs(20);
 enum Kind {
     Anthropic,
     OpenAi,
+    /// Answers without a model: see [`crate::fake`].
+    Fake,
 }
 
 /// `provider:model@address`, or `service:model` for a model of the target's own cloud.
@@ -55,6 +57,7 @@ impl Setting {
                     }
                     _ => return Err(wrong("it has to be `foundry:<resource>/<deployment>`".into())),
                 },
+                rondine::hosted::FAKE => (Kind::Fake, h.model.to_owned(), String::new()),
                 "workers-ai" => (Kind::OpenAi, h.model.to_owned(), format!("/{}", h.model)),
                 _ if h.model.contains("anthropic.") => (Kind::Anthropic, h.model.to_owned(), "/anthropic/v1".to_owned()),
                 _ => (Kind::OpenAi, h.model.to_owned(), "/openai/v1".to_owned()),
@@ -81,6 +84,7 @@ impl Setting {
         match self.kind {
             Kind::Anthropic => "anthropic",
             Kind::OpenAi => "openai",
+            Kind::Fake => "fake",
         }
     }
 
@@ -142,12 +146,15 @@ pub(crate) async fn stream(ask: Ask) -> Result<Answers> {
     if ask.turns.iter().any(|t| t.role == Role::Assistant && t.parts.iter().any(|p| matches!(p, Part::File(_)))) {
         return Err(Error::invalid("only the user's turns can have files"));
     }
+    if setting.kind == Kind::Fake {
+        return crate::fake::stream(ask, setting.name()).await;
+    }
     let (path, mut body, assemble): (_, _, Box<dyn Assemble>) = match setting.kind {
         // the model's whole address
         Kind::Anthropic if setting.service == Some("vertex") => ("", anthropic::on_vertex(&ask, &setting)?, Box::<anthropic::Reply>::default()),
         Kind::Anthropic => ("/messages", anthropic::request(&ask, &setting)?, Box::<anthropic::Reply>::default()),
         Kind::OpenAi if setting.service == Some("workers-ai") => ("", openai::request(&ask, &setting)?, Box::new(openai::Reply::new(&setting))),
-        Kind::OpenAi => ("/chat/completions", openai::request(&ask, &setting)?, Box::new(openai::Reply::new(&setting))),
+        Kind::OpenAi | Kind::Fake => ("/chat/completions", openai::request(&ask, &setting)?, Box::new(openai::Reply::new(&setting))),
     };
     for (_, name, value) in ask.options.iter().filter(|(p, ..)| p == setting.provider()) {
         body[name] = value.clone();
@@ -285,7 +292,7 @@ async fn send(ctx: &Ctx, model: Model, setting: &Setting, path: &str, body: &Val
         let after = ctx.now().as_millis() - sent.as_millis();
         rondine::warn!(ctx, "asking the model again", attempt = attempt, after_ms = after, wait_ms = wait.as_millis() as u64, error = e.to_string());
         attempt += 1;
-        ctx.platform().sleep(wait).await;
+        ctx.platform().pause(wait).await;
     }
 }
 
@@ -322,6 +329,9 @@ pub(crate) async fn embed(ctx: &Ctx, model: Model, texts: Vec<String>) -> Result
     let setting = setting(ctx, model)?;
     if texts.is_empty() {
         return Ok(Vec::new());
+    }
+    if setting.kind == Kind::Fake {
+        return Err(Error::internal(format!("{}: `fake` has no vectors; in tests, answer with a fetch handler", model.var())));
     }
     if setting.kind == Kind::Anthropic {
         return Err(Error::internal(format!("{}: Anthropic has no embedding models", model.var())));

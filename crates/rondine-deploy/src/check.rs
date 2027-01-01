@@ -313,6 +313,7 @@ pub fn check(manifest: &Manifest, envs: &Environments) -> Vec<String> {
             let (days, ok, offers) = match t {
                 crate::Target::Aws(a) => (a.log_days, a.log_days.is_none_or(|d| AWS_LOG_DAYS.contains(&d)), format!("{AWS_LOG_DAYS:?} days")),
                 crate::Target::Azure(a) => (a.log_days, a.log_days.is_none_or(|d| (4..=730).contains(&d)), "4 to 730 days".to_owned()),
+                crate::Target::Gcp(a) => (a.log_days, a.log_days.is_none_or(|d| (1..=3650).contains(&d)), "1 to 3650 days".to_owned()),
                 _ => continue,
             };
             if let (Some(days), false) = (days, ok) {

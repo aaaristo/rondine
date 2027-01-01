@@ -5,6 +5,7 @@ use crate::{McpTool, ToolAnswer, MAX_INPUT_BYTES};
 use futures::lock::Mutex;
 use rondine::{Ctx, Error, Result, User};
 use serde::Serialize;
+use serde_json::Value;
 use std::sync::Arc;
 
 /// One MCP server, from [`McpCtx::mcp`](crate::McpCtx::mcp). Clones share what they know about it, so use one for
@@ -53,8 +54,22 @@ impl Client {
     ///
     /// A tool that ran and failed is `Ok`, with [`ToolAnswer::failed`]. The errors: `NotFound` if there is no such
     /// tool, `Invalid` if the server doesn't accept the input, `Unavailable` if it gave no answer: **the tool may have run then**.
+    ///
+    /// If the list of tools turns out to be out of date, this gets a new one and calls the tool as it is now. Use
+    /// [`Client::call_exactly`] if somebody has looked at the tool before.
     pub async fn call(&self, tool: &str, input: impl Serialize) -> Result<ToolAnswer> {
-        let input = serde_json::to_value(input)?;
+        self.call_as(tool, None, serde_json::to_value(input)?).await
+    }
+
+    /// Runs a tool only if it is still the one that was accepted, for example by a person or by a rule of the app: the same description,
+    /// input, title and [`McpTool::read_only`]. Otherwise the error is a `Conflict`, and nothing ran.
+    ///
+    /// It compares with the newest list that the app has. A server that changes a tool without a new list can't be noticed.
+    pub async fn call_exactly(&self, tool: &McpTool, input: impl Serialize) -> Result<ToolAnswer> {
+        self.call_as(&tool.name, Some(tool), serde_json::to_value(input)?).await
+    }
+
+    async fn call_as(&self, tool: &str, accepted: Option<&McpTool>, input: Value) -> Result<ToolAnswer> {
         if !input.is_object() {
             return Err(Error::invalid("the input of a tool has to be a JSON object"));
         }
@@ -66,6 +81,9 @@ impl Client {
         loop {
             let e = match list.tools.iter().find(|t| t.name == tool) {
                 None => Error::not_found(format!("MCP server `{}` has no such tool", self.link.server.name)),
+                Some(t) if accepted.is_some_and(|a| a != t) => {
+                    return Err(Error::conflict(format!("the tool `{tool}` of MCP server `{}` has changed since it was accepted", self.link.server.name)));
+                }
                 Some(t) => {
                     let started = self.link.ctx.now();
                     match self.link.call(list.era, t, &input).await? {

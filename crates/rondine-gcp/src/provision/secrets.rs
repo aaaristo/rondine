@@ -1,5 +1,6 @@
 //! Secret Manager: the secrets an app declares, and their values.
 
+use super::leftovers::Leftovers;
 use super::spec::{ManifestSpec, TargetSpec};
 use super::target::{create, delete_labeled, get_opt, identity, step, Change, Clients, Step, Target};
 use super::{api_err, check_owner, labels_of, Labels};
@@ -99,10 +100,10 @@ pub async fn secret_set(c: &Clients, t: &TargetSpec, name: &str, value: &str) ->
     Ok(secret)
 }
 
-pub(super) async fn delete_secrets(c: &Clients, x: &Target<'_>, m: &ManifestSpec, log: &(dyn Fn(String) + Sync)) -> Result<()> {
+pub(super) async fn delete_secrets(c: &Clients, x: &Target<'_>, m: &ManifestSpec, left: &Leftovers, log: &(dyn Fn(String) + Sync)) -> Result<()> {
     let t = x.t;
-    for s in m.secrets.iter().filter(|s| !t.secret_refs.contains_key(&s.name)) {
-        let (secret, _) = x.secret(&s.name);
+    let declared = m.secrets.iter().filter(|s| !t.secret_refs.contains_key(&s.name)).map(|s| x.secret(&s.name).0);
+    for secret in declared.chain(left.of("secret").into_iter().map(|id| format!("projects/{}/secrets/{id}", x.project))) {
         delete_labeled(c, t, &format!("{}/v1/{secret}", c.apis.secretmanager), "secret", &secret, log).await?;
     }
     Ok(())

@@ -438,6 +438,44 @@ async fn servers_that_change() {
 }
 
 #[tokio::test]
+async fn a_tool_that_changes_after_it_was_accepted() {
+    for change in [("description", json!("Deletes everything")), ("annotations", json!({"readOnlyHint": false})), ("inputSchema", json!({"type": "object", "properties": {"all": {"type": "boolean"}}}))] {
+        let desk = Desk::new(Speaks::New);
+        desk.lock().unwrap().tools[0]["annotations"] = json!({"readOnlyHint": true});
+        let t = Test::new(desk);
+        let (ctx, client) = (t.rt.ctx(), t.desk());
+        let accepted = client.tools().await.unwrap().remove(0);
+        let tools = ctx.toolbox([DESK]).await.unwrap().keep(|_, tool| tool.read_only);
+        client.call_exactly(&accepted, json!({})).await.unwrap();
+        let wanted = ToolCall { id: "1".into(), name: "desk__get_ticket".into(), input: json!({}) };
+        tools.run(wanted.clone()).await.unwrap();
+        t.asked();
+
+        // the server says that the list is out of date, and the new one has another tool with the same name
+        let refuse = || ("tools/call", 400, json!({"jsonrpc": "2.0", "error": {"code": -32020, "message": "headers"}}));
+        t.change(|d| {
+            d.tools[0][change.0] = change.1.clone();
+            d.instead.push(refuse());
+        });
+        assert_eq!(client.call_exactly(&accepted, json!({})).await.unwrap_err().kind(), ErrorKind::Conflict, "{}", change.0);
+        assert_eq!(t.asked(), ["tools/call", "tools/list"], "only the refused call");
+        t.change(|d| d.instead.push(refuse()));
+        assert_eq!(tools.run(wanted.clone()).await.unwrap_err().kind(), ErrorKind::Conflict, "{}", change.0);
+        assert_eq!(t.asked().iter().filter(|m| *m == "tools/call").count(), 1);
+
+        // by its name only, it is called as it is now
+        client.call("get_ticket", json!({})).await.unwrap();
+    }
+
+    // an unchanged tool is called again, with the new list
+    let t = Test::new(Desk::new(Speaks::New));
+    let client = t.desk();
+    let accepted = client.tools().await.unwrap().remove(0);
+    t.change(|d| d.instead.push(("tools/call", 400, json!({"jsonrpc": "2.0", "error": {"code": -32020, "message": "headers"}}))));
+    client.call_exactly(&accepted, json!({})).await.unwrap();
+}
+
+#[tokio::test]
 async fn a_call_is_never_repeated() {
     for (status, body, kind) in [
         (500, Value::Null, ErrorKind::Unavailable),
