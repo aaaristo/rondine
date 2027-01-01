@@ -1074,7 +1074,7 @@ dependencies = [
 
 [[package]]
 name = "billing"
-version = "0.0.16"
+version = "0.0.17"
 dependencies = [
  "rondine",
  "serde",
@@ -1257,7 +1257,7 @@ dependencies = [
 
 [[package]]
 name = "chat"
-version = "0.0.16"
+version = "0.0.17"
 dependencies = [
  "rondine",
  "rondine-local",
@@ -1269,7 +1269,7 @@ dependencies = [
 
 [[package]]
 name = "chat-deploy"
-version = "0.0.16"
+version = "0.0.17"
 dependencies = [
  "chat",
  "rondine-deploy",
@@ -2904,7 +2904,7 @@ dependencies = [
 
 [[package]]
 name = "orders"
-version = "0.0.16"
+version = "0.0.17"
 dependencies = [
  "rondine",
  "rondine-local",
@@ -2915,7 +2915,7 @@ dependencies = [
 
 [[package]]
 name = "orders-deploy"
-version = "0.0.16"
+version = "0.0.17"
 dependencies = [
  "orders",
  "rondine-deploy",
@@ -3676,7 +3676,7 @@ dependencies = [
 
 [[package]]
 name = "rondine"
-version = "0.0.16"
+version = "0.0.17"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -3696,7 +3696,7 @@ dependencies = [
 
 [[package]]
 name = "rondine-aws"
-version = "0.0.16"
+version = "0.0.17"
 dependencies = [
  "async-trait",
  "aws-config",
@@ -3736,7 +3736,7 @@ dependencies = [
 
 [[package]]
 name = "rondine-azure"
-version = "0.0.16"
+version = "0.0.17"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -3762,7 +3762,7 @@ dependencies = [
 
 [[package]]
 name = "rondine-cli"
-version = "0.0.16"
+version = "0.0.17"
 dependencies = [
  "aws-config",
  "aws-credential-types",
@@ -3786,7 +3786,7 @@ dependencies = [
 
 [[package]]
 name = "rondine-cloudflare"
-version = "0.0.16"
+version = "0.0.17"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -3811,7 +3811,7 @@ dependencies = [
 
 [[package]]
 name = "rondine-conformance"
-version = "0.0.16"
+version = "0.0.17"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -3828,7 +3828,7 @@ dependencies = [
 
 [[package]]
 name = "rondine-deploy"
-version = "0.0.16"
+version = "0.0.17"
 dependencies = [
  "rondine",
  "serde",
@@ -3837,7 +3837,7 @@ dependencies = [
 
 [[package]]
 name = "rondine-email"
-version = "0.0.16"
+version = "0.0.17"
 dependencies = [
  "base64 0.22.1",
  "rondine",
@@ -3849,7 +3849,7 @@ dependencies = [
 
 [[package]]
 name = "rondine-fetch"
-version = "0.0.16"
+version = "0.0.17"
 dependencies = [
  "flate2",
  "futures",
@@ -3866,7 +3866,7 @@ dependencies = [
 
 [[package]]
 name = "rondine-gcp"
-version = "0.0.16"
+version = "0.0.17"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -3892,7 +3892,7 @@ dependencies = [
 
 [[package]]
 name = "rondine-jobs"
-version = "0.0.16"
+version = "0.0.17"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -3913,7 +3913,7 @@ dependencies = [
 
 [[package]]
 name = "rondine-local"
-version = "0.0.16"
+version = "0.0.17"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -3942,7 +3942,7 @@ dependencies = [
 
 [[package]]
 name = "rondine-macros"
-version = "0.0.16"
+version = "0.0.17"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -3951,7 +3951,7 @@ dependencies = [
 
 [[package]]
 name = "rondine-mcp"
-version = "0.0.16"
+version = "0.0.17"
 dependencies = [
  "base64 0.22.1",
  "futures",
@@ -3968,7 +3968,7 @@ dependencies = [
 
 [[package]]
 name = "rondine-models"
-version = "0.0.16"
+version = "0.0.17"
 dependencies = [
  "aws-config",
  "base64 0.22.1",
@@ -3985,7 +3985,7 @@ dependencies = [
 
 [[package]]
 name = "rondine-sandbox"
-version = "0.0.16"
+version = "0.0.17"
 dependencies = [
  "futures",
  "js-sys",
@@ -4002,7 +4002,7 @@ dependencies = [
 
 [[package]]
 name = "rondine-workflows"
-version = "0.0.16"
+version = "0.0.17"
 dependencies = [
  "async-trait",
  "futures",
@@ -4532,7 +4532,7 @@ checksum = "f8fadd59c855ef2080decdef8ff161eb6661b86933c9d82e5ba29dc602a55aba"
 
 [[package]]
 name = "shop"
-version = "0.0.16"
+version = "0.0.17"
 dependencies = [
  "rondine",
  "serde",
@@ -4540,7 +4540,7 @@ dependencies = [
 
 [[package]]
 name = "shop-deploy"
-version = "0.0.16"
+version = "0.0.17"
 dependencies = [
  "billing",
  "rondine",

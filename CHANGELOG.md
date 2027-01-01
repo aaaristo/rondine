@@ -4,6 +4,29 @@ All notable changes to this project are documented in this file. All crates shar
 
 ## [Unreleased]
 
+## [0.0.17](https://github.com/aaaristo/rondine/compare/v0.0.16...v0.0.17) - 2027-01-01
+
+### Added
+
+- defaults of variables per cloud ([#62](https://github.com/aaaristo/rondine/pull/62))
+- several apps in one project ([#59](https://github.com/aaaristo/rondine/pull/59))
+- *(cli)* preview checks the DNS records for email ([#58](https://github.com/aaaristo/rondine/pull/58))
+- *(mcp)* endpoints of an app as MCP tools ([#56](https://github.com/aaaristo/rondine/pull/56))
+- *(mcp)* call a server on behalf of a user ([#55](https://github.com/aaaristo/rondine/pull/55))
+- call another app on behalf of a user ([#51](https://github.com/aaaristo/rondine/pull/51))
+- *(mcp)* servers added while the app runs ([#50](https://github.com/aaaristo/rondine/pull/50))
+- graceful shutdown ([#49](https://github.com/aaaristo/rondine/pull/49))
+
+### Fixed
+
+- renew aws login credentials, and let Workers call each other by address ([#60](https://github.com/aaaristo/rondine/pull/60))
+- *(gcp)* wait for the name of a deleted database ([#64](https://github.com/aaaristo/rondine/pull/64))
+- *(gcp)* renew the sign-in of gcloud in time during a long deployment ([#61](https://github.com/aaaristo/rondine/pull/61))
+
+### Other
+
+- a headline for the README
+
 ## [0.0.16](https://github.com/aaaristo/rondine/compare/v0.0.15...v0.0.16) - 2027-01-01
 
 ### Added
