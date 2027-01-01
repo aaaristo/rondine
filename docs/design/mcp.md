@@ -159,7 +159,7 @@ unless the server says `cacheScope: "public"`.
 
 ### Rules
 
-- The app says who the user is. Rondine can't check that before it has [sign-in](../../ROADMAP.md#3-user-sign-in).
+- The app says who the user is. Rondine can check that with [sign-in](sign-in.md).
 - Metadata comes from outside: only HTTPS, no redirects, small answers, and no private addresses.
 - `insufficient_scope` (403) becomes an error that the app can answer with `connect` again, for the old and the new scopes together.
 - `disconnect` deletes the row, and revokes the tokens if the server offers it.

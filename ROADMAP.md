@@ -24,9 +24,17 @@ if something here matters to you, or is missing, please
   in one table, and encrypted fields with the key in the cloud's own secret store.
 - **Large files:** uploads in parts that go on after an interruption, and `#[on_upload]` to run a handler for
   every new file in a bucket.
-- **Long jobs** (in the next release): work that takes hours, or needs a program such as ffmpeg, in a container
+- **Long jobs:** work that takes hours, or needs a program such as ffmpeg, in a container
   that only runs, and costs, while there is something to do. Files in, files out, started by a workflow, in the
   separate crate `rondine-jobs`.
+- **Fan-out:** `ctx.fan_out` runs a handler for many inputs at the same time and returns all results.
+- **Sandboxes** (in the next release): Python code that a language model wrote runs without internet and without access to
+  the app's data, and can only call the tools that the app hands it. It runs inside the app with
+  [Monty](https://github.com/pydantic/monty), in the separate crate `rondine-sandbox`. Tested on all four clouds. The
+  [design](docs/design/sandboxes.md) has the details.
+- **User sign-in** (in the next release): handlers know who is calling. Rondine checks the tokens of any OpenID Connect service,
+  the same way on every cloud. Passwords and accounts stay with that service. Tested with Keycloak. The
+  [design](docs/design/sign-in.md) has the details.
 
 ## 1. Prove it on every cloud (almost done)
 
@@ -37,38 +45,27 @@ emulators.
 Alongside it, a smaller task: prebuilt downloads of the `rondine` command for macOS and Linux, so
 installing it no longer means compiling it.
 
-## 2. Sandboxes
+## 2. MCP: access per user
 
-Run Python code that a language model wrote, without internet and without access to the app's data. The code
-can call tools that the app hands it. If a person has to approve what it proposes, the app waits for that in a
-workflow. It runs inside the app with
-[Monty](https://github.com/pydantic/monty), so it needs no service of the cloud. The
-[design](docs/design/sandboxes.md) has the details.
+The crate `rondine-mcp` connects an app or an agent to MCP servers with the app's key, and finds the right tool among
+hundreds. Still missing: signing in to a server as the user, so that each user has only their own access. The
+[design](docs/design/mcp.md) has the details.
 
-## 3. User sign-in
+## 3. Email: try it for real
 
-Handlers that know who is calling. Rondine checks the tokens of any OpenID Connect service, the same way on
-every cloud. Passwords and accounts stay with that service.
-
-## 4. MCP
-
-Connect an app or an agent to MCP servers, with the app's key or a user's own access, and find the right tool
-among hundreds. The first version, with the app's key, is in the separate crate `rondine-mcp`; a user's own access is
-next. The [design](docs/design/mcp.md) has the details.
-
-## 5. Email
-
-The crate `rondine-email` sends email: with Amazon SES on AWS, and with Cloudflare Email Sending everywhere else.
-Next, `rondine preview` could check whether the domain is verified and SES is out of its sandbox. The
+The crate `rondine-email` sends email: with Amazon SES on AWS, and with Cloudflare Email Sending everywhere else. It has
+only been tested with fake servers so far, not with a real provider.
+Then, `rondine preview` could check whether the domain is verified and SES is out of its sandbox. The
 [design](docs/design/email.md) has the details.
 
-## 6. Custom domains
+## 4. Custom domains: try them for real
 
 Your own domain and certificate for an app, using what each cloud offers, with Cloudflare in front of
-another cloud as an option. The code is there; [tests on real accounts](docs/design/custom-domains.md#to-test-on-a-real-account)
-and [a decision about production on Google Cloud](docs/design/custom-domains.md#open-google-cloud-in-production) are not.
+another cloud as an option. The code is there. Still missing:
+[tests on real accounts](docs/design/custom-domains.md#to-test-on-a-real-account)
+and [a decision about production on Google Cloud](docs/design/custom-domains.md#open-google-cloud-in-production).
 
-## 7. Kubernetes or your own server
+## 5. Kubernetes or your own server
 
 Serverless on your own cluster, with the same app code: for almost any provider, or your own data centre if rules
 require it. Apps sleep when nobody uses them and start again when there is work, with [Knative](https://knative.dev). Everything can
@@ -79,7 +76,7 @@ After that, a single server, for the lowest cost, with continuous backup.
 Unlike on the clouds, the machines themselves cost money while idle, and you look after them.
 The [design](docs/design/server-and-kubernetes.md) has the details.
 
-## 8. Easier to start with
+## 6. Easier to start with
 
 A website with the documentation, and better guidance for coding agents.
 

@@ -7,6 +7,10 @@
 
 **Write a backend once in Rust. Run it on AWS, Azure, Google Cloud, Cloudflare or your laptop.**
 
+Serverless is simple until you need to know how each cloud does it. Rondine gives you one set of building blocks
+with the same behaviour and the same limits everywhere, so you learn it once. Where clouds really differ, it tells
+you what to do.
+
 Your app declares HTTP endpoints, JSON documents, files, queues and cron jobs against one API.
 Rondine runs them on each cloud's own serverless services. App code never names a provider,
 and everything runs locally with no cloud account and no containers.
