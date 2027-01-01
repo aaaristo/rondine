@@ -14,6 +14,12 @@ rust-version.workspace = true
 name = "rondine"
 path = "src/main.rs"
 
+# `cargo binstall rondine-cli` downloads the program of the GitHub release
+[package.metadata.binstall]
+pkg-url = "{ repo }/releases/download/v{ version }/rondine-{ target }.tar.gz"
+pkg-fmt = "tgz"
+bin-dir = "rondine{ binary-ext }"
+
 [dependencies]
 futures.workspace = true
 rondine.workspace = true
