@@ -210,7 +210,7 @@ aws::target("aws").account("123456789012").region("eu-west-1").domain("app.examp
 gcp::target("gcp").project("my-project").region("europe-west1").domain("app.example.com").behind_cloudflare()
 ```
 
-**This is new.** It was tested on real accounts on Azure, Google Cloud and Cloudflare, but not yet on AWS. The
+**This is new.** It was tested on real accounts on all four clouds. The
 [design](https://github.com/aaaristo/rondine/blob/main/docs/design/custom-domains.md) lists what still has to be tested,
 and the prices.
 

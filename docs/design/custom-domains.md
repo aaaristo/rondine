@@ -292,12 +292,15 @@ target.
 
 **AWS**
 
-- [ ] A stream of 14 minutes through CloudFront.
-- [ ] Which `Host` the function URL gets with these two policies.
-- [ ] `Authorization` arrives on GET requests.
-- [ ] Errors 500 to 504 are not cached.
-- [ ] An endpoint that takes more than 30 and less than 120 seconds.
-- [ ] `up` with a zone in Route 53, and with DNS elsewhere, from start to end.
+- [x] A stream of 14 minutes through CloudFront: all events arrived.
+- [x] Which `Host` the function URL gets with these two policies: its own. The domain is in `x-forwarded-host`, which a
+  visitor can't change.
+- [x] `Authorization` arrives on GET requests.
+- [x] Errors 500 to 504 are not cached.
+- [x] An endpoint that takes more than 30 and less than 120 seconds: 40 and 100 seconds worked.
+- [x] `up` with DNS elsewhere, from start to end. The certificate was issued 45 seconds after its DNS record was there.
+- [ ] `up` with a zone in Route 53.
+- [x] Updating a distribution: CloudFront wants all settings back, also those that a new one may leave out.
 - [ ] `down`: turning off and deleting a distribution takes minutes.
 - [x] Credentials from `aws login` can't request a certificate: ACM answers "Caller is not authorized to perform action in KMS",
   in every Region and also for an administrator. [Others saw it too](https://github.com/hashicorp/terraform-provider-aws/issues/52055).
@@ -346,7 +349,8 @@ target.
 **All**
 
 - [x] What the app sees as the visitor's address in `x-forwarded-for`: on Cloudflare, also behind the Worker, an address that
-  the visitor made up comes first and the real one after it. Don't trust the first entry.
+  the visitor made up comes first and the real one after it. Don't trust the first entry. On AWS the app then gets **only**
+  the made-up address, and not the real one.
 - [x] Removing `.domain(..)` on Azure, and changing it on Cloudflare: the old name stops, the new one took 3 minutes.
 - [ ] The same on Google Cloud and AWS.
 - [ ] How long it takes until the domain works. `up` asks for 5 minutes, then says to run it again.
