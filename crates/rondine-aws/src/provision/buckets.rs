@@ -1,5 +1,6 @@
 //! S3 buckets: tags, CORS, static files, preview and deletion.
 
+use super::leftovers::Leftovers;
 use super::backup;
 use super::spec::{ManifestSpec, Names, TargetSpec};
 use super::target::{check_owner, step, Change, Clients, Step};
@@ -89,9 +90,8 @@ pub(super) async fn publish_assets(c: &Clients, t: &TargetSpec, n: &Names, accou
     Ok(())
 }
 
-pub(super) async fn delete(c: &Clients, t: &TargetSpec, m: &ManifestSpec, n: &Names, account: &str, log: &(dyn Fn(String) + Sync)) -> Result<()> {
-    for b in &m.buckets {
-        let physical = n.bucket(&b.name, account, &t.region);
+pub(super) async fn delete(c: &Clients, t: &TargetSpec, m: &ManifestSpec, n: &Names, account: &str, left: &Leftovers, log: &(dyn Fn(String) + Sync)) -> Result<()> {
+    for physical in m.buckets.iter().map(|b| n.bucket(&b.name, account, &t.region)).chain(left.of("bucket")) {
         if c.s3.head_bucket().bucket(&physical).send().await.is_err() {
             continue;
         }

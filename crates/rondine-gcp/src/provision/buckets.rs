@@ -1,5 +1,6 @@
 //! Cloud Storage: buckets, their settings, and the static files in one of them.
 
+use super::leftovers::Leftovers;
 use super::spec::{ManifestSpec, TargetSpec};
 use super::target::{get_opt, step, Change, Clients, Step, Target};
 use super::{api_err, check_owner, delete, ensure_bucket, labels_of, list_all, Labels};
@@ -126,10 +127,9 @@ pub(super) async fn publish_assets(c: &Clients, x: &Target<'_>, log: &(dyn Fn(St
     Ok(())
 }
 
-pub(super) async fn delete_buckets(c: &Clients, x: &Target<'_>, m: &ManifestSpec, log: &(dyn Fn(String) + Sync)) -> Result<()> {
+pub(super) async fn delete_buckets(c: &Clients, x: &Target<'_>, m: &ManifestSpec, left: &Leftovers, log: &(dyn Fn(String) + Sync)) -> Result<()> {
     let t = x.t;
-    for b in &m.buckets {
-        let physical = x.bucket(&b.name);
+    for physical in m.buckets.iter().map(|b| x.bucket(&b.name)).chain(left.of("bucket")) {
         let url = format!("{}/storage/v1/b/{physical}", c.apis.storage);
         let Some(v) = get_opt(c, &url, "get bucket").await? else { continue };
         check_owner("bucket", &physical, &labels_of(&v), t)?;

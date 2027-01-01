@@ -26,6 +26,7 @@ use serde_json::Value;
 
 pub(crate) use plan::confirm;
 pub use release::build;
+pub use secrets::missing_locally;
 pub use target::compute_of;
 
 pub enum Command {
