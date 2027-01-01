@@ -87,7 +87,7 @@ pub fn check_url(url: &str) -> Result<()> {
     let name = host.strip_suffix('.').unwrap_or(host).to_ascii_lowercase();
     let labels: Vec<&str> = name.split('.').collect();
     let plain = |l: &&str| !l.is_empty() && l.len() <= 63 && l.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
-    if name.len() > 253 || !labels.iter().all(|l| plain(l)) {
+    if name.len() > 253 || !labels.iter().all(plain) {
         return wrong("has no valid host; write an international name in its `xn--` form");
     }
     let last = labels[labels.len() - 1];
