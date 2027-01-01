@@ -48,10 +48,10 @@ fn one_app_answers_as_without_a_project() {
     for project in [Project::from(shop()), Project::new().app(shop())] {
         assert_eq!(serde_json::to_string_pretty(&describe_project(&project, &envs())).unwrap(), alone);
     }
-    assert!(alone.contains("\"protocol\": 10") && !alone.contains("shared_database"));
+    assert!(alone.contains("\"protocol\": 11") && !alone.contains("shared_database"));
     // its settings work the same way
     let d = answer(Project::new().app(shop().private()), envs());
-    assert_eq!((&d["protocol"], &d["environments"][0]["private"]), (&json!(10), &json!(true)));
+    assert_eq!((&d["protocol"], &d["environments"][0]["private"]), (&json!(11), &json!(true)));
 }
 
 #[test]
@@ -62,7 +62,7 @@ fn every_app_gets_what_it_declares() {
         .env("dev", base().target(local::target()))
         .env("prod", base().targets(targets![aws_eu().var("FOOTER", "aws"), gcp]).var("CURRENCY", "EUR").encryption_keys(2).replication(Replication::full_mesh().only::<Order>()).telemetry(telemetry));
     let d = answer(Project::new().app(shop()).app(billing()), envs);
-    assert_eq!((&d["protocol"], &d["errors"]), (&json!(10), &json!([])));
+    assert_eq!((&d["protocol"], &d["errors"]), (&json!(11), &json!([])));
     assert_eq!((&d["apps"][0]["source"], &d["apps"][0]["app"]["manifest"]["app"]), (&json!("crate"), &json!("shop")));
     let (s, b) = (env(&d, 0, "prod"), env(&d, 1, "prod"));
     assert_eq!((&s["vars"], &b["vars"]), (&json!({ "CURRENCY": "EUR" }), &json!({ "CURRENCY": "EUR" })));
