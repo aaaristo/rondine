@@ -314,7 +314,9 @@ target.
 **Google Cloud**
 
 - [x] A domain mapping for a service that was created with version 2 of the API: Google accepts it.
-- [ ] A stream of 14 minutes through a mapping, and through the Worker.
+- [x] A stream of 14 minutes through the Worker.
+- [ ] The same through a mapping.
+- [x] `up` and `down` behind the Worker: 4 minutes and 35 seconds.
 - [ ] What the API answers for a domain that isn't verified.
 - [ ] Whether a service account can be a verified owner, for CI.
 
@@ -325,8 +327,9 @@ target.
 - [x] Workers Cache with `no-store`, `no-cache`, `max-age` and a 304 from the app: as the app says. An answer to a request
   with `Authorization` is only kept if it says `public`, `s-maxage` or `must-revalidate`, which is
   [the rule of HTTP](https://developers.cloudflare.com/workers/cache/configuration/). On AWS `Authorization` is part of the key.
-- [x] A stream of 14 minutes.
-- [ ] A stream during a new deploy, and with a silence of more than 125 seconds.
+- [x] A stream of 14 minutes, also during a new deploy, which doesn't interrupt it. In a stream that was quiet for more than
+  15 seconds, events came up to 15 seconds late; that is fixed.
+- [ ] A raw stream, without keep-alive comments, with a silence of more than 125 seconds.
 - [ ] CPU time of a long stream on the Free plan, which allows 10 ms.
 - [x] How long the certificate takes: two to four minutes.
 - [x] How long an answer may take to start: about 100 seconds, not the documented 125. At 100 seconds some answers arrived and
