@@ -9,7 +9,7 @@
 //!
 //! // build: wrapper crate → worker-build → wrangler bundle (tools under .rondine/tools)
 //! let tools = build::Tools::for_project(&project_root);
-//! for (path, contents) in build::wrapper_crate("orders", &app_dir, "{ path = \"...\" }") { /* write */ }
+//! for (path, contents) in build::wrapper_crate("{ package = \"orders\", path = \"...\" }", "{ path = \"...\" }") { /* write */ }
 //! let artifact = build::build(&wrapper_dir, &target_dir, &tools)?;          // sync; spawns processes
 //!
 //! let clients = Clients::developer(&tools, &target)?;                       // CLOUDFLARE_API_TOKEN, `cf` or Wrangler
