@@ -24,6 +24,8 @@ struct Seen {
     refuse: Vec<u16>,
     /// What it says about keeping its list.
     scope: Option<&'static str>,
+    /// Speaks an older version of the protocol.
+    older: bool,
 }
 type Shared = Arc<Mutex<Seen>>;
 
@@ -51,7 +53,12 @@ fn server(seen: Shared) -> App {
             "tools/list" => json!({ "tools": [{ "name": format!("of_{}", user.id()), "inputSchema": { "type": "object" } }], "ttlMs": 600_000 }),
             _ => json!({ "content": [{ "type": "text", "text": format!("hello {}, you sent {}", user.id(), s.tokens.last().unwrap()) }] }),
         };
-        result["resultType"] = "complete".into();
+        if method == "initialize" {
+            result = json!({ "protocolVersion": "2025-11-25", "capabilities": {} });
+        }
+        if !s.older {
+            result["resultType"] = "complete".into();
+        }
         if let Some(scope) = s.scope {
             result["cacheScope"] = scope.into();
         }
@@ -200,6 +207,20 @@ async fn a_token_that_the_server_refuses() {
     let (status, text) = t.call("ada", json!({})).await;
     assert!(status == 412 && text.contains("doesn't allow this user"), "{status} {text}");
     assert_eq!(t.tokens().len(), 1);
+}
+
+#[tokio::test]
+async fn an_older_server_that_refuses_the_token() {
+    let t = Test::new();
+    t.seen.lock().unwrap().older = true;
+    let ada = t.app.test_token("ada");
+    assert_eq!(t.call_with(&ada, json!({})).await.0, 200);
+    t.tokens();
+    // the list is kept, so this is the start of a session
+    t.refuse(&[401; 6]);
+    let (status, text) = t.call_with(&ada, json!({})).await;
+    assert!(status == 500 && text.contains("doesn't accept the user's token"), "{status} {text}");
+    assert_eq!(t.tokens().len(), 2, "one new exchange, and not another for a new list");
 }
 
 #[tokio::test]

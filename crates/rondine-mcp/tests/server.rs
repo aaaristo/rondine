@@ -330,6 +330,75 @@ async fn older_versions() {
     assert_eq!(send(&rt, old("resources/list", json!({}))).await.1["error"]["code"], -32601);
 }
 
+/// Types of the core as inputs.
+#[endpoint(GET "/pages", mcp)]
+async fn pages(_user: User, Query(p): Query<PageParams>) -> Json<Value> {
+    Json(json!([p.limit, p.cursor]))
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[allow(dead_code)]
+struct Files {
+    file: rondine::blob::BlobRef,
+    loose: Loose,
+    strict: Option<Strict>,
+}
+#[derive(Deserialize, JsonSchema)]
+#[allow(dead_code)]
+struct Loose {
+    a: u8,
+}
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[allow(dead_code)]
+struct Strict {
+    a: u8,
+}
+/// Takes files.
+#[endpoint(POST "/files", mcp)]
+async fn files(_user: User, Json(_f): Json<Files>) -> &'static str {
+    "ok"
+}
+
+/// Text that is six times as long in JSON.
+#[endpoint(GET "/control", mcp)]
+async fn control(_user: User) -> String {
+    "\u{1}".repeat(1024 * 1024)
+}
+
+#[piece(timeout = 20)]
+async fn nap(ctx: Ctx, ms: u64) -> Result<u64> {
+    ctx.sleep(Duration::from_millis(ms)).await;
+    Ok(ms)
+}
+/// Starts pieces, and has time to say what is done.
+#[endpoint(GET "/naps", timeout = 2, mcp)]
+async fn naps(ctx: Ctx, _user: User) -> String {
+    ctx.fan_out(nap, [10, 15_000]).await.iter().map(|r| if r.is_ok() { "done " } else { "late " }).collect()
+}
+
+#[tokio::test]
+async fn inputs_answers_and_time() {
+    let app = App::new("desk").piece(nap).endpoints(endpoints![pages, files, control, naps, create_ticket]).mcp_server("/mcp");
+    let rt = LocalRuntime::builder(app).in_memory().build().unwrap();
+    let (_, v) = send(&rt, new("tools/list", json!({}))).await;
+    let page = &v["result"]["tools"][0]["inputSchema"];
+    assert!(page["properties"]["cursor"].is_object() && page["required"].is_null(), "{page}");
+    assert_eq!(v["result"]["tools"][1]["inputSchema"]["$defs"]["Strict"]["additionalProperties"], false);
+    assert_eq!(call(&rt, "pages", json!({ "limit": 5 })).await["content"][0]["text"], "[5,null]");
+
+    // inside of an input, the endpoint's own type decides
+    let input = |strict: Value| json!({ "file": { "bucket": "b", "key": "k" }, "loose": { "a": 1, "zzz": 2 }, "strict": strict });
+    assert_eq!(call(&rt, "files", input(json!({ "a": 1 }))).await["isError"], false);
+    let r = call(&rt, "files", input(json!({ "a": 1, "zzz": 2 }))).await;
+    assert!(r["isError"] == true && r["content"][0]["text"].as_str().unwrap().contains("zzz"), "{r}");
+
+    let r = call(&rt, "control", json!({})).await;
+    assert_eq!((&r["isError"], &r["content"][0]["text"]), (&json!(true), &json!("the answer is too large")));
+    // its own 2 s, and not the 30 of another tool
+    assert_eq!(call(&rt, "naps", json!({})).await["content"][0]["text"], "done late ");
+}
+
 const DESK: McpServer = McpServer::new("desk", "https://desk.example/mcp");
 
 /// Another Rondine app uses the tools for its user, with the client of this crate.

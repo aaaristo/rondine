@@ -63,6 +63,7 @@ pub struct UploadRef {
 
 /// A part that has arrived.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 pub struct UploadPart {
     /// From 1.
     pub number: u32,

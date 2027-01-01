@@ -116,8 +116,10 @@ impl App {
             req = req.json(&b);
         }
         let started = ctx.now();
+        // the request around it may take as long as the slowest tool
+        let own = &ctx.until(started + e.timeout.min(ctx.time_left()));
         let done = Box::pin(async {
-            let res = self.run(ctx, e, req, params).await;
+            let res = self.run(own, e, req, params).await;
             complete(res).await
         });
         let res = match select(done, ctx.platform().sleep(e.timeout)).await {

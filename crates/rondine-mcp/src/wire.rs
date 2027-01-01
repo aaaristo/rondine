@@ -14,7 +14,7 @@ use rondine::{Ctx, Error, ErrorKind, Result};
 use rondine_models::sse::Reader;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -25,6 +25,8 @@ const OLDER: [&str; 4] = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"
 
 pub(crate) const HEADER_MISMATCH: i64 = -32020;
 const MISSING_CAPABILITY: i64 = -32021;
+/// How many questions of a server are answered while it answers one of ours.
+const MAX_REPLIES: u32 = 10;
 pub(crate) const UNSUPPORTED_VERSION: i64 = -32022;
 pub(crate) const INVALID_PARAMS: i64 = -32602;
 
@@ -75,11 +77,13 @@ pub(crate) struct Link {
     pub server: Arc<Spec>,
     session: Mutex<Option<Arc<Session>>>,
     next: AtomicU64,
+    /// The server refused the user's token, and a new one too. A new list changes nothing then.
+    refused: AtomicBool,
 }
 
 impl Link {
     pub fn new(ctx: Ctx, server: Arc<Spec>) -> Self {
-        Link { ctx, server, session: Mutex::new(None), next: AtomicU64::new(1) }
+        Link { ctx, server, session: Mutex::new(None), next: AtomicU64::new(1), refused: AtomicBool::new(false) }
     }
 
     pub fn url(&self) -> Result<String> {
@@ -138,6 +142,7 @@ impl Link {
             res = self.post(headers.clone(), message, key.as_deref()).await?;
         }
         let key = key.as_deref();
+        self.refused.store(res.status == StatusCode::UNAUTHORIZED && self.server.user.is_some(), Ordering::Relaxed);
         let (status, session) = (res.status, res.headers.get("mcp-session-id").cloned());
         match status.as_u16() {
             300..=399 => return Err(self.misfit("answers with a redirect, which is not followed because of the key: use the new address")),
@@ -196,7 +201,7 @@ impl Link {
 
     /// Events until the one with the answer. An older server may ask something in between.
     async fn events(&self, mut res: FetchStream, headers: HeaderMap, id: Option<u64>, key: Option<&str>) -> Result<Option<Value>> {
-        let (mut reader, mut size) = (Reader::default(), 0);
+        let (mut reader, mut size, mut replies) = (Reader::default(), 0, 0);
         loop {
             let (events, end) = match res.body.next().await {
                 Some(chunk) => {
@@ -213,7 +218,9 @@ impl Link {
                 if answers(&m, id) {
                     return Ok(Some(hide(m, key)));
                 }
-                if m["method"].is_string() && !m["id"].is_null() {
+                // without the limit, one answer could make this app send thousands of requests
+                if m["method"].is_string() && !m["id"].is_null() && replies < MAX_REPLIES {
+                    replies += 1;
                     let mut reply = json!({ "jsonrpc": "2.0", "id": m["id"] });
                     match m["method"] == "ping" {
                         true => reply["result"] = json!({}),
@@ -370,7 +377,7 @@ impl Link {
             Era::Older => {
                 if let Err(e) = self.session(None).await {
                     // the server may have been updated; only the handshake was sent
-                    return if e.kind() == self.server.fault() { Ok(Called::OutOfDate(e)) } else { Err(e) };
+                    return if e.kind() == self.server.fault() && !self.refused.load(Ordering::Relaxed) { Ok(Called::OutOfDate(e)) } else { Err(e) };
                 }
                 self.older("tools/call", params).await?
             }

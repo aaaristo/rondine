@@ -16,6 +16,9 @@ const WELL_KNOWN: &str = "/.well-known/oauth-protected-resource";
 /// How long clients may keep the list of tools. It only changes with a deployment.
 const KEEP_MS: u64 = 300_000;
 
+/// The client of this crate reads 4 MB, with what is around the result.
+const MAX_RESULT: usize = crate::MAX_RESPONSE_BYTES - 64 * 1024;
+
 const PARSE_ERROR: i64 = -32700;
 const INVALID_REQUEST: i64 = -32600;
 const METHOD_NOT_FOUND: i64 = -32601;
@@ -268,7 +271,12 @@ impl Serve {
             Err(why) => return Ok((json!({ "content": [text(why)], "isError": true }), None)),
         };
         let res = app.call_tool(ctx, endpoint, req, r.path, r.query, r.body).await;
-        Ok(answer_of(res))
+        let (result, cause) = answer_of(res);
+        // JSON writes some characters as six, and an object is in it twice
+        if result.to_string().len() > MAX_RESULT {
+            return Ok((json!({ "content": [text("the answer is too large".to_owned())], "isError": true }), None));
+        }
+        Ok((result, cause))
     }
 }
 

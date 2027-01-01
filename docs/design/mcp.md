@@ -72,7 +72,7 @@ its time if a tool is missing in it, or if the server says that the headers don'
 A call needs the list too: the new version wants some inputs repeated as headers, and the tool's schema says which ones. It also
 means that a name a model made up never reaches the server.
 
-The table holds no key and no session.
+The table holds no key and no session. Some services have a key in their address, so it only has a hash of that.
 
 ## Many tools
 
@@ -247,9 +247,11 @@ exist, two tools with the same name, a tool without `.mcp_server(..)`, and `.mcp
 
 - **It runs the endpoint itself,** with the same checks, limits and error messages as over HTTP, and within its time limit.
 - **It isn't routed by its path.** The value `export` for `/tickets/{id}` would otherwise reach `/tickets/export`, which may be no tool.
-- An input that the schema doesn't know is refused, so that a model notices its mistake.
+- An input that the schema doesn't know is refused, so that a model notices its mistake. Inside of an input the endpoint decides, as over
+  HTTP: with `#[serde(deny_unknown_fields)]` on that struct, unknown fields are refused, and the schema says so.
 - A JSON answer is sent as text and as `structuredContent`, an image or audio as such, other text as text. An error status becomes an answer
-  with `isError`, so that the model can correct itself. The reason of a 500 is only in the log. At most 1 MB.
+  with `isError`, so that the model can correct itself. The reason of a 500 is only in the log. At most 1 MB,
+  and 4 MB as JSON.
 - An answer that arrives in pieces is collected first. Tools don't report progress.
 
 ### Sign-in
