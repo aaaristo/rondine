@@ -5,6 +5,7 @@ use super::target::{target_ctx, TargetCtx};
 use super::{s, AppCtx, Command};
 use crate::project::Project;
 use crate::solution::list;
+use rondine::app::var_default;
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{BufRead, Write};
@@ -104,8 +105,9 @@ pub(super) fn without_unneeded_keys(mut manifest: Value, env: &Env<'_>) -> Value
     let (models, emails) = (list("models"), list("emails"));
     for (m, email) in models.iter().map(|m| (m, false)).chain(emails.iter().map(|m| (m, true))) {
         let var = m["var"].as_str().unwrap_or_default();
-        let default = vars.iter().find(|v| v["name"] == var).and_then(|v| v["default"].as_str()).unwrap_or_default();
+        let declared = vars.iter().find(|v| v["name"] == var);
         for t in &env.targets {
+            let default = declared.and_then(|v| var_default(v, t["provider"].as_str().unwrap_or_default())).unwrap_or_default();
             let setting = target_var(env, t, var).or(env.json["vars"][var].as_str()).unwrap_or(default);
             let keyless = if email { rondine::email::keyless(setting, t["provider"].as_str().unwrap_or_default()) } else { rondine::hosted::parse(setting).is_some() };
             chosen.push((!keyless, m["key"].as_str().map(str::to_owned)));

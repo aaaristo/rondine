@@ -9,11 +9,8 @@ use std::collections::BTreeMap;
 /// calls between apps, which an
 /// older CLI would silently leave out. 3 added the log settings and telemetry. 4 added memory and scaling. 5 added
 /// base images for jobs. 6 added user sign-in and email. 7 added domains. 8 added the exchange of tokens, with a secret.
-pub const PROTOCOL_VERSION: u32 = 8;
-
-/// The version for a project with several apps, which an older CLI refuses instead of deploying only one. (8 is taken by
-/// another change.)
-pub const PROJECT_PROTOCOL_VERSION: u32 = 9;
+/// 9 was only for projects with several apps. 10 added defaults of variables per cloud, and is for both.
+pub const PROTOCOL_VERSION: u32 = 10;
 
 /// What `<deploy binary> __rondine describe` prints for one app.
 #[derive(Debug, Serialize)]
@@ -107,7 +104,7 @@ pub fn describe_project(project: &Project, envs: &Environments) -> Answer {
         }
         let errors = d.errors.clone();
         let apps = vec![AppDescribe { source: "crate", package: only.package.clone(), app: d }];
-        return Answer::Several(ProjectDescribe { protocol: PROJECT_PROTOCOL_VERSION, deploy_version: env!("CARGO_PKG_VERSION"), apps, errors });
+        return Answer::Several(ProjectDescribe { protocol: PROTOCOL_VERSION, deploy_version: env!("CARGO_PKG_VERSION"), apps, errors });
     }
     let manifests: Vec<Manifest> = project.apps.iter().map(|a| a.app.manifest()).collect();
     let (mut seen, mut apps, mut own) = (Vec::new(), Vec::new(), Vec::new());
@@ -137,7 +134,7 @@ pub fn describe_project(project: &Project, envs: &Environments) -> Answer {
     errors.extend(crate::project::unused(envs, &manifests.iter().collect::<Vec<_>>(), &seen));
     errors.extend(crate::project::clashes(&names, &seen));
     errors.extend(crate::project::refused_users(&names, &seen));
-    Answer::Several(ProjectDescribe { protocol: PROJECT_PROTOCOL_VERSION, deploy_version: env!("CARGO_PKG_VERSION"), apps, errors })
+    Answer::Several(ProjectDescribe { protocol: PROTOCOL_VERSION, deploy_version: env!("CARGO_PKG_VERSION"), apps, errors })
 }
 
 pub fn describe(app: &rondine::App, envs: &Environments) -> Describe {

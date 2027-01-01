@@ -41,6 +41,7 @@ use jobs::*;
 use platform::*;
 use queues::*;
 use replication::*;
+use rondine::app::Cloud;
 use rondine::prelude::*;
 use rondine::ErrorKind;
 use mcp::{mcp_server, rn_note, rn_private_note};
@@ -58,6 +59,10 @@ use workflows::*;
 #[async_trait]
 pub trait Harness: Send + Sync {
     fn ctx(&self) -> Ctx;
+    /// The cloud whose defaults of variables apply; `None` for an adapter that is for none.
+    fn cloud(&self) -> Option<Cloud> {
+        None
+    }
     /// Delivers pending changes and ready queue messages until nothing is left.
     async fn drain(&self) -> Result<()>;
     /// Runs a schedule now.
@@ -136,6 +141,11 @@ pub const ALLOWED_ORIGIN: &str = "https://conformance.example.com";
 pub fn app() -> App {
     App::new("conformance")
         .var_or("RN_GREETING", "hello")
+        .var_or("RN_CLOUD", "none")
+        .var_on(Cloud::Aws, "RN_CLOUD", "aws")
+        .var_on(Cloud::Azure, "RN_CLOUD", "azure")
+        .var_on(Cloud::Gcp, "RN_CLOUD", "gcp")
+        .var_on(Cloud::Cloudflare, "RN_CLOUD", "cloudflare")
         .secret(SECRET_NAME)
         .endpoints(endpoints![rn_events, rn_hello, rn_user, rn_visitor, rn_issuer, rn_on_behalf, rn_private_note, rn_note])
         .mcp_server(mcp::PATH)

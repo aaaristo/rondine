@@ -1,14 +1,14 @@
 # Design: services, and `rondine add` later
 
-**Status:** proposal of 2027-01-01, nothing is built. It builds on [several apps in one project](several-apps.md), which has to be
-merged first.
+**Status:** proposal of 2027-01-01. Steps 1 and 2 of the [build order](#build-order) are built:
+[several apps in one project](several-apps.md), and defaults per cloud.
 
 ## Summary
 
 A service is a Rondine app that somebody else wrote, such as [Gheppio](https://github.com/aaaristo/gheppio) for search. It runs in
 your project's environments like your own apps: same accounts, regions and targets, its own function, tables and rights.
 
-With several apps in one project, adding one takes two lines, and nothing new in Rondine:
+With several apps in one project, adding one takes two lines:
 
 ```sh
 cargo add gheppio -p deploy
@@ -22,8 +22,12 @@ Project::new()
 `start`, `preview`, `up`, `down`, `status` and `logs` then treat it as one more app, with its tables, queues, secrets, and
 [jobs with their own image](../../README.md#long-jobs).
 
-So the first version is **a convention, a documentation page and an example,** not a command. What it needs from Rondine is a
-promise about versions. A command `rondine add` comes later, if people ask for it.
+**Not possible yet:** this proposal first said that it needs nothing new in Rondine. That was wrong. The CLI only takes apps from crates of
+the project's own workspace. With a crate from crates.io or Git, it says that it can't tell which crate the app is in. Until that is
+changed (step 3), a small crate in the project has to pass the app on: `pub use gheppio::app;`.
+
+So the first version is **a convention, a documentation page and an example,** not a command. Besides that, it needs a promise about
+versions from Rondine. A command `rondine add` comes later, if people ask for it.
 
 ## What a service is
 
@@ -54,6 +58,8 @@ uses groups of 300 MB on AWS and 32 MB on Cloudflare, and sets that in its own d
 **Decided: the service declares its own defaults,** in its app, so that whoever adds it doesn't have to know them:
 
 ```rust
+use rondine::app::Cloud;
+
 App::new("gheppio").var_or("GHEPPIO_GROUP_MB", "300").var_on(Cloud::Cloudflare, "GHEPPIO_GROUP_MB", "32")
 ```
 
@@ -61,7 +67,9 @@ App::new("gheppio").var_or("GHEPPIO_GROUP_MB", "300").var_on(Cloud::Cloudflare, 
   that nobody else has to. An ordinary app keeps such differences in its deploy crate.
 - The order, narrowest last: `var_or`, then `var_on` for the target's cloud, then what the project sets with `.set_var(..)`.
 - `describe` shows where a value comes from. The local runtime uses the plain default.
-- The exact names are open: `Cloud` and `var_on` are a sketch.
+- A variable can have defaults for some clouds only. Then `var_on` comes after `.var(..)`, and every other target has to set it.
+- The default belongs to the program, so it is part of a release: an older release comes with its older defaults.
+- A test on the local runtime doesn't see the values of the clouds. The conformance suites check them on each cloud's adapter.
 
 ## Versions
 
@@ -72,7 +80,7 @@ Added this way, a service is compiled in the project's build, so both must agree
 - **From `0.1.0` on, Rondine follows semantic versioning with a promise:** nothing breaks inside `0.1`; a breaking change is
   `0.2`. A service says `rondine = "0.1"` and works with every later `0.1` release.
 - The release tool checks it: `cargo-semver-checks` through release-plz, so that a breaking change without its mark stops the release.
-- Until `0.1.0`, a service can say `rondine = ">=0.0.12, <0.1"`. It works as long as nothing it uses has changed.
+- Until `0.1.0`, a service can say `rondine = ">=0.0.17, <0.1"`. It works as long as nothing it uses has changed.
 
 Not covered: the protocol between the `rondine` command and the deploy crate. It belongs to the project, not to the service.
 
@@ -80,7 +88,7 @@ Not covered: the protocol between the `rondine` command and the deploy crate. It
 
 | Project | What it needs |
 |---|---|
-| [Gheppio](https://github.com/aaaristo/gheppio) | The version range, and defaults per target in the app instead of its deploy crate |
+| [Gheppio](https://github.com/aaaristo/gheppio) | The version range, from the release that has `var_on`, and defaults per cloud in the app instead of its deploy crate |
 | [Calamo](https://github.com/aaaristo/calamo) | Today `calamo::service("pdf", &TEMPLATES)` compiles your templates in. It needs an API to create, read, replace and delete templates while it runs; then it is a service |
 | A service that runs a browser in a long job | Nothing from Rondine: `up` already creates a job's image. The caller's identity instead of a token of its own |
 
@@ -88,7 +96,7 @@ Not covered: the protocol between the `rondine` command and the deploy crate. It
 
 1. Several apps in one project.
 2. Defaults per cloud that an app declares.
-3. Gheppio follows the convention. An example project uses it, with a test that searches through both apps on the local runtime.
+3. The CLI takes apps from crates of crates.io and Git too. Gheppio follows the convention. An example project uses it, with a test that searches through both apps on the local runtime.
 4. A page in the documentation: what a service is, how to add one, how to write one.
 5. Version `0.1.0` with the compatibility check.
 

@@ -7,6 +7,7 @@ use crate::project::Project;
 use crate::release::{self, Files, Release};
 use crate::solution::{self, Member};
 use rondine::assets::AssetSet;
+use rondine::app::var_default;
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -101,7 +102,7 @@ pub(super) fn check_release(release: &Release, app: &str, env: &Env<'_>) -> Resu
     for v in list("vars") {
         let name = v["name"].as_str().unwrap_or_default();
         let from_targets =
-            !env.targets.is_empty() && env.targets.iter().all(|t| target_var(env, t, name).is_some());
+            !env.targets.is_empty() && env.targets.iter().all(|t| target_var(env, t, name).or(var_default(&v, t["provider"].as_str().unwrap_or_default())).is_some());
         if v["default"].is_null() && env.json["vars"][name].is_null() && !from_targets {
             return Err(format!("release {id} needs the variable `{name}`, which environment `{}` does not set", env.name));
         }
@@ -177,6 +178,13 @@ mod tests {
         let full = serde_json::json!({ "vars": { "A": "1" }, "secrets": ["S"] });
         assert_eq!(check("x", full.clone()), Ok(()));
         assert!(check("other", full).is_err());
+        // a default of every target's cloud is enough
+        let on = Release::new(serde_json::json!({ "app": "x", "vars": [{ "name": "A", "default": null, "on": { "aws": "1" } }] }), BTreeMap::new());
+        let json = serde_json::json!({});
+        let all = ["aws", "gcp"].map(|p| serde_json::json!({ "name": p, "provider": p }));
+        let env = |n: usize| Env { name: "e".into(), production: false, targets: all[..n].iter().collect(), leader: None, json: &json, local: false, root: Default::default() };
+        assert_eq!(check_release(&on, "x", &env(1)), Ok(()));
+        assert!(check_release(&on, "x", &env(2)).unwrap_err().contains("variable `A`"));
         assert!(check("x", serde_json::json!({ "vars": {}, "secrets": ["S"] })).unwrap_err().contains("variable `A`"));
         assert!(check("x", serde_json::json!({ "vars": { "A": "1" }, "secrets": [] })).unwrap_err().contains("secret"));
     }
