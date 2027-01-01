@@ -28,14 +28,14 @@ if something here matters to you, or is missing, please
   that only runs, and costs, while there is something to do. Files in, files out, started by a workflow, in the
   separate crate `rondine-jobs`.
 - **Fan-out:** `ctx.fan_out` runs a handler for many inputs at the same time and returns all results.
-- **Sandboxes** (in the next release): Python code that a language model wrote runs without internet and without access to
+- **Sandboxes:** Python code that a language model wrote runs without internet and without access to
   the app's data, and can only call the tools that the app hands it. It runs inside the app with
   [Monty](https://github.com/pydantic/monty), in the separate crate `rondine-sandbox`. Tested on all four clouds. The
   [design](docs/design/sandboxes.md) has the details.
-- **User sign-in** (in the next release): handlers know who is calling. Rondine checks the tokens of any OpenID Connect service,
+- **User sign-in:** handlers know who is calling. Rondine checks the tokens of any OpenID Connect service,
   the same way on every cloud. Passwords and accounts stay with that service. Tested with Keycloak. The
   [design](docs/design/sign-in.md) has the details.
-- **Email** (in the next release): an app sends email with Amazon SES on AWS, and with Cloudflare Email Sending everywhere else, in
+- **Email:** an app sends email with Amazon SES on AWS, and with Cloudflare Email Sending everywhere else, in
   the separate crate `rondine-email`. A real email arrived from each of the four clouds. Next, `rondine preview` could check the
   DNS records of the sender's domain. The [design](docs/design/email.md) has the details.
 
@@ -57,8 +57,8 @@ hundreds. Still missing: signing in to a server as the user, so that each user h
 ## 3. Custom domains: the last tests
 
 Your own domain and certificate for an app, using what each cloud offers, with Cloudflare in front of
-another cloud as an option. In the next release, and tested on real accounts on Azure, Google Cloud and Cloudflare. Still missing:
-the test on AWS, and [some details on the others](docs/design/custom-domains.md#to-test-on-a-real-account), such as the renewal of a
+another cloud as an option. It is released, and tested on real accounts on all four clouds. Still missing are
+[some details](docs/design/custom-domains.md#to-test-on-a-real-account), such as a zone in Route 53 and the renewal of a
 certificate. Open is also [a decision about production on Google Cloud](docs/design/custom-domains.md#open-google-cloud-in-production).
 
 ## 4. Easier to start with
