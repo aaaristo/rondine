@@ -165,6 +165,12 @@ impl Db {
         Timestamp::from_millis(now + self.offset.load(Ordering::Relaxed))
     }
 
+    /// Creates another database on the same server (tests).
+    #[doc(hidden)]
+    pub async fn create_database(&self, name: &str) -> Result<()> {
+        self.conn().await?.batch_execute(&format!("CREATE DATABASE {name} TEMPLATE template0")).await.map_err(err)
+    }
+
     /// Moves time forward for everything that uses this `Db` (tests).
     #[doc(hidden)]
     pub fn advance(&self, d: Duration) {
