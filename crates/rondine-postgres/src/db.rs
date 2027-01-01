@@ -70,6 +70,10 @@ CREATE TABLE schedules (
     name TEXT PRIMARY KEY, cron TEXT NOT NULL, last_due BIGINT NOT NULL, due BIGINT,
     attempts INT NOT NULL DEFAULT 0, free_at BIGINT NOT NULL, holder TEXT
 );
+"#, r#"
+-- The files of each bucket as they were when somebody looked last, and the buckets where somebody did.
+CREATE TABLE files (bucket TEXT NOT NULL, key TEXT COLLATE "C" NOT NULL, etag TEXT NOT NULL, PRIMARY KEY (bucket, key));
+CREATE TABLE watched (bucket TEXT PRIMARY KEY);
 "#];
 
 /// The lock of whoever changes the tables. Those of partitions are hashes, so they could only be equal by accident.
