@@ -292,13 +292,19 @@ target.
 
 **AWS**
 
-- [ ] A stream of 14 minutes through CloudFront.
-- [ ] Which `Host` the function URL gets with these two policies.
-- [ ] `Authorization` arrives on GET requests.
-- [ ] Errors 500 to 504 are not cached.
-- [ ] An endpoint that takes more than 30 and less than 120 seconds.
-- [ ] `up` with a zone in Route 53, and with DNS elsewhere, from start to end.
-- [ ] `down`: turning off and deleting a distribution takes minutes.
+- [x] A stream of 14 minutes through CloudFront: all events arrived.
+- [x] Which `Host` the function URL gets with these two policies: its own. The domain is in `x-forwarded-host`, which a
+  visitor can't change.
+- [x] `Authorization` arrives on GET requests.
+- [x] Errors 500 to 504 are not cached.
+- [x] An endpoint that takes more than 30 and less than 120 seconds: 40 and 100 seconds worked.
+- [x] `up` with DNS elsewhere, from start to end. The certificate was issued 45 seconds after its DNS record was there.
+- [ ] `up` with a zone in Route 53.
+- [x] Updating a distribution: CloudFront wants all settings back, also those that a new one may leave out.
+- [x] `down`: turning off and deleting a distribution took a few minutes, and nothing was left. This works with `aws login`.
+- [x] Credentials from `aws login` can't request a certificate: ACM answers "Caller is not authorized to perform action in KMS",
+  in every Region and also for an administrator. [Others saw it too](https://github.com/hashicorp/terraform-provider-aws/issues/52055).
+  With a role that was assumed from the same sign-in it works.
 - [ ] Which permissions the deploying role needs.
 
 **Azure**
@@ -308,14 +314,17 @@ target.
 - [x] What Azure answers when the DNS records are missing: it refuses the hostname. `up` prints the records and says to run it again.
 - [ ] The renewal of the certificate.
 - [ ] The top of a zone.
-- [x] A stream of 14 minutes, directly.
-- [ ] The same through the Worker.
+- [x] A stream of 14 minutes, directly and through the Worker.
+- [x] Behind the Worker the app doesn't see its domain or the visitor's address: Azure replaces `x-forwarded-host` with its
+  own name and `x-forwarded-for` with one address.
 
 **Google Cloud**
 
 - [x] A domain mapping for a service that was created with version 2 of the API: Google accepts it.
-- [x] A stream of 14 minutes through the Worker.
-- [ ] The same through a mapping.
+- [x] A stream of 14 minutes, through a mapping and through the Worker.
+- [x] How long the certificate of a mapping takes: 56 minutes. Google's check of the domain failed at first and is repeated
+  about every 15 minutes.
+- [x] Without a CDN in front, an `x-forwarded-host` that the visitor made up reaches the app. Rondine doesn't use it.
 - [x] `up` and `down` behind the Worker: 4 minutes and 35 seconds.
 - [ ] What the API answers for a domain that isn't verified.
 - [ ] Whether a service account can be a verified owner, for CI.
@@ -340,7 +349,8 @@ target.
 **All**
 
 - [x] What the app sees as the visitor's address in `x-forwarded-for`: on Cloudflare, also behind the Worker, an address that
-  the visitor made up comes first and the real one after it. Don't trust the first entry.
+  the visitor made up comes first and the real one after it. Don't trust the first entry. On AWS the app then gets **only**
+  the made-up address, and not the real one.
 - [x] Removing `.domain(..)` on Azure, and changing it on Cloudflare: the old name stops, the new one took 3 minutes.
 - [ ] The same on Google Cloud and AWS.
 - [ ] How long it takes until the domain works. `up` asks for 5 minutes, then says to run it again.

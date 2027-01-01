@@ -86,15 +86,19 @@ impl S3BlobStore {
     /// Aborts the uploads in parts that started longer than `age` ago, for servers that can't do it by themselves
     /// (see [`UPLOAD_TTL`](rondine::limits::UPLOAD_TTL)). Returns how many.
     pub async fn abort_unfinished(&self, bucket: &str, age: Duration) -> Result<usize> {
+        self.abort_started_before(bucket, Some(now() - age)).await
+    }
+
+    /// Aborts all without a time.
+    pub(crate) async fn abort_started_before(&self, bucket: &str, before: Option<Timestamp>) -> Result<usize> {
         let name = self.names.bucket(bucket)?;
-        let before = (now() - age).as_millis();
         let (mut old, mut after) = (Vec::new(), (None, None));
         loop {
             let req = self.client.list_multipart_uploads().bucket(name).set_key_marker(after.0).set_upload_id_marker(after.1);
             let page = req.send().await.map_err(s3_err)?;
             for u in page.uploads() {
                 let started = u.initiated().and_then(|t| t.to_millis().ok());
-                if let (Some(key), Some(id), true) = (u.key(), u.upload_id(), started.is_some_and(|t| t < before)) {
+                if let (Some(key), Some(id), true) = (u.key(), u.upload_id(), before.is_none_or(|b| started.is_some_and(|t| t < b.as_millis()))) {
                     old.push((key.to_owned(), id.to_owned()));
                 }
             }

@@ -13,7 +13,7 @@ rust-version.workspace = true
 [features]
 default = []
 # Settings of buckets, and the check of what a server can do (used by the CLI and tests).
-provision = ["dep:rondine-fetch", "dep:tokio"]
+provision = ["dep:getrandom", "dep:rondine-fetch", "dep:tokio"]
 
 [dependencies]
 rondine.workspace = true
@@ -21,6 +21,7 @@ rondine-fetch = { workspace = true, optional = true }
 async-trait.workspace = true
 aws-sdk-s3.workspace = true
 bytes.workspace = true
+getrandom = { workspace = true, optional = true }
 tokio = { workspace = true, optional = true }
 
 [dev-dependencies]

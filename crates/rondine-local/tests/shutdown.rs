@@ -192,6 +192,18 @@ async fn say(ctx: Ctx) -> Sse<impl Stream<Item = Event>> {
     }))
 }
 
+/// Nor for the rest of this one, because its events have no ID.
+#[endpoint(GET "/report")]
+async fn report(ctx: Ctx) -> Sse<impl Stream<Item = Event>> {
+    Sse::new(rondine::stream::unfold(0, move |n| {
+        let ctx = ctx.clone();
+        async move {
+            ctx.sleep(Duration::from_millis(100)).await;
+            (n < 10).then(|| (Event::data(format!("word {n}\nid: {n}")), n + 1))
+        }
+    }))
+}
+
 /// Reads events like a browser until the stream ends, or `enough` has come. An unfinished event doesn't count.
 async fn listen(addr: SocketAddr, seen: &mut Vec<u64>, enough: usize) -> String {
     let mut s = TcpStream::connect(addr).await.unwrap();
@@ -211,7 +223,7 @@ async fn listen(addr: SocketAddr, seen: &mut Vec<u64>, enough: usize) -> String 
 
 #[tokio::test(flavor = "multi_thread")]
 async fn an_event_stream_goes_on_at_the_next_server() {
-    let app = || LocalRuntime::in_memory(App::new("events").endpoint(feed).endpoint(say)).unwrap();
+    let app = || LocalRuntime::in_memory(App::new("events").endpoint(feed).endpoint(say).endpoint(report)).unwrap();
     let first = start(&app(), "127.0.0.1:0", LONG).await;
     let addr = first.addr;
     let happening = tokio::spawn(async {
@@ -225,12 +237,14 @@ async fn an_event_stream_goes_on_at_the_next_server() {
         let text = listen(addr, &mut seen, usize::MAX).await;
         (seen, text)
     });
-    let other = tokio::spawn(async move { ask(&mut TcpStream::connect(addr).await.unwrap(), "POST /answer").await.unwrap().unwrap() });
+    let others = ["POST /answer", "GET /report"].map(|head| tokio::spawn(async move { ask(&mut TcpStream::connect(addr).await.unwrap(), head).await.unwrap().unwrap() }));
     tokio::time::sleep(Duration::from_millis(500)).await;
     let took = first.stop().await;
     assert!(took < Duration::from_secs(5), "the stream kept it open: {took:?}");
-    let other = other.await.unwrap();
-    assert_eq!(other.matches("data: word").count(), 10, "a stream that can't be resumed is sent to its end: {other}");
+    for other in others {
+        let other = other.await.unwrap();
+        assert_eq!(other.matches("data: word").count(), 10, "a stream that can't be resumed is sent to its end: {other}");
+    }
 
     let (mut seen, text) = client.await.unwrap();
     assert!(text.ends_with("\r\n0\r\n\r\n"), "the stream has a proper end");

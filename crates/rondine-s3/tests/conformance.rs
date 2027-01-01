@@ -142,9 +142,10 @@ async fn conformance(storage: Storage) {
 
 /// Everything a server can't do, or does differently than we believe, is listed in `missing`.
 async fn can_do(storage: Storage, missing: &[Need]) {
-    let found = check(&storage.client(), &random("check")).await.expect("a bucket to try it in");
+    let found = check(&storage.client(), "rn-check").await.expect("a bucket to try it in");
     eprintln!("{found:#?}");
-    assert_eq!(found.iter().filter(|(_, r)| r.is_err()).map(|(n, _)| *n).collect::<Vec<_>>(), missing, "{found:#?}");
+    assert!(found.left.is_none(), "{found:#?}");
+    assert_eq!(found.needs.iter().filter(|(_, r)| r.is_err()).map(|(n, _)| *n).collect::<Vec<_>>(), missing, "{found:#?}");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -209,11 +210,39 @@ async fn gaps_are_found() {
     for (without, missing) in [
         (&["cors", "lifecycle", "versioning"][..], &[Need::Cors, Need::UploadsExpire, Need::Backups][..]),
         (&["partNumber"], &[Need::Parts]),
+        // not even the list of versions, which deleting a bucket looks at
+        (&["versioning", "versions"], &[Need::Backups]),
         (&["X-Amz-Signature"], &[Need::Links, Need::Parts, Need::Cors]),
     ] {
         s.endpoint = with_gaps(&real, without).await;
         can_do(s.clone(), missing).await;
     }
+}
+
+/// What it found isn't lost when it can't clean up.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_bucket_that_is_left_is_named() {
+    let Some(mut s) = storage("RONDINE_TEST_RUSTFS") else { return };
+    let client = s.client();
+    s.endpoint = with_gaps(&s.endpoint, &["delete"]).await;
+    let found = check(&s.client(), "rn-left").await.unwrap();
+    assert!(found.needs.iter().all(|(_, r)| r.is_ok()), "{found:#?}");
+    let (name, _) = found.left.expect("nothing could be deleted");
+    assert!(name.starts_with("rn-left-"), "{name}");
+    buckets::delete(&client, &name).await.expect("it is there");
+}
+
+/// Somebody else's bucket, with the name the check was given.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_check_leaves_other_buckets_alone() {
+    let Some(s) = storage("RONDINE_TEST_RUSTFS") else { return };
+    let (client, name) = (s.client(), random("mine"));
+    buckets::create(&client, &name).await.unwrap();
+    let store = S3BlobStore::new(client.clone(), Arc::new(HashMap::from([("files".to_owned(), name.clone())])));
+    store.put("files", "precious.txt", "x".into(), None).await.unwrap();
+    check(&client, &name).await.unwrap();
+    assert!(store.get("files", "precious.txt").await.unwrap().is_some());
+    buckets::delete(&client, &name).await.unwrap();
 }
 
 async fn unfinished(storage: Storage) {
