@@ -30,16 +30,20 @@ struct Lines {
 impl Lines {
     /// Waits for a line with `text`, and returns the lines since the last call.
     fn until(&mut self, text: &str) -> Vec<String> {
+        self.until_one_of(&[text])
+    }
+
+    fn until_one_of(&mut self, texts: &[&str]) -> Vec<String> {
         let start = self.all.len();
         let end = Instant::now() + Duration::from_secs(240);
         while let Ok(line) = self.from.recv_timeout(end.saturating_duration_since(Instant::now())) {
             eprintln!("| {line}");
             self.all.push(line);
-            if self.all.last().unwrap().contains(text) {
+            if texts.iter().any(|t| self.all.last().unwrap().contains(t)) {
                 return self.all[start..].to_vec();
             }
         }
-        panic!("no line with `{text}`:\n{}", self.all.join("\n"));
+        panic!("no line with one of {texts:?}:\n{}", self.all.join("\n"));
     }
 }
 
@@ -92,6 +96,8 @@ fn several_apps_run_together_and_restart_alone() {
     assert!(first.iter().any(|l| l.contains("shop") && l.contains(&format!("http://127.0.0.1:{port}"))), "{first:#?}");
     assert!(first.iter().any(|l| l.contains("billing") && l.contains(&format!("http://127.0.0.1:{}", port + 1))), "{first:#?}");
 
+    // `billing` may need longer to start
+    assert_eq!(ask("GET", port + 1, "/text").0, 200);
     // through both, without an address in the code
     assert_eq!(ask("GET", port, "/through"), (200, "\"first\"".to_owned()));
     // the same table name, but each app has its own data
@@ -114,7 +120,8 @@ fn several_apps_run_together_and_restart_alone() {
 
     // another app
     project.write(&project.app_file("billing", "src/lib.rs"), &app("billing", "second", &[]));
-    lines.until("rondine: nothing that runs has changed");
+    // on macOS, debug information has the time of the build, so the same source is another program
+    lines.until_one_of(&["rondine: nothing that runs has changed", "rondine: restarted `billing`"]);
     project.write(&project.deploy_file("src/main.rs"), "use rondine_deploy::{local, prelude::*};\nfn main() {\n    rondine_deploy::run(Project::new().app(shop::app()), Environments::new().env(\"dev\", Env::new().target(local::target())).default_env(\"dev\"))\n}\n");
     lines.until("rondine: restarted");
     assert_eq!(ask("GET", port, "/text").1, "\"I am shop\"");
