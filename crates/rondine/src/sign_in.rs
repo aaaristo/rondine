@@ -69,12 +69,30 @@ pub struct Config {
     /// How to get tokens for other apps, to call them on behalf of a user.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exchange: Option<Exchange>,
+    /// What MCP clients ask for to get a token for this app.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub scopes: Vec<String>,
+    /// The public address of this app, if it isn't the one that requests name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub address: Option<String>,
 }
 
 impl Config {
     /// Lets this app call others on behalf of a user: with `token_exchange(..)` or `entra_on_behalf_of(..)` of the deploy crate.
     pub fn exchange(mut self, exchange: Exchange) -> Self {
         self.exchange = Some(exchange);
+        self
+    }
+    /// For an app with an `.mcp_server(..)`: what a client has to ask the service for, so that the token is for this app. Needed if
+    /// the service doesn't go by the server's address, which MCP clients name too.
+    pub fn scopes(mut self, scopes: &[&str]) -> Self {
+        self.scopes = scopes.iter().map(|s| (*s).to_owned()).collect();
+        self
+    }
+    /// For an app with an `.mcp_server(..)`: its public address, such as `https://desk.acme.com`, if it is behind something that
+    /// changes the host of requests.
+    pub fn address(mut self, address: &str) -> Self {
+        self.address = Some(address.trim_end_matches('/').to_owned());
         self
     }
     /// Whether an address that the service names may be used.
@@ -100,6 +118,13 @@ impl Config {
         }
         if self.audience.trim().is_empty() {
             out.push("the audience is missing: `oidc(..).audience(\"my-api\")`. Without it, tokens for other apps would work here".to_owned());
+        }
+        // as RFC 6749 has them; they end up in a header
+        if let Some(s) = self.scopes.iter().find(|s| s.is_empty() || !s.bytes().all(|b| matches!(b, 0x21 | 0x23..=0x5b | 0x5d..=0x7e))) {
+            out.push(format!("the scope `{s}` is empty or has a character that isn't allowed"));
+        }
+        if let Some(a) = self.address.as_ref().filter(|a| !(secure(a) || on_this_computer(a)) || a.contains(['?', '#', '@', '"', '\\']) || a.contains(char::is_whitespace)) {
+            out.push(format!("the address `{a}` must be like https://desk.acme.com"));
         }
         out.extend(self.exchange.iter().flat_map(Exchange::problems));
         out
@@ -415,7 +440,8 @@ pub(crate) fn claims_of(token: &str) -> Option<Value> {
 }
 
 /// The environment's setting.
-pub(crate) fn config(ctx: &Ctx) -> Result<Config> {
+#[doc(hidden)]
+pub fn config(ctx: &Ctx) -> Result<Config> {
     let setting = ctx.var(SIGN_IN_VAR).ok_or_else(|| Error::internal("the environment has no `.sign_in(..)`"))?;
     serde_json::from_str(&setting).map_err(|e| Error::internal(format!("{SIGN_IN_VAR}: {e}")))
 }
@@ -601,7 +627,7 @@ mod tests {
     use serde_json::json;
 
     fn problems(issuer: &str, audience: &str) -> usize {
-        Config { issuer: issuer.to_owned(), audience: audience.to_owned(), exchange: None }.problems().len()
+        Config { issuer: issuer.to_owned(), audience: audience.to_owned(), ..Default::default() }.problems().len()
     }
 
     #[test]

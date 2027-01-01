@@ -187,6 +187,9 @@ pub fn check(manifest: &Manifest, envs: &Environments) -> Vec<String> {
         if let Some(t) = &env.telemetry {
             errs.extend(t.problems().into_iter().map(|e| p(format!("sends telemetry, but {e}"))));
         }
+        if let Some(e) = manifest.endpoints.iter().find(|e| e.tool.is_some()).filter(|_| env.private) {
+            errs.push(p(format!("the endpoint `{}` is a tool for MCP clients, but the app is private, so none could reach it", e.name)));
+        }
         let takes_user = manifest.endpoints.iter().find(|e| e.user != TakesUser::No);
         let in_a_cloud = env.targets.iter().any(|t| !matches!(t, Target::Local(_)));
         match (&env.sign_in, takes_user) {

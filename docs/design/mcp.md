@@ -265,8 +265,10 @@ Two settings of `oidc(..)` are only for this, and both are optional:
 
 | | |
 |---|---|
-| `.scopes(&["api://desk/access"])` | What a client has to ask for to get a token with the right audience. Entra ID and Keycloak need it, because they don't go by the `resource` that MCP clients send |
+| `.scopes(&["api://desk/access"])` | What a client has to ask for to get a token with the right audience. MCP clients send the server's address as `resource`, but not every service goes by it |
 | `.address("https://desk.acme.com")` | The app's public address. Otherwise it is the target's `.domain(..)`, or the host that the request names. Needed behind a proxy that changes the host |
+
+Some front ends of clouds rename `WWW-Authenticate`. Clients then look at the well-known address by themselves, as the specification says.
 
 The host in a request can be forged, but the answer only goes to the one who sent it, and isn't cached (`no-store`).
 

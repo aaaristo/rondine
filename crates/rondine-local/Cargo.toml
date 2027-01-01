@@ -33,6 +33,7 @@ getrandom.workspace = true
 
 [dev-dependencies]
 rondine-conformance.workspace = true
+rondine-mcp = { path = "../rondine-mcp", features = ["server"] }
 tokio = { workspace = true, features = ["io-util", "test-util"] }
 opentelemetry-proto = { version = "0.31", default-features = false, features = ["gen-tonic-messages", "logs", "trace", "metrics"] }
 prost = "0.14"

@@ -40,7 +40,7 @@ pub(crate) fn config(app: &str, calls: impl IntoIterator<Item = (String, String)
     let apps = calls.into_iter().map(|(name, audience)| (name, Target { audience, scopes: Vec::new() })).collect::<std::collections::BTreeMap<_, _>>();
     let mcp: std::collections::BTreeMap<_, _> = mcp.iter().map(|n| ((*n).to_owned(), Target { audience: (*n).to_owned(), scopes: Vec::new() })).collect();
     let exchange = (!apps.is_empty() || !mcp.is_empty()).then(|| Exchange { way: Way::TokenExchange, client_id: app.to_owned(), client_secret: SECRET.0.to_owned(), apps, mcp });
-    Config { issuer: ISSUER.to_owned(), audience: app.to_owned(), exchange }
+    Config { issuer: ISSUER.to_owned(), audience: app.to_owned(), exchange, ..Default::default() }
 }
 
 /// A token for the user `id` with these claims too, which win over the usual ones.

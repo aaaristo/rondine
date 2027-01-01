@@ -466,3 +466,24 @@ fn calls_on_behalf_of_a_user() {
     assert_eq!(env["sign_in"]["exchange"], serde_json::json!({ "way": "token_exchange", "client_id": "orders", "client_secret": "ORDERS_CLIENT_SECRET", "apps": { "billing": { "audience": "billing-api" } } }));
     assert_eq!(env["secrets"], serde_json::json!(["ORDERS_CLIENT_SECRET"]), "`rondine secret set` accepts it");
 }
+
+#[test]
+fn endpoints_as_tools() {
+    use rondine::app::{EndpointDef, EndpointTool, Hints, Inputs};
+    use rondine::http::Method;
+    let tool = EndpointTool { name: "find", title: None, description: "Finds it.", hints: Hints::default(), described: &[], inputs: Inputs::default };
+    let mut endpoint = EndpointDef::new(Method::GET, "/find", "find", |_, _| Box::pin(async { RawResponse::new(StatusCode::OK) })).tool(tool);
+    endpoint.user = rondine::sign_in::TakesUser::Required;
+    let app = App::new("desk").endpoint(endpoint);
+    let errors = |sign_in, private| {
+        let env = Env::new().sign_in(sign_in).target(aws::target("aws").account("1").region("eu-north-1"));
+        check(&app.manifest(), &Environments::new().env("prod", if private { env.private() } else { env }))
+    };
+    let id = || oidc("https://id.acme.com").audience("desk");
+    assert!(errors(id().scopes(&["openid", "api://desk/access"]).address("https://desk.acme.com/"), false).is_empty());
+    assert!(errors(id(), true).iter().any(|e| e.contains("`find` is a tool for MCP clients, but the app is private")));
+    for (wrong, why) in [(id().scopes(&["a b"]), "the scope `a b`"), (id().scopes(&["a\"b"]), "the scope"), (id().address("http://desk.acme.com"), "the address"), (id().address("https://desk.acme.com/\""), "the address")] {
+        let errs = errors(wrong, false);
+        assert!(errs.len() == 1 && errs[0].contains(why), "{errs:?}");
+    }
+}
