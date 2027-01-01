@@ -1,5 +1,6 @@
 //! DynamoDB tables: creating, previewing and deleting them.
 
+use super::leftovers::Leftovers;
 use super::backup::{self, Protection};
 use super::spec::{ManifestSpec, Names, TableSpec, TargetSpec};
 use super::target::{check_owner, ignore_missing, step, Change, Clients, Step};
@@ -171,7 +172,8 @@ pub(super) async fn plan(c: &Clients, t: &TargetSpec, m: &ManifestSpec, n: &Name
     Ok(())
 }
 
-pub(super) async fn plan_orphans(c: &Clients, m: &ManifestSpec, n: &Names, prefix: &str, steps: &mut Vec<Step>) -> Result<()> {
+/// The tables that aren't in use: the original ones or a copy.
+pub(super) async fn plan_orphans(c: &Clients, m: &ManifestSpec, n: &Names, steps: &mut Vec<Step>) -> Result<()> {
     let declared_tables: BTreeSet<String> = m.tables.iter().map(|tb| n.table(&tb.name)).collect();
     let mut start = None;
     loop {
@@ -179,8 +181,6 @@ pub(super) async fn plan_orphans(c: &Clients, m: &ManifestSpec, n: &Names, prefi
         for name in page.table_names() {
             if name.starts_with(&n.copies()) && !declared_tables.contains(name) {
                 steps.push(step("table", "not in use", name, Change::Orphan));
-            } else if name.starts_with(prefix) && !declared_tables.contains(name) {
-                steps.push(step("table", "no longer declared", name, Change::Orphan));
             }
         }
         match page.last_evaluated_table_name {
@@ -191,15 +191,16 @@ pub(super) async fn plan_orphans(c: &Clients, m: &ManifestSpec, n: &Names, prefi
     Ok(())
 }
 
-pub(super) async fn delete(c: &Clients, t: &TargetSpec, m: &ManifestSpec, log: &(dyn Fn(String) + Sync)) -> Result<()> {
-    // the original tables and every restored copy
+pub(super) async fn delete(c: &Clients, t: &TargetSpec, m: &ManifestSpec, left: &Leftovers, log: &(dyn Fn(String) + Sync)) -> Result<()> {
+    // the original tables, those no longer declared, and every restored copy
     let original = Names::new(&TargetSpec { data: None, ..t.clone() });
     let copies: Vec<(String, bool)> = restore::copy_tables(c, t).await?.into_iter().map(|(_, name, _)| (name, true)).collect();
-    for (physical, copy) in m.tables.iter().map(|tb| (original.table(&tb.name), false)).chain(copies) {
+    let left = left.of("table").into_iter().map(|name| (name, true));
+    for (physical, unused) in m.tables.iter().map(|tb| (original.table(&tb.name), false)).chain(left).chain(copies) {
         if let Ok(d) = c.ddb.describe_table().table_name(&physical).send().await {
             let arn = d.table().and_then(|t| t.table_arn()).unwrap_or_default().to_owned();
             check_owner("table", &physical, &table_tags(c, &arn).await?, t)?;
-            if copy {
+            if unused {
                 // `up` only takes the protection off the tables in use
                 backup::table(&c.ddb, &physical, Protection { days: None, lock: Some(false) }, false).await?;
             }

@@ -50,11 +50,18 @@ fn client_for(req: &FetchRequest) -> Result<&'static reqwest::Client> {
     }))
 }
 
+/// What to add to an error, if a proxy may be the only way out of this network. Everything else uses it.
+fn ignored_proxy(public_only: bool) -> String {
+    let set = |name: &&str| std::env::var_os(name).is_some_and(|v| !v.is_empty());
+    let proxy = ["HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"].iter().any(set);
+    if public_only && proxy { format!(" ({})", rondine::public_address::PROXY_IGNORED) } else { String::new() }
+}
+
 /// Sends `req` and returns when the answer starts. The core applies the timeouts and limits.
 pub fn fetch_stream(req: FetchRequest) -> BoxFuture<'static, Result<FetchStream>> {
     Box::pin(async move {
-        let url = req.url.clone();
-        let fail = move |e: reqwest::Error| public::refused(&e).unwrap_or_else(|| Error::unavailable(format!("request to {url} failed: {e}")));
+        let (url, public_only) = (req.url.clone(), req.public_only);
+        let fail = move |e: reqwest::Error| public::refused(&e).unwrap_or_else(|| Error::unavailable(format!("request to {url} failed: {e}{}", ignored_proxy(public_only))));
         let res = client_for(&req)?.request(req.method, &req.url).headers(req.headers).body(req.body).send().await.map_err(fail.clone())?;
         let (status, headers) = (res.status(), res.headers().clone());
         let body = futures::stream::unfold(Some(res), move |res| {
@@ -74,13 +81,13 @@ pub fn fetch_stream(req: FetchRequest) -> BoxFuture<'static, Result<FetchStream>
 /// Sends `req`; network failures and timeouts are `Unavailable`.
 pub fn fetch(req: FetchRequest) -> BoxFuture<'static, Result<FetchResponse>> {
     Box::pin(async move {
-        let url = req.url.clone();
+        let (url, public_only) = (req.url.clone(), req.public_only);
         let fail = move |e: reqwest::Error| {
             if let Some(refused) = public::refused(&e) {
                 return refused;
             }
             let what = if e.is_timeout() { "timed out" } else { "failed" };
-            Error::unavailable(format!("request to {url} {what}: {e}"))
+            Error::unavailable(format!("request to {url} {what}: {e}{}", ignored_proxy(public_only)))
         };
         let mut res = client_for(&req)?
             .request(req.method, &req.url)

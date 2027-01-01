@@ -29,6 +29,7 @@
 //! | `vertex:<model>`, `vertex:<location>/<model>` | a model on Google's Vertex AI, on Google Cloud targets; needs no key |
 //! | `foundry:<resource>/<deployment>` | a model you deployed in Microsoft Foundry or Azure OpenAI, on Azure targets; needs no key |
 //! | `workers-ai:<model>` | a model on Workers AI, on Cloudflare targets; needs no key |
+//! | `fake:any` | no model at all, on local targets; needs no key |
 //!
 //! **Models of the cloud itself** need no key: `rondine up` allows the app to use the ones its environment
 //! chose. They only work on that cloud, so other environments, such as the local one, choose another model.
@@ -47,6 +48,10 @@
 //!
 //! On Cloudflare the model has its full name, `@cf/openai/gpt-oss-20b`. It has to be one whose answers have
 //! `choices` in Cloudflare's documentation; the older format isn't supported.
+//!
+//! **Without a model,** to try an app with `rondine start`: `fake:any` repeats the question, or gives the smallest JSON that fits the
+//! [schema](Ask::schema). If the last message has a line such as `/find_order {"id": 7}` and the app offers this tool, the fake model
+//! calls it. It has no vectors. For tests see [`testing`].
 //!
 //! **Embedding models of a cloud** are not portable: vectors of different models can't be compared, so to move the
 //! data to another cloud you have to compute all of them again. A model that you can reach from everywhere, with
@@ -72,6 +77,7 @@
 //! every answer, and in a log line at the level `debug`.
 
 mod ask;
+mod fake;
 mod file;
 mod provider;
 #[doc(hidden)]

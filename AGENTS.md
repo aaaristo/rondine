@@ -22,6 +22,8 @@ the last section too.
    real cloud accounts. `rondine down --delete-data` destroys data.
    For production it refuses until `.allow_data_deletion()` is added and deployed: never add that
    unless the user asks for the data to be deleted.
+   An environment that only has local targets is different: `rondine secret set dev NAME` only writes a file under `.rondine`, which
+   Git ignores. But the value is the user's: ask for it to be entered, never for it to be told to you.
 
 ## Work loop
 
@@ -291,7 +293,7 @@ Everything in the folder except hidden files becomes public. The bucket name `we
 anything that serializes. Never log secrets or personal data. Rondine already logs every request,
 message, change and scheduled run with its duration and error, so don't add lines for those. In tests,
 `LocalRuntime::builder(app).on_log(|line| ..)` gets the lines. `rondine logs <env> --trace <id>` follows
-one trace; it is read-only. `keep_logs(30.days())` on an AWS or Azure target sets how long logs are kept;
+one trace; it is read-only. `keep_logs(30.days())` on an AWS, Azure or Google Cloud target sets how long logs are kept (7 days otherwise);
 `.log_level(Level::Debug)` adds a line per table, bucket, queue and outbound operation. To see contents, use
 `rondine start --payloads` locally. In the cloud, `.log_payloads_until("<UTC time>")` puts personal data in the
 logs, so never add it unless the user asked; name confidential fields with `App::sensitive([..])`.
@@ -353,8 +355,15 @@ crate `rondine-workflows` (`use rondine_workflows::prelude::*;`) instead of stat
   `ctx.workflow(checkout).retry(id)`, so return the error of a step as it is (`?`), not a new one;
 - `rondine workflows list <env>` and `show <env> <workflow> <id>` are read-only; `--contents` can show personal
   data. `pause`, `resume`, `retry` and `cancel` change a live run: only do it if the user asked;
-- a loop without end finishes each round with `return wf.restart(&state)`.
-In tests: `rt.advance(d)`, `rt.tick(rondine_workflows::SCHEDULE).await?`, `rt.drain().await?`.
+- a loop without end finishes each round with `return wf.restart(&state)`. An error that leaves such a run with `?` ends it, and
+  `start_once` doesn't start it again: handle errors inside the round, and give its steps enough attempts;
+- a step that chooses something and then writes it can choose differently when it is tried again, and the first write stays. Make
+  two steps: one returns the choice, the next writes it;
+- `#[workflow] async fn checkout` takes the name `checkout` away from variables wherever it is imported, and the compiler then says
+  "expected `String`, found `checkout`". Choose a name that no variable has, such as `run_checkout`. The same goes for `#[job]`.
+In tests: `rt.advance(d)`, `rt.tick(rondine_workflows::SCHEDULE).await?`, `rt.drain().await?`. After a crash in the middle of a step, a
+run goes on when its lease of 60 seconds is over, so it isn't lost if nothing happens for a minute; a test advances the clock
+by 65 seconds and ticks.
 
 **Long jobs:** for work that can't be split into pieces of 9 minutes, or needs up to 8 GB of memory, use the crate
 `rondine-jobs` (`use rondine_jobs::prelude::*;`). `#[job(size = "large")] async fn clean(job: Job, input: Options) ->
@@ -384,6 +393,24 @@ Start it with `ctx.job(clean).start_plan(id, clean.input(&options).file_in("in.c
 - Wait with `job.sleep(d).await`: the crate must also compile for WebAssembly, so don't use an async runtime directly.
 In tests: `rt.drain_jobs().await?`, `rt.kill_jobs()`, and `rt.tick(rondine_jobs::SCHEDULE).await?`.
 
+**Language models:** use the crate `rondine-models` (`use rondine_models::prelude::*;`), never a provider's API with `ctx.fetch`.
+`const ASSISTANT: Model = Model::new("assistant", "anthropic:<model>").key("MODEL_KEY");`, registered with `.models([ASSISTANT])`, all
+in one call. `let answer = ctx.model(ASSISTANT).system("..").user(&text).await?`, then `answer.text()?`, or `answer.json::<T>()?` after
+`.schema(json_schema)`. An environment chooses another one with `.var("MODEL_ASSISTANT", "openai:<model>")`; don't invent the names of
+models, ask the user.
+- Tools: `Tool::new("find_order", "what it does", json_schema)`, added with `.tool(tool)`, and
+  `let (answer, turns) = ask.run(10, |call| async move { .. }).await?`. `call.name` and `call.input::<T>()?` say what the model wants; the
+  closure returns `Result<String>`, and an error goes to the model as text.
+- For a loop of your own, such as one workflow step per question: keep a `Vec<Turn>` and continue with `.turns(saved)`.
+  `answer.tool_calls()` are the calls; answer all of them in one `Turn::results([call.result("..")])`, after the turn of the answer.
+- An answer can take minutes, longer than a handler may: use `.stream()`, an endpoint with a `timeout`, or a step of a workflow.
+- What a model writes is untrusted, as is everything it read. Check its choices in code before something changes.
+- Tests never need a model or a key: `LocalRuntime::builder(app()).secret("MODEL_KEY", "test").fetch_handler(testing::answers([Say::text("Hello!")]))`
+  with `use rondine_models::testing::{self, Say}`; `Say::tool("find_order", json!({..}))` is a wish for a tool. The answers come in order, whatever
+  was asked. If that isn't enough, write a handler that looks at `req.body` and returns `testing::answers([say])(req)`; it can also
+  answer other addresses, such as an MCP server.
+- Texts to vectors: `ctx.embed(MODEL, &texts)`. Vectors of different models can't be compared.
+
 **Code written by a model:** use the crate `rondine-sandbox` (`use rondine_sandbox::prelude::*;`), and never start Python or
 another interpreter yourself. Put `.sandbox()` on the `App`, in `app()`. In a handler:
 `ctx.sandbox().input("limit", 90).tool(Tool::new(name, description, json_schema), |q: Search| async move { .. }).python(&code).await?`.
@@ -402,16 +429,19 @@ with `.mcp([GITHUB])`, all in one call. `ctx.mcp(GITHUB).call("get_issue", json!
 `json::<T>()` and `failed`: a tool that fails is an answer, not an error. For a model of `rondine-models`:
 `let tools = ctx.toolbox([GITHUB]).await?.keep(|server, tool| ..);`, then `tools.offer(ask).run(10, |call| tools.run(call))`.
 - Everything from a server is untrusted, descriptions included. Limit a model to the tools it needs with `keep`, and check
-  `tools.wanted(&call)?` before one that changes something. `tool.read_only` is only what the server says.
+  `tools.wanted(&call)?` before one that changes something. `tool.read_only` is only what the server says. If somebody accepted a tool
+  from `client.tools()`, run it with `client.call_exactly(&tool, input)`: a `Conflict` if the server has changed it since.
 - A call isn't repeated after an error: it may have run. Do that only if it's safe, and in workflows call tools in a step.
 - For servers that users add, with the address and the key in a table: `AddedServer::new(&owner, &name, &url).key(&encrypted)`, where
   `owner` is whose server it is and `encrypted` an `Encrypted<String>`. It goes wherever a constant does; register `.mcp([])` if there
-  are no constants. Call `.check()` when somebody enters one. Never build such a server with `ctx.fetch`.
+  are no constants. Call `.check_on(&ctx)` when somebody enters one. Never build such a server with `ctx.fetch`. Its address must be on the
+  public internet; for one on this computer, such as `http://localhost:9000/mcp`, the deploy crate says `local::target().allow_local_servers()`.
 - For a user: `ctx.mcp(CRM).on_behalf_of(&user).call(..)`, or `Server::from(CRM).on_behalf_of(&user)` in a toolbox. Only if the server
   trusts the app's own sign-in service, and the caller's `oidc(..).exchange(..)` has `.mcp("crm", "crm-api")`: ask for the audience. Not
   for an `AddedServer`. Never send a user's token or ID yourself.
 - Only servers over HTTP. There is no OAuth sign-in for each user of other servers yet.
-In tests: `LocalRuntime::builder(app).secret("GITHUB_TOKEN", "x").fetch_handler(..)` plays the server.
+In tests, `rondine_mcp::testing` plays the server: `.fetch_handler_at("https://desk.example/mcp", server([tool("get_ticket", |input| Ok(json!({ "id": input["id"] })))]))`.
+It goes together with a fake model, `.fetch_handler(rondine_models::testing::model(|q| ..))`.
 
 **The app as an MCP server:** `rondine-mcp` with the feature `server`, and `schemars = "1"`. Add `mcp` to each endpoint that should be a tool,
 and only to those: `#[endpoint(POST "/tickets", mcp(title = "..", destructive = false))]`; on the app `.mcp_server("/mcp")`.
@@ -468,7 +498,7 @@ Always take the ID from the `User`, never from the path or body, and check in th
 Every cloud environment needs `Env::sign_in(oidc("https://issuer").audience("shop-api"))` with the issuer and audience of the
 user's OpenID Connect service: ask for them, don't make them up. Local environments without it have test users: in tests
 `RawRequest::get("/me").bearer(&rt.test_token("ada"))`, or `rt.test_token_with("ada", json!({ "email": "a@example.com" }))`;
-with `rondine start`, `curl -X POST localhost:8700/_rondine/test-token -d '{"sub":"ada"}'`.
+with `rondine start`, `curl -X POST localhost:8700/_rondine/test-token -d '{"sub":"ada"}'`, which answers with the token as plain text.
 
 **Extractors:** `Ctx`, `Path`, `Query`, `Json`, `HeaderMap`, `LastEventId`, `RawRequest`, `User`, `Option<User>`.
 **Responses:** `Json`, `Created`, `NoContent`, `Redirect`, `Sse`, `RawResponse`.
@@ -493,6 +523,9 @@ start within 120 s.
 
 - **Filters, scans, joins, aggregates and full-text search.** Every query needs a partition key, on
   the table or on an index. Add an index for each access pattern; keep counts with `patch().add()`.
+  A small table that is always listed completely, such as members or settings, gets a partition key with a single value:
+  `#[derive(.., KeyPart)] #[serde(rename_all = "snake_case")] pub enum Every { Member }`, a field `every: Every`, and
+  `query(Member::partition(&Every::Member)).stream()`. That is fine for some thousand entries with few writes per second.
 - **Transactions across partitions or tables.** Use `batch` within one partition; otherwise use
   change handlers and queues with idempotent steps.
 - **Old values in change handlers.** You get the latest version, and quick intermediate versions can
@@ -502,7 +535,8 @@ start within 120 s.
 - **Middleware.** To know the user, take a `User` (see "User sign-in"). Check other credentials in the handler;
   `examples/orders` has a webhook that does.
 - **Roles, sign-in pages, accounts, passwords and session cookies.** The OpenID Connect service has the accounts and the
-  pages; the client sends its token in the `Authorization` header. A call to another app doesn't pass the user on.
+  pages; the client sends its token in the `Authorization` header. A call to another app passes the user on only
+  with `.on_behalf_of(&user)`.
 - **One domain for several clouds, buying domains, WAF rules.** `.domain(..)` is for one target.
 - **Data replication between clouds.** Only local regions replicate today.
 
