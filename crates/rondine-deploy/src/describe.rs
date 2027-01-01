@@ -10,7 +10,8 @@ use std::collections::BTreeMap;
 /// older CLI would silently leave out. 3 added the log settings and telemetry. 4 added memory and scaling. 5 added
 /// base images for jobs. 6 added user sign-in and email. 7 added domains. 8 added the exchange of tokens, with a secret.
 /// 9 was only for projects with several apps. 10 added defaults of variables per cloud, and is for both.
-pub const PROTOCOL_VERSION: u32 = 10;
+/// 11 added lists of models.
+pub const PROTOCOL_VERSION: u32 = 11;
 
 /// What `<deploy binary> __rondine describe` prints for one app.
 #[derive(Debug, Serialize)]
