@@ -25,6 +25,8 @@ const OLDER: [&str; 4] = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"
 
 const HEADER_MISMATCH: i64 = -32020;
 const MISSING_CAPABILITY: i64 = -32021;
+/// How many questions of a server are answered while it answers one of ours.
+const MAX_REPLIES: u32 = 10;
 const UNSUPPORTED_VERSION: i64 = -32022;
 const INVALID_PARAMS: i64 = -32602;
 
@@ -188,7 +190,7 @@ impl Link {
 
     /// Events until the one with the answer. An older server may ask something in between.
     async fn events(&self, mut res: FetchStream, headers: HeaderMap, id: Option<u64>, key: Option<&str>) -> Result<Option<Value>> {
-        let (mut reader, mut size) = (Reader::default(), 0);
+        let (mut reader, mut size, mut replies) = (Reader::default(), 0, 0);
         loop {
             let (events, end) = match res.body.next().await {
                 Some(chunk) => {
@@ -205,7 +207,9 @@ impl Link {
                 if answers(&m, id) {
                     return Ok(Some(hide(m, key)));
                 }
-                if m["method"].is_string() && !m["id"].is_null() {
+                // without the limit, one answer could make this app send thousands of requests
+                if m["method"].is_string() && !m["id"].is_null() && replies < MAX_REPLIES {
+                    replies += 1;
                     let mut reply = json!({ "jsonrpc": "2.0", "id": m["id"] });
                     match m["method"] == "ping" {
                         true => reply["result"] = json!({}),
