@@ -301,7 +301,7 @@ target.
 - [x] `up` with DNS elsewhere, from start to end. The certificate was issued 45 seconds after its DNS record was there.
 - [ ] `up` with a zone in Route 53.
 - [x] Updating a distribution: CloudFront wants all settings back, also those that a new one may leave out.
-- [ ] `down`: turning off and deleting a distribution takes minutes.
+- [x] `down`: turning off and deleting a distribution took a few minutes, and nothing was left. This works with `aws login`.
 - [x] Credentials from `aws login` can't request a certificate: ACM answers "Caller is not authorized to perform action in KMS",
   in every Region and also for an administrator. [Others saw it too](https://github.com/hashicorp/terraform-provider-aws/issues/52055).
   With a role that was assumed from the same sign-in it works.
