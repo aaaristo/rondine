@@ -22,6 +22,8 @@ the last section too.
    real cloud accounts. `rondine down --delete-data` destroys data.
    For production it refuses until `.allow_data_deletion()` is added and deployed: never add that
    unless the user asks for the data to be deleted.
+   An environment that only has local targets is different: `rondine secret set dev NAME` only writes a file under `.rondine`, which
+   Git ignores. But the value is the user's: ask for it to be entered, never for it to be told to you.
 
 ## Work loop
 
@@ -353,8 +355,15 @@ crate `rondine-workflows` (`use rondine_workflows::prelude::*;`) instead of stat
   `ctx.workflow(checkout).retry(id)`, so return the error of a step as it is (`?`), not a new one;
 - `rondine workflows list <env>` and `show <env> <workflow> <id>` are read-only; `--contents` can show personal
   data. `pause`, `resume`, `retry` and `cancel` change a live run: only do it if the user asked;
-- a loop without end finishes each round with `return wf.restart(&state)`.
-In tests: `rt.advance(d)`, `rt.tick(rondine_workflows::SCHEDULE).await?`, `rt.drain().await?`.
+- a loop without end finishes each round with `return wf.restart(&state)`. An error that leaves such a run with `?` ends it, and
+  `start_once` doesn't start it again: handle errors inside the round, and give its steps enough attempts;
+- a step that chooses something and then writes it can choose differently when it is tried again, and the first write stays. Make
+  two steps: one returns the choice, the next writes it;
+- `#[workflow] async fn checkout` takes the name `checkout` away from variables wherever it is imported, and the compiler then says
+  "expected `String`, found `checkout`". Choose a name that no variable has, such as `run_checkout`. The same goes for `#[job]`.
+In tests: `rt.advance(d)`, `rt.tick(rondine_workflows::SCHEDULE).await?`, `rt.drain().await?`. After a crash in the middle of a step, a
+run goes on when its lease of 60 seconds is over, so it isn't lost if nothing happens for a minute; a test advances the clock
+by 65 seconds and ticks.
 
 **Long jobs:** for work that can't be split into pieces of 9 minutes, or needs up to 8 GB of memory, use the crate
 `rondine-jobs` (`use rondine_jobs::prelude::*;`). `#[job(size = "large")] async fn clean(job: Job, input: Options) ->
@@ -383,6 +392,24 @@ Start it with `ctx.job(clean).start_plan(id, clean.input(&options).file_in("in.c
   the same key. `Conflict`: the session is over, start another one. Don't wait for its end with `wf.job`: use steps.
 - Wait with `job.sleep(d).await`: the crate must also compile for WebAssembly, so don't use an async runtime directly.
 In tests: `rt.drain_jobs().await?`, `rt.kill_jobs()`, and `rt.tick(rondine_jobs::SCHEDULE).await?`.
+
+**Language models:** use the crate `rondine-models` (`use rondine_models::prelude::*;`), never a provider's API with `ctx.fetch`.
+`const ASSISTANT: Model = Model::new("assistant", "anthropic:<model>").key("MODEL_KEY");`, registered with `.models([ASSISTANT])`, all
+in one call. `let answer = ctx.model(ASSISTANT).system("..").user(&text).await?`, then `answer.text()?`, or `answer.json::<T>()?` after
+`.schema(json_schema)`. An environment chooses another one with `.var("MODEL_ASSISTANT", "openai:<model>")`; don't invent the names of
+models, ask the user.
+- Tools: `Tool::new("find_order", "what it does", json_schema)`, added with `.tool(tool)`, and
+  `let (answer, turns) = ask.run(10, |call| async move { .. }).await?`. `call.name` and `call.input::<T>()?` say what the model wants; the
+  closure returns `Result<String>`, and an error goes to the model as text.
+- For a loop of your own, such as one workflow step per question: keep a `Vec<Turn>` and continue with `.turns(saved)`.
+  `answer.tool_calls()` are the calls; answer all of them in one `Turn::results([call.result("..")])`, after the turn of the answer.
+- An answer can take minutes, longer than a handler may: use `.stream()`, an endpoint with a `timeout`, or a step of a workflow.
+- What a model writes is untrusted, as is everything it read. Check its choices in code before something changes.
+- Tests never need a model or a key: `LocalRuntime::builder(app()).secret("MODEL_KEY", "test").fetch_handler(testing::answers([Say::text("Hello!")]))`
+  with `use rondine_models::testing::{self, Say}`; `Say::tool("find_order", json!({..}))` is a wish for a tool. The answers come in order, whatever
+  was asked. If that isn't enough, write a handler that looks at `req.body` and returns `testing::answers([say])(req)`; it can also
+  answer other addresses, such as an MCP server.
+- Texts to vectors: `ctx.embed(MODEL, &texts)`. Vectors of different models can't be compared.
 
 **Code written by a model:** use the crate `rondine-sandbox` (`use rondine_sandbox::prelude::*;`), and never start Python or
 another interpreter yourself. Put `.sandbox()` on the `App`, in `app()`. In a handler:
