@@ -203,6 +203,9 @@ impl CfHarness {
 
 #[async_trait]
 impl Harness for CfHarness {
+    fn cloud(&self) -> Option<rondine::app::Cloud> {
+        Some(rondine::app::Cloud::Cloudflare)
+    }
     fn ctx(&self) -> Ctx {
         self.ctx.clone()
     }

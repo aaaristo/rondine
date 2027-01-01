@@ -2,7 +2,7 @@
 
 use super::function::{run_service, service_exists};
 use super::iam::{self, grant, has_member, revoke, Member, PolicyApi};
-use super::spec::{ManifestSpec, TargetSpec};
+use super::spec::{Database, ManifestSpec, TargetSpec};
 use super::target::{create, get_opt, step, Change, Clients, Step, Target};
 use super::{api_err, check_owner, delete, labels_in_description, Labels};
 use rondine::{Error, Result};
@@ -33,7 +33,55 @@ pub(crate) struct Grant {
     pub api: PolicyApi,
     pub role: String,
     pub member: Member,
+    /// Only where this is true.
+    pub condition: Option<String>,
     pub what: String,
+}
+
+const DATA_ROLE: &str = "roles/datastore.user";
+
+/// Limits the role for Firestore to the database in use; `None` for the whole project.
+fn data_condition(x: &Target<'_>) -> Option<String> {
+    (x.t.database != Database::Project).then(|| format!("resource.name == \"{}\"", x.database()))
+}
+
+fn project_policy(c: &Clients, x: &Target<'_>) -> PolicyApi {
+    PolicyApi::Methods { resource_url: format!("{}/v1/projects/{}", c.apis.resourcemanager, x.project) }
+}
+
+/// Firestore has no per-collection IAM; the database is the narrowest scope.
+fn data_grant(c: &Clients, x: &Target<'_>) -> Grant {
+    let member = Member::ServiceAccount(x.runtime_email());
+    Grant { api: project_policy(c, x), role: DATA_ROLE.to_owned(), member, condition: data_condition(x), what: "Firestore access".into() }
+}
+
+/// An app that is limited to a database gets access to it before it is switched there.
+pub(super) async fn allow_database(c: &Clients, x: &Target<'_>, log: &(dyn Fn(String) + Sync)) -> Result<()> {
+    if x.t.database == Database::Project {
+        return Ok(());
+    }
+    grant_all(c, &[data_grant(c, x)], log).await
+}
+
+/// And afterwards loses what it had before: another database, or all of them.
+async fn forbid_other_databases(c: &Clients, x: &Target<'_>, log: &(dyn Fn(String) + Sync)) -> Result<()> {
+    let Some(condition) = data_condition(x) else { return Ok(()) };
+    let g = data_grant(c, x);
+    if iam::revoke_elsewhere(&c.rest, &g.api, &g.role, &g.member, &condition, "limit Firestore access").await? {
+        log(format!("Firestore access limited to {}", x.n.database()));
+    }
+    Ok(())
+}
+
+/// An app that had access to more than its database.
+async fn plan_database_access(c: &Clients, x: &Target<'_>, steps: &mut Vec<Step>) -> Result<()> {
+    let Some(condition) = data_condition(x) else { return Ok(()) };
+    let g = data_grant(c, x);
+    let mut policy = iam::read(&c.rest, &g.api, "read project access").await?;
+    if iam::remove_member_elsewhere(&mut policy, &g.role, &g.member.principal(), &condition) {
+        steps.push(step("access", "documents", &x.n.database(), Change::Update("only this database".into())));
+    }
+    Ok(())
 }
 
 /// Every IAM binding, each on the narrowest resource GCP allows.
@@ -42,15 +90,13 @@ pub(crate) fn desired_grants(c: &Clients, x: &Target<'_>, m: &ManifestSpec) -> V
     let runtime = Member::ServiceAccount(x.runtime_email());
     let events = Member::ServiceAccount(x.events_email());
     let pubsub = Member::ServiceAccount(x.pubsub_agent());
-    let mut g = Vec::new();
+    let mut g = vec![data_grant(c, x)];
     let mut add = |api: PolicyApi, role: &str, member: &Member, what: String| {
-        g.push(Grant { api, role: role.to_owned(), member: member.clone(), what });
+        g.push(Grant { api, role: role.to_owned(), member: member.clone(), condition: None, what });
     };
-    let project = PolicyApi::Methods { resource_url: format!("{}/v1/projects/{}", a.resourcemanager, x.project) };
+    let project = project_policy(c, x);
     let sa = |email: String| PolicyApi::Methods { resource_url: format!("{}/v1/projects/{}/serviceAccounts/{email}", a.iam, x.project) };
 
-    // Firestore has no per-collection IAM; the database is the narrowest scope
-    add(project.clone(), "roles/datastore.user", &runtime, "Firestore access".into());
     if uses_vertex(x.t, m) {
         // there is no IAM on single models
         add(project.clone(), &models_role(x), &runtime, "models on Vertex AI".into());
@@ -149,6 +195,7 @@ pub(super) async fn plan_access(c: &Clients, x: &Target<'_>, m: &ManifestSpec, s
             let to = if t.private { "remove public access" } else { "allow public access" };
             steps.push(step("access", "service", &x.n.service(), Change::Update(to.into())));
         }
+        plan_database_access(c, x, steps).await?;
     }
     let runtime = Member::ServiceAccount(x.runtime_email());
     for (app, at) in t.deployed_callees(&m.calls) {
@@ -224,7 +271,12 @@ pub(super) async fn grant_all(c: &Clients, grants: &[Grant], log: &(dyn Fn(Strin
     for g in grants {
         let mut attempt = 0;
         loop {
-            match grant(&c.rest, &g.api, &g.role, &g.member, &format!("grant {} for {}", g.role, g.what)).await {
+            let what = format!("grant {} for {}", g.role, g.what);
+            let granted = match &g.condition {
+                Some(only) => iam::grant_if(&c.rest, &g.api, &g.role, &g.member, only, &what).await,
+                None => grant(&c.rest, &g.api, &g.role, &g.member, &what).await,
+            };
+            match granted {
                 Ok(changed) => {
                     if changed {
                         log(format!("iam {} → {} ({})", g.role, g.member.principal(), g.what));
@@ -262,7 +314,7 @@ pub(super) async fn apply_permissions(c: &Clients, x: &Target<'_>, m: &ManifestS
         log("access to models on Vertex AI removed".into());
     }
     grant_all(c, &desired_grants(c, x, m), log).await?;
-    Ok(())
+    forbid_other_databases(c, x, log).await
 }
 
 pub(super) async fn delete_permissions(c: &Clients, x: &Target<'_>, m: &ManifestSpec, log: &(dyn Fn(String) + Sync)) -> Result<()> {
@@ -278,7 +330,7 @@ pub(super) async fn delete_permissions(c: &Clients, x: &Target<'_>, m: &Manifest
     }
     let project = PolicyApi::Methods { resource_url: format!("{}/v1/projects/{}", c.apis.resourcemanager, x.project) };
     let models = models_role(x);
-    for (role, email) in [("roles/datastore.user", x.runtime_email()), (models.as_str(), x.runtime_email()), ("roles/eventarc.eventReceiver", x.events_email())] {
+    for (role, email) in [(DATA_ROLE, x.runtime_email()), (models.as_str(), x.runtime_email()), ("roles/eventarc.eventReceiver", x.events_email())] {
         if service_account(c, x, &email).await?.is_some() {
             revoke(&c.rest, &project, role, &Member::ServiceAccount(email), "remove project grant").await?;
         }
@@ -351,6 +403,72 @@ mod tests {
             .collect();
         let want = ["GET /pubsub", "GET /run", "GET /secretmanager", "GET /storage", "POST /iam", "POST /resourcemanager", "POST /tasks"];
         assert_eq!(reads.iter().map(String::as_str).collect::<Vec<_>>(), want);
+    }
+
+    #[test]
+    fn the_role_for_data_ends_at_the_apps_database() {
+        let c = Clients::new(Arc::new(crate::rest::NoAuth));
+        let condition = |database: Database, data: Option<&str>| {
+            let t = TargetSpec { database, data: data.map(str::to_owned), ..test_target("shop", "prod", "gcp-us") };
+            let x = target(&t);
+            let grants = desired_grants(&c, &x, &manifest());
+            let of_data: Vec<&Grant> = grants.iter().filter(|g| g.role == DATA_ROLE).collect();
+            assert_eq!(of_data.len(), 1);
+            assert!(grants.iter().filter(|g| g.role != DATA_ROLE).all(|g| g.condition.is_none()));
+            of_data[0].condition.clone()
+        };
+        assert_eq!(condition(Database::Project, None), None, "an app alone, as always");
+        assert_eq!(condition(Database::Shared, None).unwrap(), "resource.name == \"projects/acme-orders/databases/(default)\"");
+        assert_eq!(condition(Database::Own, None).unwrap(), "resource.name == \"projects/acme-orders/databases/shop-prod-gcp-us\"");
+        let copy = rondine::restore::copy_name(rondine::Timestamp::from_millis(1_800_000_000_000));
+        assert_eq!(condition(Database::Own, Some(&copy)).unwrap(), format!("resource.name == \"projects/acme-orders/databases/shop-prod-gcp-us-{copy}\""));
+    }
+
+    #[tokio::test]
+    async fn an_app_that_joins_a_project_loses_the_other_databases() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let t = TargetSpec { database: Database::Shared, ..test_target("shop", "prod", "gcp-us") };
+        let x = target(&t);
+        let me = format!("serviceAccount:{}", x.runtime_email());
+        let policy = Arc::new(std::sync::Mutex::new(json!({ "etag": "a", "version": 1, "bindings": [{ "role": DATA_ROLE, "members": [me, "serviceAccount:other"] }] })));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut c = Clients::new(Arc::new(crate::rest::NoAuth));
+        c.apis.resourcemanager = format!("http://{}", listener.local_addr().unwrap());
+        let now = policy.clone();
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let mut text = String::new();
+                let body = loop {
+                    let mut buf = vec![0u8; 8192];
+                    let n = socket.read(&mut buf).await.unwrap_or(0);
+                    text.push_str(&String::from_utf8_lossy(&buf[..n]));
+                    let Some((_, body)) = text.split_once("\r\n\r\n") else { continue };
+                    if let Ok(body) = serde_json::from_str::<Value>(body) {
+                        break body;
+                    }
+                };
+                if text.contains(":setIamPolicy") {
+                    *now.lock().unwrap() = body["policy"].clone();
+                }
+                let answer = now.lock().unwrap().to_string();
+                let _ = socket.write_all(format!("HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{answer}", answer.len()).as_bytes()).await;
+            }
+        });
+        let planned = async || {
+            let mut steps = Vec::new();
+            plan_database_access(&c, &x, &mut steps).await.unwrap();
+            steps.len()
+        };
+        assert_eq!(planned().await, 1, "preview says so");
+        // before the service switches it has both, afterwards only the database
+        allow_database(&c, &x, &|_| {}).await.unwrap();
+        let both = policy.lock().unwrap().clone();
+        assert_eq!((both["bindings"].as_array().unwrap().len(), &both["version"]), (2, &json!(3)));
+        forbid_other_databases(&c, &x, &|_| {}).await.unwrap();
+        let after = policy.lock().unwrap()["bindings"].clone();
+        assert_eq!((&after[0]["members"], &after[1]["members"]), (&json!(["serviceAccount:other"]), &json!([me])));
+        assert!(after[1]["condition"]["expression"].as_str().unwrap().ends_with("/databases/(default)\""));
+        assert_eq!(planned().await, 0);
     }
 
     #[test]

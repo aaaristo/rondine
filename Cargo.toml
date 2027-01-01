@@ -20,10 +20,13 @@ members = [
     "crates/rondine-sandbox",
     "crates/rondine-mcp",
     "crates/rondine-email",
+    "examples/billing",
     "examples/chat",
     "examples/chat-deploy",
     "examples/orders",
     "examples/orders-deploy",
+    "examples/shop",
+    "examples/shop-deploy",
 ]
 
 [workspace.package]
@@ -50,7 +53,9 @@ rondine-workflows = { path = "crates/rondine-workflows", version = "0.0.16" }
 rondine-models = { path = "crates/rondine-models", version = "0.0.16" }
 rondine-mcp = { path = "crates/rondine-mcp", version = "0.0.16" }
 rondine-jobs = { path = "crates/rondine-jobs", version = "0.0.16" }
+billing = { path = "examples/billing" }
 orders = { path = "examples/orders" }
+shop = { path = "examples/shop" }
 
 # core (runtime-agnostic, provider-agnostic)
 serde = { version = "1", features = ["derive"] }

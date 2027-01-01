@@ -1,6 +1,6 @@
 use crate::extension::vars_of;
 use crate::topology::{Environments, Mesh, Target};
-use rondine::app::Manifest;
+use rondine::app::{Cloud, Manifest};
 use rondine::entity::Replicate;
 use rondine::names::validate_resource_name;
 use rondine::schedule::RunPolicy;
@@ -157,6 +157,8 @@ pub fn check(manifest: &Manifest, envs: &Environments) -> Vec<String> {
                 }
                 provided.insert(var);
             }
+            let cloud = Cloud::named(t.provider());
+            provided.extend(manifest.vars.iter().filter(|v| v.default_on(cloud).is_some()).map(|v| v.name.to_owned()));
             from_targets.push(provided);
         }
         for v in manifest.vars.iter().filter(|v| v.default.is_none()) {
@@ -215,7 +217,7 @@ pub fn check(manifest: &Manifest, envs: &Environments) -> Vec<String> {
         // the setting of each model and mailer on each target
         let mut chosen = Vec::new();
         let setting_of = |t: &Target, var: &str| {
-            let default = manifest.vars.iter().find(|v| v.name == var).and_then(|v| v.default).unwrap_or_default();
+            let default = manifest.vars.iter().find(|v| v.name == var).and_then(|v| v.default_on(Cloud::named(t.provider()))).unwrap_or_default();
             let from_extension = vars_of(&manifest.app, name, env, t).into_iter().find(|(_, x, _)| x == var).map(|(_, _, v)| v);
             t.vars().get(var).or(env.vars.get(var)).cloned().or(from_extension).unwrap_or_else(|| default.to_owned())
         };

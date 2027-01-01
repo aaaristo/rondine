@@ -49,10 +49,18 @@ pub(super) struct Target<'a> {
     pub(super) aws: Option<(&'a Clients, &'a str)>,
 }
 
-/// Each sender's domain once, whatever number of targets and mailers use it.
-fn sendings<'a>(manifest: &Value, env: &Env<'_>, targets: &[Target<'a>]) -> BTreeMap<String, Sending<'a>> {
+/// An app that may send emails.
+pub(super) struct App<'a> {
+    pub(super) manifest: &'a Value,
+    pub(super) env: &'a Env<'a>,
+    pub(super) targets: Vec<Target<'a>>,
+}
+
+/// Each sender's domain once, whatever number of apps, targets and mailers use it.
+fn sendings<'a>(apps: &[App<'a>]) -> BTreeMap<String, Sending<'a>> {
     let mut all: BTreeMap<String, Sending<'a>> = BTreeMap::new();
-    for m in manifest["emails"].as_array().into_iter().flatten() {
+    let mailers = apps.iter().flat_map(|a| a.manifest["emails"].as_array().into_iter().flatten().map(move |m| (a, m)));
+    for (App { env, targets, .. }, m) in mailers {
         let var = m["var"].as_str().unwrap_or_default();
         for Target { t, account, aws } in targets {
             // `describe` has already refused a missing or wrong one
@@ -78,9 +86,9 @@ fn sendings<'a>(manifest: &Value, env: &Env<'_>, targets: &[Target<'a>]) -> BTre
     all
 }
 
-/// The lines to print; none if the app sends no emails.
-pub(super) async fn lines(manifest: &Value, env: &Env<'_>, targets: &[Target<'_>]) -> Vec<String> {
-    report(&sendings(manifest, env, targets), &Dns::new(LIMIT)).await
+/// The lines to print; none if no app sends emails.
+pub(super) async fn lines(apps: &[App<'_>]) -> Vec<String> {
+    report(&sendings(apps), &Dns::new(LIMIT)).await
 }
 
 async fn report(all: &BTreeMap<String, Sending<'_>>, dns: &Dns) -> Vec<String> {

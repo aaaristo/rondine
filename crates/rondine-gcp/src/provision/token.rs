@@ -11,6 +11,9 @@ use std::time::Duration;
 
 const SCOPE: &str = "https://www.googleapis.com/auth/cloud-platform";
 
+/// gcloud prints the token that it stored earlier, and only gets a new one when that has less than 5 minutes left.
+const GCLOUD_TOKEN_LASTS: Duration = Duration::from_secs(5 * 60);
+
 /// Tokens from `gcloud auth print-access-token` (the signed-in gcloud account).
 pub fn gcloud_token() -> Arc<dyn TokenSource> {
     Arc::new(FnToken::new(|| -> BoxFuture<'static, Result<(String, Duration)>> {
@@ -26,8 +29,7 @@ pub fn gcloud_token() -> Arc<dyn TokenSource> {
                 )));
             }
             let token = String::from_utf8_lossy(&out.stdout).trim().to_owned();
-            // gcloud tokens last an hour; refresh well before
-            Ok((token, Duration::from_secs(45 * 60)))
+            Ok((token, GCLOUD_TOKEN_LASTS))
         })
     }))
 }

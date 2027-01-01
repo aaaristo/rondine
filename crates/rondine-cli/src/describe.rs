@@ -3,7 +3,7 @@ use serde_json::Value;
 use std::process::{Command, Stdio};
 
 /// The newest protocol this CLI speaks; it also understands older ones.
-const PROTOCOL: u64 = 8;
+const PROTOCOL: u64 = 10;
 
 /// Builds the deploy crate and asks it to describe the app and its environments.
 pub fn describe(p: &Project) -> Result<Value, String> {
@@ -31,6 +31,26 @@ fn count(v: &Value) -> usize {
     v.as_array().map_or(0, Vec::len)
 }
 
+/// The variables for which the app has defaults per cloud: what they are on a target, and who says so.
+fn cloud_vars(manifest: &Value, env: &Value, t: &Value) -> Vec<String> {
+    let provider = t["provider"].as_str().unwrap_or_default();
+    let vars = manifest["vars"].as_array().into_iter().flatten().filter(|v| v["on"].is_object());
+    vars.filter_map(|v| {
+        let name = v["name"].as_str()?;
+        let (value, from) = if let Some(x) = env["extension_vars"][t["name"].as_str().unwrap_or_default()][name].as_str() {
+            (x, "set for this target".to_owned())
+        } else if let Some(x) = env["vars"][name].as_str() {
+            (x, "set for this environment".to_owned())
+        } else if let Some(x) = v["on"][provider].as_str() {
+            (x, format!("the app's default on {provider}"))
+        } else {
+            (v["default"].as_str()?, "the app's default".to_owned())
+        };
+        Some(format!("{name} = {value} ({from})"))
+    })
+    .collect()
+}
+
 /// `create_ticket: POST /tickets (destructive = false)`.
 fn tool(e: &Value) -> String {
     let hints: Vec<String> = e["tool"]["hints"].as_object().into_iter().flatten().map(|(k, v)| if *v == true { k.clone() } else { format!("{k} = {v}") }).collect();
@@ -39,12 +59,38 @@ fn tool(e: &Value) -> String {
     format!("{}: {} {}{hints}", text(&e["tool"]["name"]), text(&e["method"]), text(&e["path"]))
 }
 
-pub fn run(p: &Project, json: bool) -> Result<(), String> {
-    let d = describe(p)?;
-    if json {
-        println!("{}", serde_json::to_string_pretty(&d).unwrap_or_default());
+pub fn run(p: &Project, json: bool, app: Option<&str>) -> Result<(), String> {
+    if json && app.is_none() {
+        println!("{}", serde_json::to_string_pretty(&describe(p)?).unwrap_or_default());
         return Ok(());
     }
+    let solution = crate::solution::read(p, app)?;
+    for (i, m) in solution.chosen().enumerate() {
+        if json {
+            println!("{}", serde_json::to_string_pretty(&m.d).unwrap_or_default());
+            return Ok(());
+        }
+        if i > 0 {
+            println!();
+        }
+        one(&m.p, &m.d);
+    }
+    for (app, called) in solution.unknown_calls() {
+        println!("\nnote: `{app}` calls `{called}`, which isn't an app of this project; if another project deploys it, that works too");
+    }
+    if solution.errors.is_empty() {
+        println!("\nno problems found");
+        Ok(())
+    } else {
+        println!("\nproblems:");
+        for e in &solution.errors {
+            println!("  - {e}");
+        }
+        Err(format!("{} problem(s) found", solution.errors.len()))
+    }
+}
+
+fn one(p: &Project, d: &Value) {
     let m = &d["manifest"];
     println!(
         "app `{}`: {} endpoints, {} tables, {} buckets, {} queues, {} schedules",
@@ -57,6 +103,10 @@ pub fn run(p: &Project, json: bool) -> Result<(), String> {
     );
     println!("  app crate:    {} ({})", p.app.name, p.app.dir.display());
     println!("  deploy crate: {} ({})", p.deploy.name, p.deploy.dir.display());
+    let calls = crate::solution::calls_of(m);
+    if p.member.is_some() && !calls.is_empty() {
+        println!("  calls:        {}", calls.join(", "));
+    }
     let tools: Vec<String> = m["endpoints"].as_array().into_iter().flatten().filter(|e| e["tool"].is_object()).map(tool).collect();
     if !tools.is_empty() {
         println!("\ntools for MCP clients:");
@@ -100,6 +150,9 @@ pub fn run(p: &Project, json: bool) -> Result<(), String> {
             for n in compute.notes(t["provider"].as_str().unwrap_or_default()) {
                 println!("    note on {name}: {n}");
             }
+            for v in cloud_vars(m, e, t) {
+                println!("    variable on {name}: {v}");
+            }
             let x: Vec<&str> = t["extensions"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
             if !x.is_empty() {
                 println!("    extensions of {name}: {}", x.join(", "));
@@ -141,15 +194,21 @@ pub fn run(p: &Project, json: bool) -> Result<(), String> {
             println!("    replication: {mesh} ({what})");
         }
     }
-    let errors = d["errors"].as_array().cloned().unwrap_or_default();
-    if errors.is_empty() {
-        println!("\nno problems found");
-        Ok(())
-    } else {
-        println!("\nproblems:");
-        for e in &errors {
-            println!("  - {}", e.as_str().unwrap_or("?"));
-        }
-        Err(format!("{} problem(s) found", errors.len()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn says_where_a_default_per_cloud_comes_from() {
+        let m = json!({ "vars": [{ "name": "MB", "default": "300", "on": { "cloudflare": "32" } }, { "name": "PLAIN", "default": "1" }] });
+        let t = |provider: &str| json!({ "name": "t", "provider": provider });
+        let vars = |env: Value, provider: &str| cloud_vars(&m, &env, &t(provider));
+        assert_eq!(vars(json!({}), "cloudflare"), ["MB = 32 (the app's default on cloudflare)"]);
+        assert_eq!(vars(json!({}), "aws"), ["MB = 300 (the app's default)"]);
+        assert_eq!(vars(json!({ "vars": { "MB": "7" } }), "cloudflare"), ["MB = 7 (set for this environment)"]);
+        assert_eq!(vars(json!({ "vars": { "MB": "7" }, "extension_vars": { "t": { "MB": "8" } } }), "cloudflare"), ["MB = 8 (set for this target)"]);
     }
 }

@@ -1,0 +1,11 @@
+[package]
+name = "shop"
+description = "Example rondine app: takes orders, and calls the billing app for the invoices"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+rondine.workspace = true
+serde.workspace = true

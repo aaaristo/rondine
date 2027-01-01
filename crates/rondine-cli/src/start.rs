@@ -1,8 +1,10 @@
 //! `rondine start`: generates the local wrapper, runs one process per local region,
-//! and rebuilds and restarts when app or deploy files change.
+//! and rebuilds and restarts when app or deploy files change. In a project with several apps, each app has processes,
+//! ports and a data folder of its own, and a change restarts only the apps whose program or settings it changes.
 
-use crate::describe::describe;
-use crate::project::Project;
+use crate::project::{discover, Project};
+use crate::release::sha;
+use crate::solution::{self, Solution, PROJECT_CALLS};
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader};
@@ -11,6 +13,8 @@ use std::process::{Child, Command, Stdio};
 use std::time::{Duration, SystemTime};
 
 pub struct Options {
+    /// Only this app of a project.
+    pub app: Option<String>,
     pub env: Option<String>,
     pub regions: Option<u32>,
     pub port: Option<u16>,
@@ -20,17 +24,17 @@ pub struct Options {
     pub payloads: bool,
 }
 
+#[derive(Debug, PartialEq)]
 struct Plan {
     env: String,
     regions: Vec<(String, u16)>,
+    /// For each region, the addresses of the apps this one calls.
+    calls: Vec<BTreeMap<String, String>>,
     vars: Vec<(String, String)>,
 }
 
-fn make_plan(d: &Value, opts: &Options) -> Result<Plan, String> {
-    let errors: Vec<&str> = d["errors"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
-    if !errors.is_empty() {
-        return Err(format!("the topology has problems:\n  - {}", errors.join("\n  - ")));
-    }
+/// `place`: the app's place in the project, whose names `all` has. It decides the ports, also with `--app`.
+fn make_plan(d: &Value, opts: &Options, place: usize, all: &[&str]) -> Result<Plan, String> {
     let env = opts.env.clone().or_else(|| d["default_env"].as_str().map(str::to_owned)).unwrap_or_else(|| "dev".to_owned());
     let e = d["environments"]
         .as_array()
@@ -46,20 +50,28 @@ fn make_plan(d: &Value, opts: &Options) -> Result<Plan, String> {
         .ok_or_else(|| format!("environment `{env}` has no local target; add `local::target()` to run it locally"))?;
     let n = opts.regions.unwrap_or_else(|| local["regions"].as_u64().unwrap_or(1) as u32).max(1);
     let port = opts.port.unwrap_or_else(|| local["port"].as_u64().unwrap_or(8700) as u16);
-    let regions = if n == 1 {
-        vec![("local".to_owned(), port)]
-    } else {
-        (0..n).map(|i| (format!("local-{}", (b'a' + i as u8) as char), port + i as u16)).collect()
+    let port_of = |place: usize, region: u32| {
+        u16::try_from(u32::from(port) + place as u32 * n + region).map_err(|_| format!("port {port} is too high for {n} region(s) of {} app(s)", all.len()))
     };
+    let mut regions = Vec::new();
+    for i in 0..n {
+        let name = if n == 1 { "local".to_owned() } else { format!("local-{}", (b'a' + i as u8) as char) };
+        regions.push((name, port_of(place, i)?));
+    }
     let mut vars: Vec<(String, String)> = e["vars"]
         .as_object()
         .map(|m| m.iter().filter_map(|(k, v)| Some((k.clone(), v.as_str()?.to_owned()))).collect())
         .unwrap_or_default();
     let origins: Vec<&str> = e["allowed_origins"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
     let callees: BTreeMap<String, rondine::calls::Callee> = serde_json::from_value(e["callees"].clone()).unwrap_or_default();
-    let addresses: BTreeMap<&String, &String> = callees.iter().filter_map(|(app, c)| Some((app, c.url.as_ref()?))).collect();
-    if !addresses.is_empty() {
-        vars.push((rondine::calls::CALLS_VAR.to_owned(), serde_json::to_string(&addresses).map_err(|e| e.to_string())?));
+    let addresses: BTreeMap<String, String> = callees.into_iter().filter_map(|(app, c)| Some((app, c.url?))).collect();
+    // each region calls the same region of the project's other apps
+    let mut calls = vec![addresses; regions.len()];
+    for called in e[PROJECT_CALLS].as_array().into_iter().flatten().filter_map(Value::as_str) {
+        let Some(at) = all.iter().position(|a| *a == called) else { continue };
+        for (i, calls) in calls.iter_mut().enumerate() {
+            calls.insert(called.to_owned(), format!("http://127.0.0.1:{}", port_of(at, i as u32)?));
+        }
     }
     if let Some(dir) = d["assets"].as_str() {
         vars.push((rondine::assets::ASSETS_DIR_VAR.to_owned(), dir.to_owned()));
@@ -84,18 +96,19 @@ fn make_plan(d: &Value, opts: &Options) -> Result<Plan, String> {
     if let Some(n) = e["encryption_keys"].as_u64().filter(|n| *n > 1) {
         vars.push((rondine::encrypted::KEYS_VAR.to_owned(), n.to_string()));
     }
-    Ok(Plan { env, regions, vars })
+    Ok(Plan { env, regions, calls, vars })
 }
 
 /// Writes the wrapper crate: the app plus exactly one adapter. Returns its directory.
 fn write_wrapper(p: &Project) -> Result<PathBuf, String> {
-    let dir = p.root.join(".rondine").join("build").join("local");
+    let dir = p.folder("build").join("local");
     let local_dep = p.rondine.dependency("rondine-local")?;
     let cargo_toml = format!(
         "# generated by `rondine start`; do not edit\n\
-         [package]\nname = \"rondine-local-wrapper\"\nversion = \"0.0.0\"\nedition = \"2021\"\npublish = false\n\n\
+         [package]\nname = \"{}\"\nversion = \"0.0.0\"\nedition = \"2021\"\npublish = false\n\n\
          [dependencies]\napp = {{ package = {:?}, path = {:?} }}\nrondine-local = {local_dep}\n\n\
          [workspace]\n",
+        p.wrapper_name("local"),
         p.app.name,
         p.app.dir.display().to_string()
     );
@@ -127,7 +140,7 @@ fn build(p: &Project, wrapper: &Path) -> Result<PathBuf, String> {
     if !status.success() {
         return Err("build failed".to_owned());
     }
-    let bin = p.target_dir.join("debug").join(format!("rondine-local-wrapper{}", std::env::consts::EXE_SUFFIX));
+    let bin = p.target_dir.join("debug").join(format!("{}{}", p.wrapper_name("local"), std::env::consts::EXE_SUFFIX));
     Ok(bin)
 }
 
@@ -135,6 +148,15 @@ fn random_token() -> String {
     let mut b = [0u8; 24];
     getrandom::getrandom(&mut b).expect("OS randomness");
     b.iter().map(|x| format!("{x:02x}")).collect()
+}
+
+/// What the lines of a region's process start with.
+fn prefix(app: Option<&str>, region: Option<&str>) -> String {
+    match (app, region) {
+        (None, None) => String::new(),
+        (Some(one), None) | (None, Some(one)) => format!("[{one}] "),
+        (Some(app), Some(region)) => format!("[{app} {region}] "),
+    }
 }
 
 fn spawn(p: &Project, bin: &Path, plan: &Plan, opts: &Options, token: &str) -> Result<Vec<Child>, String> {
@@ -150,18 +172,27 @@ fn spawn(p: &Project, bin: &Path, plan: &Plan, opts: &Options, token: &str) -> R
         let mut cmd = Command::new(bin);
         cmd.env("RONDINE_PORT", port.to_string())
             .env("RONDINE_REGION", region)
-            .env("RONDINE_DATA_DIR", p.root.join(".rondine").join("local").join(region))
+            .env("RONDINE_DATA_DIR", p.folder("local").join(region))
             .env("RONDINE_PEERS", peers.join(","))
             .env("RONDINE_REPLICATION_TOKEN", token)
             .env("RONDINE_LEADER", if i == 0 { "1" } else { "0" })
             .env("RONDINE_CHAOS", if opts.chaos { "1" } else { "0" })
-            .env("RONDINE_SECRETS_FILE", p.root.join(".rondine").join("secrets.local.json"))
+            .env("RONDINE_SECRETS_FILE", p.local_secrets())
             .envs(plan.vars.iter().map(|(k, v)| (k.as_str(), v.as_str())))
             .current_dir(&p.root)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        let mut child = cmd.spawn().map_err(|e| format!("cannot start {}: {e}", bin.display()))?;
-        let prefix = if multi { format!("[{region}] ") } else { String::new() };
+        if !plan.calls[i].is_empty() {
+            cmd.env(rondine::calls::CALLS_VAR, serde_json::to_string(&plan.calls[i]).map_err(|e| e.to_string())?);
+        }
+        let mut child = match cmd.spawn() {
+            Ok(child) => child,
+            Err(e) => {
+                stop(&mut children);
+                return Err(format!("cannot start {}: {e}", bin.display()));
+            }
+        };
+        let prefix = prefix(p.member.as_deref(), multi.then_some(region));
         if let Some(out) = child.stdout.take() {
             let prefix = prefix.clone();
             std::thread::spawn(move || BufReader::new(out).lines().map_while(Result::ok).for_each(|l| println!("{prefix}{l}")));
@@ -185,7 +216,7 @@ fn stop(children: &mut Vec<Child>) {
 }
 
 /// Modification times of the files that affect the build.
-fn snapshot(dirs: &[&Path]) -> BTreeMap<PathBuf, SystemTime> {
+fn snapshot(dirs: &[PathBuf]) -> BTreeMap<PathBuf, SystemTime> {
     fn walk(dir: &Path, out: &mut BTreeMap<PathBuf, SystemTime>) {
         let Ok(entries) = std::fs::read_dir(dir) else { return };
         for e in entries.flatten() {
@@ -209,55 +240,228 @@ fn snapshot(dirs: &[&Path]) -> BTreeMap<PathBuf, SystemTime> {
     out
 }
 
-pub fn run(p: &Project, opts: Options) -> Result<(), String> {
-    let mut plan = make_plan(&describe(p)?, &opts)?;
-    if opts.fresh {
-        let data = p.root.join(".rondine").join("local");
-        if data.exists() {
-            std::fs::remove_dir_all(&data).map_err(|e| format!("cannot delete {}: {e}", data.display()))?;
+/// An app that is built and ready to run.
+struct Ready {
+    p: Project,
+    /// Its package for an app alone, its name for one of several.
+    name: String,
+    plan: Plan,
+    bin: PathBuf,
+    /// Hash of the program.
+    hash: String,
+}
+
+/// An app that runs.
+struct Running {
+    app: Ready,
+    token: String,
+    children: Vec<Child>,
+}
+
+impl Running {
+    fn start(app: Ready, token: String, opts: &Options) -> Result<Self, String> {
+        let children = spawn(&app.p, &app.bin, &app.plan, opts, &token)?;
+        Ok(Running { app, token, children })
+    }
+
+    fn exited(&mut self) -> bool {
+        self.children.iter_mut().all(|c| matches!(c.try_wait(), Ok(Some(_))))
+    }
+}
+
+/// Plans and builds the chosen apps. Nothing that runs changes if this fails.
+fn prepare(sol: &Solution, opts: &Options) -> Result<Vec<Ready>, String> {
+    if !sol.errors.is_empty() {
+        return Err(format!("the topology has problems:\n  - {}", sol.errors.join("\n  - ")));
+    }
+    let all: Vec<&str> = sol.members.iter().map(|m| m.name.as_str()).collect();
+    let mut plans = Vec::new();
+    for i in &sol.chosen {
+        plans.push((&sol.members[*i], make_plan(&sol.members[*i].d, opts, *i, &all)?));
+    }
+    let mut out = Vec::new();
+    for (m, plan) in plans {
+        let bin = build(&m.p, &write_wrapper(&m.p)?)?;
+        let program = std::fs::read(&bin).map_err(|e| format!("cannot read {}: {e}", bin.display()))?;
+        let name = if sol.several { m.name.clone() } else { m.p.app.name.clone() };
+        out.push(Ready { p: m.p.clone(), name, plan, bin, hash: sha(&program) });
+    }
+    Ok(out)
+}
+
+/// The folders whose files matter.
+fn watched(p: &Project, sol: &Solution) -> Vec<PathBuf> {
+    if !sol.several {
+        return vec![sol.members[0].p.app.dir.clone(), p.deploy.dir.clone()];
+    }
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    for dir in sol.chosen().flat_map(|m| m.p.sources()).chain([p.deploy.dir.clone()]) {
+        if !dirs.contains(&dir) {
+            dirs.push(dir);
         }
     }
-    let wrapper = write_wrapper(p)?;
-    let bin = build(p, &wrapper)?;
-    let token = random_token();
-    let names: Vec<String> = plan.regions.iter().map(|(r, port)| format!("{r} → http://127.0.0.1:{port}")).collect();
-    println!("rondine: starting `{}` (env `{}`): {}", p.app.name, plan.env, names.join(", "));
+    dirs
+}
+
+fn addresses(plan: &Plan) -> String {
+    plan.regions.iter().map(|(r, port)| format!("{r} → http://127.0.0.1:{port}")).collect::<Vec<_>>().join(", ")
+}
+
+fn introduce(ready: &[Ready], several: bool) {
+    match ready {
+        [one] if !several => println!("rondine: starting `{}` (env `{}`): {}", one.name, one.plan.env, addresses(&one.plan)),
+        all => {
+            println!("rondine: starting {} (env `{}`)", solution::list(all.iter().map(|a| a.name.as_str())), all[0].plan.env);
+            let wide = all.iter().map(|a| a.name.len()).max().unwrap_or(0);
+            for a in all {
+                println!("  {:<wide$}  {}", a.name, addresses(&a.plan));
+            }
+        }
+    }
+}
+
+/// Puts the new builds in place of what runs. Returns what was done, to say it.
+fn replace(running: &mut Vec<Running>, ready: Vec<Ready>, several: bool, opts: &Options) -> Result<String, String> {
+    let mut did = Vec::new();
+    // first everything stops that has to, so that ports are free for others
+    let mut keep = Vec::new();
+    let mut tokens = BTreeMap::new();
+    for mut r in running.drain(..) {
+        let same = several && ready.iter().any(|n| n.name == r.app.name && n.p.member == r.app.p.member && n.hash == r.app.hash && n.plan == r.app.plan);
+        if same && !r.exited() {
+            keep.push(r);
+            continue;
+        }
+        stop(&mut r.children);
+        if !ready.iter().any(|n| n.name == r.app.name) {
+            did.push(format!("stopped `{}`", r.app.name));
+        }
+        tokens.insert(r.app.name.clone(), r.token);
+    }
+    for new in ready {
+        if let Some(at) = keep.iter().position(|k| k.app.name == new.name) {
+            running.push(keep.remove(at));
+            continue;
+        }
+        let token = tokens.remove(&new.name);
+        did.push(format!("{} `{}`", if token.is_some() { "restarted" } else { "started" }, new.name));
+        running.push(Running::start(new, token.unwrap_or_else(random_token), opts)?);
+    }
+    Ok(match (several, did.is_empty()) {
+        (false, _) => "restarted".to_owned(),
+        (true, true) => "nothing that runs has changed".to_owned(),
+        (true, false) => did.join(", "),
+    })
+}
+
+pub fn run(p: &Project, opts: Options) -> Result<(), String> {
+    let mut p = p.clone();
+    let mut sol = solution::read(&p, opts.app.as_deref())?;
+    for (app, called) in sol.unknown_calls() {
+        println!("rondine: `{app}` calls `{called}`, which isn't an app of this project; its address is missing here (see `.callee(..)`)");
+    }
+    // plan errors come before anything is deleted
+    if opts.fresh && sol.errors.is_empty() {
+        for m in sol.chosen() {
+            let data = m.p.folder("local");
+            if data.exists() {
+                std::fs::remove_dir_all(&data).map_err(|e| format!("cannot delete {}: {e}", data.display()))?;
+            }
+        }
+    }
+    let ready = prepare(&sol, &opts)?;
+    let old = p.root.join(".rondine").join("local");
+    if sol.several && ["local", "local-a"].iter().any(|r| old.join(r).exists()) {
+        println!("rondine: the data from before this project had several apps is still in {}; to go on with it, move its folders to apps/<app>/ there", old.display());
+    }
+    introduce(&ready, sol.several);
     if opts.chaos {
         println!("rondine: chaos on: duplicate and delayed deliveries, replication lag");
     }
-    let mut children = spawn(p, &bin, &plan, &opts, &token)?;
+    let mut running = Vec::new();
+    replace(&mut running, ready, sol.several, &opts)?;
     if !opts.watch {
-        for c in children.iter_mut() {
+        for c in running.iter_mut().flat_map(|r| &mut r.children) {
             let _ = c.wait();
         }
         return Ok(());
     }
 
-    println!("rondine: watching {} and {} for changes (Ctrl-C to stop)", p.app.dir.display(), p.deploy.dir.display());
-    let dirs = [p.app.dir.as_path(), p.deploy.dir.as_path()];
+    let mut dirs = watched(&p, &sol);
+    println!("rondine: watching {} for changes (Ctrl-C to stop)", dirs.iter().map(|d| d.display().to_string()).collect::<Vec<_>>().join(" and "));
     let mut seen = snapshot(&dirs);
+    let mut gone: Vec<String> = Vec::new();
     loop {
         std::thread::sleep(Duration::from_millis(700));
         let now = snapshot(&dirs);
         if now == seen {
-            if children.iter_mut().all(|c| matches!(c.try_wait(), Ok(Some(_)))) {
-                return Err("all local regions exited".to_owned());
+            let exited: Vec<String> = running.iter_mut().filter_map(|r| r.exited().then(|| r.app.name.clone())).collect();
+            if exited.len() == running.len() {
+                return Err(if sol.several { "all apps exited" } else { "all local regions exited" }.to_owned());
             }
+            for name in exited.iter().filter(|e| !gone.contains(e)) {
+                println!("rondine: `{name}` exited; the next change starts it again");
+            }
+            gone = exited;
             continue;
         }
         // let editors finish writing
         std::thread::sleep(Duration::from_millis(300));
         seen = snapshot(&dirs);
         println!("rondine: change detected, rebuilding…");
-        let next = describe(p).and_then(|d| make_plan(&d, &opts)).and_then(|pl| build(p, &wrapper).map(|b| (pl, b)));
+        // an app that is new in the deploy crate is also a new dependency there
+        let next = discover(Some(&p.deploy.name)).and_then(|p| {
+            let sol = solution::read(&p, opts.app.as_deref())?;
+            let ready = prepare(&sol, &opts)?;
+            Ok((p, sol, ready))
+        });
         match next {
-            Ok((new_plan, bin)) => {
-                stop(&mut children);
-                plan = new_plan;
-                children = spawn(p, &bin, &plan, &opts, &token)?;
-                println!("rondine: restarted");
+            Ok((new_p, new_sol, ready)) => {
+                let did = replace(&mut running, ready, new_sol.several, &opts)?;
+                (p, sol) = (new_p, new_sol);
+                let now = watched(&p, &sol);
+                if now != dirs {
+                    dirs = now;
+                    seen = snapshot(&dirs);
+                }
+                println!("rondine: {did}");
             }
             Err(e) => println!("rondine: {e}; still running the previous build"),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn opts() -> Options {
+        Options { app: None, env: None, regions: None, port: None, chaos: false, watch: false, fresh: false, payloads: false }
+    }
+
+    fn described(regions: u32) -> Value {
+        json!({ "default_env": "dev", "environments": [{
+            "name": "dev", "vars": { "A": "1" }, "callees": { "mail": { "url": "https://mail.acme.com" } }, "project_calls": ["billing"],
+            "targets": [{ "provider": "local", "name": "local", "regions": regions, "port": 8700 }],
+        }] })
+    }
+
+    #[test]
+    fn every_app_has_its_ports_and_calls_the_same_region() {
+        let all = ["shop", "billing"];
+        let shop = make_plan(&described(2), &opts(), 0, &all).unwrap();
+        let billing = make_plan(&described(2), &opts(), 1, &all).unwrap();
+        let ports = |p: &Plan| p.regions.iter().map(|(r, port)| format!("{r}:{port}")).collect::<Vec<_>>();
+        assert_eq!((ports(&shop), ports(&billing)), (vec!["local-a:8700".into(), "local-b:8701".into()], vec!["local-a:8702".into(), "local-b:8703".into()]));
+        assert_eq!((shop.calls[0]["billing"].as_str(), shop.calls[1]["billing"].as_str()), ("http://127.0.0.1:8702", "http://127.0.0.1:8703"));
+        assert_eq!(shop.calls[1]["mail"], "https://mail.acme.com");
+        assert!(make_plan(&described(2), &Options { port: Some(65534), ..opts() }, 1, &all).unwrap_err().contains("too high"));
+    }
+
+    #[test]
+    fn lines_say_which_app_they_are_from() {
+        let all = [prefix(None, None), prefix(None, Some("local-a")), prefix(Some("shop"), None), prefix(Some("shop"), Some("local-a"))];
+        assert_eq!(all, ["", "[local-a] ", "[shop] ", "[shop local-a] "]);
     }
 }
