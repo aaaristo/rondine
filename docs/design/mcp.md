@@ -274,6 +274,12 @@ Some front ends of clouds rename `WWW-Authenticate`. Clients then look at the we
 
 The host in a request can be forged, but the answer only goes to the one who sent it, and isn't cached (`no-store`).
 
+**Entra ID** compares the `resource` that MCP clients send with its own list, and answers `AADSTS9010010` if the server's address isn't one of
+the "Application ID URIs" of the registration. With the address there, next to `api://<client ID>`, clients get a token with the usual
+audience, and the app needs no other setting. Clients can't register themselves there, so they need the client ID of a registration. Its
+metadata doesn't mention PKCE, for which the specification tells clients to stop. Claude Code goes on: on 2027-01-01 it signed in to an app
+on Google Cloud and on AWS and called its tools there.
+
 **How clients register** at the sign-in service is its job: in advance, with a Client ID Metadata Document, or dynamically. Rondine doesn't
 do it, and isn't an authorization server.
 
