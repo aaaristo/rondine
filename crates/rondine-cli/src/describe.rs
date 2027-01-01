@@ -95,8 +95,9 @@ pub fn run(p: &Project, json: bool) -> Result<(), String> {
         if let (Some(issuer), Some(audience)) = (e["sign_in"]["issuer"].as_str(), e["sign_in"]["audience"].as_str()) {
             println!("    sign-in: {issuer} for `{audience}`");
         }
-        if let Some(apps) = e["sign_in"]["exchange"]["apps"].as_object() {
-            let apps: Vec<String> = apps.iter().map(|(name, t)| format!("{name} (`{}`)", t["audience"].as_str().unwrap_or_default())).collect();
+        let targets = ["apps", "mcp"].map(|k| e["sign_in"]["exchange"][k].as_object()).into_iter().flatten().flatten();
+        let apps: Vec<String> = targets.map(|(name, t)| format!("{name} (`{}`)", t["audience"].as_str().unwrap_or_default())).collect();
+        if !apps.is_empty() {
             println!("    calls on behalf of users: {}", apps.join(", "));
         }
         if let Some(l) = e["leader"].as_array().filter(|l| !l.is_empty()) {

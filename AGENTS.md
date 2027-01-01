@@ -401,7 +401,10 @@ with `.mcp([GITHUB])`, all in one call. `ctx.mcp(GITHUB).call("get_issue", json!
 - For servers that users add, with the address and the key in a table: `AddedServer::new(&owner, &name, &url).key(&encrypted)`, where
   `owner` is whose server it is and `encrypted` an `Encrypted<String>`. It goes wherever a constant does; register `.mcp([])` if there
   are no constants. Call `.check()` when somebody enters one. Never build such a server with `ctx.fetch`.
-- Only servers over HTTP, and only with a key. There is no sign-in for each user yet.
+- For a user: `ctx.mcp(CRM).on_behalf_of(&user).call(..)`, or `Server::from(CRM).on_behalf_of(&user)` in a toolbox. Only if the server
+  trusts the app's own sign-in service, and the caller's `oidc(..).exchange(..)` has `.mcp("crm", "crm-api")`: ask for the audience. Not
+  for an `AddedServer`. Never send a user's token or ID yourself.
+- Only servers over HTTP. There is no OAuth sign-in for each user of other servers yet.
 In tests: `LocalRuntime::builder(app).secret("GITHUB_TOKEN", "x").fetch_handler(..)` plays the server.
 
 **Email:** use the crate `rondine-email` (`use rondine_email::prelude::*;`), never an SMTP library or a provider's API.

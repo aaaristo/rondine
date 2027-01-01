@@ -156,10 +156,10 @@ impl User {
     pub fn claims(&self) -> &Map<String, Value> {
         &self.claims
     }
-    /// A token of this user for the app `name`.
-    pub(crate) async fn token_for(&self, ctx: &Ctx, name: &str) -> Result<String> {
+    /// A token of this user for another app or an MCP server.
+    pub(crate) async fn token_for(&self, ctx: &Ctx, to: crate::exchange::To<'_>, again: bool) -> Result<String> {
         let s = self.session.as_ref().ok_or_else(|| Error::internal("this user didn't come with a token"))?;
-        crate::exchange::token_for(&s.sign_in, ctx, &s.token, name).await
+        crate::exchange::token_for(&s.sign_in, ctx, &s.token, to, again).await
     }
 }
 

@@ -35,10 +35,11 @@ pub(crate) const APP_HEADER: &str = "rondine-local-app";
 /// How long that is valid, in seconds.
 const CALL_LIFETIME: i64 = 60;
 
-/// `calls` are the apps it may call on behalf of a user, with what they are named there.
-pub(crate) fn config(app: &str, calls: impl IntoIterator<Item = (String, String)>) -> Config {
+/// `calls` are the apps it may call on behalf of a user, with what they are named there, and `mcp` the MCP servers.
+pub(crate) fn config(app: &str, calls: impl IntoIterator<Item = (String, String)>, mcp: &[&str]) -> Config {
     let apps = calls.into_iter().map(|(name, audience)| (name, Target { audience, scopes: Vec::new() })).collect::<std::collections::BTreeMap<_, _>>();
-    let exchange = (!apps.is_empty()).then(|| Exchange { way: Way::TokenExchange, client_id: app.to_owned(), client_secret: SECRET.0.to_owned(), apps });
+    let mcp: std::collections::BTreeMap<_, _> = mcp.iter().map(|n| ((*n).to_owned(), Target { audience: (*n).to_owned(), scopes: Vec::new() })).collect();
+    let exchange = (!apps.is_empty() || !mcp.is_empty()).then(|| Exchange { way: Way::TokenExchange, client_id: app.to_owned(), client_secret: SECRET.0.to_owned(), apps, mcp });
     Config { issuer: ISSUER.to_owned(), audience: app.to_owned(), exchange }
 }
 
@@ -113,6 +114,8 @@ fn exchange(req: &FetchRequest, now: Timestamp) -> Result<Value, (StatusCode, &'
     let mut same = claims.clone();
     same.insert("aud".to_owned(), audience.into());
     same.insert("azp".to_owned(), client.into());
+    // a new one, as from a real service
+    same.remove("iat");
     Ok(json!({ "access_token": token(audience, now, id, same), "issued_token_type": "urn:ietf:params:oauth:token-type:access_token", "token_type": "Bearer", "expires_in": left }))
 }
 

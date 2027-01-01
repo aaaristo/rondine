@@ -31,6 +31,8 @@ pub struct Manifest {
     pub models: Vec<crate::hosted::ModelInfo>,
     /// What it sends emails with.
     pub emails: Vec<crate::email::EmailInfo>,
+    /// The MCP servers it uses, without those that are added while it runs.
+    pub mcp: Vec<&'static str>,
 }
 
 /// A configuration variable the app reads with `ctx.var(..)`.
@@ -132,6 +134,7 @@ impl App {
             calls: self.calls.clone(),
             models: self.models.clone(),
             emails: self.emails.clone(),
+            mcp: self.mcp.clone(),
         }
     }
 }

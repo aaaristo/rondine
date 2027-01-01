@@ -1116,7 +1116,8 @@ let (answer, turns) = ask.run(10, |call| tools.run(call)).await?;
 ```
 
 - It is a client for servers with an HTTP address, in the current version of MCP and the older ones. The app signs in with its own
-  key; access for each user is [designed](docs/design/mcp.md#access-per-user), but not built.
+  key, or [for a user](#mcp-for-a-user) if the server trusts the same sign-in service. Access for each user of other servers is
+  [designed](docs/design/mcp.md#access-per-user), but not built.
 - The list of tools is kept in a table, for as long as the server allows. `ctx.mcp(GITHUB).refresh()` asks again.
 - If your customers bring their own servers, the address and the key are data:
   `ctx.mcp(AddedServer::new(&c.customer, &c.name, &c.url).key(&c.key))`, with the key in an
@@ -1128,6 +1129,19 @@ let (answer, turns) = ask.run(10, |call| tools.run(call)).await?;
   instructions for the model. Give a model only the tools it needs with `keep`, and ask a person before a tool changes
   something: `tools.wanted(&call)` says which one a call is for.
 - A call is never repeated on its own, because only you know whether that is safe.
+
+### MCP for a user
+
+If a server trusts the same sign-in service as your app, it can know for which user you call it:
+
+```rust
+ctx.mcp(CRM).on_behalf_of(&user).call("find_contact", json!({ "name": "Ada" })).await?;
+let tools = ctx.toolbox([Server::from(CRM).on_behalf_of(&user)]).await?;
+```
+
+It works as it does [between apps](#on-behalf-of-a-user). Say in the deploy crate which audience the server has:
+`.exchange(token_exchange("helper", "HELPER_CLIENT_SECRET").mcp("crm", "crm-api"))`. The server then gets a token that is only for it,
+instead of your key. Each user has a list of tools of their own. A server that a customer added never gets such a token.
 
 ## Email
 

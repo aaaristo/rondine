@@ -52,6 +52,9 @@ pub struct Exchange {
     pub client_secret: String,
     /// What to ask for, by the name of the called app.
     pub apps: BTreeMap<String, Target>,
+    /// The same for MCP servers.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub mcp: BTreeMap<String, Target>,
 }
 
 /// What the token for one app has to be for.
@@ -76,6 +79,17 @@ impl Exchange {
         self.apps.entry(name.to_owned()).or_default().scopes = scopes.iter().map(|s| (*s).to_owned()).collect();
         self
     }
+    /// The same as [`Exchange::app`] for an MCP server of the crate `rondine-mcp`, by its name there. The server has to trust the
+    /// same sign-in service.
+    pub fn mcp(mut self, name: &str, audience: &str) -> Self {
+        self.mcp.entry(name.to_owned()).or_default().audience = audience.to_owned();
+        self
+    }
+    /// The same as [`Exchange::scopes`] for an MCP server.
+    pub fn mcp_scopes(mut self, name: &str, scopes: &[&str]) -> Self {
+        self.mcp.entry(name.to_owned()).or_default().scopes = scopes.iter().map(|s| (*s).to_owned()).collect();
+        self
+    }
     /// What is wrong with it.
     pub fn problems(&self) -> Vec<String> {
         let mut out = Vec::new();
@@ -85,15 +99,15 @@ impl Exchange {
         if let Err(e) = crate::names::validate_config_name("secret", &self.client_secret) {
             out.push(format!("the exchange needs the name of a secret: {e}"));
         }
-        if self.apps.is_empty() {
-            out.push("the exchange is for no app: add `.app(\"billing\", \"billing-api\")`".to_owned());
+        if self.apps.is_empty() && self.mcp.is_empty() {
+            out.push("the exchange is for no app and no MCP server: add `.app(\"billing\", \"billing-api\")`".to_owned());
         }
-        for (name, t) in &self.apps {
+        for (kind, name, t) in self.apps.iter().map(|(n, t)| ("app", n, t)).chain(self.mcp.iter().map(|(n, t)| ("MCP server", n, t))) {
             if t.audience.trim().is_empty() || t.audience.contains(char::is_whitespace) {
-                out.push(format!("the exchange for the app `{name}` has no valid audience"));
+                out.push(format!("the exchange for the {kind} `{name}` has no valid audience"));
             }
             if t.scopes.iter().any(|s| s.is_empty() || s.contains(char::is_whitespace)) {
-                out.push(format!("a scope for the app `{name}` is empty or has spaces"));
+                out.push(format!("a scope for the {kind} `{name}` is empty or has spaces"));
             }
         }
         out
@@ -133,20 +147,36 @@ fn id_of(token: &str, exchange: &Exchange, target: &Target) -> [u8; 32] {
     all.finalize().into()
 }
 
-/// A token for the app `name`, for the user with `token`.
-pub(crate) async fn token_for(sign_in: &SignIn, ctx: &Ctx, token: &str, name: &str) -> Result<String> {
+/// For whom a token is.
+#[derive(Clone, Copy)]
+pub(crate) enum To<'a> {
+    App(&'a str),
+    Mcp(&'a str),
+}
+
+/// A token of this user for the MCP server `name`. With `again`, not one that was kept. Only for `rondine-mcp`.
+#[doc(hidden)]
+pub async fn token_for_mcp(ctx: &Ctx, user: &crate::User, name: &str, again: bool) -> Result<String> {
+    user.token_for(ctx, To::Mcp(name), again).await
+}
+
+/// A token for another app or a server, for the user with `token`.
+pub(crate) async fn token_for(sign_in: &SignIn, ctx: &Ctx, token: &str, to: To<'_>, again: bool) -> Result<String> {
+    let (To::App(name) | To::Mcp(name)) = to;
     let config = crate::sign_in::config(ctx)?;
     let missing = || {
-        Error::internal(format!("the environment doesn't say how to call the app `{name}` on behalf of a user: add `.exchange(..)` with `.app(\"{name}\", ..)` to its `oidc(..)`"))
+        let (what, method) = if matches!(to, To::App(_)) { ("app", "app") } else { ("MCP server", "mcp") };
+        Error::internal(format!("the environment doesn't say how to call the {what} `{name}` on behalf of a user: add `.exchange(..)` with `.{method}(\"{name}\", ..)` to its `oidc(..)`"))
     };
     let exchange = config.exchange.as_ref().ok_or_else(missing)?;
-    let target = exchange.apps.get(name).ok_or_else(missing)?;
+    let targets = if matches!(to, To::App(_)) { &exchange.apps } else { &exchange.mcp };
+    let target = targets.get(name).ok_or_else(missing)?;
     let now = ctx.now();
     if claims_of(token).and_then(|c| seconds(&c["exp"])).is_none_or(|exp| now >= exp) {
-        return Err(Error::precondition_failed("the user's token has expired, so there is none for another app; the user has to sign in again"));
+        return Err(Error::precondition_failed("the user's token has expired, so there is none for others; the user has to sign in again"));
     }
     let id = id_of(token, exchange, target);
-    if let Some(kept) = sign_in.kept().get(&id, now) {
+    if let Some(kept) = sign_in.kept().get(&id, now).filter(|_| !again) {
         return Ok(kept);
     }
     let url = sign_in.token_endpoint().ok_or_else(|| Error::internal("the sign-in service has no `token_endpoint`, so it can't exchange tokens"))?;
@@ -192,7 +222,7 @@ pub(crate) async fn token_for(sign_in: &SignIn, ctx: &Ctx, token: &str, name: &s
         false => Error::internal("the request to exchange a token failed"),
     })?;
     let (new, until) = exchanged(&res, token, &config.audience, exchange.way, target, ctx.now()).inspect_err(|e| {
-        crate::warn!(ctx, "no token for a call on behalf of a user", app = name, error = e.message());
+        crate::warn!(ctx, "no token for a call on behalf of a user", to = name, error = e.message());
     })?;
     if let Some(until) = until {
         sign_in.kept().put(id, new.clone(), until - RENEW_BEFORE, ctx.now());
@@ -249,7 +279,7 @@ fn refused(way: Way, status: StatusCode, code: &str) -> Error {
         "invalid_grant" | "invalid_token" | "interaction_required" | "login_required" | "consent_required" => Error::precondition_failed(format!("{what}; the user has to sign in again")),
         // RFC 8693 has this code for a token that is no longer valid, such as after signing out. Keycloak also uses it for a wrong setup
         "invalid_request" if way == Way::TokenExchange => {
-            Error::precondition_failed(format!("{what}; the user has to sign in again, or this app's client there may not get tokens for the other app"))
+            Error::precondition_failed(format!("{what}; the user has to sign in again, or this app's client there may not get tokens for that audience"))
         }
         _ => Error::internal(what),
     }

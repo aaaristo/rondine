@@ -42,6 +42,7 @@ pub struct App {
     calls: Vec<&'static str>,
     models: Vec<crate::hosted::ModelInfo>,
     emails: Vec<crate::email::EmailInfo>,
+    mcp: Vec<&'static str>,
     assets: crate::assets::Assets,
     sensitive: Vec<&'static str>,
     pub(crate) operations: Vec<(&'static str, crate::operate::Handler)>,
@@ -68,6 +69,7 @@ impl App {
             calls: Vec::new(),
             models: Vec::new(),
             emails: Vec::new(),
+            mcp: Vec::new(),
             assets: Default::default(),
             sensitive: Vec::new(),
             operations: Vec::new(),
@@ -232,6 +234,13 @@ impl App {
     #[doc(hidden)]
     pub fn email_info(mut self, email: crate::email::EmailInfo) -> Self {
         self.emails.push(email);
+        self
+    }
+
+    /// Notes the name of an MCP server that the app uses. `rondine-mcp` does this for apps.
+    #[doc(hidden)]
+    pub fn mcp_info(mut self, server: &'static str) -> Self {
+        self.mcp.push(server);
         self
     }
 

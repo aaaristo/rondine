@@ -55,6 +55,7 @@ pub(crate) fn lowest(platform: &dyn Platform) -> Level {
 }
 
 /// What must not be in a log.
+#[derive(Clone)]
 pub(crate) struct Hide {
     names: Vec<String>,
     secrets: Vec<String>,
@@ -80,6 +81,18 @@ impl Hide {
         // a secret that contains another one first
         secrets.sort_by_key(|s| std::cmp::Reverse(s.len()));
         Hide { names: names.iter().map(|n| plain(n)).collect(), secrets }
+    }
+
+    /// The same, and without the credentials in the headers of this request: an answer may repeat them, and a user's token or a
+    /// key from a table is no secret that the app declared.
+    fn with_credentials(&self, headers: &HeaderMap) -> Self {
+        let mut all = self.secrets.clone();
+        for v in headers.iter().filter(|(k, _)| self.name(k.as_str())).filter_map(|(_, v)| v.to_str().ok()) {
+            // `Bearer <token>`; a very short one would only damage the log
+            all.extend(v.split([' ', ';', ',']).filter(|part| part.len() >= 12).map(str::to_owned));
+        }
+        all.sort_by_key(|s| std::cmp::Reverse(s.len()));
+        Hide { names: self.names.clone(), secrets: all }
     }
 
     fn name(&self, name: &str) -> bool {
@@ -296,7 +309,7 @@ impl Watch {
     }
 
     pub(crate) fn received(&self, req: &Request, res: &RawResponse) {
-        let Some(h) = self.hide.as_deref() else { return };
+        let Some(h) = &self.hide.as_deref().map(|h| h.with_credentials(&req.headers)) else { return };
         let body = match &res.body {
             Body::Full(b) => h.body(b, res.headers.get("content-type").and_then(|v| v.to_str().ok())),
             Body::Stream(_) => "(stream)".into(),
@@ -392,8 +405,8 @@ fn fetched(w: &Watch, line: Line, req: &FetchRequest, done: &Result<FetchRespons
         if !line.fields.contains_key("bytes") {
             line = line.field("bytes", &res.body.len());
         }
-        line = w.contents(line, "answer_headers", |h| h.headers(&res.headers));
-        line = w.contents(line, "answer", |h| h.body(&res.body, kind(&res.headers).as_deref()));
+        line = w.contents(line, "answer_headers", |h| h.with_credentials(&req.headers).headers(&res.headers));
+        line = w.contents(line, "answer", |h| h.with_credentials(&req.headers).body(&res.body, kind(&res.headers).as_deref()));
     }
     w.end(line, done);
 }
@@ -773,6 +786,16 @@ mod tests {
                 "body": "{\"ok\":1,\"pin\":\"(hidden)\"}",
             })
         );
+    }
+
+    #[test]
+    fn an_answer_may_repeat_credentials() {
+        let mut m = HeaderMap::new();
+        for (k, v) in [("authorization", "Bearer eyJhbGci.a.token"), ("x-api-key", "key-from-a-table"), ("accept", "application/json")] {
+            m.insert(k, v.parse().unwrap());
+        }
+        let v = json!({ "a": "you sent eyJhbGci.a.token", "b": "key-from-a-table", "c": "Bearer application/json s3cr3t/+x" });
+        assert_eq!(hide().with_credentials(&m).value(v), json!({ "a": "you sent (hidden)", "b": HIDDEN, "c": "Bearer application/json (hidden)" }));
     }
 
     #[test]

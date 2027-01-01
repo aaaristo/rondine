@@ -82,7 +82,7 @@ impl Keycloak {
 
     fn orders(&self, client: &str, secret: &str, called: &[(&str, &LocalRuntime)]) -> LocalBuilder {
         let exchange = Exchange { client_id: client.into(), client_secret: "CLIENT_SECRET".into(), ..Default::default() };
-        let exchange = ["billing", "payroll"].into_iter().fold(exchange, |x, name| x.app(name, name));
+        let exchange = ["billing", "payroll"].into_iter().fold(exchange, |x, name| x.app(name, name).mcp(name, name));
         let app = called.iter().fold(App::new("orders").endpoints(endpoints![via]), |a, (name, _)| a.calls(match *name { "billing" => "billing", _ => "payroll" }));
         let b = LocalRuntime::builder(app).in_memory().var(SIGN_IN_VAR, serde_json::to_string(&self.config(client).exchange(exchange)).unwrap()).secret("CLIENT_SECRET", secret);
         called.iter().fold(b, |b, (name, rt)| b.called_app(*name, (*rt).clone()))
@@ -135,6 +135,19 @@ async fn keycloak() {
         assert!(!e.to_string().contains("eyJ") && !e.to_string().contains("-pw"), "{e}");
         (e.kind(), e.message().to_owned())
     };
+    // the same for an MCP server: the crate `rondine-mcp` gets its tokens this way
+    let user = user_of(&orders, &ada).await;
+    let mut for_mcp = Vec::new();
+    for again in [false, false, true] {
+        // Keycloak's tokens count seconds
+        tokio::time::sleep(Duration::from_millis(if again { 1100 } else { 0 })).await;
+        for_mcp.push(rondine::exchange::token_for_mcp(orders.ctx(), &user, "billing", again).await.unwrap());
+    }
+    assert!(for_mcp[0] == for_mcp[1] && for_mcp[1] != for_mcp[2], "kept, and then a new one");
+    assert_eq!(ask(&billing, "/who", &json!({ "access_token": for_mcp[2] })).await.0, 200);
+    let e = rondine::exchange::token_for_mcp(orders.ctx(), &user, "payroll", false).await.unwrap_err();
+    assert!(e.kind() == ErrorKind::PreconditionFailed && !e.to_string().contains("eyJ"), "{e}");
+
     // an app that Keycloak gives orders no tokens for
     // Keycloak has the same code for this as for a token that isn't valid any more
     let (kind, why) = refused(orders.clone(), "payroll", ada.clone()).await;
