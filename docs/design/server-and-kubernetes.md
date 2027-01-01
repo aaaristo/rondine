@@ -2,19 +2,24 @@
 
 **Status:** proposal, 2026-12-30. Nothing here is built. The `server::`, `k8s::` and storage APIs are
 sketches. Statements about the code refer to commit `96c259c`, except those about long jobs and fan-out. Knative
-and many apps per cluster were added on 2026-12-31.
+and many apps per cluster were added on 2026-12-31. On 2027-01-01, `k8s` moved
+before `server`, and has to work without outside services.
 
 ## Summary
 
 Rondine should gain two targets that work on almost any provider, including European ones such as
 Infomaniak:
 
+- **`k8s`**: many apps on one cluster that survives losing an availability zone (AZ). [Knative](https://knative.dev)
+  runs the apps and stops idle ones. They share one replicated Postgres and an object storage, the provider's or one in the cluster.
 - **`server`**: one machine, for the lowest cost. The local runtime, made safe to put online: one process,
   SQLite, and continuous backup to S3.
-- **`k8s`**: many apps on one cluster that survives losing an availability zone (AZ). [Knative](https://knative.dev)
-  runs the apps and stops idle ones. They share one replicated Postgres and the provider's object storage.
 
-Build `server` first. It is smaller, and `k8s` reuses its S3 storage and graceful shutdown.
+**Why:** an app should always have somewhere to run, also where no cloud is allowed or wanted. `k8s` is serverless on your own
+cluster: apps sleep when nobody uses them, and start again when there is work. The cluster itself keeps running, and somebody has
+to look after it.
+
+Build `k8s` first, because it serves that purpose best. `server` follows and reuses its storage and graceful shutdown.
 
 Neither needs Firecracker, because both run the owner's own code. See [Sandboxes](#firecracker-and-sandboxes).
 
@@ -27,6 +32,7 @@ Goals:
 - There is still no state file: names and labels in the target are the state.
 - On `k8s`, losing one AZ loses no acknowledged document write or queued message.
 - On `k8s`, an app that nobody uses has no pods, and still wakes for requests, messages and schedules.
+- On `k8s`, everything can run [without any outside service](#without-outside-services), for example in your own data centre.
 
 Limits:
 
@@ -59,7 +65,7 @@ your own hardware has nothing until you install it. So storage is a setting of t
 ```rust
 k8s::target("ik").storage(s3("https://…").region("…"))   // the default
 k8s::target("aks").storage(azure_blob("account"))
-k8s::target("onprem").storage(in_cluster())               // Ceph or similar; only when someone needs it
+k8s::target("onprem").storage(in_cluster())               // for your own hardware
 ```
 
 **`rondine-s3`** is a new crate, extracted from `rondine-aws/src/blobs.rs`. That module is private and tied to the
@@ -83,6 +89,22 @@ for requests.
 Polling compares listings with a table of keys and etags already seen, and puts new files into the `app-uploads`
 queue. It is slower than events, and its cost grows with the number of files. On `k8s`, every poll wakes the app, so
 `preview` says so when an app would hardly ever sleep.
+
+**`in_cluster()` is part of the first version,** because a cluster in your own data centre often has no object storage.
+`rondine cluster up` then installs one, and the apps use it like any other through `rondine-s3`. Candidates, to be compared with the table
+above and by losing a node:
+
+| | Licence | Known so far |
+|---|---|---|
+| [SeaweedFS](https://github.com/seaweedfs/seaweedfs) | Apache-2.0 | Has a Helm chart |
+| [RustFS](https://github.com/rustfs/rustfs) | Apache-2.0 | Lists versioning and events as available |
+| [Ceph](https://github.com/rook/rook), with Rook | Apache-2.0 for Rook | The most to operate; a good choice where it runs already |
+
+[MinIO](https://github.com/minio/minio) is no longer maintained. [Garage](https://garagehq.deuxfleurs.fr/documentation/reference-manual/s3-compatibility/)
+has no versioning, so `.backups()` wouldn't work.
+
+Presigned links have to work from a browser, so this storage needs an address outside the cluster too. Its data
+and Postgres's backups must not be lost together: in production, `preview` asks for a second place for backups.
 
 ### Graceful shutdown
 
@@ -469,6 +491,24 @@ only of this one. Backups can go to S3, Azure Blob or Google Cloud Storage.
 - `topology.kubernetes.io/zone` labels on nodes, for more than one AZ
 - file storage, as above
 
+### Without outside services
+
+Some rules don't allow a cloud, or any connection to the outside. This is what an app then uses:
+
+| Rondine | In your own cluster | State |
+|---|---|---|
+| Files | [`in_cluster()`](#file-storage) | To build |
+| Sign-in | Any OpenID Connect service, such as Keycloak | Works today |
+| Language models | `openai:<model>@https://…` with a server of your own that offers OpenAI's API | Should work today; to test and document |
+| Email | Your own mail server by SMTP, with a new provider `smtp` in `rondine-email` | To build. Amazon SES and Cloudflare are the only ones today |
+| Images | Your own registry. `rondine cluster up` has to take the shared parts from there too | To build |
+| Certificates | Your own authority | To build |
+| Logs and metrics | Your own OpenTelemetry collector | To test |
+
+SMTP is only for `k8s`, `server` and local use. The clouds keep their own ways to send.
+
+The last test of the first version runs in a cluster that can't reach the internet.
+
 ## Infomaniak
 
 None of this is confirmed by Infomaniak. It comes from excerpts of third-party pages, which should be read in full
@@ -507,23 +547,26 @@ files, first from `server` to `k8s`. Encrypted fields only stay readable if the 
 
 | Step | Done when |
 |---|---|
-| 1. Fix the local runtime: attempts, schedules, growth, purging, partitions | Conformance passes, and each fix has a test |
+| 1. Fix the local runtime: attempts, schedules, growth, purging, partitions | Done in 0.0.12 |
 | 2. Graceful shutdown | A deploy under load fails no request within the time limit |
 | 3. `rondine-s3` | The conformance checks for files pass on AWS and two other providers |
-| 4. `server` target | `up`, `preview`, `down` work, and a lost machine is recovered from S3 |
-| 5. Postgres documents, changes, queues | Conformance passes, and concurrent writers see changes in order |
-| 6. Shared parts: `rondine cluster up`, with Knative and Postgres | It works on a new cluster and on one that has Knative, and can be repeated |
+| 4. Postgres documents, changes, queues | Conformance passes, and concurrent writers see changes in order |
+| 5. Shared parts: `rondine cluster up`, with Knative and Postgres | It works on a new cluster and on one that has Knative, and can be repeated |
+| 6. Files in the cluster | The conformance checks for files pass, and losing a node loses no file |
 | 7. `k8s` target | `up`, `preview`, `down` work on a real cluster, and two apps can't read each other's data |
 | 8. Settings | Every option appears in `preview`, can be removed again, and a patch can't take over what Rondine owns |
 | 9. Dispatcher and sleeping | A sleeping app wakes for a request, a delayed message and a schedule. Killing the dispatcher loses nothing |
-| 10. Calls and long jobs, on both targets | One app calls another private one, others are refused, and a job survives a deploy of its app |
-| 11. Restore of one app | Its data goes back, and the other apps notice nothing |
-| 12. Loss of an AZ | One AZ is cut off under load: no acknowledged write lost, no change out of order |
+| 10. Calls and long jobs | One app calls another private one, others are refused, and a job survives a deploy of its app |
+| 11. Without outside services: SMTP, own registry and certificates | An app with files, sign-in, a model and email works in a cluster that can't reach the internet |
+| 12. Restore of one app | Its data goes back, and the other apps notice nothing |
+| 13. Loss of an AZ | One AZ is cut off under load: no acknowledged write lost, no change out of order |
+| 14. `server` target, with calls and long jobs | `up`, `preview`, `down` work, and a lost machine is recovered from S3 |
 
-Steps 1 and 2 are useful on their own. Step 5 carries the most risk, and needs only a plain Postgres.
+Step 2 is useful on its own. Step 4 carries the most risk, and needs only a plain Postgres.
 
 ## Open questions
 
+- Which storage does `in_cluster()` install?
 - Should `server` and `k8s` share the Postgres adapter, with SQLite only for local use? This design says no, because
   SQLite needs no second service and Litestream makes backup simple.
 - Should a whole cluster also be able to use an existing Postgres, not only a single app? Managed

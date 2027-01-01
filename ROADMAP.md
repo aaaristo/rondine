@@ -68,12 +68,15 @@ Your own domain and certificate for an app, using what each cloud offers, with C
 another cloud as an option. The code is there; [tests on real accounts](docs/design/custom-domains.md#to-test-on-a-real-account)
 and [a decision about production on Google Cloud](docs/design/custom-domains.md#open-google-cloud-in-production) are not.
 
-## 7. Your own server or Kubernetes
+## 7. Kubernetes or your own server
 
-Two new targets for almost any provider, with the same app code. First a single server, for the lowest cost, with
-continuous backup. Then a Kubernetes cluster that keeps running when one availability zone fails.
+Serverless on your own cluster, with the same app code: for almost any provider, or your own data centre if rules
+require it. Apps sleep when nobody uses them and start again when there is work, with [Knative](https://knative.dev). Everything can
+run without an outside service: documents, queues, files, sign-in, language models and email.
 
-Unlike the other targets, these aren't serverless: the machines cost money while idle, and you look after them.
+After that, a single server, for the lowest cost, with continuous backup.
+
+Unlike on the clouds, the machines themselves cost money while idle, and you look after them.
 The [design](docs/design/server-and-kubernetes.md) has the details.
 
 ## 8. Easier to start with

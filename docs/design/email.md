@@ -95,6 +95,9 @@ sends, and the app's code never names a provider:
 | Cloudflare | Cloudflare, by the binding | The app's binding |
 | Azure, Google Cloud, servers and Kubernetes | Cloudflare, by its [REST API](https://developers.cloudflare.com/email-service/api/send-emails/rest-api/) | An API token, in the secret `EMAIL_KEY` |
 
+Planned for servers and Kubernetes: your own mail server by SMTP, see
+[without outside services](server-and-kubernetes.md#without-outside-services).
+
 There is nothing else to choose, and the crate has no SDK of anybody. Postmark and Resend were built first and removed again: with
 Cloudflare for every cloud without its own service, they were two more companies without a need. The price is that an app outside AWS
 whose domain can't use Cloudflare's DNS can't send with this crate.
