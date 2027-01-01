@@ -11,7 +11,7 @@ const API_COGNITIVE: &str = "2024-10-01";
 /// `(resource, deployment)`
 fn chosen<'a>(t: &'a TargetSpec, m: &'a ManifestSpec) -> Vec<(&'a str, &'a str)> {
     let setting = |var: &str| t.vars.get(var).or(m.vars.iter().find(|v| v.name == var).and_then(|v| v.default.as_ref()));
-    let hosted = m.models.iter().filter_map(|model| rondine::hosted::parse(setting(&model.var)?));
+    let hosted = m.models.iter().filter_map(|model| setting(&model.var)).flat_map(|s| rondine::hosted::chosen(s));
     hosted.filter(|h| h.service == "foundry").filter_map(|h| h.model.split_once('/')).collect()
 }
 

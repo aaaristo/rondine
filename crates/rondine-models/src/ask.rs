@@ -1,6 +1,6 @@
-use crate::provider::{self, Setting};
+use crate::provider;
 use crate::turn::{Part, Role, ToolCall, Turn};
-use crate::{File, Model};
+use crate::{AnyModel, File};
 use futures::stream::BoxStream;
 use futures::StreamExt;
 use rondine::limits::MAX_FETCH_TIMEOUT;
@@ -37,7 +37,7 @@ impl Effort {
 #[derive(Clone)]
 pub struct Ask {
     pub(crate) ctx: Ctx,
-    pub(crate) model: Model,
+    pub(crate) model: AnyModel,
     pub(crate) system: Option<String>,
     pub(crate) turns: Vec<Turn>,
     pub(crate) tools: Vec<rondine::Tool>,
@@ -49,7 +49,7 @@ pub struct Ask {
 }
 
 impl Ask {
-    pub(crate) fn new(ctx: Ctx, model: Model) -> Self {
+    pub(crate) fn new(ctx: Ctx, model: AnyModel) -> Self {
         let pause = Duration::from_secs(120).min(MAX_FETCH_TIMEOUT);
         Ask { ctx, model, system: None, turns: Vec::new(), tools: Vec::new(), schema: None, effort: None, max_tokens: None, options: Vec::new(), pause }
     }
@@ -264,11 +264,4 @@ impl std::fmt::Debug for Ask {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Ask").field("model", &self.model).field("turns", &self.turns.len()).finish_non_exhaustive()
     }
-}
-
-/// The setting of `model` in this environment.
-pub(crate) fn setting(ctx: &Ctx, model: Model) -> Result<Setting> {
-    let var = model.var();
-    let text = ctx.var(&var).ok_or_else(|| Error::internal(format!("model `{}` is not registered: add it to `App::models`", model.name)))?;
-    Setting::parse(&text).map_err(|e| Error::internal(format!("{var}: {}", e.message())))
 }
