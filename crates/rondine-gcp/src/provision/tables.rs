@@ -5,11 +5,12 @@ use super::target::{create, get_opt, step, Change, Clients, Step, Target};
 use super::{api_err, delete, list_all, wait_op};
 use crate::docs::{idx_pk, idx_sk, BODY, EXP, PK, SK};
 use crate::outbox::{lease_collection, COMMIT_TS, EXPIRES, SEQ, TABLE};
-use crate::rest::enc;
+use crate::rest::{enc, ApiError};
 use reqwest::Method;
 use rondine::{Error, Result};
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
+use std::time::{Duration, Instant};
 
 /// A Firestore composite index rondine needs.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -185,13 +186,34 @@ pub(super) async fn protect_database(c: &Clients, x: &Target<'_>, log: &(dyn Fn(
     Ok(())
 }
 
-pub(super) async fn ensure_database(c: &Clients, x: &Target<'_>) -> Result<()> {
+/// How long until the name of a deleted database can be used again. Firestore blocks it for some minutes, and answers
+/// "Database ID '..' is not available in project '..'. Please retry in 111 seconds."
+fn name_is_free_in(e: &ApiError) -> Option<Duration> {
+    let seconds = e.message.split_once("is not available")?.1.split_once("retry in ")?.1.split(' ').next()?;
+    (e.code == "FAILED_PRECONDITION").then_some(Duration::from_secs(seconds.parse().ok()?))
+}
+
+pub(super) async fn ensure_database(c: &Clients, x: &Target<'_>, log: &(dyn Fn(String) + Sync)) -> Result<()> {
     if database(c, x).await?.is_some() {
         return Ok(());
     }
     let url = format!("{}/v1/projects/{}/databases?databaseId={}", c.apis.firestore, x.project, x.n.database());
     let body = json!({ "type": "FIRESTORE_NATIVE", "locationId": x.t.region, "concurrencyMode": "OPTIMISTIC" });
-    if let Some(op) = create(c, &url, &body, "create Firestore database").await? {
+    let started = Instant::now();
+    let op = loop {
+        match c.rest.post(&url, &body).await {
+            Ok(op) => break Some(op),
+            Err(e) if e.is_conflict() => break None,
+            Err(e) => match name_is_free_in(&e) {
+                Some(wait) if started.elapsed() + wait < Duration::from_secs(10 * 60) => {
+                    log(format!("waiting {} s: Firestore still blocks the name of the deleted database", wait.as_secs()));
+                    tokio::time::sleep(wait + Duration::from_secs(1)).await;
+                }
+                _ => return Err(api_err("create Firestore database")(e)),
+            },
+        }
+    };
+    if let Some(op) = op {
         wait_op(&c.rest, &format!("{}/v1", c.apis.firestore), op, "create Firestore database").await?;
     }
     Ok(())
@@ -315,6 +337,45 @@ mod tests {
         let have = existing_indexes(&c, &target(&t), "mine").await.unwrap();
         assert_eq!(have, [[("mine".to_owned(), "ASCENDING".to_owned())]]);
         assert_eq!(indexes_of(&c, &target(&t), "mine").await.unwrap().len(), 1, "what `down` deletes");
+    }
+
+    #[tokio::test]
+    async fn the_name_of_a_deleted_database_is_waited_for() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut c = Clients::new(Arc::new(crate::rest::NoAuth));
+        c.apis.firestore = format!("http://{}", listener.local_addr().unwrap());
+        let posts = Arc::new(std::sync::Mutex::new(0));
+        let seen = posts.clone();
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let mut buf = vec![0u8; 8192];
+                let n = socket.read(&mut buf).await.unwrap_or(0);
+                let (status, body) = if !buf[..n].starts_with(b"POST") {
+                    ("404 Not Found", json!({ "error": { "status": "NOT_FOUND" } }))
+                } else {
+                    *seen.lock().unwrap() += 1;
+                    let again = match *seen.lock().unwrap() {
+                        1 => Some("Database ID 'orders' is not available in project 'p'. Please retry in 0 seconds."),
+                        3 => Some("The location is not available."),
+                        _ => None,
+                    };
+                    match again {
+                        Some(m) => ("400 Bad Request", json!({ "error": { "status": "FAILED_PRECONDITION", "message": m } })),
+                        None => ("200 OK", json!({ "done": true, "response": {} })),
+                    }
+                };
+                let body = body.to_string();
+                let res = format!("HTTP/1.1 {status}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len());
+                let _ = socket.write_all(res.as_bytes()).await;
+            }
+        });
+        let t = test_target("orders", "prod", "gcp-us");
+        let said = std::sync::Mutex::new(Vec::new());
+        ensure_database(&c, &target(&t), &|l| said.lock().unwrap().push(l)).await.unwrap();
+        assert_eq!((*posts.lock().unwrap(), said.lock().unwrap().len()), (2, 1), "says why it waits, then tries again");
+        let e = ensure_database(&c, &target(&t), &|_| {}).await.unwrap_err();
+        assert!(e.message().contains("location") && *posts.lock().unwrap() == 3, "any other problem is an error at once: {e:?}");
     }
 
     #[test]
