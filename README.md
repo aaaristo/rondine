@@ -760,10 +760,14 @@ sends them to one you already have, and `.no_logs()` keeps none.
 
 | | Logs are kept | Change it with |
 |---|---|---|
-| AWS | forever | `aws::target("aws").keep_logs(30.days())` |
-| Azure | 90 days | `azure::target("azure-eu").keep_logs(30.days())` |
-| Google Cloud | 30 days | the `_Default` log bucket, for the whole project |
+| AWS | 7 days | `aws::target("aws").keep_logs(30.days())` |
+| Azure | 7 days | `azure::target("azure-eu").keep_logs(30.days())` |
+| Google Cloud | 7 days, all logs of the project | `gcp::target("gcp").keep_logs(30.days())` |
 | Cloudflare | up to 7 days | |
+
+Until 0.0.17, AWS kept logs forever, Azure for 90 days and Google Cloud for 30. The next `rondine up` shortens that, which deletes older
+logs; set `.keep_logs(..)` first if you need them. Google Cloud has one period for the whole project, so this also
+applies to the logs of other programs there. Without `.keep_logs(..)`, Rondine changes it only if it is Google's own 30 days.
 
 `rondine down` leaves the logs on AWS and Azure; `--delete-data` deletes them too.
 
@@ -1308,18 +1312,18 @@ When an app needs something Rondine doesn't set up, add it yourself in the deplo
 extension is part of `rondine preview`, `up` and `down`:
 
 ```rust
-impl Extension for LogRetention {
-    fn name(&self) -> &str { "log-retention" }
+impl Extension for ErrorAlarm {
+    fn name(&self) -> &str { "error-alarm" }
     fn plan(&self, cx: &ExtensionCtx) -> ExtensionResult<Vec<Step>> { /* what would change */ }
     fn apply(&self, cx: &ExtensionCtx) -> ExtensionResult<()> { /* create or update it */ }
     fn down(&self, cx: &ExtensionCtx, delete_data: bool) -> ExtensionResult<()> { /* remove it */ }
 }
 
-aws::target("aws").account("..").region("eu-north-1").extension(LogRetention::days(30))
+aws::target("aws").account("..").region("eu-north-1").extension(ErrorAlarm::over(5))
 ```
 
 `cx` knows the real names (`cx.table::<Order>()?`, `cx.function()?`) and runs `aws`, `az` or `gcloud`
-for the right account and region: `cx.cloud(&["logs", "describe-log-groups"])?`. `fn vars` gives the
+for the right account and region: `cx.cloud(&["cloudwatch", "describe-alarms"])?`. `fn vars` gives the
 app values it reads with `ctx.var(..)`. The complete example is in
 [`extensions.rs`](https://github.com/aaaristo/rondine/blob/main/examples/orders-deploy/src/extensions.rs).
 

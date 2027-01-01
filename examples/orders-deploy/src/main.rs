@@ -5,7 +5,7 @@
 
 mod extensions;
 
-use extensions::LogRetention;
+use extensions::ErrorAlarm;
 use rondine_deploy::{aws, azure, cloudflare, gcp, local, prelude::*};
 use orders::model::{Customer, Invoices, Order};
 
@@ -50,7 +50,7 @@ fn environments() -> Environments {
         .env("dev", base("dev@example.com").target(local::target()).allow_origins(["http://localhost:5173"]))
         .env("dev-multi", base("dev@example.com").target(local::target().regions(2)))
         // LocalStack: `RONDINE_AWS_ENDPOINT=http://localhost:4566 rondine up aws-local`
-        .env("aws-local", base("dev@example.com").target(aws::target("aws-local").account("000000000000").region("us-east-1").extension(LogRetention::days(7))))
+        .env("aws-local", base("dev@example.com").target(aws::target("aws-local").account("000000000000").region("us-east-1").extension(ErrorAlarm::over(5))))
         .env("test", base("qa@example.com").target(nonprod("aws-test")))
         // the edge: Workers, Durable Objects, D1, R2 and Queues
         .env("edge", base("qa@example.com").target(cloudflare::target("cf-edge").account("0123456789abcdef0123456789abcdef")))
@@ -83,7 +83,7 @@ fn environments() -> Environments {
     let var = |name: &str| std::env::var(name).ok();
     let envs = match (var("ORDERS_AWS_ACCOUNT"), var("ORDERS_AWS_REGION"), var("ORDERS_AWS_PROFILE")) {
         (Some(account), Some(region), Some(profile)) => {
-            envs.env("demo", base("demo@example.com").target(aws::target("aws").account(&account).region(&region).profile(&profile).extension(LogRetention::days(30))))
+            envs.env("demo", base("demo@example.com").target(aws::target("aws").account(&account).region(&region).profile(&profile).extension(ErrorAlarm::over(5))))
         }
         _ => envs,
     };

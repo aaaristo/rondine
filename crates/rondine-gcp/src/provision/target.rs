@@ -6,7 +6,7 @@ use super::events::{apply_trigger, delete_trigger, plan_trigger};
 use super::function::{apply_service, code_label, delete_repository, delete_service, ensure_repository, plan_repository, plan_service, run_service};
 use super::image::{self, ContainerImage};
 use super::permissions::{allow_database, apply_permissions, delete_permissions, ensure_service_account, plan_access, plan_models_role, plan_service_accounts, uses_vertex};
-use super::jobs;
+use super::{jobs, logs};
 use super::uploads::{apply_uploads, plan_uploads};
 use super::leftovers::{self, Leftovers};
 use super::queues::{apply_push_subscriptions, apply_queues, delete_push_subscriptions, delete_queues, plan_queues};
@@ -377,6 +377,7 @@ pub async fn plan(c: &Clients, t: &TargetSpec, m: &ManifestSpec, artifact_hash: 
     let left = leftovers::find(c, &x, m, false).await?;
     steps.extend(left.ours.iter().filter(|l| l.kind != "subscription").map(|l| step(l.kind, "no longer declared", &l.physical, Change::Orphan)));
     plan_access(c, &x, m, &mut steps).await?;
+    logs::plan_retention(c, &x, &mut steps).await?;
 
     if let Some(change) = lock_change(t.lock_data, is_locked(repository_labels(c, &x).await?.as_ref())) {
         steps.push(step("lock", "data", &x.n.base, change));
@@ -490,6 +491,7 @@ pub async fn apply(c: &Clients, t: &TargetSpec, m: &ManifestSpec, artifact: &Art
     apply_permissions(c, &x, m, log).await?;
     apply_trigger(c, &x, m, log).await?;
     apply_schedules(c, &x, m, log).await?;
+    logs::apply_retention(c, &x, log).await?;
     // now that nothing starts them any more
     jobs::delete(c, &x, &jobs::places(m), log).await?;
     Ok(Outputs { url: Some(x.service_url()), image: Some(image_ref) })
