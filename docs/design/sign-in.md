@@ -1,7 +1,8 @@
 # Design: user sign-in
 
 **Status:** 2026-12-31, built together with this document. Tested with the emulators only, not with a real OpenID Connect
-service or on a real cloud account. [On behalf of a user](#on-behalf-of-a-user) is designed, 2027-01-01.
+service or on a real cloud account. [On behalf of a user](#on-behalf-of-a-user) came on 2027-01-01, tested with a real Keycloak, but not with
+Entra ID.
 
 ## Summary
 
@@ -142,9 +143,12 @@ No error and no log line has a token. From an error of the sign-in service, only
 
 | What happened | The caller gets |
 |---|---|
-| The sign-in service refuses (`invalid_grant`, `interaction_required`), or the user's token has expired | `PreconditionFailed`: the user has to sign in again, or agree |
+| The sign-in service refuses (`invalid_grant`, `interaction_required`, `invalid_request`), or the user's token has expired | `PreconditionFailed`: the user has to sign in again, or agree |
 | It can't be reached, or answers 5xx or 429 | `Unavailable` |
 | Wrong client, secret or audience; no exchange set up | `Internal` |
+
+RFC 8693 uses `invalid_request` for a token that is no longer valid, for example because the user signed out. Keycloak sends the same code
+if the client may not exchange tokens, or not for that app. So the message names both, and the refusal is in the log.
 
 ### `send_later`
 

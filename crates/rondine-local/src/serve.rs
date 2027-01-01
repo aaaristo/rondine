@@ -71,6 +71,11 @@ impl LocalRuntime {
                 let mut raw = RawRequest::new(parts.method.clone(), &uri);
                 raw.headers = parts.headers;
                 raw.body = collected.to_bytes();
+                if let Some(proof) = raw.headers.remove(crate::test_users::APP_HEADER) {
+                    if proof.to_str().is_ok_and(|p| crate::test_users::is_app(p, self.now())) {
+                        raw.set_from_app();
+                    }
+                }
                 if raw.path.starts_with(BLOB_PREFIX) {
                     let cors = self.cors(&raw.headers);
                     match cors.preflight(&raw, &[rondine::http::Method::GET, rondine::http::Method::PUT]) {

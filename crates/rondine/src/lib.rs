@@ -24,6 +24,7 @@ pub mod email;
 pub mod encrypted;
 pub mod entity;
 pub mod error;
+pub mod exchange;
 pub mod fan_out;
 pub mod fetch;
 pub mod front;

@@ -412,10 +412,15 @@ impl Env {
         self.sign_in = Some(with);
         self
     }
-    /// The secrets to set up: the app's, and those of [`Env::telemetry`].
-    pub fn wanted_secrets(&self) -> std::collections::BTreeSet<String> {
+    /// The secrets that belong to the environment and not to the app: those of [`Env::telemetry`] and of an exchange of tokens.
+    pub fn own_secrets(&self) -> std::collections::BTreeSet<String> {
         let telemetry = self.telemetry.iter().flat_map(|t| t.secret_headers.values().cloned());
-        self.secrets.iter().cloned().chain(telemetry).collect()
+        let exchange = self.sign_in.iter().flat_map(|s| &s.exchange).map(|x| x.client_secret.clone());
+        telemetry.chain(exchange).collect()
+    }
+    /// The secrets to set up: the app's and [`Env::own_secrets`].
+    pub fn wanted_secrets(&self) -> std::collections::BTreeSet<String> {
+        self.secrets.iter().cloned().chain(self.own_secrets()).collect()
     }
     /// To find a problem: until this time, at most 7 days ahead, logs everything that goes in and out,
     /// with its contents: `.log_payloads_until("2027-01-05T18:00:00Z")`. Secrets, credentials and the
@@ -444,6 +449,28 @@ pub fn otlp(endpoint: &str) -> rondine::otel::Config {
 /// service writes it, for [`Env::sign_in`]. It also needs an `.audience(..)`.
 pub fn oidc(issuer: &str) -> rondine::sign_in::Config {
     rondine::sign_in::Config { issuer: issuer.to_owned(), ..Default::default() }
+}
+
+/// Lets the app call others on behalf of a user, with OAuth 2.0 Token Exchange (RFC 8693), for
+/// [`exchange`](rondine::sign_in::Config::exchange). `client_id` is this app at the sign-in service, and `secret` the name of the secret
+/// with its password there, for `rondine secret set`:
+///
+/// ```ignore
+/// .sign_in(oidc("https://id.acme.com/realms/shop").audience("orders-api")
+///     .exchange(token_exchange("orders", "ORDERS_CLIENT_SECRET").app("billing", "billing-api")))
+/// ```
+///
+/// `billing-api` is the audience in billing's own `.sign_in(..)`. Billing has to be [`private`](Env::private).
+pub fn token_exchange(client_id: &str, secret: &str) -> rondine::exchange::Exchange {
+    rondine::exchange::Exchange { way: rondine::exchange::Way::TokenExchange, client_id: client_id.to_owned(), client_secret: secret.to_owned(), ..Default::default() }
+}
+
+/// The same for Microsoft Entra ID, which has its own way. Instead of the audience, `.app(..)` takes the scope to ask for:
+/// `entra_on_behalf_of("<client ID>", "ORDERS_CLIENT_SECRET").app("billing", "api://<client ID of billing>/.default")`.
+///
+/// `user.id()` is another one in every app there; `user.claim::<String>("oid")` is the same.
+pub fn entra_on_behalf_of(client_id: &str, secret: &str) -> rondine::exchange::Exchange {
+    rondine::exchange::Exchange { way: rondine::exchange::Way::EntraOnBehalfOf, ..token_exchange(client_id, secret) }
 }
 
 /// All environments of an app, for example `dev`, `staging` and `prod`.

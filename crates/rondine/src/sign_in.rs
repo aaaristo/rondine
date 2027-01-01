@@ -16,11 +16,14 @@
 //! - `Option<User>`: `None` without a token. An invalid or expired one is a 401 here too, so that the client notices.
 //! - What a user may do is up to the app.
 //!
+//! [`OtherApp::on_behalf_of`](crate::calls::OtherApp::on_behalf_of) calls another app for the user: see [`crate::exchange`].
+//!
 //! Checked are the signature with the service's published keys, the algorithm (`RS256` or `ES256`), the issuer, the
 //! audience and the time, with [`TOLERANCE`]. The reasons are in `docs/design/sign-in.md`.
 
 use crate::ctx::Ctx;
 use crate::error::{Error, Result};
+use crate::exchange::{Exchange, Kept, USER_TOKEN_HEADER};
 use crate::http::{header, ApiError, FromRequest, HeaderMap, IntoResponse, Method, RawRequest, RawResponse, StatusCode};
 use crate::time::Timestamp;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -63,9 +66,21 @@ pub struct Config {
     pub issuer: String,
     /// What the tokens' `aud` must contain.
     pub audience: String,
+    /// How to get tokens for other apps, to call them on behalf of a user.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exchange: Option<Exchange>,
 }
 
 impl Config {
+    /// Lets this app call others on behalf of a user: with `token_exchange(..)` or `entra_on_behalf_of(..)` of the deploy crate.
+    pub fn exchange(mut self, exchange: Exchange) -> Self {
+        self.exchange = Some(exchange);
+        self
+    }
+    /// Whether an address that the service names may be used.
+    pub(crate) fn allows(&self, url: &str) -> bool {
+        secure(url) || (self.is_local() && on_this_computer(url))
+    }
     /// The name of this API at the service. Tokens for anything else are refused.
     pub fn audience(mut self, audience: &str) -> Self {
         self.audience = audience.to_owned();
@@ -86,6 +101,7 @@ impl Config {
         if self.audience.trim().is_empty() {
             out.push("the audience is missing: `oidc(..).audience(\"my-api\")`. Without it, tokens for other apps would work here".to_owned());
         }
+        out.extend(self.exchange.iter().flat_map(Exchange::problems));
         out
     }
     /// Whether the issuer runs on the developer's own computer, without HTTPS.
@@ -106,10 +122,24 @@ fn on_this_computer(url: &str) -> bool {
 
 /// The user who sent a request, from a token that has been checked. Take it as an argument of an endpoint; see
 /// [the module](self).
-#[derive(Clone, PartialEq)]
+#[derive(Clone)]
 pub struct User {
     id: String,
     claims: Arc<Map<String, Value>>,
+    /// For calls on behalf of the user. The app can't read it.
+    session: Option<Arc<Session>>,
+}
+
+/// The token that the user sent, and where tokens made from it are kept.
+struct Session {
+    token: String,
+    sign_in: Arc<SignIn>,
+}
+
+impl PartialEq for User {
+    fn eq(&self, other: &Self) -> bool {
+        self.id == other.id && self.claims == other.claims
+    }
 }
 
 impl User {
@@ -125,6 +155,11 @@ impl User {
     /// Everything the token says.
     pub fn claims(&self) -> &Map<String, Value> {
         &self.claims
+    }
+    /// A token of this user for the app `name`.
+    pub(crate) async fn token_for(&self, ctx: &Ctx, name: &str) -> Result<String> {
+        let s = self.session.as_ref().ok_or_else(|| Error::internal("this user didn't come with a token"))?;
+        crate::exchange::token_for(&s.sign_in, ctx, &s.token, name).await
     }
 }
 
@@ -196,13 +231,18 @@ impl IntoResponse for Refused {
 
 /// Checks tokens for one app, and remembers the issuer's keys.
 #[derive(Default)]
-pub(crate) struct SignIn(Mutex<State>);
+pub(crate) struct SignIn {
+    state: Mutex<State>,
+    kept: Mutex<Kept>,
+}
 
 #[derive(Default)]
 struct State {
     /// The setting that the rest belongs to.
     setting: String,
     keys: Vec<Key>,
+    /// Where tokens are exchanged.
+    token_endpoint: Option<String>,
     /// When the keys were loaded.
     loaded: Option<Timestamp>,
     /// How often they were.
@@ -268,20 +308,33 @@ impl Drop for Loading<'_> {
 
 impl SignIn {
     fn state(&self) -> MutexGuard<'_, State> {
-        self.0.lock().unwrap_or_else(|p| p.into_inner())
+        self.state.lock().unwrap_or_else(|p| p.into_inner())
+    }
+    pub(crate) fn kept(&self) -> MutexGuard<'_, Kept> {
+        self.kept.lock().unwrap_or_else(|p| p.into_inner())
+    }
+    pub(crate) fn token_endpoint(&self) -> Option<String> {
+        self.state().token_endpoint.clone()
     }
 
     /// The user of a request to an endpoint that takes one, or the answer if it doesn't get that far.
-    pub(crate) async fn check(&self, ctx: &Ctx, req: &RawRequest, takes: TakesUser) -> std::result::Result<Option<User>, Box<RawResponse>> {
-        match self.user(ctx, &req.headers).await {
+    pub(crate) async fn check(self: &Arc<Self>, ctx: &Ctx, req: &RawRequest, takes: TakesUser) -> std::result::Result<Option<User>, Box<RawResponse>> {
+        match self.user(ctx, req).await {
             Ok(user) => Ok(Some(user)),
             Err(Refused::Missing) if takes != TakesUser::Required => Ok(None),
             Err(refused) => Err(Box::new(refused.into_response())),
         }
     }
 
-    async fn user(&self, ctx: &Ctx, headers: &HeaderMap) -> std::result::Result<User, Refused> {
-        let text = bearer(headers)?;
+    async fn user(self: &Arc<Self>, ctx: &Ctx, req: &RawRequest) -> std::result::Result<User, Refused> {
+        let text = match from_another_app(&req.headers)? {
+            None => bearer(&req.headers)?,
+            // the token is good or not, but nobody checked who sent it here
+            Some(_) if !req.is_from_app() && ctx.var(crate::calls::PRIVATE_VAR).as_deref() != Some("1") => {
+                return Err(Refused::Invalid("another app sent it, and this app isn't private, so the cloud didn't check which one"));
+            }
+            Some(token) => token,
+        };
         let setting = ctx.var(SIGN_IN_VAR).ok_or_else(|| Refused::Setup("an endpoint takes a `User`, but the environment has no `.sign_in(..)`".to_owned()))?;
         let config: Config = serde_json::from_str(&setting).map_err(|e| Refused::Setup(format!("{SIGN_IN_VAR}: {e}")))?;
         if let Some(problem) = config.problems().first() {
@@ -289,11 +342,12 @@ impl SignIn {
         }
         let token = Token::parse(text)?;
         // first what needs no key, so that such a token never causes a request
-        let user = token.user(&config, ctx.now())?;
+        let mut user = token.user(&config, ctx.now())?;
         let key = self.key(ctx, &setting, &config, &token).await?;
         if !key.accepts(token.signed.as_bytes(), &token.signature) {
             return Err(Refused::Invalid("the signature is wrong"));
         }
+        user.session = Some(Arc::new(Session { token: text.to_owned(), sign_in: self.clone() }));
         Ok(user)
     }
 
@@ -320,7 +374,8 @@ impl SignIn {
                     }
                     let mut s = self.state();
                     match done {
-                        Ok(keys) => {
+                        Ok((keys, token_endpoint)) => {
+                            s.token_endpoint = token_endpoint;
                             (s.keys, s.loaded, s.failed) = (keys, Some(ctx.now()), None);
                             s.loads += 1;
                         }
@@ -342,6 +397,27 @@ fn bearer(headers: &HeaderMap) -> std::result::Result<&str, Refused> {
     let value = value.to_str().map_err(|_| Refused::Invalid("the `Authorization` header is not text"))?.trim();
     let (scheme, token) = value.split_once(' ').unwrap_or((value, ""));
     if scheme.eq_ignore_ascii_case("bearer") { Ok(token.trim()) } else { Err(Refused::Missing) }
+}
+
+/// The token that another app sent for its user.
+fn from_another_app(headers: &HeaderMap) -> std::result::Result<Option<&str>, Refused> {
+    let mut all = headers.get_all(USER_TOKEN_HEADER).iter();
+    let Some(value) = all.next() else { return Ok(None) };
+    if all.next().is_some() {
+        return Err(Refused::Invalid("there are several tokens from another app"));
+    }
+    value.to_str().map(Some).map_err(|_| Refused::Invalid("the token from another app is not text"))
+}
+
+/// What a JWT says, without checking it.
+pub(crate) fn claims_of(token: &str) -> Option<Value> {
+    serde_json::from_slice(&URL_SAFE_NO_PAD.decode(token.split('.').nth(1)?).ok()?).ok()
+}
+
+/// The environment's setting.
+pub(crate) fn config(ctx: &Ctx) -> Result<Config> {
+    let setting = ctx.var(SIGN_IN_VAR).ok_or_else(|| Error::internal("the environment has no `.sign_in(..)`"))?;
+    serde_json::from_str(&setting).map_err(|e| Error::internal(format!("{SIGN_IN_VAR}: {e}")))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -423,7 +499,7 @@ impl<'a> Token<'a> {
             }
         }
         let id = claim("sub").and_then(Value::as_str).filter(|s| !s.is_empty()).ok_or(Refused::Invalid("it names no user (`sub`)"))?;
-        Ok(User { id: id.to_owned(), claims: Arc::new(self.claims.clone()) })
+        Ok(User { id: id.to_owned(), claims: Arc::new(self.claims.clone()), session: None })
     }
 }
 
@@ -489,14 +565,15 @@ impl Key {
     }
 }
 
-async fn load(ctx: &Ctx, config: &Config) -> Result<Vec<Key>> {
+/// The keys, and the address where tokens are exchanged.
+async fn load(ctx: &Ctx, config: &Config) -> Result<(Vec<Key>, Option<String>)> {
     let about = get(ctx, &format!("{}/.well-known/openid-configuration", config.issuer.trim_end_matches('/'))).await?;
     let issuer = about["issuer"].as_str().unwrap_or_default();
     if issuer != config.issuer {
         return Err(Error::internal(format!("the service at `{}` calls itself `{issuer}`; use exactly that in `oidc(..)`", config.issuer)));
     }
     let from = about["jwks_uri"].as_str().unwrap_or_default();
-    if !secure(from) && !(config.is_local() && on_this_computer(from)) {
+    if !config.allows(from) {
         return Err(Error::internal(format!("the address of the issuer's keys, `{from}`, does not start with https://")));
     }
     let published = get(ctx, from).await?;
@@ -504,7 +581,7 @@ async fn load(ctx: &Ctx, config: &Config) -> Result<Vec<Key>> {
     if keys.is_empty() {
         return Err(Error::internal(format!("`{from}` has no key for RS256 or ES256")));
     }
-    Ok(keys)
+    Ok((keys, about["token_endpoint"].as_str().map(str::to_owned)))
 }
 
 async fn get(ctx: &Ctx, url: &str) -> Result<Value> {
@@ -524,7 +601,7 @@ mod tests {
     use serde_json::json;
 
     fn problems(issuer: &str, audience: &str) -> usize {
-        Config { issuer: issuer.to_owned(), audience: audience.to_owned() }.problems().len()
+        Config { issuer: issuer.to_owned(), audience: audience.to_owned(), exchange: None }.problems().len()
     }
 
     #[test]
@@ -583,7 +660,7 @@ mod tests {
 
     #[test]
     fn debug_shows_no_personal_data() {
-        let user = User { id: "ada".into(), claims: Arc::new(Map::from_iter([("email".to_owned(), json!("ada@example.com"))])) };
+        let user = User { id: "ada".into(), claims: Arc::new(Map::from_iter([("email".to_owned(), json!("ada@example.com"))])), session: None };
         assert_eq!(format!("{user:?}"), "User(..)");
         assert_eq!((user.claim::<String>("email").as_deref(), user.claim::<u32>("email")), (Some("ada@example.com"), None));
     }
