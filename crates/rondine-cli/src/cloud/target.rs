@@ -34,14 +34,18 @@ pub(super) fn aws_profile(app: &str, t: &Value) -> Option<String> {
 }
 
 async fn aws_sdk(app: &str, t: &Value) -> aws_config::SdkConfig {
-    use aws_config::{BehaviorVersion, Region};
-    let mut loader =
-        aws_config::defaults(BehaviorVersion::latest()).region(Region::new(t["region"].as_str().unwrap_or("us-east-1").to_owned()));
+    use aws_config::meta::region::ProvideRegion;
+    use aws_config::{profile, provider_config::ProviderConfig, BehaviorVersion, Region};
+    let region = Region::new(t["region"].as_str().unwrap_or("us-east-1").to_owned());
+    let mut loader = aws_config::defaults(BehaviorVersion::latest()).region(region.clone());
     if let Some(profile) = aws_profile(app, t) {
+        // `aws login` gives credentials for 15 minutes. To renew them, the provider needs the Region in which the person signed in
+        let signed_in = profile::ProfileFileRegionProvider::builder().profile_name(&profile).build().region().await;
+        let config = ProviderConfig::without_region().with_region(Some(signed_in.unwrap_or(region)));
         // an explicit profile wins over any credentials in the environment
         loader = loader
             .profile_name(&profile)
-            .credentials_provider(aws_config::profile::ProfileFileCredentialsProvider::builder().profile_name(&profile).build());
+            .credentials_provider(profile::ProfileFileCredentialsProvider::builder().configure(&config).profile_name(&profile).build());
     }
     if let Ok(endpoint) = std::env::var("RONDINE_AWS_ENDPOINT") {
         loader = loader.endpoint_url(endpoint);
