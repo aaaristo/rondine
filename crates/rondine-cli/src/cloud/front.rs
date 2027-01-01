@@ -36,6 +36,12 @@ pub(super) fn with_secret(mut manifest: Value, t: &Value) -> Value {
     manifest
 }
 
+/// Whether `up` has to go on with a step. One that waits, for DNS or a certificate, counts too: `up` looks again and says
+/// whether the domain works now.
+fn unfinished(s: &StepView) -> bool {
+    matches!(s.marker, "+" | "~" | "-" | "!")
+}
+
 /// What the domain means for the app.
 pub(super) fn notes(manifest: &Value, t: &Value) -> Vec<String> {
     let Some(domain) = t["domain"].as_str() else { return Vec::new() };
@@ -195,7 +201,7 @@ impl Domain {
                 steps.push(StepView { kind: "front".into(), logical: "secret header".into(), physical: want.domain.clone(), marker, text: text.into() });
             }
         }
-        self.unfinished = steps.iter().any(|s| matches!(s.marker, "+" | "~" | "-"));
+        self.unfinished = steps.iter().any(unfinished);
         plan.steps.extend(steps);
         Ok(())
     }
@@ -506,6 +512,12 @@ mod tests {
         assert_eq!(secrets(json!({ "provider": "gcp", "domain": "a.com" })), 0);
         assert_eq!(secrets(json!({ "provider": "gcp", "domain": "a.com", "behind_cloudflare": true })), 1);
         assert_eq!(secrets(json!({ "provider": "cloudflare", "domain": "a.com" })), 0);
+    }
+
+    #[test]
+    fn a_domain_that_waits_is_not_up_to_date() {
+        let marked = |marker| unfinished(&StepView { kind: "domain".into(), logical: "mapping".into(), physical: "a.com".into(), marker, text: String::new() });
+        assert!(marked("!") && marked("+") && !marked(" "));
     }
 
     #[test]
