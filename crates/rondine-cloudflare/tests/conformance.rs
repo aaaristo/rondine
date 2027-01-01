@@ -346,8 +346,11 @@ async fn conformance_in_local_workerd() {
     assert_eq!(broken["count"], 3, "no attempt after max_attempts");
 }
 
-/// An app somewhere else: writes down the head and body of each request.
-fn origin() -> (u16, std::sync::Arc<std::sync::Mutex<Vec<(String, String)>>>) {
+/// The head and body of each request.
+type Requests = std::sync::Arc<std::sync::Mutex<Vec<(String, String)>>>;
+
+/// An app somewhere else: writes down its requests.
+fn origin() -> (u16, Requests) {
     use std::io::{BufRead, BufReader, Read, Write};
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();

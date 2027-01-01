@@ -1,7 +1,7 @@
 # Design: custom domains
 
 **Status:** 2026-12-31. The parts under [What is built](#what-is-built) exist and are tested against fake APIs and
-local runtimes. Nothing here has run on a real account yet; [that list](#to-test-on-a-real-account) is below.
+local runtimes. Azure, Google Cloud and Cloudflare ran on real accounts on 2027-01-01. AWS has not: [what is open](#to-test-on-a-real-account) is below.
 
 ## Summary
 
@@ -303,16 +303,17 @@ target.
 
 **Azure**
 
-- [ ] A managed certificate through the API on Flex Consumption: the resource, its properties and the order.
+- [x] A managed certificate through the API on Flex Consumption: works. The whole `up` took 6½ minutes.
 - [ ] Whether `siteScopedCertificatesEnabled` works for a new app, and what happens to an existing one.
-- [ ] What Azure answers when the DNS records are missing. Rondine treats a refused hostname as "waiting for DNS".
+- [x] What Azure answers when the DNS records are missing: it refuses the hostname. `up` prints the records and says to run it again.
 - [ ] The renewal of the certificate.
 - [ ] The top of a zone.
-- [ ] A stream of 14 minutes, directly and through the Worker.
+- [x] A stream of 14 minutes, directly.
+- [ ] The same through the Worker.
 
 **Google Cloud**
 
-- [ ] A domain mapping for a service that was created with version 2 of the API.
+- [x] A domain mapping for a service that was created with version 2 of the API: Google accepts it.
 - [ ] A stream of 14 minutes through a mapping, and through the Worker.
 - [ ] What the API answers for a domain that isn't verified.
 - [ ] Whether a service account can be a verified owner, for CI.
@@ -321,16 +322,22 @@ target.
 
 - [ ] The Custom Domain API with the body that Rondine sends, and its answer when the name already has a DNS record.
 - [ ] Whether `Workers Scripts Write` and `Zone Read` are enough, also for the temporary token of a `cf` login.
-- [ ] Workers Cache with `no-store`, `no-cache`, `max-age` and a 304 from the app.
+- [x] Workers Cache with `no-store`, `no-cache`, `max-age` and a 304 from the app: as the app says. An answer to a request
+  with `Authorization` is only kept if it says `public`, `s-maxage` or `must-revalidate`, which is
+  [the rule of HTTP](https://developers.cloudflare.com/workers/cache/configuration/). On AWS `Authorization` is part of the key.
 - [ ] A stream of 14 minutes, also during a new deploy, and with a silence of more than 125 seconds.
 - [ ] CPU time of a long stream on the Free plan, which allows 10 ms.
-- [ ] How long the certificate takes.
+- [x] How long the certificate takes: two to four minutes.
+- [x] How long an answer may take to start behind the Worker: after 100 seconds Cloudflare sent its error 524, on Azure and
+  on Google Cloud. 40 seconds are fine. An app on Cloudflare itself may take longer: 100 seconds worked.
+- [x] Errors: a 502 or 504 from the app behind the Worker is replaced by a page of Cloudflare. 500 and 503 arrive.
 
 **All**
 
-- [ ] What the app sees as the visitor's address in `x-forwarded-for`.
+- [x] What the app sees as the visitor's address in `x-forwarded-for`: on Cloudflare, also behind the Worker, an address that
+  the visitor made up comes first and the real one after it. Don't trust the first entry.
 - [ ] Removing and changing `.domain(..)`.
-- [ ] How long it takes until the domain works. `up` asks for 3 minutes, then says to run it again.
+- [ ] How long it takes until the domain works. `up` asks for 5 minutes, then says to run it again.
 
 ## Sources that couldn't be opened
 
