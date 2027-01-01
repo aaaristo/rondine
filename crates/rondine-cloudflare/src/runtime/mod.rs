@@ -101,6 +101,9 @@ impl Runtime {
 
     async fn answer(&self, mut req: Request, env: Env) -> worker::Result<Response> {
         let url = req.url()?;
+        if let Some(to) = crate::https::redirect(url.as_str()) {
+            return Response::redirect_with_status(to.parse()?, 308);
+        }
         if let Some(key) = rollback::key(&env) {
             if url.path() == crate::rollback::ROUTE && rollback::allowed(&req, &key) {
                 return rollback::serve(req, &env).await;
