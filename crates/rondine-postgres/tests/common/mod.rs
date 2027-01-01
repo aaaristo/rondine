@@ -123,7 +123,7 @@ impl Platform for WithPostgres {
 
 /// A platform with everything except files in `db`; those, and the configuration, are those of `local`.
 pub fn platform(db: &Db, app: &Arc<App>, local: &Ctx) -> (Ctx, Arc<PgDocs>) {
-    let docs = Arc::new(PgDocs::new(db.clone(), "postgres", app));
+    let docs = Arc::new(PgDocs::new(db.clone(), "postgres"));
     let queues = Arc::new(PgQueue::new(db.clone()));
     let platform = Arc::new(WithPostgres { local: local.clone(), db: db.clone(), docs: docs.clone(), queues, app: app.clone(), own: OnceLock::new() });
     let ctx = Ctx::new(platform.clone());

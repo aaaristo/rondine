@@ -9,7 +9,7 @@ use rondine::store::{Condition, DocStore, QueryRequest, WriteKind, WriteOp};
 use rondine::{ErrorKind, SortKey};
 use rondine_fetch::server::Stop;
 use rondine_local::LocalRuntime;
-use rondine_postgres::{Db, PgDocs, PgQueue, Worker};
+use rondine_postgres::{Db, Kind, PgDocs, PgQueue, Worker};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 use std::sync::{Arc, Mutex};
@@ -79,12 +79,16 @@ struct Task {
     name: String,
     /// How many of its first attempts never end.
     hang: usize,
+    /// For how long it computes without giving its thread back.
+    #[serde(default)]
+    block_ms: u64,
 }
 
 #[on_message]
 async fn task(ctx: Ctx, t: Task) -> Result<()> {
     let _alone = Alone::new(&t.name);
     see(&t.name, 0);
+    std::thread::sleep(Duration::from_millis(t.block_ms));
     if seen(&t.name).len() <= t.hang {
         std::future::pending::<()>().await;
     }
@@ -106,6 +110,31 @@ fn app() -> App {
     App::new("work").tables(tables![Counter]).on_change(counted).on_message(task).schedule(hourly)
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Entity)]
+#[entity(table = "others", partition_key = id)]
+struct Other {
+    id: String,
+}
+
+#[on_change]
+async fn other_changed(_: Ctx, _: Change<Other>) -> Result<()> {
+    Ok(())
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Message)]
+#[message(queue = "others")]
+struct OtherTask {}
+
+#[on_message]
+async fn other_task(_: Ctx, _: OtherTask) -> Result<()> {
+    Ok(())
+}
+
+/// The version before, which has other handlers.
+fn old_app() -> App {
+    App::new("work").tables(tables![Counter, Other]).on_change(other_changed).on_message(other_task)
+}
+
 /// One process of the app.
 struct Process {
     db: Db,
@@ -116,10 +145,20 @@ struct Process {
 
 impl Process {
     async fn start(database: &Database) -> Self {
-        let (db, app) = (database.open().await, Arc::new(app()));
+        Self::with(database, app(), None).await
+    }
+
+    /// With another limit for the handlers than that of Rondine.
+    async fn with(database: &Database, app: App, max: Option<Duration>) -> Self {
+        let (db, app) = (database.open().await, Arc::new(app));
         let local = LocalRuntime::in_memory(self::app()).unwrap();
         let (ctx, docs) = common::platform(&db, &app, local.ctx());
-        let worker = Arc::new(Worker::new(app, ctx.clone(), db.clone(), true));
+        let worker = Worker::new(app, ctx.clone(), db.clone(), true);
+        let worker = Arc::new(match max {
+            Some(max) => worker.with_max_duration(max),
+            None => worker,
+        });
+        worker.announce().await.unwrap();
         Process { db, ctx, docs, worker }
     }
 
@@ -144,8 +183,8 @@ async fn until(what: &str, mut done: impl AsyncFnMut() -> bool) {
     }
 }
 
-/// Four processes add to one counter per partition, and to other documents of it. Whoever reads the changes meanwhile never finds one that was inserted before
-/// what was there already, and four processes that deliver them see every partition count without a gap.
+/// Four processes add to one counter per partition, and to other documents of it. Whoever reads the changes meanwhile never
+/// finds one that was inserted before what was there already, and four processes that deliver them see every partition count without a gap.
 #[tokio::test(flavor = "multi_thread")]
 async fn concurrent_writers_see_changes_in_order() {
     const PLACES: [&str; 3] = ["order-a", "order-b", "order-c"];
@@ -242,7 +281,7 @@ async fn a_worker_waits_for_a_write_that_is_under_way() {
     tx.query(lock, &[]).await.unwrap();
     let change = "INSERT INTO changes (part, tbl, pk, sk, body, meta) SELECT part, tbl, pk, sk, replace(body, ':0', ':1'), meta FROM changes";
     assert_eq!(tx.execute(change, &[]).await.unwrap(), 1);
-    assert_eq!(tx.execute("INSERT INTO feeds (part, free_at) SELECT part, 0 FROM feeds ON CONFLICT DO NOTHING", &[]).await.unwrap(), 0);
+    assert_eq!(tx.execute("INSERT INTO feeds (part, tbl, free_at) SELECT part, tbl, 0 FROM feeds ON CONFLICT DO NOTHING", &[]).await.unwrap(), 0);
     let worker = p.worker.clone();
     let run = tokio::spawn(async move { worker.drain(&Stop::never()).await.unwrap() });
     until("the first change", async || seen("under-way") == [0]).await;
@@ -259,7 +298,7 @@ async fn messages_run_once_among_many() {
     let all = processes(&database, 4).await;
     let names: Vec<String> = (0..100).map(|i| format!("once-{i}")).collect();
     for name in &names {
-        all[0].ctx.send(Task { name: name.clone(), hang: 0 }).await.unwrap();
+        all[0].ctx.send(Task { name: name.clone(), hang: 0, block_ms: 0 }).await.unwrap();
     }
     let ran = futures::future::join_all(all.iter().map(Process::drain)).await;
     assert_eq!(ran.iter().sum::<usize>(), 100);
@@ -293,14 +332,14 @@ async fn work_of_a_dead_process_is_taken_over() {
     assert_eq!(seen("crash-change"), [0, 0]);
 
     let p = processes(&database, 1).await.remove(0);
-    p.ctx.send(Task { name: "crash-once".into(), hang: 1 }).await.unwrap();
+    p.ctx.send(Task { name: "crash-once".into(), hang: 1, block_ms: 0 }).await.unwrap();
     crash(&p, "crash-once", 1).await;
     p.db.advance(Duration::from_secs(61));
     p.drain().await;
     assert_eq!(seen("crash-once").len(), 2);
 
     // it takes down every process that tries: after the last attempt nobody does
-    p.ctx.send(Task { name: "crash-always".into(), hang: 9 }).await.unwrap();
+    p.ctx.send(Task { name: "crash-always".into(), hang: 9, block_ms: 0 }).await.unwrap();
     for n in 1..=2 {
         crash(&p, "crash-always", n).await;
         p.db.advance(Duration::from_secs(61));
@@ -317,7 +356,7 @@ async fn work_of_a_dead_process_is_taken_over() {
 async fn leases_are_renewed() {
     let Some(database) = common::database().await else { return };
     let all = processes(&database, 2).await;
-    all[0].ctx.send(Task { name: "long".into(), hang: 1 }).await.unwrap();
+    all[0].ctx.send(Task { name: "long".into(), hang: 1, block_ms: 0 }).await.unwrap();
     let worker = all[0].worker.clone();
     let run = tokio::spawn(async move { worker.drain(&Stop::never()).await });
     until("the start", async || seen("long").len() == 1).await;
@@ -354,7 +393,7 @@ async fn a_broken_change_is_set_aside() {
 async fn a_deploy_costs_no_attempt() {
     let Some(database) = common::database().await else { return };
     let p = Process::start(&database).await;
-    p.ctx.send(Task { name: "deploy".into(), hang: 3 }).await.unwrap();
+    p.ctx.send(Task { name: "deploy".into(), hang: 3, block_ms: 0 }).await.unwrap();
     // it may be tried twice, and is stopped three times
     for n in 1..=3 {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -379,13 +418,13 @@ async fn schedules_run_once() {
         seen("hourly")
     };
     let hour = |n: i64| (p.db.now().as_millis() / 3_600_000 - n) * 3_600_000;
-    p.worker.set_schedules().await.unwrap();
+    p.worker.announce().await.unwrap();
     assert_eq!(run().await, [0; 0], "a new schedule counts from now on");
     p.db.advance(HOUR);
     let mut want = vec![hour(0)];
     assert_eq!(run().await, want);
     // another start changes nothing
-    p.worker.set_schedules().await.unwrap();
+    p.worker.announce().await.unwrap();
     assert_eq!(run().await, want);
     // missed times become one run
     p.db.advance(5 * HOUR);
@@ -575,4 +614,137 @@ async fn expired_documents_are_removed() {
     p.db.advance(rondine::limits::TOMBSTONE_TTL + Duration::from_secs(1));
     assert_eq!(p.docs.purge_expired(3).await.unwrap(), 3);
     assert_eq!(p.docs.purge_expired(3).await.unwrap(), 2);
+}
+
+/// During a deploy, the old version writes and works too. It must neither lose nor use up what only the new one handles.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_old_version_leaves_the_work_of_the_new_one() {
+    let Some(database) = common::database().await else { return };
+    let new = Process::start(&database).await;
+    let old = Process::with(&database, old_app(), None).await;
+    let client = database.direct().await;
+    let count = async |table: &str| client.query(&format!("SELECT 1 FROM {table}"), &[]).await.unwrap().len();
+
+    old.ctx.table::<Counter>().insert(&counter("rolling", "n", "")).await.unwrap();
+    new.ctx.send(Task { name: "rolling-task".into(), hang: 0, block_ms: 0 }).await.unwrap();
+    // also when a schedule is due
+    old.db.advance(Duration::from_secs(3600));
+    assert_eq!(old.drain().await, 0, "the old version took something");
+    assert_eq!(count("schedules WHERE attempts = 0").await, 1);
+    new.drain().await;
+    assert_eq!(seen("rolling"), [0]);
+    assert_eq!(seen("rolling-task").len(), 1);
+
+    // now a deploy that removes the handlers: what still waits goes after a week, and nothing new is kept
+    new.ctx.table::<Counter>().insert(&counter("removed", "n", "")).await.unwrap();
+    new.ctx.send(Task { name: "removed-task".into(), hang: 0, block_ms: 0 }).await.unwrap();
+    old.worker.settle().await.unwrap();
+    assert_eq!((count("schedules").await, count("watched").await), (0, 1));
+    old.ctx.table::<Counter>().insert(&counter("removed", "later", "")).await.unwrap();
+    assert_eq!(count("changes").await, 1);
+    old.db.advance(Duration::from_secs(6 * 24 * 3600));
+    assert_eq!(old.drain().await, 0);
+    old.db.advance(Duration::from_secs(24 * 3600));
+    assert_eq!(old.drain().await, 2);
+    assert_eq!((count("changes").await, count("feeds").await, count("messages").await), (0, 0, 0));
+    let dead = PgQueue::new(old.db.clone()).dead_letters(10).await.unwrap();
+    assert!(dead.len() == 1 && dead[0].attempts == 0 && dead[0].error.contains("no version"), "{dead:?}");
+}
+
+/// A schedule whose time changed gets the new one when the deploy is over, whoever started last.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_new_time_of_a_schedule_counts_after_the_deploy() {
+    let Some(database) = common::database().await else { return };
+    let p = Process::start(&database).await;
+    let client = database.direct().await;
+    client.batch_execute("UPDATE schedules SET cron = '0 0 1 1 *', free_at = 9000000000000").await.unwrap();
+    let cron = async || client.query_one("SELECT cron, free_at < 9000000000000 FROM schedules", &[]).await.map(|r| (r.get::<_, String>(0), r.get::<_, bool>(1))).unwrap();
+    p.worker.announce().await.unwrap();
+    assert_eq!(cron().await, ("0 0 1 1 *".to_owned(), false));
+    p.worker.settle().await.unwrap();
+    assert_eq!(cron().await, ("0 * * * *".to_owned(), true));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_handler_that_hangs_is_ended() {
+    let Some(database) = common::database().await else { return };
+    let p = Process::with(&database, app(), Some(Duration::from_millis(300))).await;
+    p.ctx.send(Task { name: "hanging-task".into(), hang: 9, block_ms: 0 }).await.unwrap();
+    let t = p.ctx.table::<Counter>();
+    t.insert(&counter("hanging", "a", "hangs")).await.unwrap();
+    t.insert(&Counter { n: 7, ..counter("hanging", "b", "") }).await.unwrap();
+    for _ in 0..3 {
+        tokio::time::timeout(Duration::from_secs(10), p.drain()).await.expect("the worker is blocked");
+        p.db.advance(Duration::from_secs(61));
+    }
+    assert_eq!(seen("hanging"), [0, 0, 7]);
+    let dead = PgQueue::new(p.db.clone()).dead_letters(10).await.unwrap();
+    assert!(dead.len() == 1 && dead[0].attempts == 2 && dead[0].error.contains("took longer"), "{dead:?}");
+}
+
+/// A handler that computes doesn't let its thread go; the lease is renewed all the same. This takes real time.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_handler_that_computes_keeps_its_lease() {
+    let Some(database) = common::database().await else { return };
+    let p = Process::start(&database).await;
+    p.ctx.send(Task { name: "computing".into(), hang: 0, block_ms: 26_000 }).await.unwrap();
+    let worker = p.worker.clone();
+    let run = tokio::spawn(async move { worker.drain(&Stop::never()).await.unwrap() });
+    until("the start", async || seen("computing").len() == 1).await;
+    let client = database.direct().await;
+    let free_at = async || client.query_one("SELECT free_at FROM messages", &[]).await.unwrap().get::<_, i64>(0);
+    let first = free_at().await;
+    tokio::time::sleep(Duration::from_secs(23)).await;
+    assert!(free_at().await > first + 15_000, "the lease wasn't renewed");
+    assert_eq!(run.await.unwrap(), 1);
+}
+
+/// Deploys don't give a broken change more attempts.
+#[tokio::test(flavor = "multi_thread")]
+async fn stopping_keeps_the_count_of_attempts() {
+    let Some(database) = common::database().await else { return };
+    let p = Process::start(&database).await;
+    p.ctx.table::<Counter>().insert(&counter("counted", "a", "broken")).await.unwrap();
+    p.drain().await;
+    p.db.advance(Duration::from_secs(61));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let worker = p.worker.clone();
+    let work = |stop: Stop| async move {
+        stop.stopping().await;
+        assert!(worker.run_one(Kind::Changes, &stop).await.unwrap());
+    };
+    rondine_fetch::server::serve("test", listener, async {}, Duration::from_secs(5), |_| async { unreachable!() }, work, async {}).await;
+    assert_eq!(seen("counted").len(), 1);
+    let row = database.direct().await.query_one("SELECT attempts FROM feeds", &[]).await.unwrap();
+    assert_eq!(row.get::<_, i32>(0), 1);
+}
+
+/// However much waits for later or for another version of the app.
+#[tokio::test(flavor = "multi_thread")]
+async fn looking_for_work_is_cheap() {
+    let Some(database) = common::database().await else { return };
+    let p = Process::start(&database).await;
+    let client = database.direct().await;
+    client
+        .batch_execute(
+            "INSERT INTO messages (id, queue, body, free_at) SELECT 'later' || n, 'tasks', '', 9000000000000 + n FROM generate_series(1, 20000) n;
+             INSERT INTO messages (id, queue, body, free_at)
+             SELECT 'other' || n, 'new', '', extract(epoch FROM now()) * 1000 - n FROM generate_series(1, 20000) n;
+             ANALYZE messages",
+        )
+        .await
+        .unwrap();
+    let stats = "SELECT seq_tup_read, idx_scan, idx_tup_fetch FROM pg_stat_user_tables WHERE relname = 'messages'";
+    let before = client.query_one(stats, &[]).await.unwrap();
+    // the server adds to its statistics once per second
+    until("the statistics", async || {
+        assert!(!p.worker.run_one(Kind::Message, &Stop::never()).await.unwrap());
+        client.query_one(stats, &[]).await.unwrap().get::<_, i64>(1) > before.get::<_, i64>(1) + 4
+    })
+    .await;
+    let after = client.query_one(stats, &[]).await.unwrap();
+    for column in [0, 2] {
+        let read = after.get::<_, i64>(column) - before.get::<_, i64>(column);
+        assert!(read < 100, "{read} rows were read to find nothing");
+    }
 }

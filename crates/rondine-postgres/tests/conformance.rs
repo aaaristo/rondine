@@ -90,7 +90,7 @@ async fn harness(app: App) -> Postgres {
     let app = Arc::new(app);
     let (ctx, docs) = common::platform(&db, &app, local.ctx());
     let worker = Worker::new(app.clone(), ctx.clone(), db.clone(), true);
-    worker.set_schedules().await.expect("schedules");
+    worker.announce().await.expect("the handlers");
     Postgres { app, ctx, db, docs, worker, origin }
 }
 

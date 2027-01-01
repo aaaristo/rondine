@@ -5,7 +5,7 @@ use async_trait::async_trait;
 use rondine::entity::{Hlc, IndexKey, Meta};
 use rondine::limits::TOMBSTONE_TTL;
 use rondine::store::{BatchSize, Condition, DocStore, Live, PatchOp, QueryPage, QueryRequest, ReplicatedWrite, StoredDoc, WriteKind, WriteOp};
-use rondine::{App, Error, Result, SortKey, Timestamp};
+use rondine::{Error, Result, SortKey, Timestamp};
 use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
 use tokio_postgres::types::Type;
@@ -16,8 +16,6 @@ pub struct PgDocs {
     db: Db,
     region: String,
     hlc: Mutex<Hlc>,
-    /// The tables whose changes somebody wants.
-    watched: HashSet<String>,
 }
 
 const COLS: &str = "d.pk, d.sk, d.body, d.etag, d.hlc_ms, d.hlc_c, d.origin, d.updated_at, d.deleted";
@@ -79,6 +77,10 @@ fn decode_cursor(c: &str, n: usize) -> Result<Vec<String>> {
     if parts.len() != n {
         return Err(Error::invalid("cursor belongs to a different query"));
     }
+    // clients can send anything; the database would take these for a mistake of ours
+    if parts.iter().any(|p| p.contains('\0')) || (n == 3 && unhex(&parts[1]).is_none()) {
+        return Err(Error::invalid("malformed cursor"));
+    }
     Ok(parts)
 }
 
@@ -87,17 +89,17 @@ fn hex(bytes: &[u8]) -> String {
 }
 
 fn unhex(s: &str) -> Option<Vec<u8>> {
-    if s.len() % 2 != 0 {
+    // `from_str_radix` takes a sign too
+    if s.len() % 2 != 0 || !s.bytes().all(|b| b.is_ascii_hexdigit()) {
         return None;
     }
     (0..s.len()).step_by(2).map(|i| u8::from_str_radix(s.get(i..i + 2)?, 16).ok()).collect()
 }
 
 impl PgDocs {
-    /// `region` is the origin of the writes. Only changes of tables that `app` has handlers for are kept for them.
-    pub fn new(db: Db, region: impl Into<String>, app: &App) -> Self {
-        let watched = app.manifest().change_handlers.into_iter().map(|h| h.table.to_owned()).collect();
-        PgDocs { db, region: region.into(), hlc: Mutex::default(), watched }
+    /// `region` is the origin of the writes. Changes are kept for the handlers that [`Worker::announce`](crate::Worker::announce) named.
+    pub fn new(db: Db, region: impl Into<String>) -> Self {
+        PgDocs { db, region: region.into(), hlc: Mutex::default() }
     }
 
     /// A version newer than `than`, which another process can have written.
@@ -195,7 +197,16 @@ impl PgDocs {
             (&bodies, Type::TEXT_ARRAY),
             (&metas, Type::TEXT_ARRAY),
         ];
-        let due = format!("INSERT INTO feeds (part, free_at) VALUES ($1, {}) ON CONFLICT DO NOTHING", self.db.sql_now());
+        // the database knows who wants them: a newer version of the app can have handlers that this one hasn't
+        let change = format!(
+            "WITH new AS (
+               INSERT INTO changes (part, tbl, pk, sk, body, meta)
+               SELECT $1, $2, $3, v.sk, v.body, v.meta
+               FROM unnest($4::text[], $5::text[], $6::text[]) WITH ORDINALITY AS v (sk, body, meta, n)
+               WHERE EXISTS (SELECT 1 FROM watched WHERE tbl = $2) ORDER BY v.n RETURNING 1)
+             INSERT INTO feeds (part, tbl, free_at) SELECT $1, $2, {} WHERE EXISTS (SELECT 1 FROM new) ON CONFLICT DO NOTHING",
+            self.db.sql_now()
+        );
 
         let keys = docs_keys(part, &sks);
         // sent together, and run in this order
@@ -219,24 +230,9 @@ impl PgDocs {
                            SELECT $1, v.* FROM unnest($2::text[], $3::text[], $4::bytea[], $5::text[], $6::text[]) AS v";
                 tx.query(sql, &idx).await
             },
-            async {
-                if !self.watched.contains(table) {
-                    return Ok(());
-                }
-                let feed = [(part as _, Type::BYTEA)];
-                let (changes, due) = futures::join!(
-                    tx.query(
-                        "INSERT INTO changes (part, tbl, pk, sk, body, meta)
-                         SELECT $1, $2, $3, v.sk, v.body, v.meta
-                         FROM unnest($4::text[], $5::text[], $6::text[]) WITH ORDINALITY AS v (sk, body, meta, n) ORDER BY v.n",
-                        &changes
-                    ),
-                    tx.query(&due, &feed),
-                );
-                changes.and(due).map(drop)
-            },
+            tx.query(&change, &changes),
         );
-        docs.and(old).and(idx).and(changes)
+        docs.and(old).and(idx).and(changes).map(drop)
     }
 
     /// Writes to one partition, all or nothing. Returns the stored bodies too.
@@ -468,5 +464,9 @@ mod tests {
         for bad in ["x", "é1", "00", &encode_cursor(&["a"]).unwrap()] {
             assert!(decode_cursor(bad, 2).is_err(), "{bad}");
         }
+        for (part, ok) in [("00ff", true), ("0", false), ("zz", false), ("+1", false), ("", true)] {
+            assert_eq!(decode_cursor(&encode_cursor(&["a", part, "b"]).unwrap(), 3).is_ok(), ok, "{part}");
+        }
+        assert!(decode_cursor(&encode_cursor(&["a\0"]).unwrap(), 1).is_err());
     }
 }

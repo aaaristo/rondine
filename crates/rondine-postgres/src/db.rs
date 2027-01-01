@@ -41,11 +41,13 @@ CREATE TABLE changes (
     part BYTEA NOT NULL, tbl TEXT NOT NULL, pk TEXT NOT NULL, sk TEXT NOT NULL, body TEXT, meta TEXT NOT NULL
 ) WITH (autovacuum_vacuum_scale_factor = 0.02);
 CREATE INDEX changes_part ON changes (part, seq);
+-- The tables whose changes are kept, because some version of the app that runs has a handler for them.
+CREATE TABLE watched (tbl TEXT PRIMARY KEY);
 -- One row for each partition that has changes: they are delivered one after the other.
 CREATE TABLE feeds (
-    part BYTEA PRIMARY KEY, attempts INT NOT NULL DEFAULT 0, free_at BIGINT NOT NULL, holder TEXT
+    part BYTEA PRIMARY KEY, tbl TEXT NOT NULL, attempts INT NOT NULL DEFAULT 0, free_at BIGINT NOT NULL, holder TEXT
 ) WITH (autovacuum_vacuum_scale_factor = 0.02);
-CREATE INDEX feeds_due ON feeds (free_at);
+CREATE INDEX feeds_due ON feeds (free_at, tbl);
 CREATE TABLE failed_changes (
     seq BIGINT PRIMARY KEY, tbl TEXT NOT NULL, pk TEXT NOT NULL, sk TEXT NOT NULL, error TEXT NOT NULL, failed_at BIGINT NOT NULL
 );
@@ -53,7 +55,7 @@ CREATE TABLE messages (
     id TEXT PRIMARY KEY, queue TEXT NOT NULL, body BYTEA NOT NULL,
     attempts INT NOT NULL DEFAULT 0, free_at BIGINT NOT NULL, holder TEXT
 ) WITH (autovacuum_vacuum_scale_factor = 0.02);
-CREATE INDEX messages_due ON messages (free_at);
+CREATE INDEX messages_due ON messages (free_at, queue);
 CREATE TABLE dead_letters (
     id TEXT PRIMARY KEY, queue TEXT NOT NULL, body BYTEA NOT NULL, attempts INT NOT NULL, error TEXT NOT NULL, failed_at BIGINT NOT NULL
 );
@@ -124,9 +126,10 @@ impl Db {
         self.offset.fetch_add(d.as_millis() as i64, Ordering::Relaxed);
     }
 
-    /// The database's time in milliseconds, as SQL.
+    /// The database's time in milliseconds, as SQL. Unlike `clock_timestamp()`, it is the same for a whole statement, or no index
+    /// could be used to compare with it.
     pub(crate) fn sql_now(&self) -> String {
-        format!("((extract(epoch FROM clock_timestamp()) * 1000)::bigint + {})", self.offset.load(Ordering::Relaxed))
+        format!("((extract(epoch FROM statement_timestamp()) * 1000)::bigint + {})", self.offset.load(Ordering::Relaxed))
     }
 
     async fn conn(&self) -> Result<Object> {

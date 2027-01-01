@@ -4,18 +4,23 @@
 //! makes sure that nobody else gets it for [`LEASE`], which it renews as long as the handler runs. If the process dies, the lease ends,
 //! and another worker starts again. A worker that lost its lease, for instance because it couldn't reach the database, can't
 //! record anything any more.
+//!
+//! During a deploy, two versions of an app work side by side. Each takes only the work it has handlers for, and leaves the rest
+//! alone.
 
 use crate::db::{lock_id, random, Db};
 use rondine::change::RawChange;
+use rondine::limits::{MAX_DELIVERY_DURATION, MAX_TICK_DURATION};
 use rondine::queue::RawMessage;
 use rondine::schedule::{RunPolicy, Tick};
 use rondine::store::StoredDoc;
 use rondine::{App, Ctx, Error, Result, Timestamp};
 use rondine_fetch::server::Stop;
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::future::Future;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+use tokio::task::JoinSet;
 use tokio_postgres::types::{ToSql, Type};
 
 /// How long work stays with a worker that isn't heard of any more.
@@ -26,8 +31,8 @@ const PAGE: usize = 50;
 /// Then a change is set aside, so that the later ones of its partition arrive.
 const CHANGE_ATTEMPTS: u32 = 5;
 const TICK_ATTEMPTS: u32 = 4;
-/// For messages to a queue this version of the app doesn't know: another one may.
-const UNKNOWN_ATTEMPTS: u32 = 5;
+/// How long messages and changes wait for a version of the app that has a handler for them.
+const ABANDONED: Duration = Duration::from_secs(7 * 24 * 3600);
 const CRASHED: &str = "the process ended during the last attempt";
 
 /// What a worker does.
@@ -52,6 +57,15 @@ impl Kind {
             Kind::Schedule => ("schedules", "name", Type::TEXT),
         }
     }
+
+    /// The column that says which handler it is for.
+    fn target(self) -> &'static str {
+        match self {
+            Kind::Changes => "tbl",
+            Kind::Message => "queue",
+            Kind::Schedule => "name",
+        }
+    }
 }
 
 /// Runs what is due in the database of one app.
@@ -60,9 +74,34 @@ pub struct Worker {
     ctx: Ctx,
     db: Db,
     leader: bool,
+    /// What this version of the app has handlers for.
+    tables: Vec<String>,
+    queues: Vec<String>,
+    /// Instead of the limits of Rondine (tests).
+    max: Option<Duration>,
+}
+
+/// Until when a lease is renewed. A handler that never gives its thread back can't be ended, but others get its work.
+#[derive(Clone)]
+struct Busy(Arc<Mutex<Instant>>);
+
+impl Busy {
+    fn new(max: Duration) -> Self {
+        Busy(Arc::new(Mutex::new(Instant::now() + max)))
+    }
+
+    /// The next handler starts.
+    fn again(&self, max: Duration) {
+        *self.0.lock().unwrap_or_else(|p| p.into_inner()) = Instant::now() + max;
+    }
+
+    fn over(&self) -> bool {
+        Instant::now() > *self.0.lock().unwrap_or_else(|p| p.into_inner())
+    }
 }
 
 /// Work that this worker has taken.
+#[derive(Clone)]
 struct Claim {
     kind: Kind,
     key: Key,
@@ -71,6 +110,7 @@ struct Claim {
     attempt: u32,
 }
 
+#[derive(Clone)]
 enum Key {
     Part(Vec<u8>),
     Name(String),
@@ -109,26 +149,54 @@ fn millis(d: Duration) -> i64 {
 impl Worker {
     /// `ctx` must use the same database. `leader` says whether schedules that run once globally run here.
     pub fn new(app: Arc<App>, ctx: Ctx, db: Db, leader: bool) -> Self {
-        Worker { app, ctx, db, leader }
+        let m = app.manifest();
+        let tables: BTreeSet<_> = m.change_handlers.iter().map(|h| h.table.to_owned()).collect();
+        let queues = m.message_handlers.iter().map(|h| h.queue.to_owned()).chain([rondine::arrivals::QUEUE.to_owned()]);
+        let queues: BTreeSet<_> = queues.filter(|q| app.has_consumer(q)).collect();
+        Worker { tables: tables.into_iter().collect(), queues: queues.into_iter().collect(), app, ctx, db, leader, max: None }
     }
 
-    /// Tells the database which schedules the app has. Call it when a process starts, after [`Db::migrate`]. New ones count
-    /// from now on; those the app no longer has are forgotten.
-    pub async fn set_schedules(&self) -> Result<()> {
+    /// Ends every handler after `max` (tests).
+    #[doc(hidden)]
+    pub fn with_max_duration(mut self, max: Duration) -> Self {
+        self.max = Some(max);
+        self
+    }
+
+    /// Tells the database which changes and schedules the app has handlers for. Call it when a process starts, after
+    /// [`Db::migrate`] and before the first write. New schedules count from now on. What only other versions of the app have stays.
+    pub async fn announce(&self) -> Result<()> {
+        self.db.query("INSERT INTO watched SELECT unnest($1::text[]) ON CONFLICT DO NOTHING", &[(&self.tables, Type::TEXT_ARRAY)]).await?;
+        self.store_schedules("DO NOTHING").await
+    }
+
+    /// Makes this version of the app the only one that counts: what it has no handler for is forgotten, and its schedules get their
+    /// new times. Call it at the end of a deploy, when no process of the old version runs any more.
+    pub async fn settle(&self) -> Result<()> {
+        self.announce().await?;
+        self.db.query("DELETE FROM watched WHERE tbl <> ALL($1)", &[(&self.tables, Type::TEXT_ARRAY)]).await?;
+        let names: Vec<&str> = self.schedules().map(|s| s.0).collect();
+        self.db.query("DELETE FROM schedules WHERE name <> ALL($1)", &[(&names, Type::TEXT_ARRAY)]).await?;
+        // one whose time has changed counts from now on too, unless it is at work
+        self.store_schedules(
+            "(name) DO UPDATE SET cron = excluded.cron, last_due = excluded.last_due, free_at = excluded.free_at
+             WHERE schedules.cron <> excluded.cron AND schedules.due IS NULL",
+        )
+        .await
+    }
+
+    async fn store_schedules(&self, on_conflict: &str) -> Result<()> {
         let now = self.db_now().await?;
-        let mine: Vec<(&str, String, i64)> =
-            self.schedules().map(|(name, cron)| (name, cron.to_string(), next(cron, now))).collect();
+        let mine: Vec<(&str, String, i64)> = self.schedules().map(|(name, cron)| (name, cron.to_string(), next(cron, now))).collect();
         let names: Vec<&str> = mine.iter().map(|m| m.0).collect();
         let crons: Vec<&str> = mine.iter().map(|m| m.1.as_str()).collect();
         let nexts: Vec<i64> = mine.iter().map(|m| m.2).collect();
-        self.db.query("DELETE FROM schedules WHERE name <> ALL($1)", &[(&names, Type::TEXT_ARRAY)]).await?;
-        // one whose time has changed counts from now on too, unless it is at work
-        let sql = "INSERT INTO schedules (name, cron, last_due, free_at) SELECT v.name, v.cron, $4, v.next
-                   FROM unnest($1::text[], $2::text[], $3::bigint[]) AS v (name, cron, next)
-                   ON CONFLICT (name) DO UPDATE SET cron = excluded.cron, last_due = excluded.last_due, free_at = excluded.free_at
-                   WHERE schedules.cron <> excluded.cron AND schedules.due IS NULL";
+        let sql = format!(
+            "INSERT INTO schedules (name, cron, last_due, free_at) SELECT v.name, v.cron, $4, v.next
+             FROM unnest($1::text[], $2::text[], $3::bigint[]) AS v (name, cron, next) ON CONFLICT {on_conflict}"
+        );
         let now = now.as_millis();
-        self.db.query(sql, &[(&names, Type::TEXT_ARRAY), (&crons, Type::TEXT_ARRAY), (&nexts, Type::INT8_ARRAY), (&now, Type::INT8)]).await?;
+        self.db.query(&sql, &[(&names, Type::TEXT_ARRAY), (&crons, Type::TEXT_ARRAY), (&nexts, Type::INT8_ARRAY), (&now, Type::INT8)]).await?;
         Ok(())
     }
 
@@ -169,48 +237,83 @@ impl Worker {
         }
     }
 
-    /// Takes the first work that is free, and returns the rest of its row, which is `cols`.
+    /// Takes the first work that is free and that this version has a handler for, and returns the rest of its row, which is `cols`.
     async fn claim(&self, kind: Kind, cols: &str) -> Result<Option<(Claim, tokio_postgres::Row)>> {
+        let known: Vec<&str> = match kind {
+            Kind::Changes => self.tables.iter().map(String::as_str).collect(),
+            Kind::Message => self.queues.iter().map(String::as_str).collect(),
+            Kind::Schedule => self.schedules().map(|s| s.0).collect(),
+        };
+        if known.is_empty() {
+            return Ok(None);
+        }
+        self.take(kind, cols, &format!("free_at <= {} AND {} = ANY($2)", self.db.sql_now(), kind.target()), &known).await
+    }
+
+    /// Takes work that no version of the app has wanted for a long time.
+    async fn claim_abandoned(&self, kind: Kind, cols: &str) -> Result<Option<(Claim, tokio_postgres::Row)>> {
+        let known = if kind == Kind::Changes { &self.tables } else { &self.queues };
+        let known: Vec<&str> = known.iter().map(String::as_str).collect();
+        self.take(kind, cols, &format!("free_at <= {} - {} AND {} <> ALL($2)", self.db.sql_now(), millis(ABANDONED), kind.target()), &known).await
+    }
+
+    async fn take(&self, kind: Kind, cols: &str, which: &str, known: &Vec<&str>) -> Result<Option<(Claim, tokio_postgres::Row)>> {
         let (table, key, _) = kind.table();
-        let (now, holder) = (self.db.sql_now(), token());
+        let holder = token();
         let sql = format!(
-            "UPDATE {table} SET attempts = attempts + 1, free_at = {now} + {}, holder = $1
-             WHERE {key} = (SELECT {key} FROM {table} WHERE free_at <= {now} ORDER BY free_at LIMIT 1 FOR UPDATE SKIP LOCKED)
+            "UPDATE {table} SET attempts = attempts + 1, free_at = {} + {}, holder = $1
+             WHERE {key} = (SELECT {key} FROM {table} WHERE {which} ORDER BY free_at LIMIT 1 FOR UPDATE SKIP LOCKED)
              RETURNING {key}, attempts, {cols}",
+            self.db.sql_now(),
             millis(LEASE)
         );
-        let Some(row) = self.db.query(&sql, &[(&holder, Type::TEXT)]).await?.pop() else { return Ok(None) };
+        let Some(row) = self.db.query(&sql, &[(&holder, Type::TEXT), (known, Type::TEXT_ARRAY)]).await?.pop() else { return Ok(None) };
         let key = if kind == Kind::Changes { Key::Part(row.get(0)) } else { Key::Name(row.get(0)) };
         Ok(Some((Claim { kind, key, holder, attempt: row.get::<_, i32>(1) as u32 }, row)))
     }
 
+    /// How long one handler may take.
+    fn max(&self, kind: Kind) -> Duration {
+        self.max.unwrap_or(if kind == Kind::Schedule { MAX_TICK_DURATION } else { MAX_DELIVERY_DURATION })
+    }
+
+    /// Ends a handler that takes too long; that is a failed attempt.
+    async fn limited(&self, kind: Kind, handler: impl Future<Output = Result<()>>) -> Result<()> {
+        let max = self.max(kind);
+        tokio::time::timeout(max, handler).await.unwrap_or_else(|_| Err(Error::internal(format!("the handler took longer than {} s", max.as_secs_f32()))))
+    }
+
     /// Runs `work` as long as `claim` is ours.
-    async fn hold<T>(&self, claim: &Claim, stop: &Stop, work: impl Future<Output = T>) -> std::result::Result<T, Cut> {
-        let renew = async {
+    async fn hold<T>(&self, claim: &Claim, stop: &Stop, busy: &Busy, work: impl Future<Output = T>) -> std::result::Result<T, Cut> {
+        // a task of its own, because a handler that computes keeps this one from running; it ends with `renew`
+        let mut renew = JoinSet::new();
+        let (db, mine, busy) = (self.db.clone(), claim.clone(), busy.clone());
+        renew.spawn(async move {
             loop {
                 tokio::time::sleep(LEASE / 3).await;
-                match self.set(claim, LEASE, None).await {
+                if busy.over() {
+                    continue;
+                }
+                match set(&db, &mine, LEASE, None).await {
                     Ok(true) => {}
                     Ok(false) => return,
                     // it may come back before the lease ends
                     Err(e) => eprintln!("rondine-postgres: renewing a lease: {e}"),
                 }
             }
-        };
+        });
+        // other threads can't take over a task that was spawned here and never ran
+        tokio::task::yield_now().await;
         tokio::select! {
             biased;
             done = work => Ok(done),
             _ = stop.over() => Err(Cut::Stopped),
-            _ = renew => Err(Cut::Lost),
+            _ = renew.join_next() => Err(Cut::Lost),
         }
     }
 
-    /// Nobody else may take the work before `after` has passed. With `attempts`, we give it back; that is SQL. `false` if it isn't ours.
     async fn set(&self, claim: &Claim, after: Duration, attempts: Option<&str>) -> Result<bool> {
-        let (table, key, ty) = claim.kind.table();
-        let back = attempts.map_or(String::new(), |n| format!(", attempts = {n}, holder = NULL"));
-        let sql = format!("UPDATE {table} SET free_at = {} + {}{back} WHERE {key} = $1 AND holder = $2 RETURNING 1", self.db.sql_now(), millis(after));
-        Ok(!self.db.query(&sql, &[(claim.key.sql(), ty), (&claim.holder, Type::TEXT)]).await?.is_empty())
+        set(&self.db, claim, after, attempts).await
     }
 
     /// The attempt was cut off, which is not the fault of the work.
@@ -222,23 +325,24 @@ impl Worker {
     }
 
     async fn message(&self, stop: &Stop) -> Result<bool> {
-        let Some((claim, row)) = self.claim(Kind::Message, "queue, body").await? else { return Ok(false) };
+        const COLS: &str = "queue, body";
+        let Some((claim, row)) = self.claim(Kind::Message, COLS).await? else {
+            let Some((claim, row)) = self.claim_abandoned(Kind::Message, COLS).await? else { return Ok(false) };
+            self.bury(&claim, row.get(2), claim.attempt - 1, "no version of the app has a handler for this queue").await?;
+            return Ok(true);
+        };
         let Key::Name(id) = &claim.key else { return Ok(false) };
         let (queue, body): (String, Vec<u8>) = (row.get(2), row.get(3));
-        let known = self.app.has_consumer(&queue);
-        let max = if known { self.app.max_attempts(&queue) } else { UNKNOWN_ATTEMPTS };
+        let max = self.app.max_attempts(&queue);
         if claim.attempt > max {
             self.bury(&claim, &queue, max, CRASHED).await?;
             return Ok(true);
         }
-        let done = if known {
-            let message = RawMessage { queue: queue.clone(), id: id.clone(), body: body.into(), attempt: claim.attempt };
-            match self.hold(&claim, stop, self.app.handle_message(&self.ctx, message)).await {
-                Ok(done) => done,
-                Err(why) => return self.cut(&claim, why).await,
-            }
-        } else {
-            Err(Error::internal(format!("no consumer for queue `{queue}`")))
+        let message = RawMessage { queue: queue.clone(), id: id.clone(), body: body.into(), attempt: claim.attempt };
+        let handler = self.limited(Kind::Message, self.app.handle_message(&self.ctx, message));
+        let done = match self.hold(&claim, stop, &Busy::new(self.max(Kind::Message)), handler).await {
+            Ok(done) => done,
+            Err(why) => return self.cut(&claim, why).await,
         };
         match done {
             Ok(()) => {
@@ -265,15 +369,22 @@ impl Worker {
     }
 
     async fn changes(&self, stop: &Stop) -> Result<bool> {
-        let Some((claim, _)) = self.claim(Kind::Changes, "0").await? else { return Ok(false) };
-        match self.hold(&claim, stop, self.partition(&claim, stop)).await {
+        let Some((claim, _)) = self.claim(Kind::Changes, "0").await? else {
+            let Some((claim, row)) = self.claim_abandoned(Kind::Changes, "tbl").await? else { return Ok(false) };
+            let Key::Part(part) = &claim.key else { return Ok(false) };
+            eprintln!("rondine-postgres: no version of the app has a handler for changes of `{}`, dropping those of a partition", row.get::<_, &str>(2));
+            self.finish(&claim, part, true).await?;
+            return Ok(true);
+        };
+        let busy = Busy::new(self.max(Kind::Changes));
+        match self.hold(&claim, stop, &busy, self.partition(&claim, stop, &busy)).await {
             Ok(done) => done.map(|()| true),
             Err(why) => self.cut(&claim, why).await,
         }
     }
 
     /// Delivers the changes of a partition until none is left, one fails, or others should get their turn.
-    async fn partition(&self, claim: &Claim, stop: &Stop) -> Result<()> {
+    async fn partition(&self, claim: &Claim, stop: &Stop, busy: &Busy) -> Result<()> {
         let Key::Part(part) = &claim.key else { return Ok(()) };
         let started = Instant::now();
         // of the first change; the next ones have none behind them
@@ -282,18 +393,20 @@ impl Worker {
             let sql = format!("SELECT seq, tbl, pk, sk, body, meta FROM changes WHERE part = $1 ORDER BY seq LIMIT {PAGE}");
             let rows = self.db.query(&sql, &[(part, Type::BYTEA)]).await?;
             if rows.is_empty() {
-                if self.finish(claim, part).await? {
+                if self.finish(claim, part, false).await? {
                     return Ok(());
                 }
                 continue;
             }
             for r in rows {
                 if stop.is_stopping() || started.elapsed() > BUDGET {
-                    self.set(claim, Duration::ZERO, Some("0")).await?;
+                    // the attempts of a change that wasn't tried now stay
+                    self.set(claim, Duration::ZERO, Some("attempts - 1")).await?;
                     return Ok(());
                 }
                 let seq: i64 = r.get(0);
-                let done = if attempt > CHANGE_ATTEMPTS { Err(Error::internal(CRASHED)) } else { self.change(&r).await };
+                busy.again(self.max(Kind::Changes));
+                let done = if attempt > CHANGE_ATTEMPTS { Err(Error::internal(CRASHED)) } else { self.limited(Kind::Changes, self.change(&r)).await };
                 let ours = match done {
                     Ok(()) => self.delivered(claim, part, seq, None).await?,
                     Err(e) if attempt >= CHANGE_ATTEMPTS => {
@@ -334,13 +447,17 @@ impl Worker {
         Ok(!self.db.query(&sql, &params).await?.is_empty())
     }
 
-    /// Ends the work on a partition. `false` if it got a new change just now.
-    async fn finish(&self, claim: &Claim, part: &Vec<u8>) -> Result<bool> {
+    /// Ends the work on a partition. `false` if it got a new change just now. With `drop_all`, its changes are deleted first.
+    async fn finish(&self, claim: &Claim, part: &Vec<u8>, drop_all: bool) -> Result<bool> {
         let id = lock_id(part);
         let tx = self.db.begin().await?;
         let done = async {
             // whoever writes a change has seen our row in `feeds`, or will not see it
             tx.query("SELECT pg_advisory_xact_lock($1)", &[(&id, Type::INT8)]).await?;
+            if drop_all {
+                let sql = "DELETE FROM changes WHERE part = $1 AND EXISTS (SELECT 1 FROM feeds WHERE part = $1 AND holder = $2)";
+                tx.query(sql, &[(part, Type::BYTEA), (&claim.holder, Type::TEXT)]).await?;
+            }
             let sql = "DELETE FROM feeds WHERE part = $1 AND holder = $2 AND NOT EXISTS (SELECT 1 FROM changes WHERE part = $1)";
             tx.query(sql, &[(part, Type::BYTEA), (&claim.holder, Type::TEXT)]).await?;
             let left = tx.query("SELECT 1 FROM feeds WHERE part = $1 AND holder = $2", &[(part, Type::BYTEA), (&claim.holder, Type::TEXT)]).await?;
@@ -355,11 +472,7 @@ impl Worker {
         let Key::Name(name) = &claim.key else { return Ok(false) };
         let (last, pending): (i64, Option<i64>) = (row.get(2), row.get(3));
         let crons: HashMap<_, _> = self.schedules().collect();
-        let Some(cron) = crons.get(name.as_str()) else {
-            // an older version of the app is still running; the new one takes it
-            self.set(&claim, LEASE, Some("attempts - 1")).await?;
-            return Ok(true);
-        };
+        let Some(cron) = crons.get(name.as_str()) else { return Ok(false) };
         let now = self.db_now().await?;
         let (due, attempt) = match pending {
             Some(due) if claim.attempt > TICK_ATTEMPTS => {
@@ -389,7 +502,8 @@ impl Worker {
         };
         let claim = Claim { attempt, kind: claim.kind, key: Key::Name(name.clone()), holder: claim.holder.clone() };
         let tick = Tick::new(name.clone(), Timestamp::from_millis(due));
-        match self.hold(&claim, stop, self.app.handle_tick(&self.ctx, tick)).await {
+        let handler = self.limited(Kind::Schedule, self.app.handle_tick(&self.ctx, tick));
+        match self.hold(&claim, stop, &Busy::new(self.max(Kind::Schedule)), handler).await {
             Err(why) => return self.cut(&claim, why).await,
             Ok(Err(e)) if attempt < TICK_ATTEMPTS => {
                 let pause = Duration::from_secs(10 << (attempt - 1));
@@ -411,6 +525,14 @@ impl Worker {
         self.db.query(sql, &[(claim.key.sql(), Type::TEXT), (&claim.holder, Type::TEXT), (&due, Type::INT8), (&next, Type::INT8)]).await?;
         Ok(())
     }
+}
+
+/// Nobody else may take the work before `after` has passed. With `attempts`, we give it back; that is SQL. `false` if it isn't ours.
+async fn set(db: &Db, claim: &Claim, after: Duration, attempts: Option<&str>) -> Result<bool> {
+    let (table, key, ty) = claim.kind.table();
+    let back = attempts.map_or(String::new(), |n| format!(", attempts = {n}, holder = NULL"));
+    let sql = format!("UPDATE {table} SET free_at = {} + {}{back} WHERE {key} = $1 AND holder = $2 RETURNING 1", db.sql_now(), millis(after));
+    Ok(!db.query(&sql, &[(claim.key.sql(), ty), (&claim.holder, Type::TEXT)]).await?.is_empty())
 }
 
 /// The next time of `cron`, or never.

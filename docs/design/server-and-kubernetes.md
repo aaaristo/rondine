@@ -461,7 +461,13 @@ resources, and lets only the owner connect. What one app can take from the other
 - **Who delivers a partition.** A table has one row for each partition with changes waiting, with the lease on it. Finding work
   doesn't depend on how many changes wait. Whoever removes the row takes the lock above first, so a change that is being written isn't
   forgotten. A change that failed 5 times is set aside, and the later ones go on.
-- **Only changes that somebody wants** are kept: those of tables with an `#[on_change]` handler.
+- **Only changes that somebody wants** are kept: those of tables with an `#[on_change]` handler. The database knows which ones,
+  because every process names its handlers when it starts. So an old version also keeps changes that only the new one handles.
+- **Two versions work side by side** during a deploy. Each takes only changes, messages and schedules it has a handler for.
+  When no process of the old version runs any more, the deploy calls `settle`: schedules get their new times, and what the new
+  version has no handler for is forgotten. Messages and changes that no version has taken for 7 days become dead letters or are dropped.
+  One case is left: if both versions handle a table and only the new one has a second handler for it, the old one delivers a
+  change without it.
 - **Partitions are hashes.** An index entry has at most 2704 bytes, and the keys of an index entry and its document up to 4092.
   So indexes use a SHA-256 of the table and the partition key, and only sort keys as they are.
 - **Sort order.** Declare key columns `COLLATE "C"`. A language's collation would sort keys differently from the other targets.
@@ -469,11 +475,15 @@ resources, and lets only the owner connect. What one app can take from the other
   Queries only use keys and declared indexes, so nothing needs it. Patches read the
   document after taking the lock of its partition, then use `WriteOp::resolve`.
 - **No open transaction while a handler runs.** Take a lease with an expiry, run the handler, then delete the row, as
-  `rondine-gcp/src/outbox.rs` does. Renew leases for long handlers.
+  `rondine-gcp/src/outbox.rs` does. Renew leases for long handlers, in
+  a task of its own, because a handler that computes keeps its own task from running. A handler has as long as on the clouds: 9
+  minutes, and 14 for a schedule. Then it is ended, and that counts as a failed attempt. One that can't be ended, because it never waits for
+  anything, loses its lease.
 - **Count an attempt when the message is taken**, so one that crashes the pod still reaches the dead letters.
 - **Nothing that lasts longer than a transaction**, because of PgBouncer: no session-level locks, no `LISTEN` and no prepared
   statements. `pg_advisory_xact_lock` is fine.
-- **The database's clock decides** what is due and which lease has ended, so the nodes' clocks don't have to agree.
+- **The database's clock decides** what is due and which lease has ended, so the nodes' clocks don't have to agree. Use
+  `statement_timestamp()`: with `clock_timestamp()`, Postgres reads all waiting work to find what is due.
 - **Connections aren't encrypted yet.** Step 5 adds that, with the certificates of CloudNativePG.
 
 ### Surviving the loss of an AZ
