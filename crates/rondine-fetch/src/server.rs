@@ -68,7 +68,7 @@ impl Stop {
 /// Answers the requests on `listener` with `handle` and runs `background`, until `stop` returns. Then it
 ///
 /// 1. accepts no more connections; `background` is told to start nothing new
-/// 2. ends the event streams that clients resume with `Last-Event-ID`
+/// 2. ends the event streams that clients can resume with `Last-Event-ID`: those that have sent an `id`
 /// 3. waits up to `limit` for what is running, and cuts off the rest
 /// 4. sends the last telemetry with `flush`
 pub async fn serve<H, R, B>(name: &'static str, listener: TcpListener, stop: impl Future<Output = ()>, limit: Duration, handle: H, background: impl FnOnce(Stop) -> B, flush: impl Future<Output = ()>)
@@ -123,7 +123,8 @@ where
     R: Future<Output = RawResponse>,
 {
     let service = service_fn(|req| {
-        let resumable = req.method() == Method::GET;
+        // browsers only resume GET, and only after an event with an ID
+        let resumable = (req.method() == Method::GET).then(|| req.headers().contains_key("last-event-id"));
         let answer = handle(req);
         let stop = &stop;
         async move { Ok::<_, Infallible>(response(answer.await, resumable, stop)) }
@@ -155,15 +156,32 @@ where
 /// The response body hyper sends: buffered, or chunked and flushed chunk by chunk.
 type ResBody = http_body_util::combinators::UnsyncBoxBody<Bytes, std::io::Error>;
 
-fn response(res: RawResponse, resumable: bool, stop: &Stop) -> Response<ResBody> {
+/// Whether these events have an ID. Lines of data start with `data: `, so they can't look like one.
+fn has_id(events: &[u8]) -> bool {
+    events.split(|b| *b == b'\n').any(|line| line.starts_with(b"id:"))
+}
+
+/// `resumable`: whether the client can ask for the rest of a stream, and if so, whether it has had an ID already.
+fn response(res: RawResponse, resumable: Option<bool>, stop: &Stop) -> Response<ResBody> {
     let events = res.headers.get(CONTENT_TYPE).is_some_and(|t| t.as_bytes().starts_with(b"text/event-stream"));
     let body = match res.body {
         Body::Full(b) => Full::new(b).map_err(|never| match never {}).boxed_unsync(),
-        // browsers only resume GET; the answer to another request would be lost
-        Body::Stream(s) if resumable && events => {
+        // without an ID, the client would take the end for that of the answer, and the rest would be lost
+        Body::Stream(s) if resumable.is_some() && events => {
             let stop = stop.clone();
+            let (seen, mut id) = watch::channel(resumable == Some(true));
+            let s = s.inspect(move |chunk| {
+                if chunk.as_ref().is_ok_and(|c| has_id(c)) {
+                    seen.send_replace(true);
+                }
+            });
             // between two chunks, so an event is sent whole or not at all
-            stream(s.take_until(Box::pin(async move { stop.stopping().await })))
+            stream(s.take_until(Box::pin(async move {
+                stop.stopping().await;
+                if id.wait_for(|seen| *seen).await.is_err() {
+                    pending::<()>().await;
+                }
+            })))
         }
         Body::Stream(s) => stream(s),
     };

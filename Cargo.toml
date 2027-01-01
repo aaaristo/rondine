@@ -27,7 +27,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.0.15"
+version = "0.0.16"
 edition = "2021"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/aaaristo/rondine"
@@ -35,20 +35,20 @@ readme = "README.md"
 rust-version = "1.94.1"
 
 [workspace.dependencies]
-rondine = { path = "crates/rondine", version = "0.0.15" }
-rondine-macros = { path = "crates/rondine-macros", version = "0.0.15" }
-rondine-local = { path = "crates/rondine-local", version = "0.0.15" }
-rondine-fetch = { path = "crates/rondine-fetch", version = "0.0.15" }
-rondine-conformance = { path = "crates/rondine-conformance", version = "0.0.15" }
-rondine-deploy = { path = "crates/rondine-deploy", version = "0.0.15" }
-rondine-s3 = { path = "crates/rondine-s3", version = "0.0.15" }
-rondine-aws = { path = "crates/rondine-aws", version = "0.0.15" }
-rondine-azure = { path = "crates/rondine-azure", version = "0.0.15" }
-rondine-gcp = { path = "crates/rondine-gcp", version = "0.0.15" }
-rondine-cloudflare = { path = "crates/rondine-cloudflare", version = "0.0.15" }
-rondine-workflows = { path = "crates/rondine-workflows", version = "0.0.15" }
-rondine-models = { path = "crates/rondine-models", version = "0.0.15" }
-rondine-jobs = { path = "crates/rondine-jobs", version = "0.0.15" }
+rondine = { path = "crates/rondine", version = "0.0.16" }
+rondine-macros = { path = "crates/rondine-macros", version = "0.0.16" }
+rondine-local = { path = "crates/rondine-local", version = "0.0.16" }
+rondine-fetch = { path = "crates/rondine-fetch", version = "0.0.16" }
+rondine-conformance = { path = "crates/rondine-conformance", version = "0.0.16" }
+rondine-deploy = { path = "crates/rondine-deploy", version = "0.0.16" }
+rondine-s3 = { path = "crates/rondine-s3", version = "0.0.16" }
+rondine-aws = { path = "crates/rondine-aws", version = "0.0.16" }
+rondine-azure = { path = "crates/rondine-azure", version = "0.0.16" }
+rondine-gcp = { path = "crates/rondine-gcp", version = "0.0.16" }
+rondine-cloudflare = { path = "crates/rondine-cloudflare", version = "0.0.16" }
+rondine-workflows = { path = "crates/rondine-workflows", version = "0.0.16" }
+rondine-models = { path = "crates/rondine-models", version = "0.0.16" }
+rondine-jobs = { path = "crates/rondine-jobs", version = "0.0.16" }
 orders = { path = "examples/orders" }
 
 # core (runtime-agnostic, provider-agnostic)
