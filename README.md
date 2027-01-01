@@ -1103,7 +1103,24 @@ several clouds, a target can have its own: `aws::target("aws-eu").var("MODEL_ASS
   neither. On Bedrock only Claude gets PDFs.
 - `ctx.embed(MODEL, &texts)` gives one vector for each text. Vectors of different models can't be compared,
   so a cloud's own embedding model isn't portable: on another cloud you would have to compute all vectors again.
-- In tests, `testing::answers([Say::text("Hello!")])` answers instead of a model.
+- Without a key, while you develop: `.var("MODEL_ASSISTANT", "fake:any")` on a local environment repeats the question, gives the
+  smallest JSON that fits a schema, and calls a tool for a line such as `/find_order {"id": 7}` in the question.
+
+In tests, `testing::model` answers instead of a model. It sees the question, so the order doesn't matter when several agents ask:
+
+```rust
+use rondine_models::testing::{self, Say};
+
+LocalRuntime::builder(app())
+    .secret("MODEL_KEY", "test")
+    .fetch_handler(testing::model(|q| match q.results().next() {
+        Some(found) => Say::text(format!("It is {found}.")).usage(900, 50),   // tokens, if your app has a limit
+        None => Say::tool("find_order", json!({ "id": 7 })),
+    }))
+```
+
+`q` has the model's name, the system prompt, the whole conversation, the tools and the schema. `testing::answers([..])` is shorter if the order is
+known. To play other services as well, add `.fetch_handler_at("https://api.acme.com/", |req| ..)` for each address.
 
 An answer may take up to 14 minutes, but a handler has its own [limit](#portable-limits): stream it, give the
 endpoint a `timeout`, or ask in a message handler or a workflow step. How many tokens each answer took is in
@@ -1194,6 +1211,9 @@ let (answer, turns) = ask.run(10, |call| tools.run(call)).await?;
   instructions for the model. Give a model only the tools it needs with `keep`, and ask a person before a tool changes
   something: `tools.wanted(&call)` says which one a call is for.
 - A call is never repeated on its own, because only you know whether that is safe.
+- In tests, play the server with `rondine_mcp::testing`:
+  `.fetch_handler_at("https://desk.example/mcp", server([tool("get_ticket", |input| Ok(json!({ "id": input["id"] })))]))`. An `Err` is a
+  tool that ran and failed. It works next to a fake [model](#language-models).
 
 ### MCP for a user
 

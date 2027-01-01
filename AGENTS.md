@@ -411,7 +411,8 @@ with `.mcp([GITHUB])`, all in one call. `ctx.mcp(GITHUB).call("get_issue", json!
   trusts the app's own sign-in service, and the caller's `oidc(..).exchange(..)` has `.mcp("crm", "crm-api")`: ask for the audience. Not
   for an `AddedServer`. Never send a user's token or ID yourself.
 - Only servers over HTTP. There is no OAuth sign-in for each user of other servers yet.
-In tests: `LocalRuntime::builder(app).secret("GITHUB_TOKEN", "x").fetch_handler(..)` plays the server.
+In tests, `rondine_mcp::testing` plays the server: `.fetch_handler_at("https://desk.example/mcp", server([tool("get_ticket", |input| Ok(json!({ "id": input["id"] })))]))`.
+It goes together with a fake model, `.fetch_handler(rondine_models::testing::model(|q| ..))`.
 
 **The app as an MCP server:** `rondine-mcp` with the feature `server`, and `schemars = "1"`. Add `mcp` to each endpoint that should be a tool,
 and only to those: `#[endpoint(POST "/tickets", mcp(title = "..", destructive = false))]`; on the app `.mcp_server("/mcp")`.

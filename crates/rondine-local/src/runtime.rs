@@ -63,6 +63,7 @@ pub struct LocalBuilder {
     secrets_file: Option<PathBuf>,
     vars: HashMap<String, String>,
     fetch_handler: Option<crate::platform::FetchHandler>,
+    fetch_handlers_at: Vec<(String, crate::platform::FetchHandler)>,
     emails_as_in: Option<&'static str>,
     called_apps: HashMap<String, LocalRuntime>,
     on_log: Option<crate::platform::LogHandler>,
@@ -89,6 +90,17 @@ impl LocalBuilder {
         Fut: std::future::Future<Output = Result<rondine::fetch::FetchResponse>> + Send + 'static,
     {
         self.fetch_handler = Some(Arc::new(move |req| Box::pin(handler(req))));
+        self
+    }
+    /// Like [`fetch_handler`](Self::fetch_handler), only for addresses that begin with `address`, such as `https://api.acme.com/`. So a test can
+    /// play several services: a model, an MCP server and a webhook, for example. The longest address that fits wins, then
+    /// `fetch_handler` answers. Without one, other requests fail: with a handler, a test never reaches the network.
+    pub fn fetch_handler_at<F, Fut>(mut self, address: impl Into<String>, handler: F) -> Self
+    where
+        F: Fn(rondine::fetch::FetchRequest) -> Fut + Send + Sync + 'static,
+        Fut: std::future::Future<Output = Result<rondine::fetch::FetchResponse>> + Send + 'static,
+    {
+        self.fetch_handlers_at.push((address.into(), Arc::new(move |req| Box::pin(handler(req)))));
         self
     }
     /// Gives emails to a provider, as in the cloud, instead of keeping them: to try what the
@@ -171,6 +183,17 @@ impl LocalBuilder {
             let addresses: HashMap<&String, String> = self.called_apps.keys().map(|n| (n, format!("test:{n}"))).collect();
             let json = serde_json::to_string(&addresses).map_err(|e| Error::internal(e.to_string()))?;
             self.vars.insert(rondine::calls::CALLS_VAR.to_owned(), json);
+        }
+        if !self.fetch_handlers_at.is_empty() {
+            let (mut at, rest) = (std::mem::take(&mut self.fetch_handlers_at), self.fetch_handler.take());
+            at.sort_by_key(|(address, _)| std::cmp::Reverse(address.len()));
+            self.fetch_handler = Some(Arc::new(move |req| match at.iter().find(|(a, _)| req.url.starts_with(a)).map(|(_, h)| h).or(rest.as_ref()) {
+                Some(h) => h(req),
+                None => {
+                    let e = Error::internal(format!("the test has no fetch handler for {}", req.url));
+                    Box::pin(async move { Err(e) })
+                }
+            }));
         }
         if self.emails_as_in.is_some() && self.fetch_handler.is_none() {
             return Err(Error::invalid("`emails_to_fetch_handler` needs a `fetch_handler`, because a local target never sends an email"));
@@ -339,6 +362,7 @@ impl LocalRuntime {
             secrets_file: None,
             vars: HashMap::new(),
             fetch_handler: None,
+            fetch_handlers_at: Vec::new(),
             emails_as_in: None,
             called_apps: HashMap::new(),
             on_log: None,

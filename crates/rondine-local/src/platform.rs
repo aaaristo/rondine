@@ -129,7 +129,10 @@ impl Platform for LocalPlatform {
         })
     }
     fn authorize(&self, service: &str, mut req: FetchRequest) -> BoxFuture<'static, Result<FetchRequest>> {
-        let done = if self.fetch_handler.is_some() {
+        let done = if service == rondine::hosted::FAKE {
+            // `rondine-models` answers itself, and only wants to know whether it may
+            Ok(req)
+        } else if self.fetch_handler.is_some() {
             req.url = format!("https://{service}.test{}", req.url);
             Ok(req)
         } else {
