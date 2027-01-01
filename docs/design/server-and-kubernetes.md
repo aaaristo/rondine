@@ -108,18 +108,31 @@ and Postgres's backups must not be lost together: in production, `preview` asks 
 
 ### Graceful shutdown
 
-Neither HTTP server stops cleanly today: the accept loops in `rondine-local/src/serve.rs` and
-`rondine-gcp/src/server.rs` run until the process ends. Both new targets need this on SIGTERM:
+Both HTTP servers, the one in `rondine-local` and the one in `rondine-gcp`, share the code in
+`rondine-fetch/src/server.rs`. On SIGTERM they:
 
-1. Stop accepting connections and taking new messages, changes and schedules.
-2. Close SSE streams, so clients reconnect elsewhere with `Last-Event-ID`.
+1. Stop accepting connections and taking new messages, changes and schedules. Connections that are already open may
+   bring one more request for 200 ms, because it may have been on its way.
+2. Close SSE streams, so clients reconnect elsewhere with `Last-Event-ID`. Only answers to a `GET` are closed: nobody
+   can resume the others, such as the answer of a model to a `POST` in `examples/chat`, so they count as running requests.
 3. Let running requests and handlers finish, up to a limit.
-4. Send waiting telemetry, then exit.
+4. Send waiting telemetry for up to 3 s, then exit. This also works if a handler never gives its thread back.
 
 On `k8s`, step 1 needs nothing for background work: it arrives [as requests](#the-dispatcher).
 
 Requests may take 225 s and scheduled runs 14 minutes. Work cut off by the limit runs again if it came from a queue,
-a change or a schedule. A plain request is lost, so the limit should cover the app's longest endpoint.
+a change or a schedule. A plain request is lost, so the limit should cover the app's longest endpoint where the platform
+allows it:
+
+| | Limit | Why |
+|---|---|---|
+| `rondine-local` | The longest `timeout` of the app's endpoints, at least 25 s | Whoever starts the process has to wait longer than that, plus 3.5 s, before killing it |
+| `rondine-gcp` | 6 s | Cloud Run [kills the container 10 s after SIGTERM](https://docs.cloud.google.com/run/docs/container-contract). It normally waits for running requests before it sends the signal |
+
+In the local runtime an attempt cut off by the limit doesn't count, or a message with `max_attempts = 1` would be set
+aside instead of handled again. On Cloud Run it counts, because Pub/Sub does the counting.
+
+Ctrl+C isn't SIGTERM: it ends the process at once, so `rondine start` stops quickly.
 
 ### Calls between apps
 
@@ -192,7 +205,7 @@ side, so a failed check goes back to the last one.
 |---|---|
 | Presigned links use the listener's address (`http://127.0.0.1:8700`) | Use S3 links, or a public base URL if files stay on disk |
 | `PRAGMA synchronous = NORMAL` can lose the last commits in a power cut | `FULL` |
-| No graceful shutdown | [As above](#graceful-shutdown). systemd holds the socket, so connections wait during a deploy |
+| No graceful shutdown | Done, [as above](#graceful-shutdown). systemd holds the socket, so connections wait during a deploy |
 | `rondine start` uses a fixed encryption key that isn't secret | `rondine up` generates one. Tell the owner to keep a copy off the machine |
 | Rows are never deleted from `changes`, so the database grows forever | Delete delivered rows once every reader has passed them |
 | An attempt is counted only after a handler fails, so a message that crashes the process is retried forever | Count the attempt before running the handler |
@@ -649,7 +662,7 @@ files, first from `server` to `k8s`. Encrypted fields only stay readable if the 
 | Step | Done when |
 |---|---|
 | 1. Fix the local runtime: attempts, schedules, growth, purging, partitions | Done in 0.0.12 |
-| 2. Graceful shutdown | A deploy under load fails no request within the time limit |
+| 2. Graceful shutdown | Done: a server stopped under load fails no request within the time limit |
 | 3. `rondine-s3` | The conformance checks for files pass on AWS and two other providers |
 | 4. Postgres documents, changes, queues | Conformance passes, and concurrent writers see changes in order |
 | 5. Shared parts: `rondine cluster up`, with Knative and Postgres, and `--local` | It works on a new cluster and on one that has Knative, and can be repeated. Each row of the table for `zones` gives the stated copies |
