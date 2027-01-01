@@ -6,7 +6,10 @@
 use serde::Serialize;
 
 /// The setting's prefix → the provider of the targets that have this service.
-const SERVICES: [(&str, &str); 4] = [("bedrock", "aws"), ("vertex", "gcp"), ("foundry", "azure"), ("workers-ai", "cloudflare")];
+const SERVICES: [(&str, &str); 5] = [("bedrock", "aws"), ("vertex", "gcp"), ("foundry", "azure"), ("workers-ai", "cloudflare"), (FAKE, "local")];
+
+/// The service of a local target that answers without a model, to try an app without a key.
+pub const FAKE: &str = "fake";
 
 /// A setting such as `bedrock:openai.gpt-oss-20b-1:0`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -54,6 +57,7 @@ mod tests {
         assert_eq!(parse("bedrock:openai.gpt-oss-20b-1:0"), Some(Hosted { service: "bedrock", provider: "aws", model: "openai.gpt-oss-20b-1:0" }));
         assert_eq!(parse("vertex:eu/claude-opus-5-6"), Some(Hosted { service: "vertex", provider: "gcp", model: "eu/claude-opus-5-6" }));
         assert_eq!(parse("workers-ai:@cf/a/b"), Some(Hosted { service: "workers-ai", provider: "cloudflare", model: "@cf/a/b" }));
+        assert_eq!(parse("fake:any").map(|h| h.provider), Some("local"));
         assert_eq!(parse("anthropic:claude-opus-5-6"), None);
         let models = [(false, Some("A")), (false, Some("SHARED")), (true, Some("SHARED")), (false, None)];
         assert_eq!(unneeded_keys(models), ["A"]);

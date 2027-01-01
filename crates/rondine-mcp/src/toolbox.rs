@@ -158,13 +158,14 @@ impl Toolbox {
     }
 
     /// Runs what the model wants, for [`Ask::run`]. An error is for the model too: `Invalid` if the tool says that
-    /// it failed.
+    /// it failed, and `Conflict` if the server has changed the tool since this toolbox was made: what
+    /// [`Toolbox::keep`] or a person accepted was the old one.
     pub async fn run(&self, call: ToolCall) -> Result<String> {
         let Some(w) = self.wanted(&call)? else {
             return Ok(self.find(call.input["query"].as_str().unwrap_or_default()));
         };
         let client = self.clients.iter().find(|c| c.name() == w.server).ok_or_else(|| Error::internal("a tool without its server"))?;
-        let answer = client.call(&w.tool.name, w.input).await?;
+        let answer = client.call_exactly(w.tool, w.input).await?;
         if answer.failed { Err(answer.error()) } else { Ok(answer.text()) }
     }
 

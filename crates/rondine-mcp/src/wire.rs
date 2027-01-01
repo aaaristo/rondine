@@ -9,7 +9,7 @@ use futures::lock::Mutex;
 use futures::StreamExt;
 use rondine::fetch::{FetchRequest, FetchStream};
 use rondine::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
-use rondine::public_address::NOT_PUBLIC;
+use rondine::public_address::{NOT_PUBLIC, PROXY_IGNORED};
 use rondine::{Ctx, Error, ErrorKind, Result};
 use rondine_models::sse::Reader;
 use serde::{Deserialize, Serialize};
@@ -124,9 +124,10 @@ impl Link {
             headers.insert(name, value);
         }
         // not with `ctx.fetch`: that follows redirects, and would take the key along
-        let req = FetchRequest { method: Method::POST, url, headers, body: message.to_string().into(), timeout: self.server.timeout, follow_redirects: false, service: None, confidential: false, public_only: self.server.is_added() };
+        let req = FetchRequest { method: Method::POST, url, headers, body: message.to_string().into(), timeout: self.server.timeout, follow_redirects: false, service: None, confidential: false, public_only: self.server.is_added() && !self.server.is_here(&self.ctx) };
         // the reason may repeat the address, and is in the log of the request
         self.ctx.platform().fetch_stream(req).await.map_err(|e| match e.kind() {
+            ErrorKind::Unavailable if e.message().contains(PROXY_IGNORED) => self.unavailable(format!("can't be reached: {PROXY_IGNORED}")),
             ErrorKind::Unavailable => self.unavailable("can't be reached"),
             _ if e.message() == NOT_PUBLIC => self.misfit(format!("can't be used: {NOT_PUBLIC}")),
             kind => Error::new(kind, format!("the request to MCP server `{}` failed", self.server.name)),
@@ -313,7 +314,7 @@ impl Link {
             let wait = Duration::from_millis(250 * (1 << attempt) + (self.ctx.platform().random_u128() % 250) as u64);
             rondine::warn!(self.ctx, "asking an MCP server for its tools again", server = self.server.name, attempt = attempt, error = e.to_string());
             attempt += 1;
-            self.ctx.platform().sleep(wait).await;
+            self.ctx.platform().pause(wait).await;
         }
     }
 

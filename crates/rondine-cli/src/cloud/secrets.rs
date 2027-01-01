@@ -96,6 +96,22 @@ fn local_secrets(p: &Project) -> BTreeMap<String, String> {
     std::fs::read_to_string(p.local_secrets()).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default()
 }
 
+/// The secrets that the app needs on this computer in the environment `name`, and that have no value. None if the environment has no local
+/// target.
+pub fn missing_locally(p: &Project, d: &Value, name: &str) -> Vec<String> {
+    let Some(json) = d["environments"].as_array().into_iter().flatten().find(|e| e["name"] == name) else { return Vec::new() };
+    let targets: Vec<&Value> = json["targets"].as_array().into_iter().flatten().filter(|t| t["provider"] == "local").collect();
+    if targets.is_empty() {
+        return Vec::new();
+    }
+    let env = Env { name: name.to_owned(), production: false, targets, leader: None, json, local: true, root: p.root.clone() };
+    let set = local_secrets(p);
+    let needed = with_telemetry(d["manifest"].clone(), &env);
+    let names = needed["secrets"].as_array().into_iter().flatten().filter_map(|s| s["name"].as_str());
+    // the keys of encrypted fields are always there on this computer
+    names.filter(|n| !set.contains_key(*n) && !rondine::encrypted::is_key_name(n)).map(str::to_owned).collect()
+}
+
 /// The manifest without the keys of models and mailers that this environment doesn't use, because its cloud hosts the
 /// ones it chose, or because it keeps its emails. One that it provides anyway stays.
 pub(super) fn without_unneeded_keys(mut manifest: Value, env: &Env<'_>) -> Value {
@@ -325,5 +341,23 @@ mod tests {
         // a referenced secret that doesn't exist is somebody else's to create
         plan.steps = vec![step(&two[0], "!", "attention: the referenced secret does not exist")];
         assert!(missing_keys(&mut plan, &two).is_empty());
+    }
+
+    #[test]
+    fn secrets_without_a_value_on_this_computer() {
+        let root = std::env::temp_dir().join(format!("rondine-missing-{}", std::process::id()));
+        std::fs::create_dir_all(root.join(".rondine")).unwrap();
+        std::fs::write(root.join(".rondine/secrets.local.json"), r#"{"SET":"x"}"#).unwrap();
+        let p = Project { root: root.clone(), ..crate::solution::tests::project(&["shop"]) };
+        let d = |setting: &str| {
+            serde_json::json!({
+                "manifest": { "secrets": [{ "name": "SET" }, { "name": "MODEL_KEY" }], "vars": [{ "name": "MODEL_A", "default": setting }], "models": [{ "var": "MODEL_A", "key": "MODEL_KEY" }], "tables": [{ "encrypted": ["x"] }] },
+                "environments": [{ "name": "dev", "targets": [{ "name": "local", "provider": "local" }] }, { "name": "prod", "targets": [{ "name": "aws", "provider": "aws" }] }],
+            })
+        };
+        assert_eq!(missing_locally(&p, &d("anthropic:x"), "dev"), ["MODEL_KEY"]);
+        assert!(missing_locally(&p, &d("fake:any"), "dev").is_empty());
+        assert!(missing_locally(&p, &d("anthropic:x"), "prod").is_empty() && missing_locally(&p, &d("anthropic:x"), "none").is_empty());
+        std::fs::remove_dir_all(root).unwrap();
     }
 }

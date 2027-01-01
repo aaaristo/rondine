@@ -1,6 +1,7 @@
 //! The data lock: a tag on every resource that holds data.
 
 use super::backup::{self, Protection};
+use super::leftovers::{self, Leftovers};
 use super::buckets::{bucket_tags, write_bucket_tags};
 use super::queues::{existing_queue_url, queue_tags};
 use super::spec::{ManifestSpec, Names, TargetSpec};
@@ -14,7 +15,7 @@ use std::collections::HashMap;
 const LOCK_TAG: &str = "rondine:data-lock";
 
 /// One resource that holds data, with its tags.
-pub(super) struct DataResource {
+struct DataResource {
     id: DataId,
     physical: String,
     tags: HashMap<String, String>,
@@ -29,7 +30,7 @@ enum DataId {
 }
 
 impl DataResource {
-    pub(super) fn locked(&self) -> bool {
+    fn locked(&self) -> bool {
         self.tags.get(LOCK_TAG).is_some_and(|v| v == "true")
     }
     /// Static files come from the release, so they need no backups.
@@ -40,11 +41,21 @@ impl DataResource {
 
 /// The app's tables, buckets and queues that exist. The data lock is a tag on each of them,
 /// because they are what a plain `down` leaves behind.
-pub(super) async fn data_resources(c: &Clients, t: &TargetSpec, m: &ManifestSpec, account: &str) -> Result<Vec<DataResource>> {
+async fn data_resources(c: &Clients, t: &TargetSpec, m: &ManifestSpec, account: &str) -> Result<Vec<DataResource>> {
     let n = Names::new(t);
+    let tables = m.tables.iter().map(|tb| n.table(&tb.name)).collect();
+    let buckets = m.buckets.iter().map(|b| n.bucket(&b.name, account, &t.region)).collect();
+    resources(c, tables, buckets, m.queues.iter().map(|q| n.queue(&q.name)).collect()).await
+}
+
+/// Those that are left over. Each may still have the lock from when it was declared.
+async fn left_over(c: &Clients, left: &Leftovers) -> Result<Vec<DataResource>> {
+    resources(c, left.of("table"), left.of("bucket"), left.of("queue")).await
+}
+
+async fn resources(c: &Clients, tables: Vec<String>, buckets: Vec<String>, queues: Vec<String>) -> Result<Vec<DataResource>> {
     let mut out = Vec::new();
-    for tb in &m.tables {
-        let physical = n.table(&tb.name);
+    for physical in tables {
         match c.ddb.describe_table().table_name(&physical).send().await {
             Ok(d) => {
                 let arn = d.table().and_then(|t| t.table_arn()).unwrap_or_default().to_owned();
@@ -55,8 +66,7 @@ pub(super) async fn data_resources(c: &Clients, t: &TargetSpec, m: &ManifestSpec
             Err(e) => return Err(err("DescribeTable")(e)),
         }
     }
-    for b in &m.buckets {
-        let physical = n.bucket(&b.name, account, &t.region);
+    for physical in buckets {
         match c.s3.head_bucket().bucket(&physical).send().await {
             Ok(_) => {
                 let tags = bucket_tags(c, &physical).await?;
@@ -66,8 +76,7 @@ pub(super) async fn data_resources(c: &Clients, t: &TargetSpec, m: &ManifestSpec
             Err(e) => return Err(err("HeadBucket")(e)),
         }
     }
-    for q in &m.queues {
-        let physical = n.queue(&q.name);
+    for physical in queues {
         if let Some(url) = existing_queue_url(c, &physical).await? {
             let tags = queue_tags(c, &url).await?;
             out.push(DataResource { id: DataId::Queue(url), physical, tags });
@@ -76,15 +85,21 @@ pub(super) async fn data_resources(c: &Clients, t: &TargetSpec, m: &ManifestSpec
     Ok(out)
 }
 
+/// Whether the lock is on for anything that `down --delete-data` would delete.
+pub(super) async fn any_locked(c: &Clients, t: &TargetSpec, m: &ManifestSpec, account: &str, left: &Leftovers) -> Result<bool> {
+    Ok(data_resources(c, t, m, account).await?.iter().chain(&left_over(c, left).await?).any(DataResource::locked))
+}
+
 /// Whether the data lock is on in the cloud, whatever the deploy crate says now.
 pub async fn data_locked(c: &Clients, t: &TargetSpec, m: &ManifestSpec) -> Result<bool> {
     let account = identity(c, t).await?;
-    Ok(data_resources(c, t, m, &account).await?.iter().any(DataResource::locked))
+    let left = leftovers::find(c, t, m, &account, false).await?;
+    any_locked(c, t, m, &account, &left).await
 }
 
-pub(super) async fn set_data_lock(c: &Clients, t: &TargetSpec, m: &ManifestSpec, account: &str, on: bool, log: &(dyn Fn(String) + Sync)) -> Result<()> {
+pub(super) async fn set_data_lock(c: &Clients, t: &TargetSpec, m: &ManifestSpec, account: &str, left: &Leftovers, on: bool, log: &(dyn Fn(String) + Sync)) -> Result<()> {
     let mut changed = false;
-    for r in data_resources(c, t, m, account).await? {
+    for r in data_resources(c, t, m, account).await?.into_iter().chain(left_over(c, left).await?) {
         if r.locked() == on {
             continue;
         }
@@ -143,15 +158,16 @@ pub(super) fn check_unlocked(t: &TargetSpec, locked: bool) -> Result<()> {
 }
 
 /// The preview of the data lock, backups and deletion protection.
-pub(super) async fn plan(c: &Clients, t: &TargetSpec, m: &ManifestSpec, n: &Names, account: &str, steps: &mut Vec<Step>) -> Result<()> {
+pub(super) async fn plan(c: &Clients, t: &TargetSpec, m: &ManifestSpec, n: &Names, account: &str, left: &Leftovers, steps: &mut Vec<Step>) -> Result<()> {
     let data = data_resources(c, t, m, account).await?;
+    let left = left_over(c, left).await?;
     let expected = m.tables.len() + m.buckets.len() + m.queues.len();
     let locked = match t.lock_data {
         // on only if nothing is left out, such as a table added since
         Some(true) => data.len() == expected && data.iter().all(DataResource::locked),
-        _ => data.iter().any(DataResource::locked),
+        _ => data.iter().chain(&left).any(DataResource::locked),
     };
-    if let Some(change) = lock_change(t.lock_data, locked).filter(|_| expected > 0) {
+    if let Some(change) = lock_change(t.lock_data, locked).filter(|_| expected + left.len() > 0) {
         steps.push(step("lock", "data", &n.base, change));
     }
     let want = Protection { days: t.backup_days, lock: t.lock_data };

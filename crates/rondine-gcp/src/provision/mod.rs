@@ -65,6 +65,7 @@ mod function;
 pub mod image;
 mod iam;
 mod jobs;
+mod leftovers;
 mod logs;
 mod metrics;
 mod permissions;
@@ -79,6 +80,7 @@ mod uploads;
 mod token;
 
 pub use iam::Member;
+pub use leftovers::{leftovers, Leftover, Leftovers};
 pub use logs::logs;
 pub use metrics::metrics;
 pub use restore::{check_data, data_in_use, restore, settle_database};

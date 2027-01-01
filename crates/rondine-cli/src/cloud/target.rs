@@ -79,6 +79,14 @@ pub(super) fn callees(env: &Env<'_>, t: &Value) -> BTreeMap<String, Callee> {
     out
 }
 
+/// How long AWS and Azure keep the app's logs unless the target says something else with `.keep_logs(..)`.
+/// On Google Cloud the period is one for the whole project, see `rondine_gcp::provision`.
+const LOG_DAYS: u32 = 7;
+
+fn log_days(t: &Value) -> Option<u32> {
+    Some(t["log_days"].as_u64().map_or(LOG_DAYS, |d| d as u32))
+}
+
 pub(super) async fn target_ctx(app: &str, env: &Env<'_>, t: &Value, assets: Option<Arc<AssetSet>>) -> Result<TargetCtx, String> {
     let name = t["name"].as_str().unwrap_or_default().to_owned();
     let leader = env.leader.as_deref() == Some(name.as_str());
@@ -105,7 +113,7 @@ pub(super) async fn target_ctx(app: &str, env: &Env<'_>, t: &Value, assets: Opti
     let suffix = t["suffix"].as_str().map(str::to_owned);
     let lock_data = env.lock_data();
     let backup_days = env.json["backup_days"].as_u64().map(|d| d as u32);
-    let log_days = t["log_days"].as_u64().map(|d| d as u32);
+    let log_days = log_days(t);
     let private = env.json["private"] == true;
     let compute = compute_of(t);
     let callees = callees(env, t);
@@ -179,6 +187,7 @@ pub(super) async fn target_ctx(app: &str, env: &Env<'_>, t: &Value, assets: Opti
                 allowed_origins,
                 data: None,
                 lock_data,
+                log_days: t["log_days"].as_u64().map(|d| d as u32),
                 backup_days,
                 assets,
                 private,
@@ -393,6 +402,28 @@ impl TargetCtx {
         }
     }
 
+    /// Data that the app no longer declares: what `down --delete-data` deletes too, and what only looks like the app's.
+    pub(super) async fn leftovers(&self, m: &Manifests) -> Result<(Vec<String>, Vec<String>), String> {
+        macro_rules! names {
+            ($list:expr) => {
+                $list.iter().map(|l| format!("{} {}", l.kind, l.physical)).collect()
+            };
+        }
+        Ok(match self {
+            TargetCtx::Aws(t, c) => {
+                let l = rondine_aws::provision::leftovers(c, t, &m.aws).await.map_err(s)?;
+                (names!(l.ours), names!(l.unsure))
+            }
+            // the whole resource group goes
+            TargetCtx::Azure(..) => Default::default(),
+            TargetCtx::Gcp(t, c) => {
+                let l = rondine_gcp::provision::leftovers(c, t, &m.gcp).await.map_err(s)?;
+                (names!(l.ours), names!(l.unsure))
+            }
+            TargetCtx::Cloudflare(t, c) => (Vec::new(), names!(rondine_cloudflare::provision::leftovers(c, t, &m.cloudflare).await.map_err(s)?)),
+        })
+    }
+
     pub(super) async fn data_locked(&self, m: &Manifests) -> Result<bool, String> {
         match self {
             TargetCtx::Aws(t, c) => rondine_aws::provision::data_locked(c, t, &m.aws).await.map_err(s),
@@ -441,6 +472,12 @@ impl TargetCtx {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn logs_are_kept_for_7_days_unless_the_target_says_otherwise() {
+        assert_eq!(log_days(&serde_json::json!({ "name": "aws", "log_days": null })), Some(7));
+        assert_eq!(log_days(&serde_json::json!({ "name": "aws", "log_days": 365 })), Some(365));
+    }
 
     #[tokio::test]
     async fn apps_of_a_project_are_found_beside_each_other() {

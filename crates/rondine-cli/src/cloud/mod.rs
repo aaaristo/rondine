@@ -25,6 +25,7 @@ use secrets::with_telemetry;
 use serde_json::Value;
 
 pub use release::build;
+pub use secrets::missing_locally;
 pub use target::compute_of;
 
 pub enum Command {

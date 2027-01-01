@@ -1,5 +1,6 @@
 //! Secrets Manager secrets: names, status, values, preview and deletion.
 
+use super::leftovers::Leftovers;
 use super::spec::{ManifestSpec, Names, TargetSpec};
 use super::target::{check_owner, identity, ignore_missing, step, tags_of, Change, Clients, Step};
 use super::err;
@@ -89,9 +90,9 @@ pub(super) async fn plan(c: &Clients, t: &TargetSpec, m: &ManifestSpec, n: &Name
     Ok(())
 }
 
-pub(super) async fn delete(c: &Clients, t: &TargetSpec, m: &ManifestSpec, n: &Names, log: &(dyn Fn(String) + Sync)) -> Result<()> {
-    for s in m.secrets.iter().filter(|s| !t.secret_refs.contains_key(&s.name)) {
-        let id = n.secret(&s.name);
+pub(super) async fn delete(c: &Clients, t: &TargetSpec, m: &ManifestSpec, n: &Names, left: &Leftovers, log: &(dyn Fn(String) + Sync)) -> Result<()> {
+    let declared = m.secrets.iter().filter(|s| !t.secret_refs.contains_key(&s.name)).map(|s| n.secret(&s.name));
+    for id in declared.chain(left.of("secret")) {
         let d = match c.secrets.describe_secret().secret_id(&id).send().await {
             Ok(d) => d,
             Err(e) if e.as_service_error().is_some_and(|s| s.is_resource_not_found_exception()) => continue,
