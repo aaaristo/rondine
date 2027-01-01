@@ -13,26 +13,96 @@
 //! ```
 //!
 //! `rondine cluster up` then installs Knative with its gateway, and PostgreSQL.
+//!
+//! At some providers, Rondine creates the cluster too: `k8s::cluster("own").on(k8s::digitalocean("fra1"))`.
 
 use serde::Serialize;
 use serde_json::json;
 
-/// A cluster that exists, and that `context` of your kubeconfig leads to.
+/// A cluster: one that exists, with [`context`](Cluster::context), or one that Rondine creates, with [`on`](Cluster::on).
 pub fn cluster(name: &str) -> Cluster {
-    Cluster { name: name.to_owned(), context: None, region: None, zones: None, domain: None, postgres: Postgres::default() }
+    Cluster { name: name.to_owned(), context: None, on: None, region: None, zones: None, domain: None, postgres: Postgres::default() }
 }
 
 #[derive(Debug, Clone, Serialize)]
 pub struct Cluster {
     name: String,
     context: Option<String>,
+    on: Option<On>,
     region: Option<String>,
     zones: Option<Vec<String>>,
     domain: Option<String>,
     postgres: Postgres,
 }
 
+/// A new cluster at [DigitalOcean](https://www.digitalocean.com/products/kubernetes), in a region such as `fra1`. Its nodes are
+/// all in one data centre. The API token comes from `DIGITALOCEAN_TOKEN`.
+pub fn digitalocean(region: &str) -> On {
+    On::new("digitalocean", region)
+}
+
+/// A new cluster at [Infomaniak](https://www.infomaniak.com/en/hosting/public-cloud), in a region such as `dc4-a`, with nodes in
+/// three zones. The API token comes from `INFOMANIAK_TOKEN`.
+pub fn infomaniak(region: &str) -> On {
+    On::new("infomaniak", region)
+}
+
+/// Where and how Rondine creates a cluster.
+#[derive(Debug, Clone, Serialize)]
+pub struct On {
+    provider: &'static str,
+    region: String,
+    project: Option<String>,
+    machine: Option<String>,
+    nodes: Option<(u32, u32)>,
+    kubernetes: Option<String>,
+    single_control_plane: bool,
+    backups_in: Option<String>,
+}
+
+impl On {
+    fn new(provider: &'static str, region: &str) -> On {
+        On { provider, region: region.to_owned(), project: None, machine: None, nodes: None, kubernetes: None, single_control_plane: false, backups_in: None }
+    }
+    /// The Public Cloud project at Infomaniak, by its name or its code. Only needed if the token leads to more than one.
+    pub fn project(mut self, name: &str) -> Self {
+        self.project = Some(name.to_owned());
+        self
+    }
+    /// The machine of each node, by the provider's name for it. It can't be changed later. The default has 2 CPUs and 4 GB.
+    pub fn machine(mut self, name: &str) -> Self {
+        self.machine = Some(name.to_owned());
+        self
+    }
+    /// How many nodes there are in each zone: as many as the apps need, between these two numbers. Without this, 3 to 6 in all.
+    pub fn nodes(mut self, nodes: std::ops::RangeInclusive<u32>) -> Self {
+        self.nodes = Some((*nodes.start(), *nodes.end()));
+        self
+    }
+    /// The version of Kubernetes, such as `1.36`. Without this, a new cluster gets the newest one that Rondine supports, and then
+    /// keeps it. The provider installs patches itself.
+    pub fn kubernetes(mut self, version: &str) -> Self {
+        self.kubernetes = Some(version.to_owned());
+        self
+    }
+    /// A cheaper control plane without a spare. While it is down, no app starts and PostgreSQL can't fail over.
+    pub fn single_control_plane(mut self) -> Self {
+        self.single_control_plane = true;
+        self
+    }
+    /// The region of the storage for backups. Without this, another one than the cluster's.
+    pub fn backups_in(mut self, region: &str) -> Self {
+        self.backups_in = Some(region.to_owned());
+        self
+    }
+}
+
 impl Cluster {
+    /// Lets Rondine create the cluster, at [`digitalocean`] or [`infomaniak`]. It costs money from the first hour.
+    pub fn on(mut self, provider: On) -> Self {
+        self.on = Some(provider);
+        self
+    }
     /// The context of your kubeconfig. It has to be named, so that nothing is installed into the cluster that happens to be
     /// the current one.
     pub fn context(mut self, context: &str) -> Self {
@@ -99,8 +169,26 @@ fn errors(clusters: &[Cluster]) -> Vec<String> {
         if clusters[..i].iter().any(|o| o.name == c.name) {
             error(c, "there is another one of the same name".into());
         }
-        if c.context.is_none() {
-            error(c, "say which context of your kubeconfig it is, with `.context(..)`".into());
+        match (&c.context, &c.on) {
+            (None, None) => error(c, "say which context of your kubeconfig it is, with `.context(..)`, or where to create it, with `.on(..)`".into()),
+            (Some(_), Some(_)) => error(c, "`.context(..)` is for a cluster that exists, and `.on(..)` for one that Rondine creates; choose one".into()),
+            _ => {}
+        }
+        if let Some(on) = &c.on {
+            // providers allow 40 characters, and Rondine puts `rondine-` before it
+            if c.name.len() > 32 {
+                error(c, "a cluster that Rondine creates has a name of up to 32 characters".into());
+            }
+            if on.nodes.is_some_and(|(min, max)| min == 0 || max < min) {
+                error(c, "`.nodes(..)` has the fewest and the most nodes, such as `1..=3`".into());
+            }
+            if on.project.is_some() && on.provider != "infomaniak" {
+                error(c, "`.project(..)` is only for Infomaniak".into());
+            }
+            let version = |v: &String| v.split('.').count() == 2 && v.split('.').all(|n| n.parse::<u32>().is_ok());
+            if on.kubernetes.as_ref().is_some_and(|v| !version(v)) {
+                error(c, "`.kubernetes(..)` is a version such as `1.36`".into());
+            }
         }
         if let Some(zones) = &c.zones {
             if zones.is_empty() {
@@ -131,7 +219,7 @@ pub fn run_clusters(clusters: impl IntoIterator<Item = Cluster>) {
     }
     eprintln!("This binary describes Kubernetes clusters, for the rondine CLI.\nUse `rondine cluster preview` or `rondine cluster up` instead.\n");
     for c in &clusters {
-        eprintln!("  {:<10} {}", c.name, c.context.as_deref().unwrap_or("no context"));
+        eprintln!("  {:<10} {}", c.name, c.context.as_deref().or(c.on.as_ref().map(|o| o.provider)).unwrap_or("nowhere"));
     }
     for e in &errors {
         eprintln!("  problem: {e}");
@@ -152,5 +240,16 @@ mod tests {
         let c = cluster("x").context("prod");
         assert_eq!(errors(&[c.clone(), c.clone()]), ["cluster `x`: there is another one of the same name"]);
         assert_eq!(errors(&[c.zones(Vec::<String>::new())]).len(), 1);
+    }
+
+    #[test]
+    fn a_cluster_is_either_there_or_created() {
+        let new = cluster("own").on(infomaniak("dc4-a").project("Shop").machine("a4-ram8-disk50-perf1").nodes(1..=3).kubernetes("1.36").backups_in("gva1")).zones(["az-1", "az-2", "az-3"]);
+        assert!(errors(&[new.clone()]).is_empty());
+        assert_eq!(serde_json::to_value(&new).unwrap()["on"]["nodes"], json!([1, 3]));
+        assert!(errors(&[new.context("prod")])[0].contains("choose one"));
+        #[allow(clippy::reversed_empty_ranges)]
+        let wrong = cluster(&"a".repeat(33)).on(digitalocean("fra1").project("Shop").nodes(3..=1).kubernetes("latest"));
+        assert_eq!(errors(&[wrong]).len(), 4);
     }
 }

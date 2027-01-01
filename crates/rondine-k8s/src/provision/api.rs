@@ -115,15 +115,26 @@ impl Api {
             return Err(format!("your kubeconfig has no context `{context}`; it has: {}", if names.is_empty() { "none".into() } else { names.join(", ") }));
         }
         let options = KubeConfigOptions { context: Some(context.to_owned()), ..Default::default() };
-        let mut config = kube::Config::from_custom_kubeconfig(file, &options).await.map_err(|e| format!("context `{context}`: {e}"))?;
+        Api::open(file, &options, &format!("context `{context}`")).await
+    }
+
+    /// With a kubeconfig that a provider gave, which is never written to a file.
+    pub(super) async fn with_kubeconfig(yaml: &str, name: &str) -> Result<Api> {
+        let what = format!("the cluster `{name}`");
+        let file = Kubeconfig::from_yaml(yaml).map_err(|e| format!("the kubeconfig of {what}: {e}"))?;
+        Api::open(file, &KubeConfigOptions::default(), &what).await
+    }
+
+    async fn open(file: Kubeconfig, options: &KubeConfigOptions, what: &str) -> Result<Api> {
+        let mut config = kube::Config::from_custom_kubeconfig(file, options).await.map_err(|e| format!("{what}: {e}"))?;
         config.connect_timeout = Some(Duration::from_secs(10));
         config.read_timeout = Some(Duration::from_secs(60));
         let address = config.cluster_url.to_string();
         // with the SDKs of the clouds, more than one is compiled in, and then there is no default. One that is set stays
         let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
-        let client = kube::Client::try_from(config).map_err(|e| format!("context `{context}`: {}", text(e)))?;
+        let client = kube::Client::try_from(config).map_err(|e| format!("{what}: {}", text(e)))?;
         let api = Api { client, address };
-        api.request("GET", "/version", None, "").await.map_err(|e| format!("cannot reach the cluster of context `{context}`: {}", text(e)))?;
+        api.request("GET", "/version", None, "").await.map_err(|e| format!("cannot reach {what}: {}", text(e)))?;
         Ok(api)
     }
 

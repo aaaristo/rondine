@@ -212,7 +212,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        test: [a_cluster_from_one_node_to_three_zones, a_cluster_that_has_knative, local]
+        test: [a_cluster_from_one_node_to_three_zones, a_cluster_that_has_knative, a_cluster_in_three_zones, a_cluster_without_zones_and_its_storage, local]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with: { persist-credentials: false }
@@ -227,9 +227,9 @@ jobs:
       - name: Run the test
         if: matrix.test != 'local'
         run: |
-          cargo test -p rondine-k8s --all-features --locked --test cluster --no-run
+          cargo test -p rondine-k8s --all-features --locked --test cluster --test hosted_kind --no-run
           kind create cluster --config crates/rondine-k8s/tests/kind.yaml --wait 120s
-          RONDINE_TEST_CLUSTER=kind-rondine-test cargo test -p rondine-k8s --all-features --locked --test cluster -- --nocapture "$TEST" 2>&1 | tee test.log
+          RONDINE_TEST_CLUSTER=kind-rondine-test cargo test -p rondine-k8s --all-features --locked --test cluster --test hosted_kind -- --nocapture "$TEST" 2>&1 | tee test.log
           if grep -q 'skipped: set RONDINE_TEST' test.log || ! grep -q '1 passed' test.log; then exit 1; fi
         env: { TEST: "${{ matrix.test }}" }
       - name: A cluster on this computer

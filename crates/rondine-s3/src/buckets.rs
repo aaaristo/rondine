@@ -26,6 +26,25 @@ pub async fn create(client: &Client, name: &str) -> Result<()> {
     Ok(())
 }
 
+/// Creates a bucket, or takes one that this account already has. `false`: somebody else has the name, or had it a moment ago.
+pub async fn claim(client: &Client, name: &str) -> Result<bool> {
+    match client.create_bucket().bucket(name).send().await {
+        Ok(_) => Ok(true),
+        Err(e) if e.code() == Some("BucketAlreadyOwnedByYou") => Ok(true),
+        Err(e) if e.code() == Some("BucketAlreadyExists") || e.raw_response().is_some_and(|r| r.status().as_u16() == 409) => Ok(false),
+        Err(e) => Err(err("CreateBucket")(e)),
+    }
+}
+
+/// Whether there is a bucket that the client may read.
+pub async fn exists(client: &Client, name: &str) -> Result<bool> {
+    match client.list_objects_v2().bucket(name).max_keys(1).send().await {
+        Ok(_) => Ok(true),
+        Err(e) if e.code() == Some("NoSuchBucket") => Ok(false),
+        Err(e) => Err(err("ListObjectsV2")(e)),
+    }
+}
+
 /// Fails if one of them is left: whoever deletes page after page would get the same one forever.
 async fn delete_objects(client: &Client, name: &str, keys: Vec<ObjectIdentifier>) -> Result<()> {
     let delete = build(Delete::builder().set_objects(Some(keys)).quiet(true).build())?;

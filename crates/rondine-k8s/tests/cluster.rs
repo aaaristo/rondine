@@ -52,7 +52,7 @@ fn apply(yaml: &str) {
 fn spec(zones: &[&str]) -> ClusterSpec {
     ClusterSpec {
         name: "test".into(),
-        context: std::env::var("RONDINE_TEST_CLUSTER").unwrap(),
+        context: std::env::var("RONDINE_TEST_CLUSTER").ok(),
         zones: (!zones.is_empty()).then(|| zones.iter().map(|z| (*z).to_owned()).collect()),
         domain: Some("apps.example.com".into()),
         postgres: rondine_k8s::provision::PostgresSpec { disk_gb: Some(1), ..Default::default() },

@@ -3,7 +3,7 @@
 use crate::cloud::{confirm, runtime};
 use crate::project;
 use clap::{Args, Subcommand};
-use rondine_k8s::provision::{local, Change, Cluster, ClusterSpec, Plan};
+use rondine_k8s::provision::{local, Change, ClusterSpec, Plan, Target};
 use serde_json::Value;
 use std::process::Stdio;
 
@@ -23,7 +23,7 @@ pub enum Cmd {
         #[command(flatten)]
         which: Which,
     },
-    /// Install or upgrade what the apps share: Knative with its gateway, and PostgreSQL.
+    /// Create the cluster if it is described with `.on(..)`, and install or upgrade what the apps share: Knative with its gateway, and PostgreSQL.
     Up {
         #[command(flatten)]
         which: Which,
@@ -34,10 +34,13 @@ pub enum Cmd {
         #[arg(long, requires = "yes")]
         change_knative: bool,
     },
-    /// Delete what `up` installed. Refuses while the cluster has apps or data.
+    /// Delete what `up` installed, and the cluster if `up` created it. Refuses while the cluster has apps or data.
     Down {
         #[command(flatten)]
         which: Which,
+        /// Also delete the storage with the backups, which otherwise stays when Rondine deletes a cluster that it created.
+        #[arg(long, conflicts_with = "local")]
+        delete_data: bool,
         #[arg(long)]
         yes: bool,
     },
@@ -93,6 +96,9 @@ fn show(name: &str, plan: &Plan) {
     if !plan.survives.is_empty() {
         println!("\n  {}", plan.survives);
     }
+    if !plan.costs.is_empty() {
+        println!("  {}", plan.costs);
+    }
 }
 
 fn log(line: String) {
@@ -122,7 +128,7 @@ pub fn run(deploy: Option<&str>, cmd: Cmd) -> Result<(), String> {
                 Ok(())
             }
             Cmd::Preview { .. } => {
-                show(&spec.name, &Cluster::connect(spec.clone()).await?.plan().await?);
+                show(&spec.name, &Target::connect(spec.clone()).await?.plan().await?);
                 Ok(())
             }
             Cmd::Up { yes, change_knative, .. } => {
@@ -133,7 +139,7 @@ pub fn run(deploy: Option<&str>, cmd: Cmd) -> Result<(), String> {
                     log("create the cluster".into());
                     local::create().await?;
                 }
-                let cluster = Cluster::connect(spec.clone()).await?;
+                let cluster = Target::connect(spec.clone()).await?;
                 let plan = cluster.plan().await?;
                 show(&spec.name, &plan);
                 if !plan.foreign.is_empty() {
@@ -147,7 +153,7 @@ pub fn run(deploy: Option<&str>, cmd: Cmd) -> Result<(), String> {
                     go_on(yes, &format!("\nChange the cluster `{}` at {}? Type yes:", spec.name, plan.account), "yes")?;
                 }
                 // also without changes: an `up` that was interrupted may have left something that isn't ready
-                let done = cluster.apply(true, log).await?;
+                let done = cluster.apply(change_knative || !plan.foreign.is_empty(), log).await?;
                 println!("\n  `{}` is ready", spec.name);
                 if on_this_computer {
                     println!("  apps will answer at http://<app>.{}:{}", local::DOMAIN, local::PORT);
@@ -171,16 +177,20 @@ pub fn run(deploy: Option<&str>, cmd: Cmd) -> Result<(), String> {
                 go_on(yes, "Delete the cluster on this computer, with all its data? Type yes:", "yes")?;
                 local::delete().await
             }
-            Cmd::Down { yes, .. } => {
-                let cluster = Cluster::connect(spec.clone()).await?;
-                let plan = cluster.plan_down().await?;
+            Cmd::Down { yes, delete_data, .. } => {
+                let cluster = Target::connect(spec.clone()).await?;
+                if delete_data && matches!(cluster, Target::Given(_)) {
+                    return Err("--delete-data is for the storage of a cluster that Rondine created".into());
+                }
+                let plan = cluster.plan_down(delete_data).await?;
                 if !plan.has_changes() {
-                    println!("Rondine has installed nothing in `{}`", spec.name);
+                    println!("There is nothing of `{}` to delete", spec.name);
+                    plan.steps.iter().for_each(|s| println!("  {} {}: {}", s.kind, s.physical, s.change));
                     return Ok(());
                 }
                 show(&spec.name, &plan);
                 go_on(yes, &format!("\nDelete all this from `{}`? Type its name:", spec.name), &spec.name)?;
-                cluster.down(log).await
+                cluster.down(delete_data, log).await
             }
         }
     })
