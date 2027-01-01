@@ -1211,7 +1211,9 @@ let (answer, turns) = ask.run(10, |call| tools.run(call)).await?;
 - An environment can have another address: `Env::new().var("MCP_GITHUB", "https://..").secret("GITHUB_TOKEN")`.
 - What a server sends is untrusted. Rondine limits its size and removes hidden characters, but text can still contain
   instructions for the model. Give a model only the tools it needs with `keep`, and ask a person before a tool changes
-  something: `tools.wanted(&call)` says which one a call is for.
+  something: `tools.wanted(&call)` says which one a call is for. If the server changes a tool after that, `tools.run` is a
+  `Conflict` instead of running the new one. Without a model, `call_exactly(&tool, input)` does the same with a tool that
+  you got from `tools()`; `call("name", input)` takes the tool as it is now.
 - A call is never repeated on its own, because only you know whether that is safe.
 
 ### MCP for a user
