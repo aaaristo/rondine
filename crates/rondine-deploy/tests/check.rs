@@ -448,6 +448,7 @@ fn calls_on_behalf_of_a_user() {
     assert_eq!(errors(app("billing"), with(entra_on_behalf_of("id", "ORDERS_CLIENT_SECRET").app("billing", "api://b/.default"))), "");
     for (why, app, env) in [
         ("does not call it", app("email"), with(good())),
+        ("the app does not use", app("billing"), with(good().mcp("crm", "crm-api"))),
         ("is for no app", app("billing"), with(token_exchange("orders", "S"))),
         ("no client ID", app("billing"), with(token_exchange("", "S").app("billing", "b"))),
         ("name of a secret", app("billing"), with(token_exchange("orders", "the secret itself").app("billing", "b"))),
@@ -459,6 +460,7 @@ fn calls_on_behalf_of_a_user() {
         let found = errors(app, env);
         assert!(found.contains(why), "{why}: {found}");
     }
+    assert_eq!(errors(App::new("orders").endpoint(me).mcp_info("crm"), with(token_exchange("orders", "S").mcp("crm", "crm-api"))), "");
     let d = serde_json::to_value(describe(&app("billing"), &Environments::new().env("test", with(good())))).unwrap();
     let env = &d["environments"][0];
     assert_eq!(env["sign_in"]["exchange"], serde_json::json!({ "way": "token_exchange", "client_id": "orders", "client_secret": "ORDERS_CLIENT_SECRET", "apps": { "billing": { "audience": "billing-api" } } }));

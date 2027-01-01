@@ -14,7 +14,7 @@ use rondine::{Ctx, Error, ErrorKind, Result};
 use rondine_models::sse::Reader;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -77,11 +77,13 @@ pub(crate) struct Link {
     pub server: Arc<Spec>,
     session: Mutex<Option<Arc<Session>>>,
     next: AtomicU64,
+    /// The server refused the user's token, and a new one too. A new list changes nothing then.
+    refused: AtomicBool,
 }
 
 impl Link {
     pub fn new(ctx: Ctx, server: Arc<Spec>) -> Self {
-        Link { ctx, server, session: Mutex::new(None), next: AtomicU64::new(1) }
+        Link { ctx, server, session: Mutex::new(None), next: AtomicU64::new(1), refused: AtomicBool::new(false) }
     }
 
     pub fn url(&self) -> Result<String> {
@@ -109,12 +111,13 @@ impl Link {
         let url = self.url()?;
         headers.insert("content-type", HeaderValue::from_static("application/json"));
         headers.insert("accept", HeaderValue::from_static("application/json, text/event-stream"));
-        if let (Some((header, from)), Some(key)) = (&self.server.key, key) {
-            let (name, value) = match header {
+        if let Some(key) = key {
+            let (name, value) = match self.server.header() {
                 Some(h) => (HeaderName::from_bytes(h.as_bytes()).ok(), key.to_owned()),
                 None => (Some(HeaderName::from_static("authorization")), format!("Bearer {key}")),
             };
             let (Some(name), Ok(mut value)) = (name, HeaderValue::from_str(&value)) else {
+                let from = self.server.key.as_ref().filter(|_| self.server.user.is_none()).map_or("the user's token".to_owned(), |(_, k)| k.to_string());
                 return Err(self.misfit(format!("needs a key, and {from} can't be one")));
             };
             value.set_sensitive(true);
@@ -131,12 +134,20 @@ impl Link {
     }
 
     async fn send(&self, headers: HeaderMap, message: &Value, id: Option<u64>) -> Result<Got> {
-        let key = self.server.key(&self.ctx).await?;
+        let mut key = self.server.key(&self.ctx, false).await?;
+        let mut res = self.post(headers.clone(), message, key.as_deref()).await?;
+        if res.status == StatusCode::UNAUTHORIZED && self.server.user.is_some() {
+            // a token that was kept may have been revoked. The server didn't run anything
+            key = self.server.key(&self.ctx, true).await?;
+            res = self.post(headers.clone(), message, key.as_deref()).await?;
+        }
         let key = key.as_deref();
-        let res = self.post(headers.clone(), message, key).await?;
+        self.refused.store(res.status == StatusCode::UNAUTHORIZED && self.server.user.is_some(), Ordering::Relaxed);
         let (status, session) = (res.status, res.headers.get("mcp-session-id").cloned());
         match status.as_u16() {
             300..=399 => return Err(self.misfit("answers with a redirect, which is not followed because of the key: use the new address")),
+            401 if self.server.user.is_some() => return Err(self.misfit("doesn't accept the user's token (HTTP 401): it has to trust the same sign-in service, and the audience in `.mcp(..)` has to be its own")),
+            403 if self.server.user.is_some() => return Err(Error::precondition_failed(format!("MCP server `{}` doesn't allow this user to do that (HTTP 403)", self.server.name))),
             401 | 403 => {
                 return Err(self.misfit(match &self.server.key {
                     Some((_, key)) => format!("refuses {key} (HTTP {})", status.as_u16()),
@@ -285,8 +296,8 @@ impl Link {
         Ok(session)
     }
 
-    /// All tools of the server, and for how long it allows to keep them.
-    pub async fn list(&self) -> Result<(List, Option<Duration>)> {
+    /// All tools of the server, for how long it allows to keep them, and whether they are the same for all users.
+    pub async fn list(&self) -> Result<(List, Option<Duration>, bool)> {
         let mut attempt = 1;
         loop {
             let started = self.ctx.now();
@@ -306,9 +317,9 @@ impl Link {
         }
     }
 
-    async fn pages(&self) -> Result<(List, Option<Duration>)> {
+    async fn pages(&self) -> Result<(List, Option<Duration>, bool)> {
         let (mut all, mut keep, mut cursor) = (Collected::default(), None, None::<String>);
-        let mut era = Era::Modern;
+        let (mut era, mut shared) = (Era::Modern, true);
         for _ in 0..MAX_PAGES {
             let params = cursor.as_ref().map_or(json!({}), |c| json!({ "cursor": c }));
             let first = cursor.is_none();
@@ -325,15 +336,16 @@ impl Link {
             // negative counts as 0
             let ttl = page["ttlMs"].as_f64().map(|ms| Duration::from_millis(ms.max(0.0) as u64));
             keep = if first { ttl } else { keep.min(ttl) };
+            shared &= page["cacheScope"] == "public";
             all.add(&self.ctx, &self.server, &mut page);
             // an empty cursor is one too
             cursor = page["nextCursor"].as_str().map(str::to_owned);
             if cursor.is_none() || all.full {
-                return Ok((List { tools: all.tools, era, kept: false }, keep));
+                return Ok((List { tools: all.tools, era, kept: false }, keep, shared));
             }
         }
         rondine::warn!(self.ctx, "an MCP server has too many pages of tools; the rest is left out", server = self.server.name, used = all.tools.len());
-        Ok((List { tools: all.tools, era, kept: false }, keep))
+        Ok((List { tools: all.tools, era, kept: false }, keep, shared))
     }
 
     /// Whether this answer to a new request comes from an older server.
@@ -365,7 +377,7 @@ impl Link {
             Era::Older => {
                 if let Err(e) = self.session(None).await {
                     // the server may have been updated; only the handshake was sent
-                    return if e.kind() == self.server.fault() { Ok(Called::OutOfDate(e)) } else { Err(e) };
+                    return if e.kind() == self.server.fault() && !self.refused.load(Ordering::Relaxed) { Ok(Called::OutOfDate(e)) } else { Err(e) };
                 }
                 self.older("tools/call", params).await?
             }

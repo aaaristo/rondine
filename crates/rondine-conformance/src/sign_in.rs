@@ -61,6 +61,7 @@ pub(super) async fn rn_on_behalf(ctx: Ctx, user: User, Path(how): Path<String>) 
         "later" => other(OTHER).send_later().await.map(|()| None),
         "by-hand" => ctx.app(OTHER).get("/rn/user").header("Rondine-User-Token", "x").await.map(Some),
         "by-hand-later" => ctx.app(OTHER).get("/rn/user").header(USER_TOKEN_HEADER, "x").send_later().await.map(|()| None),
+        "mcp" | "mcp-again" => rondine::exchange::token_for_mcp(&ctx, &user, OTHER, how == "mcp-again").await.map(|_| None),
         name => other(name).await.map(Some),
     };
     Json(match done {
@@ -489,7 +490,7 @@ pub(super) async fn on_behalf_of(h: Arc<dyn Harness>) -> R {
 fn exchanging(way: Way) -> String {
     let exchange = Exchange { way, client_id: "rn:client".to_owned(), client_secret: CLIENT_SECRET.0.to_owned(), ..Default::default() };
     let config = Config { issuer: ISSUER.to_owned(), audience: AUDIENCE.to_owned(), exchange: None };
-    serde_json::to_string(&config.exchange(exchange.app(OTHER, OTHER_AUDIENCE).app("rn-plain", "plain"))).expect("it serializes")
+    serde_json::to_string(&config.exchange(exchange.app(OTHER, OTHER_AUDIENCE).mcp(OTHER, OTHER_AUDIENCE).mcp_scopes(OTHER, &["tools"]).app("rn-plain", "plain"))).expect("it serializes")
 }
 
 fn calling(h: &dyn Harness, way: Way) -> Arc<WithIssuer> {
@@ -558,6 +559,13 @@ async fn exchange(h: &dyn Harness) -> std::result::Result<(), String> {
     for secret in [&token, &tokens[0], CLIENT_SECRET.1] {
         ensure!(!log.contains(secret), "a token or the secret is in the log");
     }
+
+    // the same for an MCP server, with its own scopes; and a new one if the server refused the first
+    for (how, asked) in [("mcp", 4), ("mcp", 4), ("mcp-again", 5), ("mcp", 5)] {
+        let got = app.on_behalf(how, &token).await?;
+        ensure!(got == json!({ "status": null }) && p.state().exchanges.len() == asked, "`{how}` got {got}, after {} exchanges", p.state().exchanges.len());
+    }
+    ensure!(form(&p.state().exchanges[3])["scope"] == "tools", "the scopes of the MCP server are missing");
 
     // Entra ID asks in another way
     let p = calling(h, Way::EntraOnBehalfOf);

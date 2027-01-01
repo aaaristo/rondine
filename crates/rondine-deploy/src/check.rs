@@ -171,6 +171,11 @@ pub fn check(manifest: &Manifest, envs: &Environments) -> Vec<String> {
                 errs.push(p(format!("exchanges tokens with the secret `{s}`, which the app declares too; it belongs to the environment only")));
             }
         }
+        for name in env.sign_in.iter().flat_map(|c| &c.exchange).flat_map(|x| x.mcp.keys()) {
+            if !manifest.mcp.contains(&name.as_str()) {
+                errs.push(p(format!("exchanges tokens for the MCP server `{name}`, which the app does not use (add it to `App::mcp`)")));
+            }
+        }
         for name in env.sign_in.iter().flat_map(|c| &c.exchange).flat_map(|x| x.apps.keys()) {
             if !manifest.calls.contains(&name.as_str()) {
                 errs.push(p(format!("exchanges tokens for `{name}`, but the app does not call it (add `.calls(\"{name}\")`)")));

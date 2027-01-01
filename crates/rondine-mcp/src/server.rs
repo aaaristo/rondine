@@ -4,7 +4,8 @@ use crate::{check_url, McpServer, MAX_KEEP};
 use rondine::encrypted::Encrypted;
 use rondine::http::HeaderName;
 use rondine::limits::MAX_FETCH_TIMEOUT;
-use rondine::{public_address, Ctx, Error, ErrorKind, Result};
+use rondine::{public_address, Ctx, Error, ErrorKind, Result, User};
+use sha2::{Digest, Sha256};
 use std::fmt;
 use std::sync::Arc;
 use std::time::Duration;
@@ -35,7 +36,7 @@ impl AddedServer {
     /// the tools.
     pub fn new(owner: impl Into<String>, name: impl Into<String>, url: impl Into<String>) -> Self {
         let (owner, url) = (owner.into(), url.into());
-        AddedServer(Spec { name: name.into(), at: At::Added { owner, url }, key: None, timeout: Duration::from_secs(60), keep: None })
+        AddedServer(Spec { name: name.into(), at: At::Added { owner, url }, key: None, timeout: Duration::from_secs(60), keep: None, user: None })
     }
 
     /// The key, sent as `authorization: Bearer <key>`. Keep it in an encrypted field.
@@ -73,6 +74,14 @@ impl AddedServer {
 #[derive(Clone)]
 pub struct Server(pub(crate) Arc<Spec>);
 
+impl Server {
+    /// For a toolbox on behalf of a user: `ctx.toolbox([Server::from(CRM).on_behalf_of(&user)])`. See
+    /// [`Client::on_behalf_of`](crate::Client::on_behalf_of).
+    pub fn on_behalf_of(self, user: &User) -> Self {
+        Server(Arc::new(Spec { user: Some(user.clone()), ..(*self.0).clone() }))
+    }
+}
+
 impl From<McpServer> for Server {
     fn from(s: McpServer) -> Self {
         Server(Arc::new(Spec {
@@ -81,6 +90,7 @@ impl From<McpServer> for Server {
             key: s.key.map(|(header, secret)| (header.map(str::to_owned), Key::Secret(secret))),
             timeout: s.timeout,
             keep: s.keep,
+            user: None,
         }))
     }
 }
@@ -124,6 +134,8 @@ pub(crate) struct Spec {
     pub key: Option<(Option<String>, Key)>,
     pub timeout: Duration,
     pub keep: Option<Duration>,
+    /// Whose token it gets, instead of the key.
+    pub user: Option<User>,
 }
 
 impl Spec {
@@ -151,20 +163,39 @@ impl Spec {
         }
     }
 
-    /// Where its list of tools is kept. The name of a constant has no `/`.
-    pub fn partition(&self) -> String {
-        match &self.at {
-            At::Declared { .. } => self.name.clone(),
-            At::Added { owner, .. } => format!("{}/{owner}", self.name),
+    /// Where its list of tools is kept: what follows the name says for whom, and no name has `/` or `:`. `shared` is the list
+    /// of which the server says that all users see the same.
+    pub fn partition(&self, shared: bool) -> String {
+        match (&self.at, &self.user) {
+            (At::Added { owner, .. }, _) => format!("{}/{owner}", self.name),
+            (_, None) => self.name.clone(),
+            (_, Some(_)) if shared => format!("{}:all", self.name),
+            (_, Some(user)) => {
+                let id = Sha256::digest(user.id());
+                format!("{}:{}", self.name, id.iter().map(|b| format!("{b:02x}")).collect::<String>())
+            }
         }
     }
 
-    pub async fn key(&self, ctx: &Ctx) -> Result<Option<String>> {
+    /// The key, or a token of the user; with `again`, one that is newly exchanged.
+    pub async fn key(&self, ctx: &Ctx, again: bool) -> Result<Option<String>> {
+        if let Some(user) = &self.user {
+            if self.is_added() {
+                return Err(Error::internal(format!("MCP server `{}` was added while the app runs, so it gets no tokens of users", self.name)));
+            }
+            let token = rondine::exchange::token_for_mcp(ctx, user, &self.name, again).await;
+            return token.map(Some).map_err(|e| Error::new(e.kind(), format!("MCP server `{}` on behalf of a user: {}", self.name, e.message())));
+        }
         Ok(match &self.key {
             Some((_, Key::Secret(name))) => Some(ctx.secret(name).await?.trim().to_owned()),
             Some((_, Key::Value(key))) => Some(key.expose().trim().to_owned()),
             None => None,
         })
+    }
+
+    /// Where the key or token goes: a header, or `None` for `authorization: Bearer`.
+    pub fn header(&self) -> Option<&str> {
+        self.key.as_ref().filter(|_| self.user.is_none()).and_then(|(h, _)| h.as_deref())
     }
 
     pub fn check(&self) -> Result<()> {
