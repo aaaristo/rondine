@@ -225,7 +225,7 @@ async fn send(ctx: Ctx, name: String, request: Fetch, user: Option<User>) -> Res
         if plain && !local {
             return Err(Error::internal(format!("the app `{name}` is called by its address, so it can't tell who is calling, and accepts no users from other apps")));
         }
-        let token = user.token_for(&ctx, &name).await.map_err(|e| Error::new(e.kind(), format!("call to app `{name}` on behalf of a user: {}", e.message())))?;
+        let token = user.token_for(&ctx, crate::exchange::To::App(&name), false).await.map_err(|e| Error::new(e.kind(), format!("call to app `{name}` on behalf of a user: {}", e.message())))?;
         let mut value = HeaderValue::from_str(&token).map_err(|_| Error::internal("the exchanged token can't be a header"))?;
         value.set_sensitive(true);
         req.headers.insert(USER_TOKEN_HEADER, value);

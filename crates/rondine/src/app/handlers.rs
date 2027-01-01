@@ -14,6 +14,13 @@ use std::sync::Arc;
 use std::time::Duration;
 
 type HttpHandler = Arc<dyn Fn(Ctx, RawRequest) -> BoxFuture<'static, RawResponse> + Send + Sync>;
+/// Who answers the requests of an endpoint.
+#[derive(Clone)]
+pub(super) enum Handler {
+    Own(HttpHandler),
+    OfApp(Arc<dyn super::AppHandler>),
+}
+
 type ChangeFn = Arc<dyn Fn(Ctx, RawChange) -> BoxFuture<'static, Result<()>> + Send + Sync>;
 type MessageFn = Arc<dyn Fn(Ctx, RawMessage) -> BoxFuture<'static, Result<()>> + Send + Sync>;
 type UploadFn = Arc<dyn Fn(Ctx, BlobRef) -> BoxFuture<'static, Result<()>> + Send + Sync>;
@@ -44,7 +51,9 @@ pub struct EndpointDef {
     pub timeout: Duration,
     /// Whether it takes a [`User`](crate::User).
     pub user: TakesUser,
-    pub(super) handler: HttpHandler,
+    /// Whether others may use it as a tool.
+    pub tool: Option<super::EndpointTool>,
+    pub(super) handler: Handler,
 }
 
 impl EndpointDef {
@@ -53,7 +62,19 @@ impl EndpointDef {
     where
         F: Fn(Ctx, RawRequest) -> BoxFuture<'static, RawResponse> + Send + Sync + 'static,
     {
-        EndpointDef { method, path, name, timeout: crate::limits::RESPONSE_DEADLINE, user: TakesUser::No, handler: Arc::new(handler) }
+        EndpointDef { method, path, name, timeout: crate::limits::RESPONSE_DEADLINE, user: TakesUser::No, tool: None, handler: Handler::Own(Arc::new(handler)) }
+    }
+
+    /// One that answers with the help of the whole app. It needs a user, and checks that by itself.
+    #[doc(hidden)]
+    pub fn of_app(method: Method, path: &'static str, name: &'static str, handler: Arc<dyn super::AppHandler>) -> Self {
+        EndpointDef { method, path, name, timeout: crate::limits::RESPONSE_DEADLINE, user: TakesUser::Required, tool: None, handler: Handler::OfApp(handler) }
+    }
+
+    #[doc(hidden)]
+    pub fn tool(mut self, tool: super::EndpointTool) -> Self {
+        self.tool = Some(tool);
+        self
     }
 
     /// At most [`MAX_RESPONSE_DEADLINE`](crate::limits::MAX_RESPONSE_DEADLINE).

@@ -37,6 +37,10 @@ pub fn derive_message(input: TokenStream) -> TokenStream {
 
 /// Turns an async function into an HTTP endpoint: `#[endpoint(POST "/customers/{id}/orders")]`. Its
 /// response must start within 25 seconds, or `#[endpoint(POST "/reports", timeout = 120)]`, at most 225.
+///
+/// With `mcp`, it is also a tool for MCP clients (crate `rondine-mcp`, feature `server`). What a model reads about it, and the hints for
+/// the client, come from the doc comment and the method, and can be set:
+/// `#[endpoint(POST "/tickets", mcp(name = "create_ticket", title = "..", description = "..", destructive = false))]`.
 #[proc_macro_attribute]
 pub fn endpoint(attr: TokenStream, item: TokenStream) -> TokenStream {
     emit(handlers::endpoint(attr.into(), item.into()))

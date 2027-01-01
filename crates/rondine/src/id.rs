@@ -64,6 +64,19 @@ impl FromStr for Ulid {
     }
 }
 
+#[cfg(feature = "schemars")]
+impl schemars::JsonSchema for Ulid {
+    fn inline_schema() -> bool {
+        true
+    }
+    fn schema_name() -> std::borrow::Cow<'static, str> {
+        "Ulid".into()
+    }
+    fn json_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
+        schemars::json_schema!({ "type": "string", "description": "An ID: a ULID of 26 characters" })
+    }
+}
+
 impl Serialize for Ulid {
     fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
         s.collect_str(self)

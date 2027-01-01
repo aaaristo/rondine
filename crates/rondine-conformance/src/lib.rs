@@ -20,6 +20,7 @@ mod fan_out;
 mod fixtures;
 mod http;
 mod jobs;
+mod mcp;
 mod platform;
 mod queues;
 mod replication;
@@ -42,7 +43,9 @@ use queues::*;
 use replication::*;
 use rondine::prelude::*;
 use rondine::ErrorKind;
+use mcp::{mcp_server, rn_note, rn_private_note};
 use rondine_jobs::prelude::*;
+use rondine_mcp::AppMcpServer;
 use rondine_workflows::prelude::*;
 pub use sign_in::{outside, sign_in_setting};
 use sign_in::{on_behalf_of, rn_issuer, rn_on_behalf, rn_user, rn_visitor, sign_in};
@@ -134,7 +137,8 @@ pub fn app() -> App {
     App::new("conformance")
         .var_or("RN_GREETING", "hello")
         .secret(SECRET_NAME)
-        .endpoints(endpoints![rn_events, rn_hello, rn_user, rn_visitor, rn_issuer, rn_on_behalf])
+        .endpoints(endpoints![rn_events, rn_hello, rn_user, rn_visitor, rn_issuer, rn_on_behalf, rn_private_note, rn_note])
+        .mcp_server(mcp::PATH)
         .tables(tables![Item, Seen, Bank, Login])
         .bucket::<Files>()
         .bucket::<OtherFiles>()
@@ -222,6 +226,7 @@ checks![
     fan_out,
     sign_in,
     on_behalf_of,
+    mcp_server,
 ];
 
 /// Results of a suite run.

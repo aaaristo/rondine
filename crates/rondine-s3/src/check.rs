@@ -87,7 +87,16 @@ pub async fn check(client: &Client, prefix: &str) -> Result<Found> {
     buckets::create(client, name).await?;
     let store = S3BlobStore::new(client.clone(), Arc::new(HashMap::from([(name.to_owned(), name.to_owned())])));
     // some servers let their owner create a bucket that exists
-    if !store.list(name, "", None, 1).await?.items.is_empty() {
+    let there = match store.list(name, "", None, 1).await {
+        Ok(page) => page,
+        Err(e) => {
+            // only works if it is empty, so no file of somebody else is lost
+            let left = client.delete_bucket().bucket(name).send().await.is_err();
+            let left = if left { format!("; the new bucket `{name}` is left") } else { String::new() };
+            return Err(Error::new(e.kind(), format!("{}{left}", e.message())));
+        }
+    };
+    if !there.items.is_empty() {
         return Err(Error::conflict(format!("the bucket `{name}` exists already")));
     }
     let mut needs = Vec::new();

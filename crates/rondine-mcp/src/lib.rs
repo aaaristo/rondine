@@ -29,6 +29,13 @@
 //! **Servers added while the app runs.** If customers bring their own, the address and the key are data: see
 //! [`AddedServer`].
 //!
+//! **On behalf of a user.** `ctx.mcp(CRM).on_behalf_of(&user).call(..)` works if the server trusts the same sign-in service as
+//! the app: see [`Client::on_behalf_of`].
+//!
+//! **The app as a server.** With the feature `server`, endpoints can be tools for MCP clients: `#[endpoint(POST "/tickets", mcp)]`, and
+//! `.mcp_server("/mcp")` on the app. Only those endpoints, and each has to take a `User`. The name, the description and the hints can be
+//! set in `mcp(..)`; the schema of the input comes from `#[derive(JsonSchema)]`, which needs the crate `schemars` in the app.
+//!
 //! **The list of tools** is kept in the table `mcp-tools`, for as long as the server allows: see
 //! [`McpServer::keep_tools`].
 //!
@@ -49,8 +56,13 @@ mod answer;
 mod clean;
 mod client;
 mod header;
+#[cfg(feature = "server")]
+#[doc(hidden)]
+pub mod inputs;
 mod list;
 mod search;
+#[cfg(feature = "server")]
+mod serve;
 mod server;
 mod toolbox;
 mod wire;
@@ -58,6 +70,10 @@ mod wire;
 pub use answer::{Content, ToolAnswer};
 pub use client::Client;
 pub use list::McpTool;
+#[cfg(feature = "server")]
+pub use schemars;
+#[cfg(feature = "server")]
+pub use serve::{AppMcpServer, McpEndpoint};
 pub use server::{AddedServer, Server};
 pub use toolbox::{Toolbox, Wanted};
 
@@ -67,6 +83,10 @@ use std::time::Duration;
 
 pub mod prelude {
     pub use crate::{AddedServer, AppMcp, McpCtx, McpServer, McpTool, Server, ToolAnswer, Toolbox};
+    #[cfg(feature = "server")]
+    pub use crate::{AppMcpServer, McpEndpoint};
+    #[cfg(feature = "server")]
+    pub use schemars::JsonSchema;
 }
 
 /// The largest response of a server.
@@ -181,6 +201,7 @@ impl AppMcp for App {
             if let Err(e) = s.check() {
                 panic!("MCP server `{}`: {}", s.name, e.message());
             }
+            self = self.mcp_info(s.name);
             let var = s.var();
             assert!(!self.var_descriptors().iter().any(|v| v.name == var), "two MCP servers are named `{}`", s.name);
             // an app is built once per process

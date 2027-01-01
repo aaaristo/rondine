@@ -70,7 +70,8 @@ impl Harness for Gcp {
     /// In process through the service's router (what the Cloud Run server calls).
     async fn http(&self, req: RawRequest) -> Option<Result<HttpTrace>> {
         let started = std::time::Instant::now();
-        let res = self.service.handle(req).await;
+        // as every client sends it
+        let res = self.service.handle(req.header("host", "app.example.com")).await;
         Some(rondine_conformance::trace(started, res).await)
     }
 }

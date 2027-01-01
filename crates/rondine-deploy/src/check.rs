@@ -171,6 +171,11 @@ pub fn check(manifest: &Manifest, envs: &Environments) -> Vec<String> {
                 errs.push(p(format!("exchanges tokens with the secret `{s}`, which the app declares too; it belongs to the environment only")));
             }
         }
+        for name in env.sign_in.iter().flat_map(|c| &c.exchange).flat_map(|x| x.mcp.keys()) {
+            if !manifest.mcp.contains(&name.as_str()) {
+                errs.push(p(format!("exchanges tokens for the MCP server `{name}`, which the app does not use (add it to `App::mcp`)")));
+            }
+        }
         for name in env.sign_in.iter().flat_map(|c| &c.exchange).flat_map(|x| x.apps.keys()) {
             if !manifest.calls.contains(&name.as_str()) {
                 errs.push(p(format!("exchanges tokens for `{name}`, but the app does not call it (add `.calls(\"{name}\")`)")));
@@ -181,6 +186,9 @@ pub fn check(manifest: &Manifest, envs: &Environments) -> Vec<String> {
         }
         if let Some(t) = &env.telemetry {
             errs.extend(t.problems().into_iter().map(|e| p(format!("sends telemetry, but {e}"))));
+        }
+        if let Some(e) = manifest.endpoints.iter().find(|e| e.tool.is_some()).filter(|_| env.private) {
+            errs.push(p(format!("the endpoint `{}` is a tool for MCP clients, but the app is private, so none could reach it", e.name)));
         }
         let takes_user = manifest.endpoints.iter().find(|e| e.user != TakesUser::No);
         let in_a_cloud = env.targets.iter().any(|t| !matches!(t, Target::Local(_)));

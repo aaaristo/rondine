@@ -115,7 +115,14 @@ fn hash(url: &str) -> String {
 }
 
 pub(crate) async fn load(ctx: &Ctx, server: &Spec, url: &str) -> Result<Option<List>> {
-    let rows: Vec<Saved> = ctx.table::<Saved>().query(Saved::partition(&server.partition())).stream().map_ok(|d| d.into_inner()).try_collect().await?;
+    if let Some(own) = load_from(ctx, server.partition(false), url).await? {
+        return Ok(Some(own));
+    }
+    if server.user.is_some() { load_from(ctx, server.partition(true), url).await } else { Ok(None) }
+}
+
+async fn load_from(ctx: &Ctx, partition: String, url: &str) -> Result<Option<List>> {
+    let rows: Vec<Saved> = ctx.table::<Saved>().query(Saved::partition(&partition)).stream().map_ok(|d| d.into_inner()).try_collect().await?;
     let Some(first) = rows.first().filter(|f| f.part == 0 && f.url == hash(url) && f.expires > ctx.now()) else { return Ok(None) };
     let (list, parts, era) = (first.list, first.parts, first.era);
     // a shorter list leaves parts of the last one behind
@@ -126,7 +133,7 @@ pub(crate) async fn load(ctx: &Ctx, server: &Spec, url: &str) -> Result<Option<L
     Ok(Some(List { tools: rows.into_iter().flat_map(|r| r.tools).collect(), era, kept: true }))
 }
 
-pub(crate) async fn save(ctx: &Ctx, server: &Spec, url: &str, list: &List, expires: Timestamp) -> Result<()> {
+pub(crate) async fn save(ctx: &Ctx, server: &Spec, shared: bool, url: &str, list: &List, expires: Timestamp) -> Result<()> {
     let (mut parts, mut bytes) = (vec![Vec::new()], 0);
     for t in &list.tools {
         bytes += size(t);
@@ -138,7 +145,7 @@ pub(crate) async fn save(ctx: &Ctx, server: &Spec, url: &str, list: &List, expir
     }
     let (id, count) = (ctx.ulid(), parts.len() as u32);
     for (part, tools) in parts.into_iter().enumerate() {
-        let row = Saved { server: server.partition(), part: part as u32, list: id, parts: count, url: hash(url), era: list.era, tools, expires };
+        let row = Saved { server: server.partition(shared), part: part as u32, list: id, parts: count, url: hash(url), era: list.era, tools, expires };
         ctx.table::<Saved>().put(&row).await?;
     }
     Ok(())
@@ -146,5 +153,11 @@ pub(crate) async fn save(ctx: &Ctx, server: &Spec, url: &str, list: &List, expir
 
 /// The next handler asks the server again.
 pub(crate) async fn forget(ctx: &Ctx, server: &Spec) -> Result<()> {
-    ctx.table::<Saved>().delete(&Saved::key(&server.partition(), &0)).await.map(drop)
+    for shared in [false, true] {
+        ctx.table::<Saved>().delete(&Saved::key(&server.partition(shared), &0)).await?;
+        if server.user.is_none() {
+            break;
+        }
+    }
+    Ok(())
 }

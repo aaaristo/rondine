@@ -1,7 +1,7 @@
 //! Settings of buckets that compatible servers have too.
 
 use aws_sdk_s3::error::ProvideErrorMetadata;
-use aws_sdk_s3::types::{CorsRule, LifecycleRule};
+use aws_sdk_s3::types::{CorsRule, Delete, LifecycleRule, ObjectIdentifier};
 use aws_sdk_s3::Client;
 use rondine::{Error, Result};
 use std::collections::BTreeSet;
@@ -26,9 +26,24 @@ pub async fn create(client: &Client, name: &str) -> Result<()> {
     Ok(())
 }
 
+/// Fails if one of them is left: whoever deletes page after page would get the same one forever.
+async fn delete_objects(client: &Client, name: &str, keys: Vec<ObjectIdentifier>) -> Result<()> {
+    let delete = build(Delete::builder().set_objects(Some(keys)).quiet(true).build())?;
+    let done = client.delete_objects().bucket(name).delete(delete).send().await.map_err(err("DeleteObjects"))?;
+    match done.errors().first() {
+        None => Ok(()),
+        Some(e) => Err(Error::unavailable(format!(
+            "DeleteObjects: {} files of `{name}` can't be deleted, the first one is `{}`: {} {}",
+            done.errors().len(),
+            e.key().unwrap_or_default(),
+            e.code().unwrap_or_default(),
+            e.message().unwrap_or_default()
+        ))),
+    }
+}
+
 /// Deletes a bucket with everything in it, also what was deleted and kept.
 pub async fn delete(client: &Client, name: &str) -> Result<()> {
-    use aws_sdk_s3::types::{Delete, ObjectIdentifier};
     loop {
         let page = client.list_objects_v2().bucket(name).send().await.map_err(err("ListObjectsV2"))?;
         let keys = page.contents().iter().filter_map(|o| o.key()).map(|k| build(ObjectIdentifier::builder().key(k).build()));
@@ -36,8 +51,7 @@ pub async fn delete(client: &Client, name: &str) -> Result<()> {
         if keys.is_empty() {
             break;
         }
-        let delete = build(Delete::builder().set_objects(Some(keys)).build())?;
-        client.delete_objects().bucket(name).delete(delete).send().await.map_err(err("DeleteObjects"))?;
+        delete_objects(client, name, keys).await?;
     }
     empty_versions(client, name).await?;
     client.delete_bucket().bucket(name).send().await.map_err(err("DeleteBucket"))?;
@@ -168,7 +182,6 @@ pub async fn ensure_backups(s3: &Client, name: &str, days: u32, dry: bool) -> Re
 
 /// Deletes every version of every file, which `DeleteBucket` requires.
 pub async fn empty_versions(s3: &Client, name: &str) -> Result<()> {
-    use aws_sdk_s3::types::{Delete, ObjectIdentifier};
     let mut seen = BTreeSet::new();
     loop {
         let page = match s3.list_object_versions().bucket(name).send().await {
@@ -193,8 +206,7 @@ pub async fn empty_versions(s3: &Client, name: &str) -> Result<()> {
             return Err(Error::unavailable(format!("bucket `{name}` keeps files that cannot be deleted")));
         }
         for part in ids.chunks(1000) {
-            let delete = build(Delete::builder().set_objects(Some(part.to_vec())).quiet(true).build())?;
-            s3.delete_objects().bucket(name).delete(delete).send().await.map_err(err("DeleteObjects"))?;
+            delete_objects(s3, name, part.to_vec()).await?;
         }
     }
 }
