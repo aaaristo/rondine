@@ -279,6 +279,17 @@ fn alias(name: &str, kind: r53::RrType, host: &str) -> Result<r53::ResourceRecor
     build(r53::ResourceRecordSet::builder().name(name).r#type(kind).alias_target(target).build())
 }
 
+/// ACM encrypts a certificate's private key with a KMS key that it creates in `us-east-1`. Where the account may not use
+/// KMS there, its answer doesn't say what is missing. Seen in an AWS project with the limits that AWS sets itself.
+fn no_key(domain: &str, code: Option<&str>, message: Option<&str>) -> Option<Error> {
+    (code == Some("AccessDeniedException") && message?.contains("KMS")).then(|| {
+        Error::invalid(format!(
+            "AWS refuses the certificate for {domain}: this sign-in may not use KMS in us-east-1, where CloudFront needs the certificate. \
+             Either its role lacks the permission, or a service control policy of the organization forbids it"
+        ))
+    })
+}
+
 async fn ensure_certificate(c: &Clients, t: &TargetSpec, domain: &str, waits: Waits, log: &(dyn Fn(String) + Sync)) -> Result<Certificate> {
     let mut have = certificate(c, t, domain).await?;
     if let Some(dead) = have.take_if(|c| c.dead()) {
@@ -291,7 +302,10 @@ async fn ensure_certificate(c: &Clients, t: &TargetSpec, domain: &str, waits: Wa
             for (k, v) in tags_of(t).pairs("domain") {
                 req = req.tags(build(aws_sdk_acm::types::Tag::builder().key(k).value(v).build())?);
             }
-            let out = req.send().await.map_err(err("RequestCertificate"))?;
+            let out = req.send().await.map_err(|e| {
+                use aws_sdk_acm::error::ProvideErrorMetadata as _;
+                no_key(domain, e.code(), e.message()).unwrap_or_else(|| err("RequestCertificate")(e))
+            })?;
             log(format!("certificate for {domain} (requested)"));
             describe(c, out.certificate_arn().unwrap_or_default()).await?
         }
@@ -557,6 +571,14 @@ async fn delete_cache_policy(c: &Clients) {
 mod tests {
     use super::super::target::tests::spec;
     use super::*;
+
+    #[test]
+    fn a_refusal_over_kms_is_explained() {
+        let e = no_key("app.example.com", Some("AccessDeniedException"), Some("Caller is not authorized to perform action in KMS."));
+        assert!(e.unwrap().message().contains("may not use KMS in us-east-1"));
+        assert!(no_key("app.example.com", Some("AccessDeniedException"), Some("no identity-based policy allows acm:RequestCertificate")).is_none());
+        assert!(no_key("app.example.com", None, None).is_none());
+    }
     use std::collections::BTreeMap;
     use std::sync::{Arc, Mutex};
 

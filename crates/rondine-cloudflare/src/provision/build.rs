@@ -136,19 +136,27 @@ impl Tools {
         self.npm_install("wrangler", WRANGLER_VERSION, self.wrangler())
     }
 
+    /// Installs in a folder of its own and then moves it: another `rondine` may install the same at this moment, and an
+    /// installation that was interrupted must not look finished.
     fn npm_install(&self, package: &str, version: &str, bin: PathBuf) -> Result<PathBuf> {
+        // the targets of one command share the process, and so the folder
+        static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _one = ONE.lock().unwrap_or_else(|p| p.into_inner());
         if !bin.exists() {
-            let prefix = self.root.join(format!("{package}-{version}"));
-            std::fs::create_dir_all(&prefix).map_err(|e| Error::internal(format!("{}: {e}", prefix.display())))?;
-            run(
+            let staging = self.root.join(format!("{package}-{version}.{}", std::process::id()));
+            std::fs::create_dir_all(&staging).map_err(|e| Error::internal(format!("{}: {e}", staging.display())))?;
+            let done = run(
                 Command::new("npm")
                     .args(["install", "--no-fund", "--no-audit", "--loglevel=error", "--prefix"])
-                    .arg(&prefix)
+                    .arg(&staging)
                     .arg("--cache")
                     .arg(self.root.join("npm-cache"))
                     .arg(format!("{package}@{version}")),
                 &format!("npm install {package}@{version}"),
-            )?;
+            )
+            .and_then(|()| put_in_place(&staging, &self.root.join(format!("{package}-{version}")), &bin));
+            let _ = std::fs::remove_dir_all(&staging);
+            done?;
         }
         Ok(bin)
     }
@@ -335,9 +343,41 @@ pub fn build(crate_dir: &Path, target_dir: &Path, tools: &Tools) -> Result<Bundl
     bundle(&build_dir, &crate_dir.join("dist"), tools)
 }
 
+/// Moves a finished installation from `staging` to `dir`. If another process was faster, its installation stays.
+fn put_in_place(staging: &Path, dir: &Path, bin: &Path) -> Result<()> {
+    if bin.exists() {
+        return Ok(());
+    }
+    // what an older Rondine left unfinished
+    let _ = std::fs::remove_dir_all(dir);
+    match std::fs::rename(staging, dir) {
+        Err(e) if !bin.exists() => Err(Error::internal(format!("{}: {e}", dir.display()))),
+        _ => Ok(()),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn two_installations_at_once_leave_one_that_works() {
+        let root = std::env::temp_dir().join(format!("rondine-tools-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let make = |name: &str| {
+            std::fs::create_dir_all(root.join(name)).unwrap();
+            std::fs::write(root.join(name).join("bin"), name).unwrap();
+            root.join(name)
+        };
+        let (dir, bin) = (root.join("cf-1"), root.join("cf-1").join("bin"));
+        // left by an interrupted installation
+        std::fs::create_dir_all(dir.join("half")).unwrap();
+        put_in_place(&make("a"), &dir, &bin).unwrap();
+        assert!(!dir.join("half").exists());
+        put_in_place(&make("b"), &dir, &bin).unwrap();
+        assert_eq!(std::fs::read_to_string(&bin).unwrap(), "a", "the first one stays");
+        std::fs::remove_dir_all(&root).unwrap();
+    }
 
     #[test]
     fn wrangler_tokens() {

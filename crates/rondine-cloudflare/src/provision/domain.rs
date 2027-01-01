@@ -5,6 +5,8 @@ use super::target::{step, Change, Clients, Step};
 use rondine::front::{zones, Record, RecordState, SENDS};
 use rondine::{Error, Result};
 use serde_json::{json, Value};
+use std::net::SocketAddr;
+use std::time::Duration;
 
 /// The zone of a domain.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -12,6 +14,8 @@ pub struct Zone {
     pub id: String,
     pub name: String,
     pub account: String,
+    /// The zone's own name servers.
+    pub servers: Vec<String>,
 }
 
 /// The closest active zone for `domain`, in `account` or in any that the sign-in reaches.
@@ -23,7 +27,8 @@ pub async fn find_zone(c: &Clients, account: Option<&str>, domain: &str) -> Resu
         for z in found.iter().filter(|z| z["type"].as_str().is_none_or(|t| t == "full")) {
             let (Some(id), Some(at)) = (z["id"].as_str(), z["account"]["id"].as_str().or(account)) else { continue };
             if account.is_none_or(|a| a == at) {
-                return Ok(Some(Zone { id: id.to_owned(), name: name.to_owned(), account: at.to_owned() }));
+                let servers = z["name_servers"].as_array().into_iter().flatten().filter_map(|s| s.as_str().map(str::to_owned)).collect();
+                return Ok(Some(Zone { id: id.to_owned(), name: name.to_owned(), account: at.to_owned(), servers }));
             }
         }
     }
@@ -89,7 +94,51 @@ pub(super) async fn attach(c: &Clients, zone: &Zone, script: &str, domain: &str,
     // without the options that would replace a DNS record or another Worker's domain
     c.api.put(&format!("/accounts/{}/workers/domains", zone.account), &body).await?;
     log(format!("custom domain {domain}"));
+    wait_for_name(&zone.servers, domain).await;
     Ok(())
+}
+
+/// Until the zone's own name servers know `domain`, or for a minute. Whoever asks for a name too early is told that it
+/// doesn't exist, and every resolver on the way remembers that, for 30 minutes at Cloudflare. The zone's servers don't.
+async fn wait_for_name(servers: &[String], domain: &str) {
+    for _ in 0..30 {
+        let mut heard = false;
+        for server in servers {
+            let Some(at) = tokio::net::lookup_host((server.as_str(), 53)).await.ok().and_then(|mut a| a.find(SocketAddr::is_ipv4)) else { continue };
+            match knows(at, domain).await {
+                Some(true) => return,
+                Some(false) => heard = true,
+                None => {}
+            }
+        }
+        if !heard {
+            // some networks only let their own resolver ask
+            return;
+        }
+        tokio::time::sleep(Duration::from_secs(2)).await;
+    }
+}
+
+/// Asks one name server whether `domain` has an address. `None` without an answer.
+async fn knows(server: SocketAddr, domain: &str) -> Option<bool> {
+    let id = [0x52, 0x6e];
+    // one question, type A, class IN
+    let mut question = vec![id[0], id[1], 0, 0, 0, 1, 0, 0, 0, 0, 0, 0];
+    for label in domain.split('.') {
+        question.push(u8::try_from(label.len()).ok()?);
+        question.extend(label.as_bytes());
+    }
+    question.extend([0, 0, 1, 0, 1]);
+    let socket = tokio::net::UdpSocket::bind("0.0.0.0:0").await.ok()?;
+    socket.connect(server).await.ok()?;
+    let mut answer = [0; 1500];
+    for _ in 0..2 {
+        socket.send(&question).await.ok()?;
+        if let Ok(Ok(n)) = tokio::time::timeout(Duration::from_secs(3), socket.recv(&mut answer)).await {
+            return (n >= 12 && answer[..2] == id).then(|| answer[6..8] != [0, 0]);
+        }
+    }
+    None
 }
 
 /// Takes `domain` from the Worker, if it still has it.
@@ -99,4 +148,25 @@ pub(super) async fn detach(c: &Clients, account: &str, script: &str, domain: &st
     c.api.delete(&format!("/accounts/{account}/workers/domains/{id}")).await?;
     log(format!("custom domain {domain} (removed)"));
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn asks_a_name_server() {
+        for (answers, want) in [(0u8, Some(false)), (2, Some(true))] {
+            let server = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let at = server.local_addr().unwrap();
+            tokio::spawn(async move {
+                let mut buf = [0; 512];
+                let (n, from) = server.recv_from(&mut buf).await.unwrap();
+                assert_eq!(&buf[12..n], b"\x03app\x07example\x03com\0\0\x01\0\x01");
+                buf[7] = answers;
+                server.send_to(&buf[..n], from).await.unwrap();
+            });
+            assert_eq!(knows(at, "app.example.com").await, want);
+        }
+    }
 }

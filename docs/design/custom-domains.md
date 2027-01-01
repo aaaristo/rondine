@@ -1,7 +1,7 @@
 # Design: custom domains
 
 **Status:** 2026-12-31. The parts under [What is built](#what-is-built) exist and are tested against fake APIs and
-local runtimes. Nothing here has run on a real account yet; [that list](#to-test-on-a-real-account) is below.
+local runtimes. Azure, Google Cloud and Cloudflare ran on real accounts on 2027-01-01. AWS has not: [what is open](#to-test-on-a-real-account) is below.
 
 ## Summary
 
@@ -303,17 +303,20 @@ target.
 
 **Azure**
 
-- [ ] A managed certificate through the API on Flex Consumption: the resource, its properties and the order.
+- [x] A managed certificate through the API on Flex Consumption: works. The whole `up` took 6½ minutes.
 - [ ] Whether `siteScopedCertificatesEnabled` works for a new app, and what happens to an existing one.
-- [ ] What Azure answers when the DNS records are missing. Rondine treats a refused hostname as "waiting for DNS".
+- [x] What Azure answers when the DNS records are missing: it refuses the hostname. `up` prints the records and says to run it again.
 - [ ] The renewal of the certificate.
 - [ ] The top of a zone.
-- [ ] A stream of 14 minutes, directly and through the Worker.
+- [x] A stream of 14 minutes, directly.
+- [ ] The same through the Worker.
 
 **Google Cloud**
 
-- [ ] A domain mapping for a service that was created with version 2 of the API.
-- [ ] A stream of 14 minutes through a mapping, and through the Worker.
+- [x] A domain mapping for a service that was created with version 2 of the API: Google accepts it.
+- [x] A stream of 14 minutes through the Worker.
+- [ ] The same through a mapping.
+- [x] `up` and `down` behind the Worker: 4 minutes and 35 seconds.
 - [ ] What the API answers for a domain that isn't verified.
 - [ ] Whether a service account can be a verified owner, for CI.
 
@@ -321,16 +324,26 @@ target.
 
 - [ ] The Custom Domain API with the body that Rondine sends, and its answer when the name already has a DNS record.
 - [ ] Whether `Workers Scripts Write` and `Zone Read` are enough, also for the temporary token of a `cf` login.
-- [ ] Workers Cache with `no-store`, `no-cache`, `max-age` and a 304 from the app.
-- [ ] A stream of 14 minutes, also during a new deploy, and with a silence of more than 125 seconds.
+- [x] Workers Cache with `no-store`, `no-cache`, `max-age` and a 304 from the app: as the app says. An answer to a request
+  with `Authorization` is only kept if it says `public`, `s-maxage` or `must-revalidate`, which is
+  [the rule of HTTP](https://developers.cloudflare.com/workers/cache/configuration/). On AWS `Authorization` is part of the key.
+- [x] A stream of 14 minutes, also during a new deploy, which doesn't interrupt it. In a stream that was quiet for more than
+  15 seconds, events came up to 15 seconds late; that is fixed.
+- [ ] A raw stream, without keep-alive comments, with a silence of more than 125 seconds.
 - [ ] CPU time of a long stream on the Free plan, which allows 10 ms.
-- [ ] How long the certificate takes.
+- [x] How long the certificate takes: two to four minutes.
+- [x] How long an answer may take to start: about 100 seconds, not the documented 125. At 100 seconds some answers arrived and
+  others became Cloudflare's error 524; 97 seconds worked. It is the same behind the Worker, for an app on Cloudflare
+  itself, and at `workers.dev`.
+- [x] Errors: a 502 or 504 from the app behind the Worker is replaced by a page of Cloudflare. 500 and 503 arrive.
 
 **All**
 
-- [ ] What the app sees as the visitor's address in `x-forwarded-for`.
-- [ ] Removing and changing `.domain(..)`.
-- [ ] How long it takes until the domain works. `up` asks for 3 minutes, then says to run it again.
+- [x] What the app sees as the visitor's address in `x-forwarded-for`: on Cloudflare, also behind the Worker, an address that
+  the visitor made up comes first and the real one after it. Don't trust the first entry.
+- [x] Removing `.domain(..)` on Azure, and changing it on Cloudflare: the old name stops, the new one took 3 minutes.
+- [ ] The same on Google Cloud and AWS.
+- [ ] How long it takes until the domain works. `up` asks for 5 minutes, then says to run it again.
 
 ## Sources that couldn't be opened
 

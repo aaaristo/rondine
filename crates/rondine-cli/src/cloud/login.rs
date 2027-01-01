@@ -99,9 +99,18 @@ fn ask_aws_sign_in(target: &str, profile: &str) -> Result<AwsSignIn, String> {
     parse_aws_sign_in(&line).ok_or_else(|| "cancelled".to_owned())
 }
 
+/// The Cloudflare account that `t` needs a login for: its own, or the one of the Worker in front of it.
+/// The inner `None` is an account that the code doesn't name.
+fn cloudflare_account(t: &Value) -> Option<Option<&str>> {
+    if t["provider"] == "cloudflare" {
+        Some(t["account"].as_str())
+    } else {
+        (t["behind_cloudflare"] == true).then(|| t["cloudflare_account"].as_str())
+    }
+}
+
 /// Signs in with `cf`, Cloudflare's CLI, unless that was done before. Where it can't run, [`login`] uses Wrangler.
-fn cloudflare_login(name: &str, env: &Env<'_>, t: &Value) -> Result<(), String> {
-    let account = t["account"].as_str().ok_or_else(|| format!("{name}: declare the Cloudflare account id with `.account(..)`"))?;
+fn cloudflare_login(name: &str, env: &Env<'_>, account: &str) -> Result<(), String> {
     let tools = rondine_cloudflare::provision::Tools::for_project(&env.root);
     if let Err(e) = tools.ensure_cf(|| println!("{name}: installing cf, Cloudflare's CLI, in .rondine/tools…")) {
         println!("{name}: cannot use cf, so trying Wrangler instead: {}", e.message());
@@ -127,8 +136,13 @@ fn cloudflare_login(name: &str, env: &Env<'_>, t: &Value) -> Result<(), String> 
 pub(super) async fn login(app: &str, env: &Env<'_>, t: &Value) -> Result<(), String> {
     let name = t["name"].as_str().unwrap_or("?").to_owned();
     let provider = Provider::of(t)?;
-    if provider == Provider::Cloudflare && std::env::var("CLOUDFLARE_API_TOKEN").map_or(true, |t| t.is_empty()) {
-        cloudflare_login(&name, env, t)?;
+    let no_token = std::env::var("CLOUDFLARE_API_TOKEN").map_or(true, |t| t.is_empty());
+    if let Some(account) = cloudflare_account(t).filter(|_| no_token) {
+        match account {
+            Some(account) => cloudflare_login(&name, env, account)?,
+            None if provider == Provider::Cloudflare => return Err(format!("{name}: declare the Cloudflare account id with `.account(..)`")),
+            None => println!("{name}: to sign in to Cloudflare here too, add `.cloudflare_account(\"…\")` to the target"),
+        }
     }
     let refused = match target_ctx(app, env, t, None).await {
         Ok(ctx) => match ctx.status().await {
@@ -196,6 +210,15 @@ pub(super) async fn login(app: &str, env: &Env<'_>, t: &Value) -> Result<(), Str
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_target_behind_cloudflare_needs_that_login_too() {
+        let t = |v: Value| cloudflare_account(&v).map(|a| a.map(str::to_owned));
+        assert_eq!(t(serde_json::json!({ "provider": "cloudflare", "account": "a" })), Some(Some("a".into())));
+        assert_eq!(t(serde_json::json!({ "provider": "gcp", "behind_cloudflare": true, "cloudflare_account": "b" })), Some(Some("b".into())));
+        assert_eq!(t(serde_json::json!({ "provider": "azure", "behind_cloudflare": true })), Some(None), "the code doesn't say which");
+        assert_eq!(t(serde_json::json!({ "provider": "aws", "account": "1" })), None);
+    }
 
     #[test]
     fn aws_sign_in_follows_the_profile() {
