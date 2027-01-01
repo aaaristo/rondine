@@ -8,12 +8,10 @@ use bytes::Bytes;
 use rondine::http::{ApiError, IntoResponse, RawRequest, RawResponse, StatusCode};
 use rondine::limits::MAX_BODY_BYTES;
 use rondine::{App, Ctx, Error, Result};
-use http_body_util::{BodyExt, Full, Limited};
+use rondine_fetch::server;
+use http_body_util::{BodyExt, Limited};
 use hyper::body::Incoming;
-use hyper::server::conn::http1;
-use hyper::service::service_fn;
-use hyper_util::rt::TokioIo;
-use std::convert::Infallible;
+use std::future::Future;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
@@ -120,10 +118,10 @@ impl Service {
         }
     }
 
-    async fn handle_hyper(&self, req: hyper::Request<Incoming>) -> hyper::Response<ResBody> {
+    async fn handle_hyper(&self, req: hyper::Request<Incoming>) -> RawResponse {
         let (parts, body) = req.into_parts();
         let uri = parts.uri.path_and_query().map(|p| p.as_str().to_owned()).unwrap_or_else(|| "/".to_owned());
-        let res = match Limited::new(body, MAX_BODY_BYTES).collect().await {
+        match Limited::new(body, MAX_BODY_BYTES).collect().await {
             Ok(collected) => {
                 let mut raw = RawRequest::new(parts.method, &uri);
                 raw.headers = parts.headers;
@@ -133,49 +131,25 @@ impl Service {
                 self.app.flush_with(&self.ctx, res).await
             }
             Err(_) => ApiError::new(StatusCode::PAYLOAD_TOO_LARGE, "request body is larger than the portable 6 MB").into_response(),
-        };
-        let mut builder = hyper::Response::builder().status(res.status);
-        if let Some(h) = builder.headers_mut() {
-            h.extend(res.headers);
         }
-        builder.body(hyper_body(res.body)).unwrap_or_else(|_| hyper::Response::new(hyper_body(Bytes::new().into())))
     }
 
     /// Serves until the process ends.
     pub async fn serve(self, addr: SocketAddr) -> Result<()> {
         let listener = TcpListener::bind(addr).await.map_err(|e| Error::unavailable(format!("cannot listen on {addr}: {e}")))?;
-        loop {
-            let (stream, _) = match listener.accept().await {
-                Ok(s) => s,
-                Err(e) => {
-                    eprintln!("rondine-gcp: accept failed: {e}");
-                    continue;
-                }
-            };
-            let svc = self.clone();
-            tokio::spawn(async move {
-                let handler = service_fn(move |req| {
-                    let svc = svc.clone();
-                    async move { Ok::<_, Infallible>(svc.handle_hyper(req).await) }
-                });
-                if let Err(e) = http1::Builder::new().serve_connection(TokioIo::new(stream), handler).await {
-                    eprintln!("rondine-gcp: connection error: {e}");
-                }
-            });
-        }
+        self.serve_until(listener, std::future::pending(), Duration::ZERO).await;
+        Ok(())
     }
-}
 
-/// The response body hyper sends: buffered, or chunked and flushed chunk by chunk.
-type ResBody = http_body_util::combinators::UnsyncBoxBody<Bytes, std::io::Error>;
-
-fn hyper_body(body: rondine::http::Body) -> ResBody {
-    use futures::StreamExt;
-    match body {
-        rondine::http::Body::Full(b) => Full::new(b).map_err(|never| match never {}).boxed_unsync(),
-        rondine::http::Body::Stream(s) => http_body_util::StreamBody::new(
-            s.map(|chunk| chunk.map(hyper::body::Frame::data).map_err(|e| std::io::Error::other(e.to_string()))),
-        )
-        .boxed_unsync(),
+    /// Serves until `stop` returns. Then it accepts no more connections, ends event streams, gives running requests up to
+    /// `limit`, and sends the telemetry that waits. Google delivers an event again if it gets no answer.
+    pub async fn serve_until(self, listener: TcpListener, stop: impl Future<Output = ()>, limit: Duration) {
+        let flush = self.app.flush(&self.ctx);
+        let handle = move |req| {
+            let svc = self.clone();
+            async move { svc.handle_hyper(req).await }
+        };
+        // messages, changes and schedules arrive as requests, so there is no work in the background
+        server::serve("rondine-gcp", listener, stop, limit, handle, |_| async {}, flush).await
     }
 }

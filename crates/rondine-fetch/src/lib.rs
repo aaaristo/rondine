@@ -5,6 +5,8 @@ pub mod image;
 #[cfg(feature = "jobs")]
 pub mod job;
 mod public;
+#[cfg(feature = "server")]
+pub mod server;
 
 use rondine::fetch::{FetchRequest, FetchResponse, FetchStream};
 use rondine::limits::MAX_FETCH_RESPONSE_BYTES;

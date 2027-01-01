@@ -19,7 +19,7 @@ pump = []
 
 [dependencies]
 rondine.workspace = true
-rondine-fetch = { workspace = true, features = ["jobs"] }
+rondine-fetch = { workspace = true, features = ["jobs", "server"] }
 async-trait.workspace = true
 bytes.workspace = true
 serde.workspace = true

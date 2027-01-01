@@ -1,20 +1,18 @@
 use crate::blobs::SqliteBlobStore;
 use crate::runtime::LocalRuntime;
 use crate::test_users::TOKEN_PATH;
-use bytes::Bytes;
 use rondine::app::percent_decode;
 use rondine::blob::BlobStore;
 use rondine::http::{ApiError, IntoResponse, RawRequest, RawResponse, StatusCode};
 use rondine::limits::{MAX_BODY_BYTES, MAX_PART_BYTES};
 use rondine::{Error, Result, Timestamp};
-use http_body_util::{BodyExt, Full, Limited};
+use rondine_fetch::server;
+use http_body_util::{BodyExt, Limited};
 use hyper::body::Incoming;
-use hyper::server::conn::http1;
-use hyper::service::service_fn;
-use hyper_util::rt::TokioIo;
 use std::collections::HashMap;
-use std::convert::Infallible;
+use std::future::Future;
 use std::net::SocketAddr;
+use std::time::Duration;
 use tokio::net::TcpListener;
 
 pub(crate) const BLOB_PREFIX: &str = "/_rondine/blobs/";
@@ -28,45 +26,44 @@ struct ReplicateBody {
     writes: Vec<rondine::store::ReplicatedWrite>,
 }
 
+pub(crate) async fn listen(addr: SocketAddr) -> Result<TcpListener> {
+    TcpListener::bind(addr).await.map_err(|e| Error::unavailable(format!("cannot listen on {addr}: {e}")))
+}
+
 impl LocalRuntime {
     /// Serves HTTP on `addr` and runs schedules, the change feed and queues in the background.
     pub async fn serve(&self, addr: SocketAddr) -> Result<()> {
-        let listener = TcpListener::bind(addr).await.map_err(|e| Error::unavailable(format!("cannot listen on {addr}: {e}")))?;
-        self.serve_listener(listener).await
+        self.serve_listener(listen(addr).await?).await
     }
 
     /// Like [`LocalRuntime::serve`], on a listener the caller bound (port 0 in tests).
     pub async fn serve_listener(&self, listener: TcpListener) -> Result<()> {
-        let local = listener.local_addr().map_err(|e| Error::internal(e.to_string()))?;
-        self.set_base_url(format!("http://{local}"));
-        let bg = self.clone();
-        tokio::spawn(async move { bg.run_background().await });
-        loop {
-            let (stream, _) = match listener.accept().await {
-                Ok(s) => s,
-                Err(e) => {
-                    eprintln!("rondine-local: accept failed: {e}");
-                    continue;
-                }
-            };
-            let rt = self.clone();
-            tokio::spawn(async move {
-                let svc = service_fn(move |req| {
-                    let rt = rt.clone();
-                    async move { Ok::<_, Infallible>(rt.handle_hyper(req).await) }
-                });
-                if let Err(e) = http1::Builder::new().serve_connection(TokioIo::new(stream), svc).await {
-                    eprintln!("rondine-local: connection error: {e}");
-                }
-            });
-        }
+        self.serve_until(listener, std::future::pending(), Duration::ZERO).await
     }
 
-    async fn handle_hyper(&self, req: hyper::Request<Incoming>) -> hyper::Response<ResBody> {
+    /// Serves until `stop` returns. Then it starts nothing new, ends event streams, gives running requests and handlers
+    /// up to `limit`, and sends the telemetry that waits. Messages, changes and schedules that were cut off are
+    /// handled again by the next process.
+    pub async fn serve_until(&self, listener: TcpListener, stop: impl Future<Output = ()>, limit: Duration) -> Result<()> {
+        let local = listener.local_addr().map_err(|e| Error::internal(e.to_string()))?;
+        self.set_base_url(format!("http://{local}"));
+        let (handler, background, last) = (self.clone(), self.clone(), self.clone());
+        let handle = move |req| {
+            let rt = handler.clone();
+            async move { rt.handle_hyper(req).await }
+        };
+        server::serve("rondine-local", listener, stop, limit, handle, |stop| async move { background.work_until(&stop).await }, async move {
+            last.flush_telemetry().await
+        })
+        .await;
+        Ok(())
+    }
+
+    async fn handle_hyper(&self, req: hyper::Request<Incoming>) -> RawResponse {
         let (parts, body) = req.into_parts();
         let uri = parts.uri.path_and_query().map(|p| p.as_str().to_owned()).unwrap_or_else(|| "/".to_owned());
         let to_bucket = uri.starts_with(BLOB_PREFIX);
-        let res = match Limited::new(body, if to_bucket { MAX_LINK_BYTES } else { MAX_BODY_BYTES }).collect().await {
+        match Limited::new(body, if to_bucket { MAX_LINK_BYTES } else { MAX_BODY_BYTES }).collect().await {
             Ok(collected) => {
                 let mut raw = RawRequest::new(parts.method.clone(), &uri);
                 raw.headers = parts.headers;
@@ -93,12 +90,7 @@ impl LocalRuntime {
             }
             Err(_) if to_bucket => ApiError::new(StatusCode::PAYLOAD_TOO_LARGE, "one request uploads up to 100 MB; upload larger files in parts").into_response(),
             Err(_) => ApiError::new(StatusCode::PAYLOAD_TOO_LARGE, "request body is larger than the portable 6 MB").into_response(),
-        };
-        let mut builder = hyper::Response::builder().status(res.status);
-        if let Some(h) = builder.headers_mut() {
-            h.extend(res.headers);
         }
-        builder.body(hyper_body(res.body)).unwrap_or_else(|_| hyper::Response::new(hyper_body(Bytes::new().into())))
     }
 
     /// A token of a test user, from its claims as JSON; only `sub` has to be there.
@@ -235,20 +227,6 @@ pub(crate) async fn presigned(blobs: &SqliteBlobStore, now: Timestamp, req: RawR
             }
         }
         _ => forbidden(),
-    }
-}
-
-/// The response body hyper sends: buffered, or chunked and flushed chunk by chunk.
-type ResBody = http_body_util::combinators::UnsyncBoxBody<Bytes, std::io::Error>;
-
-fn hyper_body(body: rondine::http::Body) -> ResBody {
-    use futures::StreamExt;
-    match body {
-        rondine::http::Body::Full(b) => Full::new(b).map_err(|never| match never {}).boxed_unsync(),
-        rondine::http::Body::Stream(s) => http_body_util::StreamBody::new(
-            s.map(|chunk| chunk.map(hyper::body::Frame::data).map_err(|e| std::io::Error::other(e.to_string()))),
-        )
-        .boxed_unsync(),
     }
 }
 
