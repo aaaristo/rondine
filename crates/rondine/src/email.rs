@@ -28,6 +28,8 @@ fn breaks_header(text: &str) -> bool {
 /// One address, with a name or without. What users type in is only checked when the email is sent, and one text is
 /// never more than one address.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+#[cfg_attr(feature = "schemars", schemars(description = "An email address, with a name or without"))]
 pub struct Address {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     name: Option<String>,

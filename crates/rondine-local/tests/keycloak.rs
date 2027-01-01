@@ -11,10 +11,12 @@ use rondine::prelude::*;
 use rondine::sign_in::{Config, SIGN_IN_VAR};
 use rondine::ErrorKind;
 use rondine_local::{LocalBuilder, LocalRuntime};
+use rondine_mcp::AppMcpServer;
 use serde_json::{json, Value};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-#[endpoint(GET "/who")]
+/// Says who the user is.
+#[endpoint(GET "/who", mcp)]
 async fn who(user: User) -> String {
     format!("{} {}", user.id(), user.claim::<String>("azp").unwrap_or_default())
 }
@@ -82,7 +84,7 @@ impl Keycloak {
 
     fn orders(&self, client: &str, secret: &str, called: &[(&str, &LocalRuntime)]) -> LocalBuilder {
         let exchange = Exchange { client_id: client.into(), client_secret: "CLIENT_SECRET".into(), ..Default::default() };
-        let exchange = ["billing", "payroll"].into_iter().fold(exchange, |x, name| x.app(name, name));
+        let exchange = ["billing", "payroll"].into_iter().fold(exchange, |x, name| x.app(name, name).mcp(name, name));
         let app = called.iter().fold(App::new("orders").endpoints(endpoints![via]), |a, (name, _)| a.calls(match *name { "billing" => "billing", _ => "payroll" }));
         let b = LocalRuntime::builder(app).in_memory().var(SIGN_IN_VAR, serde_json::to_string(&self.config(client).exchange(exchange)).unwrap()).secret("CLIENT_SECRET", secret);
         called.iter().fold(b, |b, (name, rt)| b.called_app(*name, (*rt).clone()))
@@ -105,7 +107,7 @@ async fn keycloak() {
         return;
     };
     let k = Keycloak::new(url.trim_end_matches('/').to_owned()).await;
-    let called = |name: &'static str| LocalRuntime::builder(App::new(name).endpoints(endpoints![who])).in_memory().manual_clock(now()).var(SIGN_IN_VAR, serde_json::to_string(&k.config(name)).unwrap()).build().unwrap();
+    let called = |name: &'static str| LocalRuntime::builder(App::new(name).endpoints(endpoints![who]).mcp_server("/mcp")).in_memory().manual_clock(now()).var(SIGN_IN_VAR, serde_json::to_string(&k.config(name)).unwrap()).build().unwrap();
     let (billing, payroll) = (called("billing"), called("payroll"));
     let both = [("billing", &billing), ("payroll", &payroll)];
     let secret = "orders-pw: +/%";
@@ -135,6 +137,30 @@ async fn keycloak() {
         assert!(!e.to_string().contains("eyJ") && !e.to_string().contains("-pw"), "{e}");
         (e.kind(), e.message().to_owned())
     };
+    // the same for an MCP server: the crate `rondine-mcp` gets its tokens this way
+    let user = user_of(&orders, &ada).await;
+    let mut for_mcp = Vec::new();
+    for again in [false, false, true] {
+        // Keycloak's tokens count seconds
+        tokio::time::sleep(Duration::from_millis(if again { 1100 } else { 0 })).await;
+        for_mcp.push(rondine::exchange::token_for_mcp(orders.ctx(), &user, "billing", again).await.unwrap());
+    }
+    assert!(for_mcp[0] == for_mcp[1] && for_mcp[1] != for_mcp[2], "kept, and then a new one");
+    assert_eq!(ask(&billing, "/who", &json!({ "access_token": for_mcp[2] })).await.0, 200);
+    // and an app that is such a server accepts them, but not the one that the user sent to orders
+    for (token, status) in [(for_mcp[2].as_str(), 200), (ada["access_token"].as_str().unwrap(), 401)] {
+        let call = json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": { "name": "who" } });
+        let res = billing.call(RawRequest::post("/mcp").header("host", "billing.example.com").bearer(token).json(&call)).await;
+        assert_eq!(res.status.as_u16(), status, "{}", res.body_text());
+        if status == 200 {
+            assert!(res.body_text().contains(&format!("{} orders", user.id())), "{}", res.body_text());
+        } else {
+            assert!(res.header_str("www-authenticate").unwrap().contains("https://billing.example.com/.well-known/oauth-protected-resource/mcp"));
+        }
+    }
+    let e = rondine::exchange::token_for_mcp(orders.ctx(), &user, "payroll", false).await.unwrap_err();
+    assert!(e.kind() == ErrorKind::PreconditionFailed && !e.to_string().contains("eyJ"), "{e}");
+
     // an app that Keycloak gives orders no tokens for
     // Keycloak has the same code for this as for a token that isn't valid any more
     let (kind, why) = refused(orders.clone(), "payroll", ada.clone()).await;

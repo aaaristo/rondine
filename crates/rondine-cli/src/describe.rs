@@ -31,6 +31,14 @@ fn count(v: &Value) -> usize {
     v.as_array().map_or(0, Vec::len)
 }
 
+/// `create_ticket: POST /tickets (destructive = false)`.
+fn tool(e: &Value) -> String {
+    let hints: Vec<String> = e["tool"]["hints"].as_object().into_iter().flatten().map(|(k, v)| if *v == true { k.clone() } else { format!("{k} = {v}") }).collect();
+    let hints = if hints.is_empty() { String::new() } else { format!(" ({})", hints.join(", ")) };
+    let text = |v: &Value| v.as_str().unwrap_or("?").to_owned();
+    format!("{}: {} {}{hints}", text(&e["tool"]["name"]), text(&e["method"]), text(&e["path"]))
+}
+
 pub fn run(p: &Project, json: bool) -> Result<(), String> {
     let d = describe(p)?;
     if json {
@@ -49,6 +57,11 @@ pub fn run(p: &Project, json: bool) -> Result<(), String> {
     );
     println!("  app crate:    {} ({})", p.app.name, p.app.dir.display());
     println!("  deploy crate: {} ({})", p.deploy.name, p.deploy.dir.display());
+    let tools: Vec<String> = m["endpoints"].as_array().into_iter().flatten().filter(|e| e["tool"].is_object()).map(tool).collect();
+    if !tools.is_empty() {
+        println!("\ntools for MCP clients:");
+        tools.iter().for_each(|t| println!("  {t}"));
+    }
     println!("\nenvironments:");
     let default = d["default_env"].as_str();
     for e in d["environments"].as_array().into_iter().flatten() {
@@ -95,8 +108,9 @@ pub fn run(p: &Project, json: bool) -> Result<(), String> {
         if let (Some(issuer), Some(audience)) = (e["sign_in"]["issuer"].as_str(), e["sign_in"]["audience"].as_str()) {
             println!("    sign-in: {issuer} for `{audience}`");
         }
-        if let Some(apps) = e["sign_in"]["exchange"]["apps"].as_object() {
-            let apps: Vec<String> = apps.iter().map(|(name, t)| format!("{name} (`{}`)", t["audience"].as_str().unwrap_or_default())).collect();
+        let targets = ["apps", "mcp"].map(|k| e["sign_in"]["exchange"][k].as_object()).into_iter().flatten().flatten();
+        let apps: Vec<String> = targets.map(|(name, t)| format!("{name} (`{}`)", t["audience"].as_str().unwrap_or_default())).collect();
+        if !apps.is_empty() {
             println!("    calls on behalf of users: {}", apps.join(", "));
         }
         if let Some(l) = e["leader"].as_array().filter(|l| !l.is_empty()) {

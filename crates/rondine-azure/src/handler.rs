@@ -126,6 +126,17 @@ fn invoked<'a>(method: &rondine::http::Method, path: &'a str, headers: &rondine:
     ours.then_some(function)
 }
 
+/// The host that the client used, as far as the app can know it: the Functions host may put its own connection there, or nothing.
+/// Then it is the app's own address.
+fn restore_host(headers: &mut rondine::http::HeaderMap, own_url: Option<&str>) {
+    let sent = headers.get("host").and_then(|v| v.to_str().ok()).unwrap_or_default();
+    let local = matches!(sent.split(':').next(), Some("" | "localhost" | "127.0.0.1" | "0.0.0.0")) || sent.starts_with('[');
+    let own = own_url.and_then(|u| u.split_once("://")).and_then(|(_, host)| host.trim_end_matches('/').parse().ok());
+    if let Some(own) = own.filter(|_| local) {
+        headers.insert("host", own);
+    }
+}
+
 /// The app plus everything it runs with.
 pub struct Handler {
     pub app: Arc<App>,
@@ -275,6 +286,7 @@ impl Handler {
         if let Some(res) = rondine::front::refuse(&self.ctx, &mut req).await {
             return res;
         }
+        restore_host(&mut req.headers, self.platform.bindings().own_url.as_deref());
         // the function timeout is long enough for streams, so the deadline (until the
         // response starts) is enforced here, a little longer than the app's own code should take
         let deadline = self.app.deadline(&req);
@@ -355,6 +367,22 @@ fn hyper_body(body: rondine::http::Body) -> ResBody {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_host_that_the_client_used() {
+        for (sent, own, want) in [
+            (None, Some("https://shop.azurewebsites.net"), Some("shop.azurewebsites.net")),
+            (Some("127.0.0.1:41234"), Some("https://shop.azurewebsites.net/"), Some("shop.azurewebsites.net")),
+            (Some("app.example.com"), Some("https://shop.azurewebsites.net"), Some("app.example.com")),
+            (Some("localhost:7071"), None, Some("localhost:7071")),
+            (None, None, None),
+        ] {
+            let mut headers = rondine::http::HeaderMap::new();
+            sent.iter().for_each(|h| drop(headers.insert("host", h.parse().unwrap())));
+            restore_host(&mut headers, own);
+            assert_eq!(headers.get("host").map(|h| h.to_str().unwrap()), want, "{sent:?}");
+        }
+    }
 
     #[test]
     fn function_names_roundtrip() {

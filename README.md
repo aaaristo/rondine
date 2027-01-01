@@ -1120,7 +1120,8 @@ let (answer, turns) = ask.run(10, |call| tools.run(call)).await?;
 ```
 
 - It is a client for servers with an HTTP address, in the current version of MCP and the older ones. The app signs in with its own
-  key; access for each user is [designed](docs/design/mcp.md#access-per-user), but not built.
+  key, or [for a user](#mcp-for-a-user) if the server trusts the same sign-in service. Access for each user of other servers is
+  [designed](docs/design/mcp.md#access-per-user), but not built.
 - The list of tools is kept in a table, for as long as the server allows. `ctx.mcp(GITHUB).refresh()` asks again.
 - If your customers bring their own servers, the address and the key are data:
   `ctx.mcp(AddedServer::new(&c.customer, &c.name, &c.url).key(&c.key))`, with the key in an
@@ -1132,6 +1133,47 @@ let (answer, turns) = ask.run(10, |call| tools.run(call)).await?;
   instructions for the model. Give a model only the tools it needs with `keep`, and ask a person before a tool changes
   something: `tools.wanted(&call)` says which one a call is for.
 - A call is never repeated on its own, because only you know whether that is safe.
+
+### MCP for a user
+
+If a server trusts the same sign-in service as your app, it can know for which user you call it:
+
+```rust
+ctx.mcp(CRM).on_behalf_of(&user).call("find_contact", json!({ "name": "Ada" })).await?;
+let tools = ctx.toolbox([Server::from(CRM).on_behalf_of(&user)]).await?;
+```
+
+It works as it does [between apps](#on-behalf-of-a-user). Say in the deploy crate which audience the server has:
+`.exchange(token_exchange("helper", "HELPER_CLIENT_SECRET").mcp("crm", "crm-api"))`. The server then gets a token that is only for it,
+instead of your key. Each user has a list of tools of their own. A server that a customer added never gets such a token.
+
+### Your app as an MCP server
+
+With the feature `server` of `rondine-mcp`, and the crate `schemars`, endpoints of your app can be tools for MCP clients:
+
+```rust
+#[derive(Deserialize, JsonSchema)]
+struct NewTicket {
+    /// One line that says what is wrong.
+    title: String,
+}
+
+/// Creates a ticket for the signed-in user.
+#[endpoint(POST "/tickets", mcp(title = "Create a ticket", destructive = false))]
+async fn create_ticket(ctx: Ctx, user: User, Json(t): Json<NewTicket>) -> ApiResult<Json<Ticket>> { .. }
+
+App::new("desk").endpoints(endpoints![create_ticket, delete_ticket]).mcp_server("/mcp")
+```
+
+- Only endpoints with `mcp` are tools, and each has to take a [`User`](#user-sign-in). `rondine describe` lists them.
+- The description is the doc comment, and the hints follow from the method: a `GET` is read-only. Set what doesn't fit:
+  `mcp(name = "..", title = "..", description = "..", inputs(id = ".."), read_only = .., destructive = .., idempotent = .., open_world = ..)`.
+  A long description can be in a file: `description = include_str!("create_ticket.md")`.
+- `.mcp_server(McpEndpoint::new("/mcp").title("..").instructions(".."))` describes the whole server.
+- Every request needs a token for this app. A client without one learns where to sign in. If your sign-in service wants a scope for
+  that, add it: `.sign_in(oidc("https://..").audience("desk").scopes(&["api://desk/access"]))`.
+
+The [design](docs/design/mcp.md#the-app-as-a-server) has the details.
 
 ## Email
 
@@ -1280,7 +1322,7 @@ Schedules use 5-field cron in UTC, and idle SSE streams get a keep-alive every 1
 | `crates/rondine-jobs` | Long jobs in containers of their own, with files in and files out |
 | `crates/rondine-models` | Language and embedding models, with the provider chosen per environment |
 | `crates/rondine-sandbox` | Runs Python code that a language model wrote, with the app's tools and nothing else |
-| `crates/rondine-mcp` | A client for MCP servers, whose tools an app or a language model can use |
+| `crates/rondine-mcp` | Tools of MCP servers for an app or a language model, and endpoints of an app as such tools |
 | `crates/rondine-email` | Email, sent by the cloud the app runs in or by Cloudflare; kept locally instead of sent |
 | `crates/rondine-local` | Local adapter: one process per region, SQLite and the filesystem, replication between local regions, chaos mode. In-memory mode for tests. |
 | `crates/rondine-conformance` | Behaviour every adapter must show. A feature joins the core only when every adapter passes. |

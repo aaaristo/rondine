@@ -1,14 +1,14 @@
 # Design: MCP
 
 **Status:** the first version is built, in `crates/rondine-mcp`, 2026-12-31. [Servers added while the app
-runs](#servers-added-while-the-app-runs) came on 2027-01-01. These are only designed: [on behalf of a user](#on-behalf-of-a-user),
-[the app as a server](#the-app-as-a-server) and [access per user](#access-per-user) with OAuth.
+runs](#servers-added-while-the-app-runs) and calls [on behalf of a user](#on-behalf-of-a-user) came on 2027-01-01, as did [the app as
+a server](#the-app-as-a-server). Only designed: [access per user](#access-per-user) with OAuth.
 
 ## Summary
 
 The new crate `rondine-mcp` connects an app to [MCP](https://modelcontextprotocol.io) servers, so that the app, or a language
-model that works for it, can use their tools. It is only a client, and only over HTTP: an app that runs in functions can't
-start a server as a program.
+model that works for it, can use their tools. It works only over HTTP: an app that runs in functions can't
+start a server as a program. An app can also [be a server](#the-app-as-a-server) itself.
 
 ```rust
 const GITHUB: McpServer = McpServer::new("github", "https://api.githubcopilot.com/mcp/").key("GITHUB_TOKEN");
@@ -164,37 +164,138 @@ The same protection is there for other addresses from users, such as webhooks: `
 
 ## On behalf of a user
 
-Not built. `ctx.mcp(CRM).on_behalf_of(&user).call(..)` works as it does [between apps](sign-in.md#on-behalf-of-a-user): the app
-exchanges the user's token for one with the server as its audience, and sends that one instead of a key.
+`ctx.mcp(CRM).on_behalf_of(&user).call(..)` works as it does [between apps](sign-in.md#on-behalf-of-a-user): the app exchanges the
+user's token for one with the server as its audience, and sends that one instead of a key.
+
+```rust
+// the app
+ctx.mcp(CRM).on_behalf_of(&user).call("find_contact", json!({ "name": "Ada" })).await?;
+let tools = ctx.toolbox([Server::from(CRM).on_behalf_of(&user), GITHUB.into()]).await?;
+
+// the deploy crate
+Env::new().sign_in(oidc(ISSUER).audience("helper").exchange(token_exchange("helper", "CLIENT_SECRET").mcp("crm", "crm-api")))
+```
 
 - **It only works if the server trusts the same sign-in service.** For any other server, see [access per user](#access-per-user).
-- The deploy crate says which audience the server has, next to those of the called apps.
-- Only for constants. A server that a user added must never get a token of the sign-in service.
-- The list of tools is kept per user, unless the server says `cacheScope: "public"`.
-- A 401 gives one new exchange, and then an error. The call itself wasn't run, so that is safe.
+- **The deploy crate says which audience the server has,** next to those of the called apps: `.mcp(name, audience)`, and
+  `.mcp_scopes(name, ..)` if it needs other scopes. App code never names a provider.
+- **Only for constants.** A server that [a user added](#servers-added-while-the-app-runs) must never get a token of the sign-in
+  service. That is an `Internal` error, before anything is sent.
+- **The key isn't sent** for these calls. A server that wants both isn't supported.
+- **The list of tools is kept per user,** under a hash of the user's ID, unless the server says `cacheScope: "public"`.
+- **A 401 gives one new exchange,** and then an error. The server didn't run the call, so that is safe. A 403 is
+  `PreconditionFailed` and is never repeated: this user may not do that.
+- **The token is in no log, no error and no table.** If the server repeats it in an answer, it is replaced by `(hidden)`, like a key.
+- **Test users** work: on your computer the server's name is its audience. A server that runs somewhere else doesn't accept such tokens.
 
 ## The app as a server
 
-Not built. An app offers endpoints of its own as tools:
+An app offers endpoints of its own as tools. This needs the feature `server` of `rondine-mcp`.
 
 ```rust
-/// Creates a ticket.
-#[endpoint(POST "/tickets", mcp = "create_ticket")]
+#[derive(Deserialize, JsonSchema)]
+struct NewTicket {
+    /// One line that says what is wrong.
+    title: String,
+}
+
+/// Creates a ticket for the signed-in user.
+#[endpoint(POST "/tickets", mcp(destructive = false))]
 async fn create_ticket(ctx: Ctx, user: User, Json(t): Json<NewTicket>) -> ApiResult<Json<Ticket>> { .. }
 
 App::new("desk").endpoints(endpoints![create_ticket, delete_ticket]).mcp_server("/mcp")
 ```
 
-- **Opt-in for each endpoint.** `delete_ticket` isn't a tool, and there is no switch for all. `rondine describe` lists the tools.
-- **Every tool takes a `User`.** One that doesn't is an error when the app is built: a tool open to everyone is hardly ever meant.
-  A call goes through the endpoint itself, with the same checks.
-- **Sign-in** is the one of the app. `/.well-known/oauth-protected-resource/mcp` (RFC 9728) names the issuer, and a 401 points there
-  with `resource_metadata`. The tokens need this server as their audience, as `.sign_in(..)` checks anyway.
-- **Versions:** 2026-07-28, and the older ones without a session.
-- A request with an `Origin` that the environment doesn't allow is refused, as the specification requires.
+**Opt-in for each endpoint.** Only an endpoint with `mcp` is a tool. `delete_ticket` isn't one, and there is no switch for all.
+`rondine describe` lists the tools with their hints.
 
-To decide: where a tool's input schema comes from. The core has no library for JSON Schema; `schemars` in `rondine-mcp` would be one
-more derive on each input.
+### What the model reads
+
+All of it can be set for each endpoint. The defaults come from the code:
+
+| In `mcp(..)` | Meaning | Default |
+|---|---|---|
+| `name = ".."` | The tool's name: up to 128 of `A-Z a-z 0-9 _ - .` | The function's name |
+| `title = ".."` | The name for people | None |
+| `description = ".."` | What it does and when to use it | The function's doc comment. Without one, `description` is required |
+| `inputs(id = "..", ..)` | Descriptions of single inputs | The doc comments of the fields. Parameters of the path have none |
+| `read_only = true` | Changes nothing | `true` for `GET` |
+| `destructive = false` | Only adds something | Not sent. Clients then assume `true` |
+| `idempotent = true` | A second call changes nothing more | `true` for `PUT` and `DELETE`, otherwise not sent. Clients then assume `false` |
+| `open_world = false` | Touches nothing outside the app | Not sent. Clients then assume `true` |
+
+`#[endpoint(.., mcp)]` takes all defaults. A value can be any constant expression, so a long description can be in a file:
+`description = include_str!("create_ticket.md")`.
+
+Hints that aren't known aren't sent, because the specification's defaults are the careful ones. Hints are only hints: clients use them to
+decide whether to ask a person, and they protect nothing. `read_only = true` together with `destructive = true` is an error.
+
+The server has a description too: `.mcp_server(McpEndpoint::new("/mcp").title("Acme Desk").instructions(".."))`.
+
+### The inputs
+
+A tool has one object as its input. It is made of the parameters of the path, the fields of `Query<T>`, and the fields of `Json<T>` or
+`Request<T>`. The schema of a `T` comes from [`schemars`](https://crates.io/crates/schemars), with `#[derive(JsonSchema)]`.
+
+**Why `schemars`:** it understands the attributes of `serde`, so the schema fits to what the endpoint accepts. A derive of our own would
+have to follow every one of them. It is an optional dependency, only there with the feature `server`, and compiles for Workers.
+
+These are errors when the app is built: an input that isn't a struct, two inputs with the same name, `inputs(..)` for one that doesn't
+exist, two tools with the same name, a tool without `.mcp_server(..)`, and `.mcp_server(..)` without a tool.
+
+### A call
+
+- **It runs the endpoint itself,** with the same checks, limits and error messages as over HTTP, and within its time limit.
+- **It isn't routed by its path.** The value `export` for `/tickets/{id}` would otherwise reach `/tickets/export`, which may be no tool.
+- An input that the schema doesn't know is refused, so that a model notices its mistake. Inside of an input the endpoint decides, as over
+  HTTP: with `#[serde(deny_unknown_fields)]` on that struct, unknown fields are refused, and the schema says so.
+- A JSON answer is sent as text and as `structuredContent`, an image or audio as such, other text as text. An error status becomes an answer
+  with `isError`, so that the model can correct itself. The reason of a 500 is only in the log. At most 1 MB,
+  and 4 MB as JSON.
+- An answer that arrives in pieces is collected first. Tools don't report progress.
+
+### Sign-in
+
+- **Every tool takes a `User`.** One that doesn't is an error when the app is built: a tool open to everyone is hardly ever meant.
+- **Every request needs a token,** also for the list of tools. It is checked as for any endpoint: signature, issuer, time, and this app as
+  its audience. A token for another app is refused.
+- **A 401 says where to sign in:** `WWW-Authenticate` has `resource_metadata` with the address of
+  `/.well-known/oauth-protected-resource/mcp` (RFC 9728). This document names the issuer of `.sign_in(..)`, and the MCP endpoint as `resource`.
+- **Another Rondine app** can use the server with [`on_behalf_of`](#on-behalf-of-a-user).
+
+Two settings of `oidc(..)` are only for this, and both are optional:
+
+| | |
+|---|---|
+| `.scopes(&["api://desk/access"])` | What a client has to ask for to get a token with the right audience. MCP clients send the server's address as `resource`, but not every service goes by it |
+| `.address("https://desk.acme.com")` | The app's public address. Otherwise it is the target's `.domain(..)`, or the host that the request names. Needed behind a proxy that changes the host |
+
+Some front ends of clouds rename `WWW-Authenticate`. Clients then look at the well-known address by themselves, as the specification says.
+
+The host in a request can be forged, but the answer only goes to the one who sent it, and isn't cached (`no-store`).
+
+**How clients register** at the sign-in service is its job: in advance, with a Client ID Metadata Document, or dynamically. Rondine doesn't
+do it, and isn't an authorization server.
+
+### The protocol
+
+| Version | |
+|---|---|
+| 2026-07-28 | Complete for tools: `server/discover`, `tools/list`, `tools/call`. Headers that don't fit to the body are refused |
+| 2025-11-25, 2025-06-18, 2025-03-26 | Without sessions, which these versions allow. Several messages in one request aren't supported |
+| 2024-11-05 (HTTP+SSE) | Not supported |
+
+- A request with an `Origin` that the environment doesn't allow (`.allow_origins(..)`) gets a 403, as the specification requires. That
+  protects an app on your computer from websites that you visit.
+- `GET` and `DELETE` get a 405: there is nothing to listen to and no session to end.
+- The list is the same for all users, and says so (`cacheScope: "public"`, 5 minutes). Someone who may not use a tool gets its 403.
+
+### Not built
+
+- Tools without a user, tools that only some users see, `outputSchema`, resources, prompts, questions to the user in the middle of a call.
+- A limit for how often a user may call a tool. The specification asks servers for one; like any endpoint, the app has to do it.
+- A private app as a server: no client could reach it, so that is an error in the deploy crate.
+- Other descriptions per environment or while the app runs: they are part of the code, and change with a deployment.
 
 ## Access per user
 

@@ -13,6 +13,7 @@ rust-version.workspace = true
 [dependencies]
 rondine.workspace = true
 rondine-jobs.workspace = true
+rondine-mcp = { workspace = true, features = ["server"] }
 rondine-workflows.workspace = true
 async-trait.workspace = true
 base64.workspace = true
