@@ -323,6 +323,11 @@ or send a user's ID instead. Billing must be `Env::private()`, and the caller's 
 `.exchange(token_exchange("client-id", "SECRET_NAME").app("billing", "billing-api"))`, or `entra_on_behalf_of(..)` for Entra ID: ask for the
 values. It is refused with `.send_later()`, and it isn't possible in workflows, queues and schedules, where there is no `User`.
 
+**Several apps in one project:** one crate per app, all listed in the deploy crate:
+`rondine_deploy::run(Project::new().app(shop::app()).app(billing::app().private()), environments())`. Calls between them need no
+`.callee(..)`. Settings of one app go on it: `.set_var("CURRENCY", "EUR")`, `.memory_mb(..)`, `.in_env("prod", |b| ..)`,
+`.on_target("aws-eu", |b| ..)`. Commands take `--app <name>`. See `examples/shop-deploy`.
+
 **Many pieces at the same time:** `#[piece(timeout = 10)] async fn part(ctx: Ctx, input: In) -> Result<Out>`, registered with
 `App::piece(part)`; `ctx.fan_out(part, inputs).concurrency(32).await` gives a `Vec<Result<Out>>` in the order of the
 inputs. Use it to split work that needs more processors, memory or connections than one request has; for a few calls

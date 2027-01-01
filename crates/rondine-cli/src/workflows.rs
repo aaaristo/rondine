@@ -125,6 +125,9 @@ struct Extra {
 }
 
 impl Asks for Asked {
+    fn schedule(&self) -> &'static str {
+        rondine_workflows::SCHEDULE
+    }
     fn is_list(&self) -> bool {
         matches!(self.ask, Ask::List { .. })
     }

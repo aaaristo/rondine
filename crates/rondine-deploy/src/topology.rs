@@ -122,6 +122,66 @@ impl Target {
         }
     }
 
+    pub(crate) fn vars_mut(&mut self) -> Option<&mut std::collections::BTreeMap<String, String>> {
+        match self {
+            Target::Aws(t) => Some(&mut t.vars),
+            Target::Azure(t) => Some(&mut t.vars),
+            Target::Gcp(t) => Some(&mut t.vars),
+            Target::Cloudflare(t) => Some(&mut t.vars),
+            Target::Local(_) => None,
+        }
+    }
+    pub(crate) fn secret_refs_mut(&mut self) -> Option<&mut std::collections::BTreeMap<String, String>> {
+        match self {
+            Target::Aws(t) => Some(&mut t.secret_refs),
+            Target::Azure(t) => Some(&mut t.secret_refs),
+            Target::Gcp(t) => Some(&mut t.secret_refs),
+            Target::Cloudflare(_) | Target::Local(_) => None,
+        }
+    }
+    pub(crate) fn bindings_mut(&mut self) -> Option<&mut Vec<crate::providers::Binding>> {
+        match self {
+            Target::Aws(t) => Some(&mut t.bindings),
+            Target::Azure(t) => Some(&mut t.bindings),
+            Target::Gcp(t) => Some(&mut t.bindings),
+            Target::Cloudflare(t) => Some(&mut t.bindings),
+            Target::Local(_) => None,
+        }
+    }
+    pub(crate) fn extensions_mut(&mut self) -> Option<&mut Vec<crate::extension::ExtensionRef>> {
+        match self {
+            Target::Aws(t) => Some(&mut t.extensions),
+            Target::Azure(t) => Some(&mut t.extensions),
+            Target::Gcp(t) => Some(&mut t.extensions),
+            Target::Cloudflare(t) => Some(&mut t.extensions),
+            Target::Local(_) => None,
+        }
+    }
+    pub(crate) fn compute_mut(&mut self) -> Option<&mut rondine::compute::Compute> {
+        match self {
+            Target::Aws(t) => Some(&mut t.compute),
+            Target::Azure(t) => Some(&mut t.compute),
+            Target::Gcp(t) => Some(&mut t.compute),
+            Target::Cloudflare(_) | Target::Local(_) => None,
+        }
+    }
+    pub(crate) fn domain_mut(&mut self) -> Option<&mut Option<String>> {
+        match self {
+            Target::Aws(t) => Some(&mut t.domain),
+            Target::Azure(t) => Some(&mut t.domain),
+            Target::Gcp(t) => Some(&mut t.domain),
+            Target::Cloudflare(t) => Some(&mut t.domain),
+            Target::Local(_) => None,
+        }
+    }
+    pub(crate) fn no_cloudflare_in_front(&mut self) {
+        match self {
+            Target::Azure(t) => (t.behind_cloudflare, t.cloudflare_account) = (false, None),
+            Target::Gcp(t) => (t.behind_cloudflare, t.cloudflare_account) = (false, None),
+            _ => {}
+        }
+    }
+
     pub(crate) fn extensions(&self) -> &[crate::extension::ExtensionRef] {
         match self {
             Target::Aws(t) => &t.extensions,
@@ -473,7 +533,7 @@ pub fn entra_on_behalf_of(client_id: &str, secret: &str) -> rondine::exchange::E
     rondine::exchange::Exchange { way: rondine::exchange::Way::EntraOnBehalfOf, ..token_exchange(client_id, secret) }
 }
 
-/// All environments of an app, for example `dev`, `staging` and `prod`.
+/// All environments of an app or a [`Project`](crate::Project), for example `dev`, `staging` and `prod`.
 #[derive(Debug, Clone, Default)]
 pub struct Environments {
     pub(crate) envs: Vec<(String, Env)>,
