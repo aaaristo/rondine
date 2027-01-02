@@ -30,7 +30,7 @@ pub fn target(name: &str) -> K8sTarget {
 
 /// A cluster: one that exists, with [`context`](Cluster::context), or one that Rondine creates, with [`on`](Cluster::on).
 pub fn cluster(name: &str) -> Cluster {
-    Cluster { name: name.to_owned(), context: None, on: None, region: None, zones: None, domain: None, postgres: Postgres::default(), storage: None, replicas: None, connections_per_app: None, registry: None, pull_secret: None, dispatcher_interval: None, patches: Vec::new() }
+    Cluster { name: name.to_owned(), context: None, on: None, region: None, zones: None, domain: None, postgres: Postgres::default(), storage: None, replicas: None, connections_per_app: None, registry: None, pull_secret: None, authority: None, certificate: None, images_from: None, dispatcher_interval: None, patches: Vec::new() }
 }
 
 /// A part of an app that [`K8sTarget::patch`] can change.
@@ -88,6 +88,9 @@ pub struct Cluster {
     connections_per_app: Option<u32>,
     registry: Option<String>,
     pull_secret: Option<String>,
+    authority: Option<String>,
+    certificate: Option<String>,
+    images_from: Option<String>,
     dispatcher_interval: Option<u32>,
     patches: Vec<(String, String, Value)>,
 }
@@ -205,6 +208,27 @@ impl Cluster {
     /// it with `kubectl create secret docker-registry`.
     pub fn pull_secret(mut self, name: &str) -> Self {
         self.pull_secret = Some(name.to_owned());
+        self
+    }
+    /// An authority of your own, as PEM: `.authority(include_str!("../ca.pem"))`. `rondine` and every app in the cluster then trust
+    /// certificates from it, besides those of the public authorities: of a registry, a storage, a sign-in service, a model or a mail server. Apps
+    /// get a change with their next `rondine up`. The nodes pull images on their own, so they have to know the authority already.
+    pub fn authority(mut self, pem: &str) -> Self {
+        self.authority = Some(pem.to_owned());
+        self
+    }
+    /// HTTPS for the addresses of all apps: the name of a secret in the namespace `rondine-system` with a certificate for
+    /// `*.<domain>`, from whatever authority. Make it with `kubectl create secret tls`, or let cert-manager make and renew it. Requests by HTTP are
+    /// then sent to HTTPS.
+    pub fn certificate(mut self, secret: &str) -> Self {
+        self.certificate = Some(secret.to_owned());
+        self
+    }
+    /// A registry of your own for the images of the shared parts, such as `registry.acme.com/mirror`, for a cluster that can't or may
+    /// not reach those of others. `rondine cluster up` copies what is missing there, with the sign-in of `docker login`. The cluster pulls with
+    /// [`pull_secret`](Cluster::pull_secret), and so do apps that have none of their own.
+    pub fn images_from(mut self, registry: &str) -> Self {
+        self.images_from = Some(registry.to_owned());
         self
     }
     /// How often the dispatcher asks every app whether it has something to do, a minute otherwise. Apps tell it themselves, so this only

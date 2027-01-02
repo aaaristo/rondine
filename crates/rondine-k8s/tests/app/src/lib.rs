@@ -1,8 +1,11 @@
 //! Writes down everything that happens to it. These variables choose what is built: `NOTES_APP`, its name, `NOTES_VERSION`,
 //! `NOTES_SLEEPS`, with which its schedule leaves it time to sleep, `NOTES_CALLS`, with which it calls the app `bills`, `NOTES_JOBS`, with
-//! which it has a long job, and `NOTES_TOOL`, with which that job uses a program from a base image.
+//! which it has a long job, `NOTES_TOOL`, with which that job uses a program from a base image, and `NOTES_RECEIPTS`, with which it needs
+//! a sign-in service, a model and a mail server.
 
+use rondine_email::prelude::*;
 use rondine_jobs::prelude::*;
+use rondine_models::prelude::*;
 
 const NAME: &str = match option_env!("NOTES_APP") {
     Some(n) => n,
@@ -228,6 +231,28 @@ async fn get_tool(ctx: Ctx, Path(id): Path<String>) -> ApiResult<Json<Option<Inf
     Ok(Json(ctx.job(tool).get(&id).await?))
 }
 
+const ASSISTANT: Model = Model::new("assistant", "fake:any").key("MODEL_KEY");
+const RECEIPTS: Mailer = Mailer::new("receipts");
+
+#[derive(Serialize)]
+struct Receipt {
+    user: String,
+    text: String,
+    link: String,
+}
+
+/// Uses all at once: the user gets what the model says by email, with a file that is also kept.
+#[endpoint(POST "/receipts/{id}")]
+async fn receipt(ctx: Ctx, user: User, Path(id): Path<String>) -> ApiResult<Json<Receipt>> {
+    let text = ctx.model(ASSISTANT).user(format!("thank you for {id}")).await?.text()?.trim().to_owned();
+    let (papers, key) = (ctx.bucket::<Papers>(), format!("{id}.receipt"));
+    papers.put(&key, text.clone()).await?;
+    let link = papers.presign_get(&key, std::time::Duration::from_secs(600)).await?;
+    let to = user.claim::<String>("email").unwrap_or_default();
+    ctx.email(RECEIPTS).to(to).subject(format!("Receipt {id}")).text(&text).attach(Attachment::new("receipt.txt", "text/plain", text.clone())).send().await?;
+    Ok(Json(Receipt { user: user.claim("preferred_username").unwrap_or_default(), text, link }))
+}
+
 async fn scanned(ctx: Ctx, run: Info<Scanned>) -> Result<()> {
     write(&ctx, "job", format!("{} {}", run.id, run.attempt)).await
 }
@@ -266,6 +291,7 @@ pub fn app() -> App {
     let app = if option_env!("NOTES_CALLS").is_some() { app.calls("bills").endpoints(endpoints![call, call_later]) } else { app };
     let app = if option_env!("NOTES_JOBS").is_some() { app.jobs(jobs![scan.on_end(scanned)]).endpoints(endpoints![start_scan, get_scan, finish_scan]) } else { app };
     let app = if option_env!("NOTES_TOOL").is_some() { app.jobs(jobs![tool]).endpoints(endpoints![start_tool, get_tool]) } else { app };
+    let app = if option_env!("NOTES_RECEIPTS").is_some() { app.models([ASSISTANT]).mailers([RECEIPTS]).endpoints(endpoints![receipt]) } else { app };
     let app = if option_env!("NOTES_SLEEPS").is_some() { app.schedule(now_and_then) } else { app.schedule(minute) };
     if VERSION != "broken" {
         return app;

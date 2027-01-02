@@ -36,7 +36,8 @@ Env::new().var("EMAIL_RECEIPTS", "Acme <orders@acme.com>")
 |---|---|---|
 | AWS | Amazon SES | Nothing: the app has its own identity |
 | Cloudflare | Cloudflare Email Sending | Nothing: the app has its own binding |
-| Azure, Google Cloud, servers | Cloudflare Email Sending | `.var("EMAIL_CLOUDFLARE_ACCOUNT", "<account id>")` and `.secret("EMAIL_KEY")`, an API token with Email Sending Edit |
+| Azure, Google Cloud, servers, Kubernetes | Cloudflare Email Sending | `.var("EMAIL_CLOUDFLARE_ACCOUNT", "<account id>")` and `.secret("EMAIL_KEY")`, an API token with Email Sending Edit |
+| Kubernetes, with a mail server of your own | It, by SMTP | `.var("EMAIL_SMTP", "smtp://shop@mail.acme.com:587")` and `.secret("EMAIL_KEY")`, the password. `smtps://` for port 465 |
 
 Cloudflare's service is a beta, and needs its Workers Paid plan and a domain that uses its DNS.
 

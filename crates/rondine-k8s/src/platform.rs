@@ -5,6 +5,7 @@ use crate::sign::{sign, sign_call, Purpose, CALLER, HEADER};
 use async_trait::async_trait;
 use rondine::app::VarDescriptor;
 use rondine::blob::BlobStore;
+use rondine::email::{Email, SmtpServer, SMTP, SMTP_VAR};
 use rondine::fan_out::{Outcome, PieceCall};
 use rondine::fetch::{FetchRequest, FetchResponse, FetchStream};
 use rondine::http::{HeaderMap, HeaderValue};
@@ -273,6 +274,14 @@ impl Platform for K8sPlatform {
     }
     fn jobs(&self) -> Option<Arc<dyn JobRunner>> {
         self.jobs.clone().map(|j| Arc::new(j) as Arc<dyn JobRunner>)
+    }
+    /// Your own mail server, if the environment names one.
+    fn email_service(&self) -> Option<&'static str> {
+        self.var(SMTP_VAR).is_some_and(|s| !s.is_empty()).then_some(SMTP)
+    }
+    fn send_by_smtp(&self, server: SmtpServer, password: String, email: Email) -> BoxFuture<'static, Result<String>> {
+        let number = self.random_u128();
+        Box::pin(async move { rondine_fetch::smtp::send(&server, &password, &email, number).await })
     }
     /// `k8s:<namespace>`: the Service of the other app, which wakes it. The signature says who calls.
     fn call(&self, address: &str, mut req: FetchRequest) -> BoxFuture<'static, Result<FetchResponse>> {

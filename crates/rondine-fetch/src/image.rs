@@ -4,7 +4,7 @@
 
 mod base;
 
-pub use base::{look_up, BaseImage, Found};
+pub use base::{copy, look_up, BaseImage, Found};
 
 use crate::client;
 use flate2::write::GzEncoder;
@@ -171,7 +171,23 @@ struct Target<'a> {
     auth: &'a str,
 }
 
-impl Target<'_> {
+impl<'a> Target<'a> {
+    /// `path` is `<registry>/<name>`.
+    fn new(path: &'a str, auth: &'a str) -> Result<Self> {
+        let (host, name) = path.split_once('/').ok_or_else(|| Error::invalid(format!("bad image path {path}")))?;
+        Ok(Target { host, base: format!("{}/v2/{name}", origin(host)), auth })
+    }
+
+    /// Stores the manifest under a tag, once all it consists of is there.
+    async fn name(&self, tag: &str, media_type: &str, manifest: Vec<u8>) -> Result<()> {
+        let put = client(true).put(format!("{}/manifests/{tag}", self.base)).header("authorization", self.auth).header("content-type", media_type).body(manifest);
+        let res = put.send().await.map_err(|e| self.fail("manifest", e))?;
+        if !res.status().is_success() {
+            return Err(self.fail("manifest", format!("{} {}", res.status(), res.text().await.unwrap_or_default())));
+        }
+        Ok(())
+    }
+
     fn fail(&self, what: &str, e: impl std::fmt::Display) -> Error {
         Error::unavailable(format!("container registry {}: {what}: {e}", self.host))
     }
@@ -219,7 +235,7 @@ impl Target<'_> {
                     while buffer.len() >= piece || (ended && !buffer.is_empty()) {
                         let later = buffer.split_off(piece.min(buffer.len()));
                         let part = Bytes::from(std::mem::replace(&mut buffer, later));
-                        to = self.put_piece(http, &to, sent, part.clone()).await?;
+                        to = self.put_piece(&http, &to, sent, part.clone()).await?;
                         sent += part.len();
                     }
                     if ended {
@@ -268,8 +284,7 @@ const SMALL: Duration = Duration::from_secs(900);
 /// the `Authorization` header. Returns the pinned reference `<path>@sha256:...`. Blobs already present are skipped;
 /// those of a base image go from registry to registry.
 pub async fn push(path: &str, auth: &str, image: &ContainerImage, tag: &str) -> Result<String> {
-    let (host, name) = path.split_once('/').ok_or_else(|| Error::invalid(format!("bad image path {path}")))?;
-    let to = Target { host, base: format!("{}/v2/{name}", origin(host)), auth };
+    let to = Target::new(path, auth)?;
     if let Some(base) = &image.base {
         base.copy_to(&to).await?;
     }
@@ -280,18 +295,20 @@ pub async fn push(path: &str, auth: &str, image: &ContainerImage, tag: &str) -> 
             to.put(&digest, body.len() as u64, futures::stream::iter([Ok(body)]), SMALL).await?;
         }
     }
-    let res = client(true)
-        .put(format!("{}/manifests/{tag}", to.base))
-        .header("authorization", auth)
-        .header("content-type", MANIFEST_TYPE)
-        .body(image.manifest.clone())
-        .send()
-        .await
-        .map_err(|e| to.fail("manifest", e))?;
-    if !res.status().is_success() {
-        return Err(to.fail("manifest", format!("{} {}", res.status(), res.text().await.unwrap_or_default())));
-    }
+    to.name(tag, MANIFEST_TYPE, image.manifest.clone()).await?;
     Ok(format!("{path}@{}", image.digest))
+}
+
+/// Whether `path` has an image with this tag.
+pub async fn has(path: &str, auth: &str, tag: &str) -> Result<bool> {
+    let to = Target::new(path, auth)?;
+    let head = client(true).head(format!("{}/manifests/{tag}", to.base)).header("authorization", auth).header("accept", base::ACCEPT);
+    let res = head.timeout(Duration::from_secs(30)).send().await.map_err(|e| to.fail("HEAD manifest", e))?;
+    match res.status().as_u16() {
+        404 => Ok(false),
+        200..=299 => Ok(true),
+        s => Err(to.fail("HEAD manifest", s)),
+    }
 }
 
 #[cfg(test)]

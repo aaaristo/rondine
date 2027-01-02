@@ -370,7 +370,7 @@ It applies resources with server-side apply and finds its own by label.
 
 - **Names.** The namespace, the database, its user and the address all have the name `<app>-<environment>-<target>`. So apps and
   environments can share a cluster, also production with others.
-- **The address** is `http://<app>-<environment>-<target>.<domain>`. It has one level below the domain, so that one wildcard certificate
+- **The address** is `https://<app>-<environment>-<target>.<domain>`, or `http://` if the cluster has no [certificate](#certificates). It has one level below the domain, so that one wildcard certificate
   fits all apps. Both services are private in Knative, and a `DomainMapping` leads from the public name to `web`. A private app just
   has none.
 - **Apps are kept apart.** An app's database user may not connect to another database, which CloudNativePG sees to. In the storage in
@@ -455,7 +455,10 @@ For a cluster:
 | `connections_per_app` | 20 | The limit in PgBouncer. Each of its copies counts for itself, so two copies get half of it each |
 | `dispatcher_interval` | 1 minute | How often the dispatcher asks every app. [Apps tell it](#the-dispatcher) themselves when there is work |
 | `registry`, `pull_secret` | none | Where the image of the dispatcher goes, and the secret to pull it with. Only a cluster made with kind needs no registry |
-| `domain`, `certificates` | none, required | Addresses of the apps, and who issues their certificates |
+| `domain` | none | Addresses of the apps |
+| `certificate` | none: HTTP, and `preview` says so | The name of a secret in `rondine-system` with the [certificate](#certificates) for `*.<domain>` |
+| `authority` | none | An authority of your own that `rondine` and the apps trust besides the public ones |
+| `images_from` | the registries of the releases | Your own registry for the images of the shared parts. `up` copies what is missing there |
 | `patch(kind, name, ..)` | none | Any other field of an object that `cluster up` installs, such as the Deployment `activator` |
 
 The numbers are a start, to be corrected once they are measured.
@@ -777,15 +780,49 @@ Some rules don't allow a cloud, or any connection to the outside. This is what a
 |---|---|---|
 | Files | [`in_cluster()`](#files-in-the-cluster) | Works today |
 | Sign-in | Any OpenID Connect service, such as Keycloak | Works today |
-| Language models | `openai:<model>@https://…` with a server of your own that offers OpenAI's API | Should work today; to test and document |
-| Email | Your own mail server by SMTP, with a new provider `smtp` in `rondine-email` | To build. Amazon SES and Cloudflare are the only ones today |
-| Images | Your own registry. `rondine cluster up` has to take the shared parts from there too | To build |
-| Certificates | Your own authority | To build |
-| Logs and metrics | Your own OpenTelemetry collector | To test |
+| Language models | `openai:<model>@https://…` with a server of your own that offers OpenAI's API | Works. Tested with a stand-in for the server, not with a real model |
+| Email | Your own mail server by SMTP: `.var("EMAIL_SMTP", "smtp://shop@mail.acme.com:587")` | Works |
+| Images | Your own registry: `.registry(..)` for apps, `.images_from(..)` for the shared parts | Works, for nodes with amd64 |
+| Certificates | Your own authority: `.authority(..)` and `.certificate(..)` | Works |
+| Logs and metrics | Your own OpenTelemetry collector: `otlp("https://…")` | Works. Tested with a stand-in for the collector |
 
-SMTP is only for `k8s`, `server` and local use. The clouds keep their own ways to send.
+SMTP is only for `k8s` and `server`. The clouds keep their own ways to send, and a local target never sends an email. It can't be seen in the
+DNS whether a mail server of one's own delivers, so `preview` doesn't check that.
 
-The last test of the first version runs in a cluster that can't reach the internet.
+The test of this runs in a cluster whose nodes and pods can't reach the internet, which it checks first.
+
+#### Images
+
+`.images_from("registry.acme.com/mirror")` names every image of Knative, its gateway, CloudNativePG, PostgreSQL, PgBouncer and the
+storage with its whole address behind that one, such as `registry.acme.com/mirror/ghcr.io/cloudnative-pg/postgresql:18.7-…`.
+
+- **`cluster up` copies** what is missing, from registry to registry. Only the computer that runs it needs the internet, with the sign-in of `docker
+  login` for the own registry. `preview` lists the copies. If it can't reach the origin either, the error says what to copy where.
+- **Only the version for amd64** is copied, as the images of apps are also only for that. So an image whose release names it by its digest gets a tag made from
+  that digest: one version alone has another digest than all together.
+- **One secret** of `.pull_secret(..)` is enough. Apps without one of their own pull with it too, because a container of Knative runs in
+  each of their pods.
+
+#### An authority of one's own
+
+`.authority(include_str!("../ca.pem"))` is trusted by `rondine` itself, for the registry and the storage, and by every app, for its sign-in service, models,
+mail server, storage and telemetry. Apps get it in a variable with their next `up`.
+
+- It is trusted **besides** the public ones, so nothing has to change for other addresses.
+- A request with `public_only()` goes to an address that a user typed in. That never trusts it.
+- **The nodes** pull images on their own, so whoever runs the cluster has to make them trust the registry.
+- **Other programs** on the base image of a [job](#long-jobs) don't know it. Only what goes through `ctx` does.
+
+#### Certificates
+
+Rondine issues none. It takes one wildcard certificate for `*.<domain>` from a secret, because one is enough for all apps, and nothing has to be
+issued when an app is created.
+
+- Make the secret with `kubectl create secret tls`, or let cert-manager make it. A public authority asks for a proof in the DNS zone for a wildcard, and cert-manager can
+  do that with many DNS providers. Rondine then needs no right to the DNS.
+- **The gateway notices a new certificate** in the same secret by itself, so renewing needs no `up`.
+- Requests by HTTP are redirected to HTTPS, also for links to files.
+- With a Knative that somebody else installed, the certificate belongs there, and `.certificate(..)` is refused.
 
 ## Infomaniak
 
@@ -836,7 +873,7 @@ files, first from `server` to `k8s`. Encrypted fields only stay readable if the 
 | 9. Settings | Every option appears in `preview`, can be removed again, and a patch can't take over what Rondine owns |
 | 10. Dispatcher and sleeping | Done, on kind: a sleeping app wakes for a request, a delayed message and a schedule. Killing the dispatcher loses nothing |
 | 11. Calls and long jobs | Done, on kind: one app calls another private one, others are refused, and a job survives a deploy of its app |
-| 12. Without outside services: SMTP, own registry and certificates | An app with files, sign-in, a model and email works in a cluster that can't reach the internet |
+| 12. Without outside services: SMTP, own registry and certificates | Done, on kind: an app with files, sign-in, a model and email works in a cluster that can't reach the internet |
 | 13. Restore of one app | Its data goes back, and the other apps notice nothing |
 | 14. Loss of an AZ | One AZ is cut off under load: no acknowledged write lost, no change out of order |
 | 15. `server` target, with calls and long jobs | `up`, `preview`, `down` work, and a lost machine is recovered from S3 |
@@ -855,4 +892,3 @@ Step 2 is useful on its own. Step 4 carries the most risk, and needs only a plai
   apps, but has to be measured.
 - How long does a sleeping app take to answer, and is that good enough as the default? On kind, with the image on the node, a small app took
   0.9 s. With a provider's nodes, disks and load balancer it isn't measured yet.
-- Who issues certificates for `*.apps.example.com`? A wildcard certificate needs access to the DNS zone.

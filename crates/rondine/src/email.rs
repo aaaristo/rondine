@@ -272,8 +272,17 @@ impl Email {
 pub const SES: &str = "ses";
 pub const CLOUDFLARE: &str = "cloudflare-email";
 
+/// How the message of an error ends if nobody knows whether the email has left.
+pub const MAYBE: &str = ", so the email may have been sent or not";
+
 /// The variable with the Cloudflare account that sends for targets without a service of their own.
 pub const ACCOUNT_VAR: &str = "EMAIL_CLOUDFLARE_ACCOUNT";
+
+/// Your own mail server, by SMTP, where [`SMTP_VAR`] names one.
+pub const SMTP: &str = "smtp";
+
+/// The variable with the mail server of a target on Kubernetes, see [`SmtpServer`].
+pub const SMTP_VAR: &str = "EMAIL_SMTP";
 
 /// The own service of a target's provider (`aws`, as targets call it).
 pub fn own_service(provider: &str) -> Option<&'static str> {
@@ -281,6 +290,49 @@ pub fn own_service(provider: &str) -> Option<&'static str> {
         "aws" => Some(SES),
         "cloudflare" => Some(CLOUDFLARE),
         _ => None,
+    }
+}
+
+/// Who sends for a target: `smtp` is what it has in [`SMTP_VAR`], which only Kubernetes uses.
+pub fn service_of(provider: &str, smtp: &str) -> Option<&'static str> {
+    if provider == "k8s" && !smtp.is_empty() { Some(SMTP) } else { own_service(provider) }
+}
+
+/// A mail server: `smtp://shop@mail.acme.com:587`, or `smtps://` if it expects TLS from the first byte, as on port 465. Without
+/// encryption, nothing is sent. The name before the last `@` is for signing in, and may be an address itself; the mailer's key is the password.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SmtpServer {
+    /// TLS from the first byte, instead of after the command `STARTTLS`.
+    pub tls_first: bool,
+    pub host: String,
+    pub port: u16,
+    /// `None`: it knows its senders in another way, such as by their network.
+    pub user: Option<String>,
+}
+
+impl SmtpServer {
+    pub fn parse(text: &str) -> std::result::Result<Self, String> {
+        let bad = |why: &str| format!("the mail server is not valid: {why}. It has to be like `smtp://shop@mail.acme.com:587`, or `smtps://..:465`");
+        let (tls_first, rest) = match text.split_once("://") {
+            Some(("smtp", rest)) => (false, rest),
+            Some(("smtps", rest)) => (true, rest),
+            _ => return Err(bad("it has to begin with `smtp://` or `smtps://`")),
+        };
+        let (user, at) = rest.rsplit_once('@').map_or((None, rest), |(u, at)| (Some(u), at));
+        if user.is_some_and(|u| u.contains(':')) {
+            return Err(bad("the password doesn't belong here; it is the mailer's key"));
+        }
+        if user.is_some_and(|u| u.is_empty() || u.chars().any(|c| c.is_whitespace() || c.is_control())) {
+            return Err(bad("the name for signing in is empty, or has a space"));
+        }
+        let (host, port) = match at.split_once(':') {
+            Some((h, p)) => (h, p.parse().ok().filter(|p| *p != 0).ok_or_else(|| bad("the port is no number from 1 to 65535"))?),
+            None => (at, if tls_first { 465 } else { 587 }),
+        };
+        if host.is_empty() || !host.bytes().all(|b| b.is_ascii_alphanumeric() || b"-.".contains(&b)) {
+            return Err(bad("the name of the server has to have letters, digits, `.` and `-`"));
+        }
+        Ok(SmtpServer { tls_first, host: host.to_owned(), port, user: user.map(str::to_owned) })
     }
 }
 
@@ -297,6 +349,8 @@ pub enum Sender {
     Cloudflare,
     /// From anywhere, with an API token.
     CloudflareApi,
+    /// By your own mail server.
+    Smtp,
 }
 
 impl Sender {
@@ -305,10 +359,12 @@ impl Sender {
         match own {
             Some(SES) => Sender::Ses,
             Some(CLOUDFLARE) => Sender::Cloudflare,
+            Some(SMTP) => Sender::Smtp,
             _ => Sender::CloudflareApi,
         }
     }
-    /// Whether it needs the mailer's key; the others know the app by its own identity.
+    /// Whether it always needs the mailer's key. Your own mail server needs it if its address has a name for signing in; the others know the
+    /// app by its own identity.
     pub fn needs_key(self) -> bool {
         self == Sender::CloudflareApi
     }
@@ -356,6 +412,9 @@ pub fn to_do(by: Sender, domain: &str, region: &str) -> Vec<(ToDo, String)> {
             (ToDo::Sandbox, format!("in Amazon SES in {region}, request production access: until then it only delivers to verified addresses, 200 emails a day")),
         ];
     }
+    if by == Sender::Smtp {
+        return vec![(ToDo::Domain, format!("have your mail server send for the domain `{domain}`"))];
+    }
     let mut all = vec![
         (ToDo::Domain, format!("in Cloudflare, onboard the domain `{domain}` under Email Service > Email Sending. It has to use Cloudflare's DNS")),
         (ToDo::Plan, "in Cloudflare, have the Workers Paid plan: without it, only addresses that were verified in the account get emails".to_owned()),
@@ -366,9 +425,13 @@ pub fn to_do(by: Sender, domain: &str, region: &str) -> Vec<(ToDo, String)> {
     all
 }
 
-/// Whether a mailer with this setting works without its key on a target of this provider.
-pub fn keyless(setting: &str, provider: &str) -> bool {
-    provider == "local" || setting == Setting::DEFAULT || !Sender::of(own_service(provider)).needs_key()
+/// Whether a mailer with this setting works without its key on a target of this provider, with `smtp` in [`SMTP_VAR`].
+pub fn keyless(setting: &str, provider: &str, smtp: &str) -> bool {
+    let needs = match Sender::of(service_of(provider, smtp)) {
+        Sender::Smtp => SmtpServer::parse(smtp).is_ok_and(|s| s.user.is_some()),
+        by => by.needs_key(),
+    };
+    provider == "local" || setting == Setting::DEFAULT || !needs
 }
 
 /// The addresses in these settings: what the app's identity has to be allowed to send from.
@@ -410,6 +473,24 @@ mod tests {
 
     fn email() -> Email {
         Email { to: vec!["ada@example.com".into()], subject: "Hello".into(), text: Some("Hi".into()), ..Default::default() }
+    }
+
+    #[test]
+    fn mail_servers() {
+        let s = |tls_first, host: &str, port, user: Option<&str>| SmtpServer { tls_first, host: host.into(), port, user: user.map(Into::into) };
+        assert_eq!(SmtpServer::parse("smtp://shop@mail.acme.com").unwrap(), s(false, "mail.acme.com", 587, Some("shop")));
+        assert_eq!(SmtpServer::parse("smtps://shop@acme.com@mail.acme.com:4650").unwrap(), s(true, "mail.acme.com", 4650, Some("shop@acme.com")));
+        assert_eq!(SmtpServer::parse("smtps://mail").unwrap(), s(true, "mail", 465, None));
+        for bad in ["mail.acme.com", "http://mail", "smtp://", "smtp://@mail", "smtp://mail:0", "smtp://mail:99999", "smtp://mail/x", "smtp://a b@mail"] {
+            assert!(SmtpServer::parse(bad).is_err(), "{bad}");
+        }
+        let e = SmtpServer::parse("smtp://shop:geheim@mail").unwrap_err();
+        assert!(e.contains("mailer's key") && !e.contains("geheim"), "{e}");
+
+        let from = "Acme <orders@acme.com>";
+        assert!(keyless(from, "k8s", "smtp://mail") && !keyless(from, "k8s", "smtp://shop@mail") && !keyless(from, "k8s", ""));
+        // the clouds keep their own ways
+        assert_eq!((service_of("aws", "smtp://mail"), service_of("gcp", "smtp://mail"), service_of("k8s", "smtp://mail")), (Some(SES), None, Some(SMTP)));
     }
 
     #[test]
@@ -486,8 +567,8 @@ mod tests {
         for other in ["azure", "gcp", "server"] {
             assert_eq!(by(other), Sender::CloudflareApi);
         }
-        assert!(keyless("orders@acme.com", "aws") && keyless("orders@acme.com", "cloudflare") && keyless("orders@acme.com", "local") && keyless("local", "gcp"));
-        assert!(!keyless("orders@acme.com", "gcp"));
+        assert!(["aws", "cloudflare", "local"].iter().all(|p| keyless("orders@acme.com", p, "")) && keyless("local", "gcp", ""));
+        assert!(!keyless("orders@acme.com", "gcp", ""));
         assert_eq!(senders(["A <b@acme.com>", "a@acme.com", "b@acme.com", "local"]), ["a@acme.com", "b@acme.com"]);
         let steps = |p: &str| to_do(by(p), "mail.acme.com", "eu-west-1").into_iter().map(|(_, step)| step + "\n").collect::<String>();
         assert!(steps("aws").contains("SES in eu-west-1, verify the domain `mail.acme.com`") && !steps("aws").contains("Cloudflare"));

@@ -326,3 +326,40 @@ async fn settings() {
         assert!(receipt(rt.ctx()).send().await.unwrap_err().message().contains("`EMAIL_CLOUDFLARE_ACCOUNT` is not the ID"));
     }
 }
+
+/// How it talks to the server is tested in rondine-fetch.
+#[tokio::test]
+async fn a_mail_server_of_ones_own() {
+    let start = |smtp: &str, key: &str, mut answers: Vec<Result<u16>>| {
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let seen = asked.clone();
+        let rt = LocalRuntime::builder(App::new("shop").mailers([RECEIPTS])).var("EMAIL_RECEIPTS", SES.0).var("EMAIL_SMTP", smtp);
+        let rt = if key.is_empty() { rt } else { rt.secret("EMAIL_KEY", key) };
+        let answers = Arc::new(Mutex::new({
+            answers.reverse();
+            answers
+        }));
+        let rt = rt.fetch_handler(move |req| {
+            seen.lock().unwrap().push(req.url);
+            let next = answers.lock().unwrap().pop().unwrap_or(Ok(200));
+            async move { next.map(|s| answer(s, Value::Null)) }
+        });
+        (rt.emails_to_fetch_handler("k8s").build().unwrap(), asked)
+    };
+    let busy = || Err(Error::unavailable("later"));
+    let (rt, asked) = start("smtp://shop@mail.acme.com", "k3y", vec![busy(), Ok(200)]);
+    receipt(rt.ctx()).send().await.unwrap();
+    assert_eq!(*asked.lock().unwrap(), ["smtp://mail.acme.com:587"; 2]);
+    // it may have been sent, or is refused: not again
+    for answer in [Err(Error::unavailable(format!("gone{}", rondine::email::MAYBE))), Ok(550)] {
+        let (rt, asked) = start("smtps://shop@mail.acme.com", "k3y", vec![answer]);
+        receipt(rt.ctx()).send().await.unwrap_err();
+        assert_eq!(*asked.lock().unwrap(), ["smtps://mail.acme.com:465"]);
+    }
+    // a key only if somebody signs in
+    let (rt, asked) = start("smtp://shop@mail.acme.com", "", vec![]);
+    assert!(receipt(rt.ctx()).send().await.unwrap_err().message().contains("secret `EMAIL_KEY` is not set"));
+    assert!(asked.lock().unwrap().is_empty());
+    receipt(start("smtp://mail.acme.com", "", vec![]).0.ctx()).send().await.unwrap();
+    assert!(receipt(start("mail.acme.com", "", vec![]).0.ctx()).send().await.unwrap_err().message().contains("`EMAIL_SMTP`: the mail server is not valid"));
+}

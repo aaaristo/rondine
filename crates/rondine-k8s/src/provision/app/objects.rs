@@ -5,6 +5,7 @@ use crate::jobs::{ACCOUNT, JOBS_VAR};
 use crate::platform::{own, BUCKETS_VAR, CALL, LEADER_VAR, NAMESPACE_VAR, OWN_DIR, REGION_VAR, ROLE_VAR, SECRETS_DIR, SERVICE_URL_VAR, TARGET_VAR, TELL_VAR};
 use crate::provision::api::Ref;
 use crate::provision::files::random;
+use crate::provision::mirror::use_mirror;
 use crate::provision::parts::{cpu, database, Postgres, CLUSTER, POOL, TIMEOUT_SECONDS};
 use crate::provision::placement::{Placement, Spread};
 use crate::provision::{dispatcher, patch, Result, APP, NAMESPACE};
@@ -142,7 +143,8 @@ pub(super) fn image(service: &Value) -> Option<&str> {
 
 /// The address of a host at the gateway.
 pub(super) fn url(host: &str, shared: &BTreeMap<String, String>) -> String {
-    format!("http://{host}{}", shared.get("port").map(|p| format!(":{p}")).unwrap_or_default())
+    let scheme = if shared.contains_key("https") { "https" } else { "http" };
+    format!("{scheme}://{host}{}", shared.get("port").map(|p| format!(":{p}")).unwrap_or_default())
 }
 
 pub(super) fn encoded(data: &BTreeMap<String, String>) -> Map<String, Value> {
@@ -262,6 +264,7 @@ pub(super) fn wanted(i: &Inputs<'_>) -> Result<Objects> {
     if let AppPostgres::Dedicated(options) = &t.options.postgres {
         (cluster, pool) = n.postgres();
         postgres = database(&Postgres::dedicated(&cluster, &pool, options), &placement(i.shared, options.instances));
+        use_mirror(&mut postgres, i.shared.get("images").map(String::as_str), i.shared.get("pull").map(String::as_str));
         postgres.iter_mut().for_each(|o| o["metadata"]["labels"][APP] = json!(t.app));
     }
     let address = i.url.map_or_else(|| format!("postgres://{base}:{}@{pool}.{NAMESPACE}.svc:5432/{base}", made["password"]), str::to_owned);
@@ -340,9 +343,13 @@ pub(super) fn wanted(i: &Inputs<'_>) -> Result<Objects> {
     }
     let host = i.shared.get("domain").filter(|_| !t.private).map(|d| format!("{base}.{d}"));
     let address = host.iter().flat_map(|h| {
+        let mut to = meta(t, Some(base), h);
+        if i.shared.contains_key("https") {
+            to["annotations"] = json!({ "networking.knative.dev/http-protocol": "redirected" });
+        }
         [
             json!({ "apiVersion": CLAIM, "kind": "ClusterDomainClaim", "metadata": meta(t, None, h), "spec": { "namespace": base } }),
-            json!({ "apiVersion": MAPPING, "kind": "DomainMapping", "metadata": meta(t, Some(base), h), "spec": { "ref": { "apiVersion": SERVING, "kind": "Service", "name": WEB } } }),
+            json!({ "apiVersion": MAPPING, "kind": "DomainMapping", "metadata": to, "spec": { "ref": { "apiVersion": SERVING, "kind": "Service", "name": WEB } } }),
         ]
     });
     let mut all_buckets = i.live_buckets.clone();
@@ -393,6 +400,9 @@ fn env(i: &Inputs<'_>, buckets: &BTreeMap<String, String>, base: &str) -> BTreeM
     }
     if t.private {
         set(rondine::calls::PRIVATE_VAR, "1".into());
+    }
+    if let Some(a) = i.shared.get("authority") {
+        set(rondine_fetch::AUTHORITY_VAR, a.clone());
     }
     if let Some(a) = &t.assets {
         set(rondine::assets::ASSETS_VAR, a.id.clone());
@@ -464,6 +474,9 @@ fn jobs(i: &Inputs<'_>) -> Result<BTreeMap<String, Value>> {
                 "securityContext": security,
             }],
         });
+        if let Some(a) = i.shared.get("authority") {
+            pod["containers"][0]["env"] = json!([{ "name": rondine_fetch::AUTHORITY_VAR, "value": a }]);
+        }
         let o = &t.options.pods;
         if !o.node_selector.is_empty() {
             pod["nodeSelector"] = json!(o.node_selector);

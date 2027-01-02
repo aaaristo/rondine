@@ -10,6 +10,7 @@ mod diff;
 mod dispatcher;
 mod files;
 mod hosted;
+mod mirror;
 pub mod local;
 mod parts;
 mod patch;
@@ -62,6 +63,12 @@ pub struct ClusterSpec {
     pub registry: Option<String>,
     /// A secret in [`NAMESPACE`] with which the cluster pulls it.
     pub pull_secret: Option<String>,
+    /// Certificates of an authority of one's own, as PEM. The apps trust it too.
+    pub authority: Option<String>,
+    /// A secret in [`NAMESPACE`] with the certificate for the addresses of the apps.
+    pub certificate: Option<String>,
+    /// The registry with copies of the images that the shared parts need.
+    pub images_from: Option<String>,
     /// How often it asks every app, in seconds.
     pub dispatcher_interval: Option<u32>,
     /// What wakes the apps. Without it, they only wake for requests (tests).

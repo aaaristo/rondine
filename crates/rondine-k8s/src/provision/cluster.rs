@@ -4,6 +4,7 @@ use super::api::{each, Api, Ref, State};
 use super::dispatcher::NAME as DISPATCHER;
 use super::parts::{self, FEATURES, FILES, KNATIVE, KOURIER, OPERATOR, POSTGRES, TIMEOUT_SECONDS};
 use super::placement::{Node, Placement, Spread};
+use super::mirror::{self, use_mirror, Moved};
 use super::{dispatcher, files, patch, postgres, Change, ClusterSpec, Plan, Result, Step, StorageSpec, APP, FILES_SECRET, NAMESPACE, PART};
 use base64::Engine;
 use rondine_s3::check::{check, IfMissing};
@@ -43,6 +44,8 @@ struct View {
     attention: Vec<(&'static str, String, String)>,
     /// The storage in the cluster, if there should be one.
     files: Option<files::Live>,
+    /// Those that the registry of the cluster doesn't have yet.
+    images: Vec<Moved>,
 }
 
 /// A change to a Knative that somebody else installed.
@@ -170,6 +173,9 @@ pub(super) fn has_room(p: &Placement, nodes: &[Node]) -> Result<()> {
 
 impl Cluster {
     pub async fn connect(spec: ClusterSpec) -> Result<Cluster> {
+        if let Some(a) = &spec.authority {
+            rondine_fetch::trust(a).map_err(|e| e.message().to_owned())?;
+        }
         let api = Api::connect(spec.context.as_deref().ok_or("the cluster has no context")?).await?;
         Ok(Cluster { spec, api })
     }
@@ -227,6 +233,9 @@ impl Cluster {
                 }
                 let activator = api.get(&Ref::new("apps/v1", "Deployment", Some(SERVING), "activator")).await?.unwrap_or_default();
                 foreign = foreign_changes(&configs, &activator)?;
+                if spec.certificate.is_some() {
+                    return Err("somebody else installed Knative and its gateway in this cluster, so its certificate has to be set there; leave `.certificate(..)` out".into());
+                }
                 let note = format!("installed by somebody else, and stays as it is, with its gateway. Tested with {}", parts::version(KNATIVE));
                 attention.push((KNATIVE, have, note));
                 // without a setting, Knative takes this one
@@ -262,16 +271,25 @@ impl Cluster {
         if placement.spread != Spread::None && placement.copies() == 1 {
             attention.push(("replicas", "1".into(), "one copy of what wakes and reaches apps: while it is replaced, none of them answers".into()));
         }
-        if let Some(d) = spec.domain.as_ref().filter(|_| !spec.local) {
-            attention.push(("domain", d.clone(), "without encryption: certificates aren't built yet".into()));
+        match (&spec.domain, &spec.certificate) {
+            (Some(_), Some(name)) => mirror::certificate(api, name).await?,
+            (Some(d), None) if !spec.local => attention.push(("domain", d.clone(), "without encryption, which `.certificate(..)` gives it".into())),
+            _ => {}
         }
 
         let mut wanted = vec![Ref::of(&parts::namespace()), Ref::of(&parts::settings(spec, &placement, &versions))];
         // comes from the provider, and not from a manifest
         wanted.extend(spec.on.as_ref().map(|_| Ref::new("v1", "Secret", Some(NAMESPACE), super::STORAGE)));
-        let mut all = Vec::new();
+        let (mut all, mut images) = (Vec::new(), Vec::new());
         for part in ours {
-            let objects = parts::objects(part, spec, &placement)?;
+            let mut objects = parts::objects(part, spec, &placement)?;
+            images.extend(use_mirror(&mut objects, spec.images_from.as_deref(), spec.pull_secret.as_deref()));
+            let mut secrets = mirror::secrets(api, spec, &objects).await?;
+            parts::own(&mut secrets, part);
+            // after the namespaces, before the pods
+            let at = objects.iter().position(|o| !matches!(o["kind"].as_str(), Some("CustomResourceDefinition" | "Namespace"))).unwrap_or(objects.len());
+            objects.splice(at..at, secrets);
+            parts::patch_all(&mut objects, spec)?;
             wanted.extend(objects.iter().map(Ref::of));
             let states = each(&objects, |o| self.api.state(o)).await?;
             all.push((part, objects.into_iter().zip(states).collect::<Vec<_>>()));
@@ -310,15 +328,20 @@ impl Cluster {
         if !described.is_empty() {
             let mut described = described;
             parts::own(&mut described, FILES);
+            images.extend(use_mirror(&mut described, spec.images_from.as_deref(), spec.pull_secret.as_deref()));
             parts::patch_all(&mut described, spec)?;
             wanted.extend(described.iter().map(Ref::of));
             let states = each(&described, |o| self.api.state(o)).await?;
             all.push((FILES, described.into_iter().zip(states).collect::<Vec<_>>()));
         }
+        images.sort_by(|a, b| a.to.cmp(&b.to));
+        images.dedup();
+        let there = each(&images, |i| i.is_there()).await?;
+        let images = images.into_iter().zip(there).filter(|(_, there)| !there).map(|(i, _)| i).collect();
         let extra = api.installed().await?.iter().map(Ref::of).filter(|r| !wanted.iter().any(|w| w.same(r))).collect();
         let settings = parts::settings(spec, &placement, &versions);
         let state = self.api.state(&settings).await?;
-        Ok(View { nodes, placement, parts: all, settings: (settings, state), extra, saved, foreign, attention, files: live })
+        Ok(View { nodes, placement, parts: all, settings: (settings, state), extra, saved, foreign, attention, files: live, images })
     }
 
     /// Rondine can only promise something for what it runs itself.
@@ -398,6 +421,9 @@ impl Cluster {
             let secret = v.parts.iter().find(|(part, _)| *part == FILES).and_then(|(_, all)| all.first()).map(|(o, _)| texts(&o["data"])).unwrap_or_default();
             steps.extend(try_storage(&secret, false).await?);
         }
+        for i in &v.images {
+            steps.push(step("image", "copy", i.to.clone(), Change::Create));
+        }
         for f in &v.foreign {
             steps.push(step(KNATIVE, "settings", f.object.to_string(), Change::Update(f.text.clone())));
         }
@@ -439,6 +465,10 @@ impl Cluster {
             return Err("the settings of the Knative in the cluster have to change first".into());
         }
         let api = &self.api;
+        for i in &v.images {
+            log(format!("image {}", i.to));
+            i.copy().await?;
+        }
         api.apply(&parts::namespace()).await?;
         let objects = |crds: bool| v.parts.iter().filter(|(part, _)| !DATA.contains(part)).flat_map(|(_, all)| all).map(|(o, _)| o).filter(move |o| (o["kind"] == "CustomResourceDefinition") == crds);
         each(objects(true), |o| api.apply(o)).await?;

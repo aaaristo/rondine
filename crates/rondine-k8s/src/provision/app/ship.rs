@@ -145,7 +145,7 @@ fn archive(name: &str, image: &ContainerImage) -> Vec<u8> {
 }
 
 /// What `docker login` stored for a registry: a name and a password.
-async fn login(host: &str) -> Result<Option<(String, String)>> {
+pub(in crate::provision) async fn login(host: &str) -> Result<Option<(String, String)>> {
     let folder = std::env::var_os("DOCKER_CONFIG").map(PathBuf::from).or_else(|| Some(PathBuf::from(std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"))?).join(".docker")));
     let config = folder.and_then(|f| std::fs::read(f.join("config.json")).ok()).and_then(|b| serde_json::from_slice::<Value>(&b).ok()).unwrap_or_default();
     // Docker Hub has an old name there
@@ -173,12 +173,12 @@ fn param<'a>(header: &'a str, key: &str) -> Option<&'a str> {
 }
 
 /// The `Authorization` header for pushing to `path`. Most registries give out a token for it.
-async fn sign_in(path: &str, login: Option<(String, String)>) -> Result<String> {
+pub(in crate::provision) async fn sign_in(path: &str, login: Option<(String, String)>) -> Result<String> {
     let (host, name) = path.split_once('/').ok_or_else(|| format!("`{path}` is no place for images; a registry has a name such as `ghcr.io/acme`"))?;
     let here = ["localhost", "127.0.0.1"].contains(&host.split(':').next().unwrap_or_default());
     let failed = |e: reqwest::Error| format!("container registry {host}: {}", e.without_url());
-    let http = reqwest::Client::builder().timeout(std::time::Duration::from_secs(30)).build().map_err(failed)?;
-    let ask = http.get(format!("{}://{host}/v2/", if here { "http" } else { "https" })).send().await.map_err(failed)?;
+    let (http, limit) = (rondine_fetch::http(), std::time::Duration::from_secs(30));
+    let ask = http.get(format!("{}://{host}/v2/", if here { "http" } else { "https" })).timeout(limit).send().await.map_err(failed)?;
     let wanted = ask.headers().get("www-authenticate").and_then(|v| v.to_str().ok()).unwrap_or_default().to_owned();
     let basic = login.as_ref().map(|(u, p)| format!("Basic {}", STANDARD.encode(format!("{u}:{p}"))));
     let missing = || format!("the registry {host} wants a password; sign in with `docker login {host}`");
@@ -196,7 +196,7 @@ async fn sign_in(path: &str, login: Option<(String, String)>) -> Result<String> 
     if let Some(b) = &basic {
         req = req.header("authorization", b);
     }
-    let res = req.send().await.map_err(failed)?;
+    let res = req.timeout(limit).send().await.map_err(failed)?;
     if matches!(res.status().as_u16(), 401 | 403) {
         return Err(if basic.is_some() { format!("the registry {host} refuses the password for {name}; sign in again with `docker login {host}`") } else { missing() });
     }

@@ -5,7 +5,7 @@ use super::email_check::{check_account, check_domain, Findings, Unknown};
 use super::env::{target_var, Env};
 use super::plan::record_table;
 use futures::future::{join, join_all};
-use rondine::email::{own_service, to_do, Sender, Setting, ToDo};
+use rondine::email::{service_of, to_do, Sender, Setting, ToDo, SMTP_VAR};
 use rondine_aws::provision::email::Reader;
 use rondine_aws::provision::Clients;
 use rondine_cloudflare::provision::dns::Dns;
@@ -66,8 +66,14 @@ fn sendings<'a>(apps: &[App<'a>]) -> BTreeMap<String, Sending<'a>> {
             // `describe` has already refused a missing or wrong one
             let setting = target_var(env, t, var).or(env.json["vars"][var].as_str()).and_then(|s| Setting::parse(s).ok());
             let Some(from) = setting.and_then(|s| s.from) else { continue };
+            let smtp = target_var(env, t, SMTP_VAR).or(env.json["vars"][SMTP_VAR].as_str()).unwrap_or_default();
+            let by = Sender::of(service_of(t["provider"].as_str().unwrap_or_default(), smtp));
+            if by == Sender::Smtp {
+                // who may send from where is up to that server, and its domain may be in no public DNS
+                continue;
+            }
             let sending = all.entry(from.domain().to_ascii_lowercase()).or_default();
-            match (Sender::of(own_service(t["provider"].as_str().unwrap_or_default())), aws) {
+            match (by, aws) {
                 (Sender::Ses, Some((clients, region))) => {
                     let place = ((*account).to_owned(), (*region).to_owned());
                     let at = sending.ses.iter().position(|s| s.at == place).unwrap_or_else(|| {

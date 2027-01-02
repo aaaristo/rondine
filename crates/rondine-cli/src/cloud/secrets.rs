@@ -131,7 +131,12 @@ pub(super) fn without_unneeded_keys(mut manifest: Value, env: &Env<'_>) -> Value
                 chosen.extend(models.iter().filter(|x| rondine::hosted::parse(x.setting).is_none()).map(|x| (true, x.key.or(m["key"].as_str()).map(str::to_owned))));
                 continue;
             }
-            let keyless = if email { rondine::email::keyless(setting, t["provider"].as_str().unwrap_or_default()) } else { rondine::hosted::parse(setting).is_some() };
+            let keyless = if email {
+                let smtp = rondine::email::SMTP_VAR;
+                rondine::email::keyless(setting, t["provider"].as_str().unwrap_or_default(), target_var(env, t, smtp).or(env.json["vars"][smtp].as_str()).unwrap_or_default())
+            } else {
+                rondine::hosted::parse(setting).is_some()
+            };
             chosen.push((!keyless, m["key"].as_str().map(str::to_owned)));
         }
     }

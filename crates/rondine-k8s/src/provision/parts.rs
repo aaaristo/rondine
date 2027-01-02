@@ -77,7 +77,6 @@ pub(super) fn objects(part: &'static str, spec: &ClusterSpec, p: &Placement) -> 
         all.extend(budgets(&all, p));
     }
     own(&mut all, part);
-    patch_all(&mut all, spec)?;
     all.sort_by_key(rank);
     Ok(all)
 }
@@ -115,6 +114,15 @@ fn adapt(all: &mut [Value], spec: &ClusterSpec, p: &Placement) {
                 spread(pod, &selector, p);
                 if deployment == "activator" {
                     pod["terminationGracePeriodSeconds"] = json!(TIMEOUT_SECONDS);
+                }
+                if let Some(secret) = spec.certificate.as_ref().filter(|_| deployment == "net-kourier-controller") {
+                    for e in pod["containers"][0]["env"].as_array_mut().into_iter().flatten() {
+                        match e["name"].as_str() {
+                            Some("CERTS_SECRET_NAMESPACE") => e["value"] = json!(NAMESPACE),
+                            Some("CERTS_SECRET_NAME") => e["value"] = json!(secret),
+                            _ => {}
+                        }
+                    }
                 }
             }
             ("HorizontalPodAutoscaler", _) => o["spec"]["minReplicas"] = json!(p.copies()),
@@ -325,6 +333,17 @@ pub(super) fn settings(spec: &ClusterSpec, p: &Placement, versions: &[(&str, &st
     }
     if spec.local {
         set("port", super::local::PORT.to_string());
+    }
+    if spec.certificate.is_some() {
+        set("https", "1".into());
+    }
+    if let Some(a) = &spec.authority {
+        set("authority", format!("{}\n", a.trim()));
+    }
+    if let Some(m) = &spec.images_from {
+        // the pods of apps have a container of Knative too
+        set("images", m.clone());
+        spec.pull_secret.iter().for_each(|p| set("pull", p.clone()));
     }
     if p.pinned {
         set("pinned", "1".into());

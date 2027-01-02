@@ -34,7 +34,7 @@ kube = { version = "5.0", default-features = false, features = ["aws-lc-rs", "cl
 rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem"], optional = true }
 reqwest = { version = "0.12.28", default-features = false, features = ["rustls-tls-webpki-roots", "json"] }
 rondine.workspace = true
-rondine-fetch = { workspace = true, features = ["jobs", "server"] }
+rondine-fetch = { workspace = true, features = ["jobs", "server", "smtp"] }
 rondine-postgres.workspace = true
 rondine-s3.workspace = true
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"], optional = true }

@@ -15,6 +15,8 @@ pub use blobs::{BucketNames, S3BlobStore};
 
 use aws_sdk_s3::config::{BehaviorVersion, Credentials, Region, RequestChecksumCalculation, ResponseChecksumValidation};
 use aws_sdk_s3::{Client, Config};
+use aws_smithy_http_client::tls::{rustls_provider::CryptoMode, Provider, TlsContext, TrustStore};
+use base64::Engine;
 
 /// A storage outside AWS.
 #[derive(Clone, PartialEq, Eq)]
@@ -46,9 +48,17 @@ impl Storage {
                 // some servers refuse the SDK's own checksums, or answer with ones that don't match
                 .request_checksum_calculation(RequestChecksumCalculation::WhenRequired)
                 .response_checksum_validation(ResponseChecksumValidation::WhenRequired)
+                .http_client(aws_smithy_http_client::Builder::new().tls_provider(Provider::Rustls(CryptoMode::AwsLc)).tls_context(trusted()).build_https())
                 .build(),
         )
     }
+}
+
+/// The public authorities, and one's own. The SDK would take those of the operating system, and the image of an app has none.
+fn trusted() -> TlsContext {
+    let pem = |der: &[u8]| format!("-----BEGIN CERTIFICATE-----\n{}\n-----END CERTIFICATE-----\n", base64::engine::general_purpose::STANDARD.encode(der));
+    let all: String = webpki_root_certs::TLS_SERVER_ROOT_CERTS.iter().map(|c| pem(c)).chain(rondine_fetch::authority()).collect();
+    TlsContext::builder().with_trust_store(TrustStore::empty().with_pem_certificate(all)).build().expect("the trust store is complete")
 }
 
 /// Without the secret key.
