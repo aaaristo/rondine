@@ -1481,6 +1481,7 @@ Schedules use 5-field cron in UTC, and idle SSE streams get a keep-alive every 1
 | `crates/rondine-conformance` | Behaviour every adapter must show. A feature joins the core only when every adapter passes. |
 | `crates/rondine-deploy` | Topology in Rust: targets, bindings to existing infrastructure, replication links, leaders, extensions |
 | `crates/rondine-cli` | The `rondine` command |
+| `crates/rondine-s3` | Files in Amazon S3 and compatible servers, for the adapters |
 | `crates/rondine-aws` | AWS adapter: Lambda, DynamoDB with streams, S3, SQS, EventBridge Scheduler, Secrets Manager; plus its provisioner |
 | `crates/rondine-azure` | Azure adapter: Functions Flex Consumption (custom handler), Cosmos DB, Blob Storage, Storage Queues, timer triggers, Key Vault; plus its provisioner |
 | `crates/rondine-cloudflare` | Cloudflare adapter: Workers (WASM), Durable Objects with SQLite (documents and change-feed outbox), D1 (indexes), R2, Queues, Cron Triggers; plus its provisioner |

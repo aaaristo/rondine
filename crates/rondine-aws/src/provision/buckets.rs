@@ -5,7 +5,9 @@ use super::backup;
 use super::spec::{ManifestSpec, Names, TargetSpec};
 use super::target::{check_owner, step, Change, Clients, Step};
 use super::{build, err, Tags};
-use rondine::{Error, Result};
+use rondine::Result;
+use rondine_s3::buckets::wanted_cors;
+pub use rondine_s3::buckets::{cors as bucket_cors, ensure_cors as ensure_bucket_cors};
 use std::collections::HashMap;
 
 /// An S3 bucket for a logical bucket, tagged.
@@ -52,46 +54,6 @@ pub(crate) async fn write_bucket_tags(client: &aws_sdk_s3::Client, physical: &st
     Ok(())
 }
 
-/// The CORS rule that lets `origins` use presigned URLs from a browser; empty if there are none.
-pub(crate) fn wanted_cors(origins: &[String]) -> Result<Vec<aws_sdk_s3::types::CorsRule>> {
-    if origins.is_empty() {
-        return Ok(Vec::new());
-    }
-    let list = |v: &[&str]| Some(v.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>());
-    let rule = aws_sdk_s3::types::CorsRule::builder()
-        .set_allowed_origins(Some(origins.to_vec()))
-        .set_allowed_methods(list(&["GET", "HEAD", "PUT"]))
-        .allowed_headers("*")
-        .set_expose_headers(list(&["ETag", "Content-Range", "Content-Length", "Accept-Ranges", "Content-Disposition"]))
-        .max_age_seconds(rondine::cors::PREFLIGHT_MAX_AGE_SECS as i32);
-    Ok(vec![build(rule.build())?])
-}
-
-/// The bucket's CORS rules.
-pub async fn bucket_cors(client: &aws_sdk_s3::Client, physical: &str) -> Result<Vec<aws_sdk_s3::types::CorsRule>> {
-    use aws_sdk_s3::error::ProvideErrorMetadata;
-    match client.get_bucket_cors().bucket(physical).send().await {
-        Ok(o) => Ok(o.cors_rules().to_vec()),
-        Err(e) if e.code() == Some("NoSuchCORSConfiguration") => Ok(Vec::new()),
-        Err(e) => Err(err("GetBucketCors")(e)),
-    }
-}
-
-/// Lets exactly `origins` use presigned URLs of the bucket from a browser.
-pub async fn ensure_bucket_cors(client: &aws_sdk_s3::Client, physical: &str, origins: &[String]) -> Result<()> {
-    let want = wanted_cors(origins)?;
-    if bucket_cors(client, physical).await? == want {
-        return Ok(());
-    }
-    if want.is_empty() {
-        client.delete_bucket_cors().bucket(physical).send().await.map_err(err("DeleteBucketCors"))?;
-    } else {
-        let cors = build(aws_sdk_s3::types::CorsConfiguration::builder().set_cors_rules(Some(want)).build())?;
-        client.put_bucket_cors().bucket(physical).cors_configuration(cors).send().await.map_err(err("PutBucketCors"))?;
-    }
-    Ok(())
-}
-
 pub(super) async fn bucket_tags(c: &Clients, name: &str) -> Result<HashMap<String, String>> {
     read_bucket_tags(&c.s3, name).await
 }
@@ -121,7 +83,7 @@ pub(super) async fn publish_assets(c: &Clients, t: &TargetSpec, n: &Names, accou
     if let Some(a) = &t.assets {
         let physical = n.bucket(rondine::assets::BUCKET, account, &t.region);
         let buckets = HashMap::from([(crate::bindings::env_key(rondine::assets::BUCKET), physical)]);
-        let store = crate::blobs::S3BlobStore::new(c.s3.clone(), std::sync::Arc::new(crate::bindings::Bindings { buckets, ..Default::default() }));
+        let store = rondine_s3::S3BlobStore::new(c.s3.clone(), std::sync::Arc::new(crate::bindings::Bindings { buckets, ..Default::default() }));
         let new = a.publish(&store).await?;
         log(format!("static files ({} files, {new} new)", a.index.len()));
     }
@@ -134,23 +96,7 @@ pub(super) async fn delete(c: &Clients, t: &TargetSpec, m: &ManifestSpec, n: &Na
             continue;
         }
         check_owner("bucket", &physical, &bucket_tags(c, &physical).await?, t)?;
-        loop {
-            let page = c.s3.list_objects_v2().bucket(&physical).send().await.map_err(err("ListObjectsV2"))?;
-            let keys: Vec<_> = page
-                .contents()
-                .iter()
-                .filter_map(|o| o.key())
-                .map(|k| aws_sdk_s3::types::ObjectIdentifier::builder().key(k).build())
-                .collect::<std::result::Result<_, _>>()
-                .map_err(|e| Error::internal(e.to_string()))?;
-            if keys.is_empty() {
-                break;
-            }
-            let delete = build(aws_sdk_s3::types::Delete::builder().set_objects(Some(keys)).build())?;
-            c.s3.delete_objects().bucket(&physical).delete(delete).send().await.map_err(err("DeleteObjects"))?;
-        }
-        backup::empty_versions(&c.s3, &physical).await?;
-        c.s3.delete_bucket().bucket(&physical).send().await.map_err(err("DeleteBucket"))?;
+        rondine_s3::buckets::delete(&c.s3, &physical).await?;
         log(format!("bucket {physical} (data deleted)"));
     }
     Ok(())

@@ -9,6 +9,7 @@ members = [
     "crates/rondine-conformance",
     "crates/rondine-deploy",
     "crates/rondine-cli",
+    "crates/rondine-s3",
     "crates/rondine-aws",
     "crates/rondine-azure",
     "crates/rondine-gcp",
@@ -43,6 +44,7 @@ rondine-local = { path = "crates/rondine-local", version = "0.0.18" }
 rondine-fetch = { path = "crates/rondine-fetch", version = "0.0.18" }
 rondine-conformance = { path = "crates/rondine-conformance", version = "0.0.18" }
 rondine-deploy = { path = "crates/rondine-deploy", version = "0.0.18" }
+rondine-s3 = { path = "crates/rondine-s3", version = "0.0.18" }
 rondine-aws = { path = "crates/rondine-aws", version = "0.0.18" }
 rondine-azure = { path = "crates/rondine-azure", version = "0.0.18" }
 rondine-gcp = { path = "crates/rondine-gcp", version = "0.0.18" }

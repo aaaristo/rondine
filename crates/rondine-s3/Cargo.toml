@@ -1,0 +1,35 @@
+[package]
+name = "rondine-s3"
+description = "File storage for rondine adapters: Amazon S3 and compatible servers"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+readme.workspace = true
+keywords = ["s3", "storage", "serverless", "multi-cloud"]
+categories = ["web-programming"]
+rust-version.workspace = true
+
+[features]
+default = []
+# Settings of buckets, and the check of what a server can do (used by the CLI and tests).
+provision = ["dep:getrandom", "dep:rondine-fetch", "dep:tokio"]
+
+[dependencies]
+rondine.workspace = true
+rondine-fetch = { workspace = true, optional = true }
+async-trait.workspace = true
+aws-sdk-s3.workspace = true
+bytes.workspace = true
+getrandom = { workspace = true, optional = true }
+tokio = { workspace = true, optional = true }
+
+[dev-dependencies]
+rondine-s3 = { path = ".", features = ["provision"] }
+rondine-conformance.workspace = true
+rondine-local.workspace = true
+getrandom.workspace = true
+http-body-util.workspace = true
+hyper.workspace = true
+hyper-util = { workspace = true, features = ["client-legacy", "http1"] }
+tokio.workspace = true
