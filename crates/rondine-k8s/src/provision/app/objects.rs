@@ -1,12 +1,14 @@
 //! The objects of an app.
 
 use super::{AppPostgres, ManifestSpec, Pods, TargetSpec};
-use crate::platform::{own, BUCKETS_VAR, LEADER_VAR, OWN_DIR, REGION_VAR, ROLE_VAR, SECRETS_DIR, SERVICE_URL_VAR, TARGET_VAR};
+use crate::platform::{own, BUCKETS_VAR, LEADER_VAR, OWN_DIR, REGION_VAR, ROLE_VAR, SECRETS_DIR, SERVICE_URL_VAR, TARGET_VAR, TELL_VAR};
 use crate::provision::api::Ref;
 use crate::provision::files::random;
 use crate::provision::parts::{cpu, database, Postgres, CLUSTER, POOL, TIMEOUT_SECONDS};
 use crate::provision::placement::{Placement, Spread};
-use crate::provision::{patch, Result, APP, NAMESPACE};
+use crate::provision::{dispatcher, patch, Result, APP, NAMESPACE};
+use crate::dispatcher::{Entry, ROLE};
+use crate::sign::waking;
 use base64::{engine::general_purpose::STANDARD, Engine};
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
@@ -39,6 +41,8 @@ const MAX_INSTANCES: u32 = 100;
 const REQUESTS: u32 = 80;
 /// Handlers of one pod that were started by a request. They take longer and need more than an endpoint.
 const WORK_REQUESTS: u32 = 10;
+/// How many pieces of work the dispatcher starts at the same time, however many pods there may be.
+const AT_ONCE: u32 = 200;
 /// How long the last pod stays when there is nothing to do, in seconds.
 const AWAKE: u32 = 300;
 /// What of a Knative Service follows from the code, or keeps the app apart from the others.
@@ -158,6 +162,8 @@ pub(super) struct Inputs<'a> {
     pub(super) own: &'a BTreeMap<String, String>,
     /// Of the PostgreSQL that the app uses.
     pub(super) ca: &'a str,
+    /// The password of the dispatcher for the databases.
+    pub(super) dispatcher: &'a str,
     /// The address of a database that somebody else looks after.
     pub(super) url: Option<&'a str>,
     /// The secret of the storage for files, if there is one.
@@ -182,6 +188,8 @@ pub(super) struct Objects {
     /// The buckets that the app declares, and their names in the storage.
     pub(super) buckets: BTreeMap<String, String>,
     pub(super) own: BTreeMap<String, String>,
+    /// What the dispatcher gets to know.
+    pub(super) entry: Option<Entry>,
 }
 
 /// Whether the storage is the one in the cluster, where Rondine can make a user for each app.
@@ -238,10 +246,26 @@ pub(super) fn wanted(i: &Inputs<'_>) -> Result<Objects> {
         // keys sort by their bytes, as on the other targets
         of_cnpg("Database", json!({ "owner": base, "template": "template0", "localeCollate": "C", "localeCType": "C", "databaseReclaimPolicy": "delete" })),
     ];
+    if cluster != CLUSTER {
+        let mut role = dispatcher::role(&format!("{cluster}-{}", dispatcher::NAME), &cluster);
+        role["metadata"]["labels"] = json!({ APP: t.app });
+        database.insert(1, role);
+    }
     if i.url.is_some() {
         // the user and the database are there
         database.truncate(1);
     }
+
+    let work = pods(t, true);
+    let limit = work.max_instances.unwrap_or(MAX_INSTANCES).saturating_mul(work.requests_per_instance.unwrap_or(WORK_REQUESTS)).min(AT_ONCE);
+    let entry = Entry {
+        // not through PgBouncer, which would keep a connection for each app. In a database of somebody else, it has to be the app's user
+        database: i.url.map_or_else(|| format!("postgres://{ROLE}:{}@{cluster}-rw.{NAMESPACE}.svc:5432/{base}", i.dispatcher), str::to_owned),
+        ca: Some(i.ca.to_owned()),
+        key: waking(made[own::KEY].as_bytes()),
+        work: format!("http://{WORK}.{base}.svc.cluster.local"),
+        limit,
+    };
 
     let mut account = json!({ "apiVersion": "v1", "kind": "ServiceAccount", "metadata": meta(t, Some(base), "app"), "automountServiceAccountToken": false });
     let mut settings = vec![secret(t, base, OWN, &given)];
@@ -277,6 +301,7 @@ pub(super) fn wanted(i: &Inputs<'_>) -> Result<Objects> {
         url: host.map(|h| url(&h, i.shared)),
         buckets,
         own: made,
+        entry: Some(entry),
     })
 }
 
@@ -287,6 +312,7 @@ fn env(i: &Inputs<'_>, buckets: &BTreeMap<String, String>, base: &str) -> BTreeM
         (REGION_VAR.to_owned(), t.target.clone()),
         (TARGET_VAR.to_owned(), t.target.clone()),
         (SERVICE_URL_VAR.to_owned(), format!("http://{WEB}.{base}.svc.cluster.local")),
+        (TELL_VAR.to_owned(), dispatcher::tell(base)),
     ]);
     let mut set = |k: &str, v: String| drop(env.insert(k.to_owned(), v));
     if t.leader {
@@ -360,6 +386,11 @@ fn patched(part: &str, service: &mut Value, fields: &Value) -> Result<()> {
     }
 }
 
+/// How long the last pod for work stays, in seconds.
+pub(super) fn awake(t: &TargetSpec) -> u32 {
+    pods(t, true).scale_to_zero_after.unwrap_or(AWAKE)
+}
+
 fn service(i: &Inputs<'_>, base: &str, name: &str, env: &BTreeMap<String, String>, mark: &str) -> Value {
     let (t, c) = (i.t, &i.t.compute);
     let work = name == WORK;
@@ -373,8 +404,7 @@ fn service(i: &Inputs<'_>, base: &str, name: &str, env: &BTreeMap<String, String
     if let Some(s) = o.scale_down_delay {
         annotations[scale("scale-down-delay")] = json!(format!("{s}s"));
     }
-    // until there is a dispatcher, `work` asks the database itself, so one has to be awake
-    let on = if work { 1 } else { c.always_on.unwrap_or(0) };
+    let on = if work { 0 } else { c.always_on.unwrap_or(0) };
     if on > 0 {
         annotations[scale("min-scale")] = json!(on.to_string());
     }
@@ -450,7 +480,7 @@ mod tests {
         let mut shared = texts(&[("domain", "apps.example.com"), ("spread", "zones")]);
         shared.extend(texts(more));
         let files = texts(&[("endpoint", "http://files"), ("region", "r"), ("access-key", "admin"), ("secret-key", "admin-secret"), ("jwt-write", "x")]);
-        wanted(&Inputs { t, m: &manifest(), shared: &shared, live_buckets: texts(&[("old", "shop-old")]), locked: true, own, ca: "CA", files: Some(&files), image: "x/app@sha256:1", pull: None, url: None }).unwrap()
+        wanted(&Inputs { t, m: &manifest(), shared: &shared, live_buckets: texts(&[("old", "shop-old")]), locked: true, own, ca: "CA", dispatcher: "ask", files: Some(&files), image: "x/app@sha256:1", pull: None, url: None }).unwrap()
     }
 
     #[test]
@@ -500,7 +530,7 @@ mod tests {
             assert!(var(BUCKETS_VAR).unwrap().contains("photos") && !var(BUCKETS_VAR).unwrap().contains("old"));
         }
         let min = |s: &Value| s["spec"]["template"]["metadata"]["annotations"]["autoscaling.knative.dev/min-scale"].clone();
-        assert_eq!((min(work), min(web)), (json!("1"), json!("2")));
+        assert_eq!((min(work), min(web)), (Value::Null, json!("2")));
         assert_eq!(o.url.as_deref(), Some("http://shop-prod-ik.apps.example.com"));
         assert_eq!(make(&t, &o.own, &[("domain", "localhost"), ("port", "8080")]).url.as_deref(), Some("http://shop-prod-ik.localhost:8080"));
         t.private = true;

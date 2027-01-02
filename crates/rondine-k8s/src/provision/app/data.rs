@@ -4,7 +4,7 @@ use super::objects::{in_cluster, Names, Objects};
 use super::{print, step, text, Change, Clients, Live, Log, ManifestSpec, Step, TargetSpec};
 use crate::platform::own;
 use crate::provision::api::{Forward, Ref};
-use crate::provision::{files, postgres, Result, FILES_SECRET, NAMESPACE};
+use crate::provision::{dispatcher, files, postgres, Result, FILES_SECRET, NAMESPACE};
 use rondine_s3::{buckets, S3BlobStore, Storage};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap};
@@ -19,13 +19,7 @@ pub(super) async fn database(c: &Clients, all: &[Value], log: Log<'_>) -> Result
             continue;
         }
         // one after the other: for a database without its owner, the operator would only look again after half a minute
-        c.api.wait(&format!("{} {}", r.kind, r.name), 300, print, || async {
-            let live = c.api.get(&r).await?.unwrap_or_default();
-            let (status, generation) = (&live["status"], &live["metadata"]["generation"]);
-            let done = status["applied"] == true && status["observedGeneration"] == *generation;
-            Ok((!done).then(|| status["message"].as_str().unwrap_or("not there yet").to_owned()))
-        })
-        .await?;
+        dispatcher::applied(&c.api, &r, print).await?;
     }
     log("database".into());
     Ok(())
@@ -171,7 +165,7 @@ pub(super) async fn delete(c: &Clients, n: &Names, live: &Live, log: Log<'_>) ->
     if live.postgres() == Some("dedicated") {
         let (name, pool) = n.postgres();
         // first PgBouncer, whose connections would keep the database
-        let all = [("postgresql.cnpg.io/v1", "Pooler", &pool), ("postgresql.cnpg.io/v1", "Database", &n.base), ("postgresql.cnpg.io/v1", "DatabaseRole", &n.base), ("policy/v1", "PodDisruptionBudget", &format!("{pool}-pdb")), ("postgresql.cnpg.io/v1", "Cluster", &name)];
+        let all = [("postgresql.cnpg.io/v1", "Pooler", &pool), ("postgresql.cnpg.io/v1", "Database", &n.base), ("postgresql.cnpg.io/v1", "DatabaseRole", &n.base), ("postgresql.cnpg.io/v1", "DatabaseRole", &format!("{name}-{}", dispatcher::NAME)), ("policy/v1", "PodDisruptionBudget", &format!("{pool}-pdb")), ("postgresql.cnpg.io/v1", "Cluster", &name)];
         for (api, kind, name) in all {
             let r = Ref::new(api, kind, Some(NAMESPACE), name);
             c.api.delete(&r).await?;
@@ -188,7 +182,9 @@ pub(super) async fn delete(c: &Clients, n: &Names, live: &Live, log: Log<'_>) ->
             continue;
         }
         if kind == "Database" {
-            // PgBouncer keeps some that nobody uses any more, and PostgreSQL deletes no database that has one
+            // PgBouncer keeps some that nobody uses any more, the dispatcher may not know yet that the app is gone, and PostgreSQL deletes
+            // no database that has one
+            sql(c, &postgres::cluster(), "postgres", &format!("ALTER DATABASE \\\"{}\\\" ALLOW_CONNECTIONS false", n.base)).await?;
             sql(c, &postgres::cluster(), "postgres", &format!("SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = '{}'", n.base)).await?;
         }
         c.api.delete(&r).await?;

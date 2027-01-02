@@ -254,7 +254,7 @@ fn has_app(meta: &Value, deploy: &Value, members: &[&Value]) -> bool {
 }
 
 /// The workspace and the name of the deploy crate that describes clusters.
-pub fn discover_clusters(deploy_override: Option<&str>) -> Result<(PathBuf, String), String> {
+pub fn discover_clusters(deploy_override: Option<&str>) -> Result<(Place, String), String> {
     let meta = metadata()?;
     let all = members(&meta);
     let names: Vec<&str> = all.iter().filter(|p| depends_on(p, "rondine-deploy") && !has_app(&meta, p, &all)).filter_map(|p| p["name"].as_str()).collect();
@@ -269,7 +269,34 @@ pub fn discover_clusters(deploy_override: Option<&str>) -> Result<(PathBuf, Stri
         }
         (None, many) => return Err(format!("several crates describe clusters ({}); pick one with --deploy", many.join(", "))),
     };
-    Ok((PathBuf::from(meta["workspace_root"].as_str().unwrap_or(".")), name.to_owned()))
+    Ok((place(&meta).ok_or("the crate that describes the clusters doesn't depend on rondine")?, name.to_owned()))
+}
+
+/// A workspace that uses rondine.
+pub struct Place {
+    pub root: PathBuf,
+    pub target_dir: PathBuf,
+    pub rondine: Source,
+}
+
+fn place(meta: &Value) -> Option<Place> {
+    let path = |k: &str, or: &str| PathBuf::from(meta[k].as_str().unwrap_or(or));
+    Some(Place { root: path("workspace_root", "."), target_dir: path("target_directory", "target"), rondine: source(meta)? })
+}
+
+/// The one around the current folder, if there is one.
+pub fn here() -> Option<Place> {
+    place(&metadata().ok()?)
+}
+
+/// Where a workspace gets rondine from.
+fn source(meta: &Value) -> Option<Source> {
+    let core = meta["packages"].as_array().into_iter().flatten().find(|p| p["name"] == "rondine")?;
+    Some(match core["source"].as_str() {
+        None => Source::Path(dir_of(core["manifest_path"].as_str().unwrap_or_default())),
+        Some(s) if s.starts_with("git+") => Source::from_git(&s[4..]),
+        Some(_) => Source::Registry(core["version"].as_str().unwrap_or("*").to_owned()),
+    })
 }
 
 pub fn discover(deploy_override: Option<&str>) -> Result<Project, String> {
@@ -327,17 +354,7 @@ pub fn discover(deploy_override: Option<&str>) -> Result<Project, String> {
         })
         .collect();
 
-    let core = packages
-        .iter()
-        .find(|p| p["name"] == "rondine")
-        .ok_or("the app does not depend on the rondine crate")?;
-    let rondine = match core["source"].as_str() {
-        None => Source::Path(dir_of(core["manifest_path"].as_str().unwrap_or_default())),
-        Some(s) if s.starts_with("git+") => {
-            Source::from_git(&s[4..])
-        }
-        Some(_) => Source::Registry(core["version"].as_str().unwrap_or("*").to_owned()),
-    };
+    let rondine = source(&meta).ok_or("the app does not depend on the rondine crate")?;
 
     Ok(Project { root, target_dir, app: app_pkg, member: None, packages: apps, local, deploy: deploy_pkg, rondine })
 }

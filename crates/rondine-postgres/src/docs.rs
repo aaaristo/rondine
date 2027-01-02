@@ -204,7 +204,7 @@ impl PgDocs {
                SELECT $1, $2, $3, v.sk, v.body, v.meta
                FROM unnest($4::text[], $5::text[], $6::text[]) WITH ORDINALITY AS v (sk, body, meta, n)
                WHERE EXISTS (SELECT 1 FROM handlers WHERE kind = 'change' AND target = $2) ORDER BY v.n RETURNING 1)
-             INSERT INTO feeds (part, tbl, free_at) SELECT $1, $2, {} WHERE EXISTS (SELECT 1 FROM new) ON CONFLICT DO NOTHING",
+             INSERT INTO feeds (part, tbl, free_at) SELECT $1, $2, {} WHERE EXISTS (SELECT 1 FROM new) ON CONFLICT DO NOTHING RETURNING 1",
             self.db.sql_now()
         );
 
@@ -232,7 +232,11 @@ impl PgDocs {
             },
             tx.query(&change, &changes),
         );
-        docs.and(old).and(idx).and(changes).map(drop)
+        // whoever works on the partition already finds these too
+        if !docs.and(old).and(idx).and(changes)?.is_empty() {
+            tx.leaves_work();
+        }
+        Ok(())
     }
 
     /// Writes to one partition, all or nothing. Returns the stored bodies too.

@@ -7,7 +7,7 @@ mod ask;
 mod data;
 mod objects;
 mod rollout;
-mod ship;
+pub(super) mod ship;
 
 pub use super::{Change, Step};
 pub use objects::Names;
@@ -15,7 +15,7 @@ pub use objects::Names;
 use super::api::{each, Api, Ref, State};
 use super::cluster::{has_room, same, summary, texts, try_storage, usable};
 use super::placement::{Node, Placement};
-use super::{files, parts, patch, postgres, Durability, PostgresSpec, Result, APP, FILES_SECRET, NAMESPACE};
+use super::{dispatcher, files, parts, patch, postgres, Durability, PostgresSpec, Result, APP, FILES_SECRET, NAMESPACE};
 use rondine::log::{Query, Stored, MAX_STORED};
 use rondine::metrics::{Metrics, QueueMetrics};
 use rondine::Timestamp;
@@ -38,6 +38,12 @@ pub struct Var {
     pub default: Option<String>,
 }
 
+#[derive(Debug, Clone, Deserialize)]
+pub struct Schedule {
+    pub name: String,
+    pub cron: String,
+}
+
 /// What of the app's manifest matters here.
 #[derive(Debug, Clone, Deserialize)]
 pub struct ManifestSpec {
@@ -46,6 +52,8 @@ pub struct ManifestSpec {
     pub buckets: Vec<Named>,
     #[serde(default)]
     pub queues: Vec<Named>,
+    #[serde(default)]
+    pub schedules: Vec<Schedule>,
     #[serde(default)]
     pub vars: Vec<Var>,
     #[serde(default)]
@@ -330,13 +338,11 @@ async fn wanted(c: &Clients, t: &TargetSpec, m: &ManifestSpec, live: &Live, imag
         return Err("the app has files, but the cluster has no storage for them; add `.storage(..)` to the cluster or to the app".into());
     }
     let pull = match &t.pull_secret {
-        Some(name) => {
-            let found = c.api.get(&Ref::new("v1", "Secret", Some(NAMESPACE), name)).await?;
-            Some(found.ok_or_else(|| format!("there is no secret `{name}` in the namespace `{NAMESPACE}` to pull images with. Make one with `kubectl create secret docker-registry {name} -n {NAMESPACE} ..`"))?)
-        }
+        Some(name) => Some(dispatcher::pull_secret(&c.api, name).await?),
         None => None,
     };
-    objects::wanted(&objects::Inputs { t, m, shared: &c.shared, live_buckets: live.buckets(), locked: live.locked(), own: &live.own, ca: &ca, url: url.as_deref(), files: files.as_ref(), image, pull: pull.as_ref() })
+    let password = c.secret(NAMESPACE, dispatcher::NAME).await?.and_then(|mut s| s.remove("password")).ok_or("the cluster has nothing that wakes apps yet; run `rondine cluster up` again")?;
+    objects::wanted(&objects::Inputs { t, m, shared: &c.shared, dispatcher: &password, live_buckets: live.buckets(), locked: live.locked(), own: &live.own, ca: &ca, url: url.as_deref(), files: files.as_ref(), image, pull: pull.as_ref() })
 }
 
 /// Options can't move data.
@@ -435,6 +441,13 @@ pub async fn plan(c: &Clients, t: &TargetSpec, m: &ManifestSpec, digest: Option<
             steps.push(step("patch", &r.name, &patch::paths(fields).join(", "), patch::change(&state, fields)));
         }
     }
+    let change = match dispatcher::entry(&c.api, &n.base).await? {
+        None => Change::Create,
+        Some(e) if Some(&e) == w.entry.as_ref() => Change::Keep,
+        Some(_) => Change::Update("how to reach the app".into()),
+    };
+    steps.push(step("waking", objects::WORK, "by the dispatcher, for changes, messages, schedules and files", change));
+    steps.extend(never_sleeps(m, objects::awake(t)));
     if let Some(s) = &t.options.storage {
         steps.push(step("storage", "files", &s.endpoint, if live.storage().is_some() { Change::Keep } else { Change::Create }));
         steps.extend(try_storage(&files::key_for(&s.endpoint, &s.region, &live.storage().unwrap_or_default())?, t.production).await?);
@@ -450,6 +463,27 @@ pub async fn plan(c: &Clients, t: &TargetSpec, m: &ManifestSpec, digest: Option<
         steps.push(step("lock", "data", &n.base, change));
     }
     Ok(Plan { account: c.api.address.clone(), steps })
+}
+
+/// What keeps an app awake that has nothing to do. `after`: how long its last pod stays, in seconds.
+fn never_sleeps(m: &ManifestSpec, after: u32) -> Option<Step> {
+    // Knative first looks at a whole minute without requests
+    let awake = (i64::from(after) + 60) * 1000;
+    let often = |cron: &str| -> bool {
+        let Ok(cron) = cron.parse::<rondine::schedule::Cron>() else { return false };
+        // over a day, because one may be for the day only
+        let start = Timestamp::from_millis(1_800_000_000_000);
+        let mut t = start;
+        while t.as_millis() - start.as_millis() < 24 * 3_600_000 {
+            match cron.next_after(t) {
+                Some(next) if next.as_millis() - t.as_millis() <= awake => t = next,
+                _ => return false,
+            }
+        }
+        true
+    };
+    let all: Vec<&str> = m.schedules.iter().filter(|s| often(&s.cron)).map(|s| s.name.as_str()).collect();
+    (!all.is_empty()).then(|| step("schedule", &all.join(", "), "", Change::Attention("runs so often that the app never sleeps".into())))
 }
 
 /// The lines of a PostgreSQL that only this app has.
@@ -525,7 +559,7 @@ pub async fn apply(c: &Clients, t: &TargetSpec, m: &ManifestSpec, artifact: &Art
     }
 
     // first, because it can fail and changes nothing for the app that runs
-    ship::ship(c, t, &artifact.image, log).await?;
+    ship::ship(t, &artifact.image, log).await?;
     // whoever finds this later knows that there is something to finish
     let mut namespace = w.namespace.clone();
     namespace["metadata"]["annotations"][objects::UNFINISHED] = json!("1");
@@ -548,6 +582,7 @@ pub async fn apply(c: &Clients, t: &TargetSpec, m: &ManifestSpec, artifact: &Art
         c.api.apply(&w.namespace).await?;
         return Err(why);
     }
+    dispatcher::set_entry(&c.api, &n.base, w.entry.as_ref()).await?;
     for r in old_addresses(c, t, &w).await? {
         c.api.delete(&r).await?;
     }
@@ -602,6 +637,7 @@ pub async fn down(c: &Clients, t: &TargetSpec, delete_data: bool, log: Log<'_>) 
     if delete_data && (live.locked() || t.lock_data == Some(true)) {
         return Err(format!("the data of `{}` in env `{}` is locked; to delete it, add `.allow_data_deletion()` to the environment and run `rondine up {}` first", t.target, t.env, t.env));
     }
+    dispatcher::set_entry(&c.api, &n.base, None).await?;
     let nothing = objects::Objects::default();
     for r in old_addresses(c, t, &nothing).await? {
         c.api.delete(&r).await?;
@@ -736,6 +772,17 @@ pub async fn metrics(c: &Clients, t: &TargetSpec, m: &ManifestSpec, now: Timesta
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn schedules_that_let_an_app_sleep() {
+        let of = |cron: &str, after: u32| {
+            let s = serde_json::json!({ "app": "x", "schedules": [{ "name": "s", "cron": cron }] });
+            never_sleeps(&serde_json::from_value(s).unwrap(), after).is_some()
+        };
+        assert!(of("* * * * *", 0) && of("*/5 * * * *", 300) && !of("*/5 * * * *", 200));
+        assert!(!of("* 8-18 * * *", 300), "it sleeps at night");
+        assert!(!of("0 3 * * *", 300) && !of("0 3 1 * *", 300));
+    }
 
     #[test]
     fn a_line_of_a_pods_log() {

@@ -6,9 +6,10 @@ use rustls::pki_types::{pem::PemObject, CertificateDer};
 use rustls::{ClientConfig, RootCertStore};
 use sha2::{Digest, Sha256};
 use std::ops::Deref;
-use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use tokio::sync::Notify;
 use tokio_postgres::error::SqlState;
 use tokio_postgres::types::{ToSql, Type};
 use tokio_postgres::config::SslMode;
@@ -74,6 +75,17 @@ CREATE TABLE schedules (
 -- The files of each bucket as they were when somebody looked last, and the buckets where somebody did.
 CREATE TABLE files (bucket TEXT NOT NULL, key TEXT COLLATE "C" NOT NULL, etag TEXT NOT NULL, PRIMARY KEY (bucket, key));
 CREATE TABLE watched (bucket TEXT PRIMARY KEY);
+"#, r#"
+-- When to look into a bucket again: see `uploads.rs`. Files may arrive until `until`, and the last reason for that came at `since`.
+ALTER TABLE watched ADD COLUMN look_at BIGINT NOT NULL DEFAULT 0, ADD COLUMN since BIGINT NOT NULL DEFAULT 0, ADD COLUMN until BIGINT NOT NULL DEFAULT 0;
+-- For whoever wakes the app: when there is something to do, and nothing about what it is. `handlers` has the queues too, as `queue`.
+-- One view for each kind, without calculations and joins: otherwise PostgreSQL reads the whole table instead of an index.
+CREATE VIEW due_change AS SELECT free_at FROM feeds WHERE tbl = ANY (ARRAY(SELECT target FROM handlers WHERE kind = 'change'));
+CREATE VIEW due_message AS SELECT free_at FROM messages WHERE queue = ANY (ARRAY(SELECT target FROM handlers WHERE kind = 'queue'));
+CREATE VIEW due_any_message AS SELECT free_at FROM messages;
+CREATE VIEW due_schedule AS SELECT free_at FROM schedules;
+CREATE VIEW due_upkeep AS SELECT look_at AS free_at FROM watched;
+CREATE VIEW due_expired AS SELECT expires_at AS free_at FROM docs WHERE expires_at IS NOT NULL;
 "#];
 
 /// The lock of whoever changes the tables. Those of partitions are hashes, so they could only be equal by accident.
@@ -97,6 +109,7 @@ pub struct Db {
     pool: Pool,
     /// Milliseconds that tests have moved time forward.
     offset: Arc<AtomicI64>,
+    work: Arc<Notify>,
 }
 
 impl Db {
@@ -136,7 +149,7 @@ impl Db {
     {
         let manager = Manager::from_config(config, tls, ManagerConfig { recycling_method: RecyclingMethod::Fast });
         let pool = Pool::builder(manager).max_size(connections).runtime(Runtime::Tokio1).wait_timeout(Some(WAIT)).create_timeout(Some(WAIT)).build();
-        Ok(Db { pool: pool.map_err(|e| Error::internal(format!("PostgreSQL: {e}")))?, offset: Arc::default() })
+        Ok(Db { pool: pool.map_err(|e| Error::internal(format!("PostgreSQL: {e}")))?, offset: Arc::default(), work: Arc::default() })
     }
 
     /// Creates or updates the tables. Several processes may do it at the same time.
@@ -157,6 +170,31 @@ impl Db {
         };
         let done = done.await;
         tx.end(done).await
+    }
+
+    /// Lets `role` ask what is due ([`Due`](crate::Due)), if the server has it, and nothing else. Several processes may do it at the same
+    /// time.
+    pub async fn let_ask(&self, role: &str) -> Result<()> {
+        let tx = self.begin().await?;
+        let done = async {
+            // two that change the same right at the same time would fail
+            tx.query("SELECT pg_advisory_xact_lock($1)", &[(&MIGRATING, Type::INT8)]).await?;
+            // the second condition is only looked at if there is such a role
+            let sql = "SELECT current_database() FROM pg_roles WHERE rolname = $1
+                       AND NOT (has_table_privilege(oid, 'due_expired', 'SELECT') AND has_database_privilege(oid, current_database(), 'CONNECT'))";
+            if let Some(r) = tx.query(sql, &[(&role, Type::TEXT)]).await?.first() {
+                let (database, role) = (quoted(r.get(0)), quoted(role));
+                tx.batch_execute(&format!("GRANT CONNECT ON DATABASE {database} TO {role}; GRANT SELECT ON due_change, due_message, due_any_message, due_schedule, due_upkeep, due_expired TO {role}")).await.map_err(err)?;
+            }
+            Ok(())
+        };
+        let done = done.await;
+        tx.end(done).await
+    }
+
+    /// Is told after every commit of this process that left work to do, now or later.
+    pub fn work(&self) -> Arc<Notify> {
+        self.work.clone()
     }
 
     /// The time of this process. What is due is decided by the database's clock, see [`Db::sql_now`].
@@ -214,12 +252,16 @@ impl Db {
             let c = self.conn().await?;
             match c.batch_execute(BEGIN).await {
                 Err(_) if c.is_closed() => {}
-                done => return done.map(|()| Tx(Some(c))).map_err(err),
+                done => return done.map(|()| self.tx(c)).map_err(err),
             }
         }
         let c = self.conn().await?;
         c.batch_execute(BEGIN).await.map_err(err)?;
-        Ok(Tx(Some(c)))
+        Ok(self.tx(c))
+    }
+
+    fn tx(&self, c: Object) -> Tx {
+        Tx { conn: Some(c), work: self.work.clone(), left: AtomicBool::new(false) }
     }
 
     /// How many connections of the pool can have been cut without anyone noticing, as after a failover.
@@ -230,12 +272,16 @@ impl Db {
 
 /// A transaction. Dropped before its end, for instance because a request took too long, it closes the connection, and the server
 /// then undoes what it did.
-pub(crate) struct Tx(Option<Object>);
+pub(crate) struct Tx {
+    conn: Option<Object>,
+    work: Arc<Notify>,
+    left: AtomicBool,
+}
 
 impl Deref for Tx {
     type Target = tokio_postgres::Client;
     fn deref(&self) -> &Self::Target {
-        self.0.as_ref().expect("the transaction has ended")
+        self.conn.as_ref().expect("the transaction has ended")
     }
 }
 
@@ -244,14 +290,23 @@ impl Tx {
         self.query_typed(sql, params).await.map_err(err)
     }
 
+    /// It leaves work to do, if it is committed.
+    pub fn leaves_work(&self) {
+        self.left.store(true, Ordering::Relaxed);
+    }
+
     /// Commits if `done` went well, and undoes everything otherwise.
     pub async fn end<T>(mut self, done: Result<T>) -> Result<T> {
         let sql = if done.is_ok() { "COMMIT" } else { "ROLLBACK" };
         let ended = self.batch_execute(sql).await;
         if ended.is_ok() {
-            drop(self.0.take());
+            drop(self.conn.take());
         }
         let done = done?;
+        // also if nobody knows whether it was committed
+        if self.left.load(Ordering::Relaxed) {
+            self.work.notify_one();
+        }
         ended.map_err(err)?;
         Ok(done)
     }
@@ -259,10 +314,15 @@ impl Tx {
 
 impl Drop for Tx {
     fn drop(&mut self) {
-        if let Some(c) = self.0.take() {
+        if let Some(c) = self.conn.take() {
             drop(Object::take(c));
         }
     }
+}
+
+/// A name in SQL.
+fn quoted(name: &str) -> String {
+    format!("\"{}\"", name.replace('"', "\"\""))
 }
 
 pub(crate) fn err(e: tokio_postgres::Error) -> Error {

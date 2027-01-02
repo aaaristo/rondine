@@ -8,8 +8,8 @@ use rondine::fetch::{FetchRequest, FetchResponse, FetchStream};
 use rondine::http::{HeaderMap, HeaderValue};
 use rondine::queue::QueueStore;
 use rondine::store::DocStore;
-use rondine::{BoxFuture, Error, Platform, Result, Timestamp};
-use rondine_postgres::{Db, PgDocs, PgQueue};
+use rondine::{App, BoxFuture, Error, Platform, Result, Timestamp};
+use rondine_postgres::{Db, PgDocs, PgQueue, Watched};
 use rondine_s3::{S3BlobStore, Storage};
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -45,6 +45,9 @@ pub const BUCKETS_VAR: &str = "RONDINE_BUCKETS";
 /// The address of the app's own `web` in the cluster.
 pub const SERVICE_URL_VAR: &str = "RONDINE_SERVICE_URL";
 
+/// Where the app says that it has left work, see [`crate::dispatcher`].
+pub const TELL_VAR: &str = "RONDINE_TELL";
+
 /// How many connections to PgBouncer one process has. That one has fewer to PostgreSQL.
 const CONNECTIONS: usize = 10;
 
@@ -58,6 +61,8 @@ pub struct Settings {
     /// Instead of the storage's address, in links.
     pub links: Option<String>,
     pub service_url: Option<String>,
+    /// The address at the dispatcher for this app. Without one, nobody runs changes, messages and schedules.
+    pub tell: Option<String>,
     /// Signs requests, see [`crate::sign`].
     pub key: Vec<u8>,
     pub secrets: PathBuf,
@@ -82,6 +87,7 @@ impl Settings {
             storage,
             links: read_own(own::FILES_LINKS)?,
             service_url: var(SERVICE_URL_VAR),
+            tell: var(TELL_VAR),
             key: read_own(own::KEY)?.unwrap_or_default().into_bytes(),
             secrets: SECRETS_DIR.into(),
         })
@@ -131,12 +137,23 @@ impl K8sPlatform {
         self
     }
 
+    /// Notes when the app stores files for which it has a handler, see [`Watched`].
+    pub fn watching(mut self, app: &App) -> Self {
+        self.blobs = Arc::new(Watched::new(app, self.db.clone(), self.blobs.clone()));
+        self
+    }
+
     pub fn db(&self) -> &Db {
         &self.db
     }
 
     pub(crate) fn key(&self) -> &[u8] {
         &self.settings.key
+    }
+
+    /// Where to say that there is work.
+    pub(crate) fn tell(&self) -> Option<&str> {
+        self.settings.tell.as_deref()
     }
 
     pub(crate) fn postgres_docs(&self) -> &PgDocs {

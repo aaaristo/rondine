@@ -99,7 +99,7 @@ fn cargo_home() -> Option<PathBuf> {
 }
 
 /// Shared by all projects: Zig takes 400 MB.
-fn cache_dir() -> Result<PathBuf, String> {
+pub fn cache_dir() -> Result<PathBuf, String> {
     let var = |name: &str| std::env::var_os(name).filter(|v| !v.is_empty()).map(PathBuf::from);
     let dir = var("RONDINE_CACHE_DIR").or_else(|| match std::env::consts::OS {
         "windows" => Some(var("LOCALAPPDATA")?.join("rondine")),

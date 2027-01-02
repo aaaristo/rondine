@@ -3,7 +3,7 @@
 #![cfg(feature = "provision")]
 
 use rondine::blob::BlobStore;
-use rondine_k8s::provision::{Cluster, ClusterSpec, PostgresSpec, StorageSpec};
+use rondine_k8s::provision::{Cluster, ClusterSpec, PostgresSpec, Program, StorageSpec};
 use rondine_s3::{S3BlobStore, Storage};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -60,7 +60,20 @@ fn node() -> String {
     k(&["get", "nodes", "-l", "node-role.kubernetes.io/control-plane", "-o", "jsonpath={.items[0].status.addresses[0].address}"])
 }
 
-async fn cluster() {
+async fn cluster() -> ClusterSpec {
+    cluster_with(None).await
+}
+
+/// `registry`: for the image of the dispatcher, with the secret `pull`.
+async fn cluster_with(registry: Option<&str>) -> ClusterSpec {
+    // the command builds the dispatcher. Its description can't say that the gateway gets no address here
+    let name = "rondine-linux/x86_64-unknown-linux-musl/release/rondine-dispatcher-wrapper";
+    App::new("notes").rondine(&["cluster", "preview"], "").unwrap();
+    let mut program = std::fs::read(target().join("notes").join(name)).unwrap();
+    if registry.is_some() {
+        // another image: once the kubelet has pulled one with a password, it doesn't take the same one from elsewhere without any
+        program.push(0);
+    }
     let spec = ClusterSpec {
         name: "test".into(),
         context: context(),
@@ -68,9 +81,17 @@ async fn cluster() {
         postgres: PostgresSpec { disk_gb: Some(1), ..Default::default() },
         storage: Some(StorageSpec::InCluster { disk_gb: Some(1), storage_class: None }),
         local: true,
+        dispatcher: Some(Program::from_binary(&program).unwrap()),
+        registry: registry.map(str::to_owned),
+        pull_secret: registry.map(|_| "pull".to_owned()),
         ..Default::default()
     };
-    Cluster::connect(spec).await.unwrap().apply(false, |l| eprintln!("    {l}")).await.unwrap();
+    Cluster::connect(spec.clone()).await.unwrap().apply(false, |l| eprintln!("    {l}")).await.unwrap();
+    spec
+}
+
+fn target() -> PathBuf {
+    std::env::var_os("CARGO_TARGET_DIR").map_or_else(|| PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/../../target")), PathBuf::from)
 }
 
 /// The `rondine` command on one version of the app.
@@ -99,7 +120,7 @@ impl App {
             std::fs::copy(root.join("Cargo.lock"), concat!(env!("CARGO_MANIFEST_DIR"), "/tests/app/Cargo.lock")).unwrap();
             assert!(Command::new(env!("CARGO")).args(["build", "-p", "rondine-cli", "--locked"]).current_dir(&root).status().unwrap().success())
         });
-        let target = std::env::var_os("CARGO_TARGET_DIR").map_or(root.join("target"), PathBuf::from);
+        let target = target();
         let mut c = Command::new(target.join("debug/rondine"));
         c.args(args)
             .current_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/app"))
@@ -147,10 +168,17 @@ impl App {
         all.split_once("\nhere ").map_or(String::new(), |(_, plan)| plan.to_owned())
     }
     async fn ask(&self, method: &str, path: &str) -> Result<(u16, Value), String> {
+        self.send(method, path, None).await
+    }
+    async fn send(&self, method: &str, path: &str, body: Option<Value>) -> Result<(u16, Value), String> {
         let http = reqwest::Client::builder().no_proxy().timeout(Duration::from_secs(30)).build().unwrap();
         static NODE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
         let url = format!("http://{}:31080{path}", NODE.get_or_init(node));
-        let res = http.request(method.parse().unwrap(), url).header("host", format!("{}.{DOMAIN}", self.base())).send().await.map_err(|e| e.to_string())?;
+        let mut req = http.request(method.parse().unwrap(), url).header("host", format!("{}.{DOMAIN}", self.base()));
+        if let Some(b) = body {
+            req = req.json(&b);
+        }
+        let res = req.send().await.map_err(|e| e.to_string())?;
         let status = res.status().as_u16();
         let body = res.text().await.map_err(|e| e.to_string())?;
         Ok((status, serde_json::from_str(&body).unwrap_or(Value::String(body))))
@@ -254,7 +282,7 @@ async fn only_the_newest(namespace: &str) {
 }
 
 fn no_more_apps() {
-    for a in ["notes", "other", "pulled", "set", "alone"] {
+    for a in ["notes", "other", "pulled", "set", "alone", "sleeper"] {
         let _ = App::new(a).rondine(&["down", "test", "--delete-data", "--yes"], "");
         k(&["delete", "namespace", &format!("{a}-test-here"), "--ignore-not-found"]);
     }
@@ -275,7 +303,7 @@ async fn apps_come_and_go() {
     notes.up().await.unwrap();
     assert_eq!(notes.about().await, serde_json::json!({ "app": "notes", "version": "1", "cloud": "k8s", "secret": "of notes" }));
     let p = notes.preview();
-    assert!(!p.lines().any(|l| ["  + ", "  ~ ", "  - ", "  ! "].iter().any(|m| l.starts_with(m))), "{p}");
+    assert!(changes(&p).is_empty() && p.contains(NEVER_SLEEPS), "{p}");
 
     // all that can happen, while nothing else does
     assert_eq!(notes.ask("POST", "/notes/first").await.unwrap().0, 201);
@@ -345,9 +373,12 @@ async fn apps_come_and_go() {
     no_more_apps();
 }
 
+/// What a preview says about the schedule that runs every minute.
+const NEVER_SLEEPS: &str = "runs so often that the app never sleeps";
+
 /// The lines of a preview that say that something changes, or that something needs attention.
 fn changes(preview: &str) -> Vec<&str> {
-    preview.lines().filter(|l| ["  + ", "  ~ ", "  - ", "  ! "].iter().any(|m| l.starts_with(m))).collect()
+    preview.lines().filter(|l| !l.contains(NEVER_SLEEPS) && ["  + ", "  ~ ", "  - ", "  ! "].iter().any(|m| l.starts_with(m))).collect()
 }
 
 fn services(base: &str) -> (Value, Value) {
@@ -389,7 +420,7 @@ async fn settings_of_an_app() {
         format!("{limits}, {} {} {} {}, {} {} {}", scale("min-scale"), scale("max-scale"), scale("scale-to-zero-pod-retention-period"), scale("scale-down-delay"), t["spec"]["containerConcurrency"], t["spec"]["nodeSelector"], t["spec"]["tolerations"][0]["value"])
     };
     assert_eq!(of(&web), r#"50m 128Mi, 1500m 128Mi, 1 7 420s 20s, 33 {"kubernetes.io/os":"linux"} "apps""#);
-    assert_eq!(of(&work), r#"60m 160Mi, 1500m 160Mi, 1 5 480s 20s, 4 {"kubernetes.io/os":"linux"} "apps""#);
+    assert_eq!(of(&work), r#"60m 160Mi, 1500m 160Mi,  5 480s 20s, 4 {"kubernetes.io/os":"linux"} "apps""#);
     assert_eq!(work["template"]["spec"]["timeoutSeconds"], 600);
     assert!(web["template"]["spec"]["containers"][0]["env"].to_string().contains("EXTRA"));
 
@@ -558,7 +589,163 @@ async fn images_from_a_registry() {
     assert_eq!(app.about().await["app"], "pulled");
     let image = k(&["-n", "pulled-test-here", "get", "ksvc", "web", "-o", "jsonpath={.spec.template.spec.containers[0].image}"]);
     assert!(image.starts_with("localhost:5001/acme/pulled-test-here@sha256:"), "{image}");
+
+    // the dispatcher comes from there too
+    std::env::set_var("DOCKER_CONFIG", &config);
+    cluster_with(Some("localhost:5001/acme")).await;
+    let image = k(&["-n", SYSTEM, "get", "pods", "-l", "app=dispatcher", "--field-selector=status.phase=Running", "-o", "jsonpath={.items[0].spec.containers[0].image}"]);
+    assert!(image.starts_with("localhost:5001/acme/dispatcher@sha256:"), "{image}");
+    assert_eq!(app.ask("POST", "/notes/one").await.unwrap().0, 201);
+    app.happened("change", &BTreeSet::from(["one".to_owned()]), 60).await;
+    std::env::remove_var("DOCKER_CONFIG");
+    cluster().await;
     app.rondine(&["down", "test", "--delete-data", "--yes"], "").unwrap();
     k(&["-n", SYSTEM, "delete", "secret", "pull"]);
     docker(&["rm", "-f", "rondine-registry"]);
+}
+
+fn pods(base: &str) -> usize {
+    k(&["-n", base, "get", "pods", "-o", "name"]).lines().count()
+}
+
+/// Waits until an app has no pod at all.
+async fn asleep(base: &str) {
+    let started = Instant::now();
+    while pods(base) > 0 {
+        assert!(started.elapsed().as_secs() < 170, "{}", k(&["-n", base, "get", "pods", "-o", "wide"]));
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+    eprintln!("asleep after {} s", started.elapsed().as_secs());
+}
+
+fn now() -> i64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as i64
+}
+
+/// When this happened to one message or to the schedule, read where it doesn't wake the app.
+fn times(base: &str, kind: &str, id: &str) -> Vec<i64> {
+    let all = sql(base, &format!("select body from docs where tbl = 'events' and body::jsonb->>'kind' = '{kind}' order by updated_at"));
+    let what = all.lines().map(|l| serde_json::from_str::<Value>(l).unwrap()["what"].as_str().unwrap().to_owned());
+    what.filter_map(|w| w.strip_prefix(&format!("{id} ")).map(|t| t.parse().unwrap())).collect()
+}
+
+/// Waits for that.
+async fn done(base: &str, kind: &str, id: &str, seconds: u64) -> i64 {
+    let started = Instant::now();
+    loop {
+        if let [one, ..] = times(base, kind, id)[..] {
+            return one;
+        }
+        assert!(started.elapsed().as_secs() < seconds, "no {kind} of {id}: {}", k(&["-n", SYSTEM, "logs", "-l", "app=dispatcher", "--tail=30"]));
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+}
+
+fn kill_dispatcher() {
+    k(&["-n", SYSTEM, "delete", "pod", "-l", "app=dispatcher", "--grace-period=0", "--force"]);
+}
+
+fn dispatchers(n: usize) {
+    k(&["-n", SYSTEM, "scale", "deployment", "dispatcher", &format!("--replicas={n}")]);
+    if n == 0 {
+        k(&["-n", SYSTEM, "wait", "--for=delete", "pod", "-l", "app=dispatcher", "--timeout=60s"]);
+    }
+}
+
+/// An app without a pod wakes for a request, a delayed message and a schedule, and no work is lost when the dispatcher dies.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_app_sleeps_and_wakes() {
+    if context().is_none() {
+        return;
+    }
+    let spec = cluster().await;
+    no_more_apps();
+    let plan = Cluster::connect(spec.clone()).await.unwrap().plan().await.unwrap();
+    assert!(!plan.has_changes(), "{plan:?}");
+    let zones: BTreeSet<String> = k(&["-n", SYSTEM, "get", "pods", "-l", "app=dispatcher", "--field-selector=status.phase=Running", "-o", "jsonpath={.items[*].spec.nodeName}"])
+        .split(' ')
+        .map(|n| k(&["get", "node", n, "-o", r"jsonpath={.metadata.labels.topology\.kubernetes\.io/zone}"]))
+        .collect();
+    assert!(zones.len() >= 2, "{zones:?}");
+
+    let mut app = App::new("sleeper").with("sleepy");
+    app.more.push(("NOTES_SLEEPS", "1".into()));
+    let base = app.base();
+    app.rondine(&["secret", "set", "test", "PASSWORD"], "x").unwrap();
+    app.up().await.unwrap();
+    let p = app.preview();
+    assert!(changes(&p).is_empty() && !p.contains(NEVER_SLEEPS), "{p}");
+    let later = |id: &'static str, after: u64, takes: u64| {
+        let app = app.clone();
+        async move {
+            let (status, at) = app.send("POST", &format!("/later/{id}"), Some(serde_json::json!({ "after": after, "takes": takes }))).await.unwrap();
+            assert_eq!(status, 200, "{at}");
+            at.as_i64().unwrap()
+        }
+    };
+
+    // a request
+    asleep(&base).await;
+    let started = Instant::now();
+    assert_eq!(app.about().await["app"], "sleeper");
+    eprintln!("a request woke it in {} ms", started.elapsed().as_millis());
+
+    // a delayed message
+    let due = later("delayed", 80, 0).await;
+    asleep(&base).await;
+    assert!(times(&base, "begin", "delayed").is_empty());
+    let late = done(&base, "begin", "delayed", 120).await - due;
+    eprintln!("a delayed message began {late} ms after it was due");
+    assert!((0..30_000).contains(&late), "{late}");
+
+    // what is due while there is no dispatcher waits for the next one
+    let due = later("waiting", 40, 0).await;
+    dispatchers(0);
+    asleep(&base).await;
+    while now() < due + 10_000 {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+    assert!(times(&base, "begin", "waiting").is_empty() && pods(&base) == 0);
+    dispatchers(2);
+    done(&base, "end", "waiting", 60).await;
+
+    // the dispatcher dies while it waits for a handler, which goes on, and nobody else begins with it
+    later("interrupted", 1, 25).await;
+    done(&base, "begin", "interrupted", 40).await;
+    kill_dispatcher();
+    done(&base, "end", "interrupted", 60).await;
+    // and with many at once
+    for n in 0..30 {
+        assert_eq!(app.ask("POST", &format!("/notes/many-{n}")).await.unwrap().0, 201);
+        if n == 15 {
+            kill_dispatcher();
+        }
+    }
+    let many: BTreeSet<String> = (0..30).map(|n| format!("many-{n}")).collect();
+    app.happened("change", &many, 60).await;
+    app.happened("message", &many, 60).await;
+    app.happened("file", &many.iter().map(|m| format!("{m}.txt")).collect(), 120).await;
+    assert_eq!((times(&base, "begin", "interrupted").len(), times(&base, "end", "interrupted").len()), (1, 1));
+
+    // a schedule: nobody asks the app for anything any more
+    asleep(&base).await;
+    let ran = || sql(&base, "select count(*) from docs where tbl = 'events' and body::jsonb->>'kind' = 'schedule'").parse::<usize>().unwrap();
+    let (before, started) = (ran(), Instant::now());
+    while ran() == before {
+        assert!(started.elapsed().as_secs() < 230, "the schedule didn't run");
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    eprintln!("the schedule woke it {} ms after the minute began", now() % 60_000);
+    let all: Vec<i64> = app.events("schedule").await.keys().map(|t| rondine::Timestamp::parse_rfc3339(t).unwrap().as_millis() / 180_000).collect();
+    assert_eq!(all, (all[0]..=*all.last().unwrap()).collect::<Vec<_>>(), "a run is missing");
+
+    // `down` with the data goes through although the dispatcher asks that database
+    app.rondine(&["down", "test", "--delete-data", "--yes"], "").unwrap();
+    assert_eq!(k(&["-n", SYSTEM, "get", "secret", "dispatcher-apps", "-o", "jsonpath={.data.sleeper-test-here}"]), "");
+    assert_eq!(sql("postgres", "select count(*) from pg_database where datname like 'sleeper%'"), "0");
+
+    // the dispatcher goes with the cluster
+    no_more_apps();
+    Cluster::connect(spec).await.unwrap().down(true, |l| eprintln!("    {l}")).await.unwrap();
+    assert_eq!(k(&["get", "clusterrole,clusterrolebinding,namespace", "-o", "name"]).lines().filter(|l| l.contains("rondine") || l.contains("dispatcher")).count(), 0);
 }

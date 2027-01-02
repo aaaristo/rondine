@@ -32,7 +32,7 @@ const PAGE: usize = 50;
 const CHANGE_ATTEMPTS: u32 = 5;
 const TICK_ATTEMPTS: u32 = 4;
 /// How long messages wait for a version of the app that has a handler for them.
-const ABANDONED: Duration = Duration::from_secs(7 * 24 * 3600);
+pub(crate) const ABANDONED: Duration = Duration::from_secs(7 * 24 * 3600);
 const CRASHED: &str = "the process ended during the last attempt";
 
 /// What a worker does.
@@ -49,6 +49,11 @@ pub enum Kind {
 impl Kind {
     pub const ALL: [Kind; 3] = [Kind::Changes, Kind::Message, Kind::Schedule];
 
+    /// The one with this [name](Self::name).
+    pub fn named(name: &str) -> Option<Kind> {
+        Kind::ALL.into_iter().find(|k| k.name() == name)
+    }
+
     /// The table with the leases, its key, and the type of that.
     fn table(self) -> (&'static str, &'static str, Type) {
         match self {
@@ -58,8 +63,8 @@ impl Kind {
         }
     }
 
-    /// In the table `handlers`.
-    fn name(self) -> &'static str {
+    /// In the table `handlers`, and for [`Due`](crate::Due).
+    pub fn name(self) -> &'static str {
         match self {
             Kind::Changes => "change",
             Kind::Message => "message",
@@ -86,8 +91,8 @@ pub struct Worker {
     /// What this version of the app has handlers for.
     tables: Vec<String>,
     queues: Vec<String>,
-    /// Those that may not be the only one: kind, table or queue, and what tells one from the others.
-    handlers: Vec<(Kind, String, String)>,
+    /// Those that may not be the only one: kind, table or queue, and what tells one from the others. Also the queues, as `queue`.
+    handlers: Vec<(&'static str, String, String)>,
     lease: Duration,
     /// Instead of the limits of Rondine (tests).
     max: Option<Duration>,
@@ -165,10 +170,11 @@ impl Worker {
         let tables: BTreeSet<_> = m.change_handlers.iter().map(|h| h.table.to_owned()).collect();
         let queues = m.message_handlers.iter().map(|h| h.queue.to_owned()).chain([rondine::arrivals::QUEUE.to_owned()]);
         let queues: BTreeSet<_> = queues.filter(|q| app.has_consumer(q)).collect();
-        let changes = m.change_handlers.iter().map(|h| (Kind::Changes, h.table.to_owned(), format!("{} {} {:?}", h.table, h.name, h.origin)));
+        let changes = m.change_handlers.iter().map(|h| (Kind::Changes.name(), h.table.to_owned(), format!("{} {} {:?}", h.table, h.name, h.origin)));
         let files = m.upload_handlers.iter();
-        let files = files.map(|h| (Kind::Message, rondine::arrivals::QUEUE.to_owned(), format!("{} {}/{}", h.name, h.bucket, h.prefix)));
-        let handlers = changes.chain(files).collect();
+        let files = files.map(|h| (Kind::Message.name(), rondine::arrivals::QUEUE.to_owned(), format!("{} {}/{}", h.name, h.bucket, h.prefix)));
+        let all = queues.iter().map(|q| ("queue", q.clone(), String::new()));
+        let handlers = changes.chain(files).chain(all).collect();
         Worker { tables: tables.into_iter().collect(), queues: queues.into_iter().collect(), handlers, app, ctx, db, leader, lease: LEASE, max: None }
     }
 
@@ -222,7 +228,7 @@ impl Worker {
 
     /// Runs `sql`, in which `mine` are the handlers of this version.
     async fn each_handler(&self, sql: &str) -> Result<()> {
-        let kinds: Vec<&str> = self.handlers.iter().map(|h| h.0.name()).collect();
+        let kinds: Vec<&str> = self.handlers.iter().map(|h| h.0).collect();
         let targets: Vec<&str> = self.handlers.iter().map(|h| h.1.as_str()).collect();
         let names: Vec<&str> = self.handlers.iter().map(|h| h.2.as_str()).collect();
         let sql = format!("WITH mine AS (SELECT * FROM unnest($1::text[], $2::text[], $3::text[])) {sql}");
@@ -240,6 +246,8 @@ impl Worker {
             "INSERT INTO schedules (name, cron, last_due, free_at) SELECT v.name, v.cron, $4, v.next
              FROM unnest($1::text[], $2::text[], $3::bigint[]) AS v (name, cron, next) ON CONFLICT {on_conflict}"
         );
+        // other handlers or times change what is due
+        self.db.work().notify_one();
         let now = now.as_millis();
         self.db.query(&sql, &[(&names, Type::TEXT_ARRAY), (&crons, Type::TEXT_ARRAY), (&nexts, Type::INT8_ARRAY), (&now, Type::INT8)]).await?;
         Ok(())
@@ -259,10 +267,15 @@ impl Worker {
     ///
     /// When `stop` says so, a handler goes on until the limit, and is then cut off; that attempt doesn't count.
     pub async fn run_one(&self, kind: Kind, stop: &Stop) -> Result<bool> {
+        self.run_one_and(kind, stop, || ()).await
+    }
+
+    /// The same. `taken` is called as soon as there is a piece of work that nobody else gets now.
+    pub async fn run_one_and(&self, kind: Kind, stop: &Stop, taken: impl FnOnce() + Send) -> Result<bool> {
         match kind {
-            Kind::Changes => self.changes(stop).await,
-            Kind::Message => self.message(stop).await,
-            Kind::Schedule => self.schedule(stop).await,
+            Kind::Changes => self.changes(stop, taken).await,
+            Kind::Message => self.message(stop, taken).await,
+            Kind::Schedule => self.schedule(stop, taken).await,
         }
     }
 
@@ -315,7 +328,7 @@ impl Worker {
     async fn take(&self, kind: Kind, cols: &str, which: &str, known: &Vec<&str>) -> Result<Option<(Claim, tokio_postgres::Row)>> {
         let (table, key, _) = kind.table();
         let holder = token();
-        let handlers: Vec<&str> = self.handlers.iter().filter(|h| h.0 == kind).map(|h| h.2.as_str()).collect();
+        let handlers: Vec<&str> = self.handlers.iter().filter(|h| h.0 == kind.name()).map(|h| h.2.as_str()).collect();
         let sql = format!(
             "UPDATE {table} SET attempts = attempts + 1, free_at = {} + {}, holder = $1
              WHERE {key} = (SELECT {key} FROM {table} WHERE {which} ORDER BY free_at LIMIT 1 FOR UPDATE SKIP LOCKED)
@@ -412,13 +425,15 @@ impl Worker {
         Ok(true)
     }
 
-    async fn message(&self, stop: &Stop) -> Result<bool> {
+    async fn message(&self, stop: &Stop, taken: impl FnOnce() + Send) -> Result<bool> {
         const COLS: &str = "queue, body";
         let Some((claim, row)) = self.claim(Kind::Message, COLS).await? else {
             let Some((claim, row)) = self.claim_abandoned(COLS).await? else { return Ok(false) };
+            taken();
             self.bury(&claim, row.get(2), claim.attempt - 1, "no version of the app has a handler for this queue").await?;
             return Ok(true);
         };
+        taken();
         let Key::Name(id) = &claim.key else { return Ok(false) };
         let (queue, body): (String, Vec<u8>) = (row.get(2), row.get(3));
         let max = self.app.max_attempts(&queue);
@@ -456,8 +471,9 @@ impl Worker {
         Ok(())
     }
 
-    async fn changes(&self, stop: &Stop) -> Result<bool> {
+    async fn changes(&self, stop: &Stop, taken: impl FnOnce() + Send) -> Result<bool> {
         let Some((claim, _)) = self.claim(Kind::Changes, "0").await? else { return Ok(false) };
+        taken();
         let busy = Busy::new(self.max(Kind::Changes));
         match self.hold(&claim, stop, &busy, self.partition(&claim, stop, &busy)).await {
             Ok(done) => done.map(|()| true),
@@ -545,8 +561,9 @@ impl Worker {
         tx.end(done).await
     }
 
-    async fn schedule(&self, stop: &Stop) -> Result<bool> {
+    async fn schedule(&self, stop: &Stop, taken: impl FnOnce() + Send) -> Result<bool> {
         let Some((claim, row)) = self.claim(Kind::Schedule, "last_due, due").await? else { return Ok(false) };
+        taken();
         let Key::Name(name) = &claim.key else { return Ok(false) };
         let (last, pending): (i64, Option<i64>) = (row.get(2), row.get(3));
         let crons: HashMap<_, _> = self.schedules().collect();

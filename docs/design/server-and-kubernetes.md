@@ -299,12 +299,13 @@ fn main() {
     rondine_deploy::run_clusters([k8s::cluster("ik").context("infomaniak-prod").region("dc4-a")
         .zones(["az-1", "az-2", "az-3"])
         .domain("apps.example.com")
+        .registry("ghcr.io/acme")
         .postgres(|p| p.disk_gb(50))
         .storage(k8s::s3("https://…").region("…"))])
 }
 ```
 
-`rondine cluster up` installs and upgrades Knative, its gateway, CloudNativePG, the shared Postgres and the dispatcher (from step 10).
+`rondine cluster up` installs and upgrades Knative, its gateway, CloudNativePG, the shared Postgres and the [dispatcher](#the-dispatcher).
 It keeps the settings in the cluster, where the apps' `up` reads them. `rondine cluster down` refuses while there are apps, databases, or
 anything of Knative's or CloudNativePG's types that Rondine didn't create: with a type, Kubernetes deletes every object of it.
 
@@ -372,7 +373,7 @@ It applies resources with server-side apply and finds its own by label.
 - **`up` can be interrupted.** The namespace is marked as unfinished until one version has taken over everything. `preview` shows that, and the next `up` finishes it.
 
 Not offered yet, and refused by name: an app's own domain, extensions, existing resources and outside secrets on this target.
-Calls and jobs come with step 11, and backups with step 13; until then, a production environment has to say `.no_backups()`. Until the dispatcher of step 10, `work` always has a pod.
+Calls and jobs come with step 11, and backups with step 13; until then, a production environment has to say `.no_backups()`.
 
 ### What each feature becomes
 
@@ -435,7 +436,8 @@ For a cluster:
 | `postgres(..durability(..))` | `required` | `preferred` keeps accepting writes with no standby, and can then lose the last ones |
 | `backups` | 7 days | How long backups are kept, and where |
 | `connections_per_app` | 20 | The limit in PgBouncer. Each of its copies counts for itself, so two copies get half of it each |
-| `dispatcher(..)` | 1 second, 1 minute | How often it asks apps that are awake, and all apps |
+| `dispatcher_interval` | 1 minute | How often the dispatcher asks every app. [Apps tell it](#the-dispatcher) themselves when there is work |
+| `registry`, `pull_secret` | none | Where the image of the dispatcher goes, and the secret to pull it with. Only a cluster made with kind needs no registry |
 | `domain`, `certificates` | none, required | Addresses of the apps, and who issues their certificates |
 | `patch(kind, name, ..)` | none | Any other field of an object that `cluster up` installs, such as the Deployment `activator` |
 
@@ -486,24 +488,45 @@ It lets 14-minute streams through as it is: one that was silent for 13m50s arriv
 Knative wakes an app only for a request. The dispatcher turns due work into requests. It is the only new service that
 Rondine has to write for this target, and takes the place of Pub/Sub, Cloud Tasks and Cloud Scheduler.
 
-1. It asks each app's database what is due: messages, changes and schedules.
-2. It sends `work` one request per piece of work, up to a limit per app. Knative starts instances as needed.
-3. The app claims a piece of work in its database, runs the handler, records the end, and answers.
+1. It asks each app's database what is due: changes, messages with new files, schedules, and upkeep.
+2. It sends `work` a request per piece of work, up to a limit per app. Knative starts instances as needed.
+3. The app claims a piece of work in its database, answers that it has one, runs the handler and records the end. The body of the answer
+   ends when the handler does, so Knative knows that the pod is busy. Then the dispatcher sends the next request, until the app has nothing
+   left to claim.
 
 **The dispatcher only wakes; the app claims.** Leases, attempts and dead letters stay in the Postgres adapter. So the
 dispatcher holds no state, two of them can run at the same time, and a request too many does no harm: the app finds
-nothing to claim. It gets read access to a view of what is due, not to messages or documents.
+nothing to claim. A handler goes on if the dispatcher dies while it waits for it.
+
+**What it may read.** In each database its user may read six views that say when something is due, and nothing else: no message and no
+document. There is a view for each kind, because PostgreSQL would read whole tables to answer from a single one: with 300,000 messages
+that took 137 ms instead of 3.5 ms. It connects to PostgreSQL itself and not through PgBouncer, which would keep a connection for each
+app. It closes its own after 5 seconds without work. In a PostgreSQL of somebody else it uses the app's own address, because
+Rondine can't make a user there.
 
 **When it asks:**
 
-- An app that is awake is asked every second. After a commit it also tells the dispatcher that there is work, so a
-  message normally starts at once. If that call is lost, the next question finds the work.
-- A sleeping app is asked once it has gone to sleep, and again when its next delayed message, lease or schedule is due.
-  Only an app's own pods write to its database, so nothing can become due earlier while it sleeps.
-- Every app is asked once a minute, in case one of these rules is wrong.
+- **When an app tells it.** After a commit that leaves work, the app says so, and repeats it until it is heard. So a message normally starts at
+  once, and no awake app has to be asked every second. A pod that is told to stop says it once more.
+- **When the next delayed message, lease or schedule is due.** It knows when from the answer before.
+- **When a request has ended**, because that may have left more work.
+- **Every app once a minute**, for what a process left that died before it could tell. `dispatcher_interval` changes that.
 
-Requests carry a service account token for the called app, which checks it [as for calls](#calls-between-apps). The
-gateway doesn't let requests to `/_rondine/events/` in from outside.
+After a failure it waits 1 second, and up to a minute if it goes on.
+
+**New files** in a storage announce themselves to nobody, so an app looks for them, if it has `#[on_upload]`. It looks at once after it has
+stored a file itself. After it has given out an upload link, it looks every 10 seconds, and less and less often, until the link has expired.
+Otherwise it looks once an hour, which wakes it. Files that somebody else puts into a bucket are therefore found within an hour.
+
+**How both know each other.** Each app has a key, and both sign with one that is derived from it. A service account token, as for
+[calls](#calls-between-apps), would have to be checked with the cluster for every message, and the app has the key already. Nobody
+without the key can start work, and the gateway leads nothing from outside to `work`.
+
+**Where it knows the apps from.** The secret `dispatcher-apps` has an entry for each app, which `up` writes and `down` removes first. It is
+the only object of Kubernetes that the dispatcher may read.
+
+**Its image.** `rondine cluster up` builds the program, from the same version of Rondine as the project, and pushes it to the registry of the cluster, `.registry(..)`.
+So nobody has to publish images of Rondine, and what runs is what the project's lock file says. A cluster made with kind needs no registry.
 
 ### Sleeping and waking
 
@@ -511,7 +534,9 @@ gateway doesn't let requests to `/_rondine/events/` in from outside.
   small Rust program. It has to be measured. If a node has to be added first, it takes minutes, so keep room for a few pods.
 - After the last request a pod stays for 5 minutes, so that the next one is fast. `scale_to_zero_after` changes that.
 - An open SSE stream keeps an app awake.
-- A schedule wakes its app every time. One that runs every minute means that the app never sleeps.
+- A schedule wakes its app every time. One that runs every minute means that the app never sleeps, and `preview` says so.
+- Expired documents are deleted once a minute while a pod is awake. An app that sleeps is only woken for that when they have been expired for a day.
+  Nobody can read them before that either.
 - An app that must answer at once, or while an AZ fails, uses `always_on(2)` or more.
 
 ### One Postgres for all apps
@@ -793,7 +818,7 @@ files, first from `server` to `k8s`. Encrypted fields only stay readable if the 
 | 7. Files in the cluster | Done: the conformance checks for files pass, and losing a node loses no file. Only on kind |
 | 8. `k8s` target | Done, on kind: `up`, `preview`, `down` work on a real cluster, changes and schedules go on after a failed `up`, and two apps can't read each other's data |
 | 9. Settings | Every option appears in `preview`, can be removed again, and a patch can't take over what Rondine owns |
-| 10. Dispatcher and sleeping | A sleeping app wakes for a request, a delayed message and a schedule. Killing the dispatcher loses nothing |
+| 10. Dispatcher and sleeping | Done, on kind: a sleeping app wakes for a request, a delayed message and a schedule. Killing the dispatcher loses nothing |
 | 11. Calls and long jobs | One app calls another private one, others are refused, and a job survives a deploy of its app |
 | 12. Without outside services: SMTP, own registry and certificates | An app with files, sign-in, a model and email works in a cluster that can't reach the internet |
 | 13. Restore of one app | Its data goes back, and the other apps notice nothing |
@@ -812,7 +837,8 @@ Step 2 is useful on its own. Step 4 carries the most risk, and needs only a plai
   databases would remove the hardest part to operate, where a provider has them.
 - How many apps can one dispatcher and one Postgres carry? Asking every database once a minute is cheap for hundreds of
   apps, but has to be measured.
-- How long does a sleeping app take to answer, and is that good enough as the default?
+- How long does a sleeping app take to answer, and is that good enough as the default? On kind, with the image on the node, a small app took
+  0.9 s. With a provider's nodes, disks and load balancer it isn't measured yet.
 - Who issues certificates for `*.apps.example.com`? A wildcard certificate needs access to the DNS zone.
 - How are service account tokens checked: by asking the cluster each time, or with its public keys? The keys are faster, but
   not every provider publishes them where pods can read them.

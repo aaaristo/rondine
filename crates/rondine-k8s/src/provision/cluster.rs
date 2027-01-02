@@ -1,9 +1,10 @@
 //! `rondine cluster preview`, `up` and `down`.
 
 use super::api::{each, Api, Ref, State};
+use super::dispatcher::NAME as DISPATCHER;
 use super::parts::{self, FEATURES, FILES, KNATIVE, KOURIER, OPERATOR, POSTGRES, TIMEOUT_SECONDS};
 use super::placement::{Node, Placement, Spread};
-use super::{files, patch, postgres, Change, ClusterSpec, Plan, Result, Step, StorageSpec, APP, FILES_SECRET, NAMESPACE, PART};
+use super::{dispatcher, files, patch, postgres, Change, ClusterSpec, Plan, Result, Step, StorageSpec, APP, FILES_SECRET, NAMESPACE, PART};
 use base64::Engine;
 use rondine_s3::check::{check, IfMissing};
 use serde_json::{json, Value};
@@ -15,7 +16,7 @@ const KUBERNETES: (u32, u32) = (1, 35);
 const SERVING: &str = "knative-serving";
 const SERVICES: &str = "services.serving.knative.dev";
 /// The parts that come after the others, because they need them.
-const DATA: [&str; 2] = [POSTGRES, FILES];
+const DATA: [&str; 3] = [POSTGRES, FILES, DISPATCHER];
 const CLUSTERS: &str = "clusters.postgresql.cnpg.io";
 
 pub struct Cluster {
@@ -182,7 +183,8 @@ impl Cluster {
         let mut postgres = self.spec.postgres.describe();
         postgres.extend(self.spec.connections_per_app.map(|n| format!("{n} connections for each app")));
         let copies = self.spec.replicas.map(|n| format!("{n} of everything but PostgreSQL and the files")).into_iter().collect();
-        let mut all: Vec<(&'static str, Vec<String>, &'static [&'static str])> = vec![("postgres", postgres, &[POSTGRES]), ("replicas", copies, &[KNATIVE, KOURIER, OPERATOR, POSTGRES])];
+        let asks = self.spec.dispatcher_interval.map(|s| format!("asks every app every {s} s")).into_iter().collect();
+        let mut all: Vec<(&'static str, Vec<String>, &'static [&'static str])> = vec![("postgres", postgres, &[POSTGRES]), ("replicas", copies, &[KNATIVE, KOURIER, OPERATOR, POSTGRES, DISPATCHER]), ("dispatcher", asks, &[DISPATCHER])];
         all.retain(|(_, set, _)| !set.is_empty());
         all
     }
@@ -274,6 +276,14 @@ impl Cluster {
             let states = each(&objects, |o| self.api.state(o)).await?;
             all.push((part, objects.into_iter().zip(states).collect::<Vec<_>>()));
         }
+        if let Some(program) = &spec.dispatcher {
+            let mut objects = dispatcher::objects(spec, program, &placement, &self.secret(dispatcher::NAME).await?)?;
+            parts::own(&mut objects, DISPATCHER);
+            parts::patch_all(&mut objects, spec)?;
+            wanted.extend(objects.iter().map(Ref::of));
+            let states = each(&objects, |o| self.api.state(o)).await?;
+            all.push((DISPATCHER, objects.into_iter().zip(states).collect::<Vec<_>>()));
+        }
         let secret = if spec.storage.is_some() { self.secret(FILES_SECRET).await? } else { BTreeMap::new() };
         let mut live = None;
         let described = match &spec.storage {
@@ -350,7 +360,7 @@ impl Cluster {
         for (part, objects) in &v.parts {
             let new = objects.iter().filter(|(_, s)| matches!(s, State::New)).count();
             let differ = objects.iter().filter(|(_, s)| matches!(s, State::Differs(..))).count();
-            let version = if *part == POSTGRES || (*part == FILES && v.files.is_none()) { "" } else { parts::version(part) };
+            let version = if *part == POSTGRES || *part == DISPATCHER || (*part == FILES && v.files.is_none()) { "" } else { parts::version(part) };
             let count = match &self.spec.storage {
                 Some(StorageSpec::S3 { endpoint, .. }) if *part == FILES => endpoint.clone(),
                 _ => format!("{} objects", objects.len()),
@@ -476,6 +486,10 @@ impl Cluster {
                 None => drop(each(all, |o| api.apply(o)).await?),
             }
         }
+        if let (Some(program), Some((_, all))) = (&self.spec.dispatcher, v.parts.iter().find(|(part, _)| *part == DISPATCHER)) {
+            log("dispatcher".into());
+            dispatcher::install(api, &self.spec, program, &all.iter().map(|(o, _)| o).collect::<Vec<_>>(), log).await?;
+        }
         for r in &v.extra {
             log(format!("delete {} {r}", r.kind));
             api.delete(r).await?;
@@ -515,7 +529,7 @@ impl Cluster {
         self.unused(&all, delete_data).await?;
         let mut count: BTreeMap<&str, usize> = BTreeMap::new();
         all.iter().filter_map(part_of).for_each(|p| *count.entry(p).or_default() += 1);
-        let kind = |p: &str| [KNATIVE, KOURIER, OPERATOR, POSTGRES, FILES].into_iter().find(|k| *k == p).unwrap_or("cluster");
+        let kind = |p: &str| [KNATIVE, KOURIER, OPERATOR, POSTGRES, FILES, DISPATCHER].into_iter().find(|k| *k == p).unwrap_or("cluster");
         let steps = count.into_iter().map(|(p, n)| Step { kind: kind(p), logical: String::new(), physical: format!("{n} objects"), change: Change::Delete }).collect();
         Ok(Plan { account: self.api.address.clone(), steps, survives: String::new(), foreign: Vec::new(), costs: String::new() })
     }
@@ -616,7 +630,8 @@ impl Cluster {
         let stage = |o: &Value| match (part_of(o), o["kind"].as_str().unwrap_or_default()) {
             (_, "Namespace") => "namespaces",
             (_, "CustomResourceDefinition") => "types",
-            // uses PostgreSQL
+            // these use PostgreSQL
+            (Some(DISPATCHER), _) => DISPATCHER,
             (Some(FILES), _) => FILES,
             // the operator has to be there to end PostgreSQL
             (Some(POSTGRES), _) => POSTGRES,
@@ -624,7 +639,7 @@ impl Cluster {
             (_, "ValidatingWebhookConfiguration" | "MutatingWebhookConfiguration") => "webhooks",
             _ => "knative, kourier and cloudnative-pg",
         };
-        for what in [FILES, POSTGRES, "webhooks", "knative, kourier and cloudnative-pg", "types", "namespaces"] {
+        for what in [DISPATCHER, FILES, POSTGRES, "webhooks", "knative, kourier and cloudnative-pg", "types", "namespaces"] {
             let now: Vec<Ref> = all.iter().filter(|o| stage(o) == what).map(Ref::of).collect();
             if now.is_empty() {
                 continue;

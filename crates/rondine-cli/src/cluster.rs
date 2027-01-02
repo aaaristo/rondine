@@ -1,9 +1,10 @@
 //! `rondine cluster preview | up | down`: what the apps of a Kubernetes cluster share.
 
 use crate::cloud::{confirm, runtime};
-use crate::project;
+use crate::project::{self, Place};
+use crate::build;
 use clap::{Args, Subcommand};
-use rondine_k8s::provision::{local, Change, ClusterSpec, Plan, Target};
+use rondine_k8s::provision::{local, Change, ClusterSpec, Plan, Program, Target};
 use serde_json::Value;
 use std::process::Stdio;
 
@@ -23,7 +24,7 @@ pub enum Cmd {
         #[command(flatten)]
         which: Which,
     },
-    /// Create the cluster if it is described with `.on(..)`, and install or upgrade what the apps share: Knative with its gateway, PostgreSQL, and a storage for files if the cluster has none.
+    /// Create the cluster if it is described with `.on(..)`, and install or upgrade what the apps share: Knative with its gateway, PostgreSQL, the dispatcher that wakes them, and a storage for files if the cluster has none.
     Up {
         #[command(flatten)]
         which: Which,
@@ -48,11 +49,11 @@ pub enum Cmd {
 }
 
 /// Builds the deploy crate of the clusters and asks it for the one that is meant.
-fn described(deploy: Option<&str>, name: Option<&str>) -> Result<ClusterSpec, String> {
-    let (root, package) = project::discover_clusters(deploy)?;
+fn described(deploy: Option<&str>, name: Option<&str>) -> Result<(ClusterSpec, Place), String> {
+    let (place, package) = project::discover_clusters(deploy)?;
     let out = std::process::Command::new("cargo")
         .args(["run", "--quiet", "-p", &package, "--", "__rondine", "clusters"])
-        .current_dir(&root)
+        .current_dir(&place.root)
         .stderr(Stdio::inherit())
         .output()
         .map_err(|e| format!("cannot run cargo: {e}"))?;
@@ -68,7 +69,7 @@ fn described(deploy: Option<&str>, name: Option<&str>) -> Result<ClusterSpec, St
         return Err(format!("`{package}` has problems:\n  {}", errors.join("\n  ")));
     }
     let clusters: Vec<ClusterSpec> = serde_json::from_value(d["clusters"].clone()).map_err(|e| format!("`{package}`: {e}"))?;
-    pick(clusters, name).map_err(|e| format!("`{package}` {e}"))
+    Ok((pick(clusters, name).map_err(|e| format!("`{package}` {e}"))?, place))
 }
 
 fn pick(mut clusters: Vec<ClusterSpec>, name: Option<&str>) -> Result<ClusterSpec, String> {
@@ -121,9 +122,18 @@ pub fn run(deploy: Option<&str>, cmd: Cmd) -> Result<(), String> {
         Cmd::Preview { which } | Cmd::Up { which, .. } | Cmd::Down { which, .. } => which,
     };
     let (on_this_computer, name) = (which.local, which.name.clone());
-    let spec = if on_this_computer { local::spec() } else { described(deploy, name.as_deref())? };
-    runtime()?.block_on(async {
-        let missing = on_this_computer && !local::exists().await?;
+    let (mut spec, place) = if on_this_computer {
+        (local::spec(), project::here())
+    } else {
+        let (spec, place) = described(deploy, name.as_deref())?;
+        (spec, Some(place))
+    };
+    let runtime = runtime()?;
+    let missing = on_this_computer && !runtime.block_on(local::exists())?;
+    if matches!(cmd, Cmd::Up { .. }) || (matches!(cmd, Cmd::Preview { .. }) && !missing) {
+        spec.dispatcher = Some(Program::from_binary(&build::dispatcher(place.as_ref())?)?);
+    }
+    runtime.block_on(async {
         match cmd {
             Cmd::Preview { .. } if missing => {
                 println!("there is no local cluster yet; `rondine cluster up --local` creates one with one node");

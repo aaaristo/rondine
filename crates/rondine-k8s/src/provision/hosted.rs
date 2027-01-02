@@ -283,7 +283,13 @@ impl Hosted {
         Ok(Cluster::new(spec, api))
     }
 
+    /// What is missing in the description, before anything is ordered.
+    fn complete(&self) -> Result<()> {
+        self.spec.dispatcher.as_ref().map_or(Ok(()), |p| super::dispatcher::reference(&self.spec, p).map(drop))
+    }
+
     pub async fn plan(&self) -> Result<Plan> {
+        self.complete()?;
         let found = self.find().await?;
         let (w, offers) = self.decide(found.as_ref()).await?;
         let (bucket, holder) = self.bucket().await?;
@@ -299,7 +305,7 @@ impl Hosted {
             None => {
                 // what is in it can only be compared once all nodes are there
                 let change = if found.is_some() { Change::Update("looked at when the nodes are there".into()) } else { Change::Create };
-                let shared = step("shared parts", "", "Knative with its gateway, PostgreSQL", change);
+                let shared = step("shared parts", "", "Knative with its gateway, PostgreSQL, dispatcher", change);
                 let p = placement(&w.pools)?;
                 let place = format!("{title} {}", self.on.region);
                 (Plan { account: place, steps: vec![shared], survives: p.survives(self.spec.postgres.durability == super::Durability::Preferred), foreign: Vec::new(), costs: String::new() }, Default::default())
@@ -478,6 +484,7 @@ impl Hosted {
     }
 
     pub async fn apply(&self, foreign: bool, log: fn(String)) -> Result<Outcome> {
+        self.complete()?;
         let found = self.find().await?;
         let (w, _) = self.decide(found.as_ref()).await?;
         // before anything is ordered
