@@ -57,7 +57,8 @@ shop = { path = "examples/shop" }
 
 # core (runtime-agnostic, provider-agnostic)
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+# without `float_roundtrip`, some decimal numbers change in the last digit when they are read
+serde_json = { version = "1", features = ["float_roundtrip"] }
 serde_urlencoded = "0.7"
 http = "1"
 bytes = "1"
