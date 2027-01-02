@@ -1,0 +1,68 @@
+# The documentation website in website/, served by GitHub Pages. A pull request builds it and attaches the
+# finished site; a push to main also deploys it. Pages has to be enabled: Settings, Pages, source GitHub Actions.
+name: Website
+
+on:
+  pull_request:
+    # the website, and the files of the repository that its build reads
+    paths:
+      - website/**
+      - assets/**
+      - AGENTS.md
+      - CHANGELOG.md
+      - .github/workflows/website.yml
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+# bash with pipefail, so a failure is not hidden by a pipe
+defaults:
+  run:
+    shell: bash
+
+env:
+  ASTRO_TELEMETRY_DISABLED: "1"
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with: { node-version: 22 }
+      - run: npm ci
+        working-directory: website
+      # builds the site, then fails on broken links and on anything loaded from another server
+      - run: npm run build
+        working-directory: website
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: github.event_name == 'pull_request'
+        with:
+          name: website
+          path: website/dist
+          if-no-files-found: error
+      - uses: actions/upload-pages-artifact@184611a949513b20f61dfa428290541c8711cfdf # v5.0.1
+        if: github.event_name == 'push'
+        with: { path: website/dist }
+
+  deploy:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    concurrency:
+      group: pages
+      cancel-in-progress: false
+    permissions:
+      pages: write
+      id-token: write # Pages checks which workflow deploys
+    environment:
+      name: github-pages
+      url: ${{ steps.pages.outputs.page_url }}
+    steps:
+      - id: pages
+        uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1
