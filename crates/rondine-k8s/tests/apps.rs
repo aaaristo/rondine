@@ -618,8 +618,17 @@ async fn images_from_a_registry() {
     // the dispatcher comes from there too
     std::env::set_var("DOCKER_CONFIG", &config);
     cluster_with(Some("localhost:5001/acme")).await;
-    let image = k(&["-n", SYSTEM, "get", "pods", "-l", "app=dispatcher", "--field-selector=status.phase=Running", "-o", "jsonpath={.items[0].spec.containers[0].image}"]);
-    assert!(image.starts_with("localhost:5001/acme/dispatcher@sha256:"), "{image}");
+    // (pods of the one before count as running until they have ended)
+    let started = Instant::now();
+    loop {
+        let images = k(&["-n", SYSTEM, "get", "pods", "-l", "app=dispatcher", "--field-selector=status.phase=Running", "-o", "jsonpath={.items[*].spec.containers[0].image}"]);
+        let mut all = images.split_whitespace().peekable();
+        if all.peek().is_some() && all.all(|i| i.starts_with("localhost:5001/acme/dispatcher@sha256:")) {
+            break;
+        }
+        assert!(started.elapsed().as_secs() < 90, "{images}");
+        std::thread::sleep(Duration::from_secs(1));
+    }
     assert_eq!(app.ask("POST", "/notes/one").await.unwrap().0, 201);
     app.happened("change", &BTreeSet::from(["one".to_owned()]), 60).await;
     std::env::remove_var("DOCKER_CONFIG");
