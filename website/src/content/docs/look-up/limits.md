@@ -26,7 +26,8 @@ strictest value, and the core enforces it on every target. Your own machine has 
 | Queue delivery delay | 15 minutes | AWS SQS |
 | Upload in one request, with a presigned URL | 100 MB | Cloudflare, Free and Pro plans |
 | Upload in parts | 10,000 parts of 5 to 95 MiB, so 927 GiB; 7 days | S3, Cloudflare |
-| Presigned URL validity | 7 days | AWS S3 |
+| Presigned URL validity | 7 days; on AWS it can end earlier, with the temporary credentials of the function | AWS S3 |
+| Upload for somebody else | 100 parts, so 9500 MiB | Rondine |
 | Fan-out | 500 pieces, 32 at once; 1 MiB for each input and each answer | Cloudflare Free, AWS Lambda |
 | Outbound HTTP | 225 s timeout (10 s default), 20 MB responses | Rondine |
 

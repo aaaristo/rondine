@@ -461,6 +461,30 @@ out.write(&line).await?;                // as often as needed
 let file: BlobRef = out.finish().await?;
 ```
 
+### Let somebody else finish an upload
+
+Another app, or any program that has no access to your bucket, can write a large file into it with links only:
+
+```rust
+// the app that owns the bucket: one file of up to 2 GiB, within 6 hours
+let place = ctx.bucket::<Uploads>().upload(format!("scanned/{id}")).hand_over(2 << 30, 6.hours()).await?;
+ctx.app("scanner").post("/files").json(&NewFile { id, deliver_to: place }).await?;
+
+// the other app, in a job
+let mut out = new_file.deliver_to.writer(&job)?;
+out.write(&piece).await?;               // as often as needed
+out.finish().await?;                    // now the file exists, and the owner's `#[on_upload]` runs
+```
+
+- `hand_over` returns a `HandedUpload`: up to 100 links, as JSON up to about 250 KB. That fits into a request, a document
+  (use an [encrypted field](#encrypted-fields)) or the input of a job, but not into a queue message. Whoever has it can use it.
+- Trying again is harmless: send the same file with a new writer. If it was finished before, `finish` succeeds.
+- The key must be new: `hand_over` fails with `Conflict` if there is a file already.
+- The file has at most 9500 MiB. In a handler, `writer(&ctx)` needs an upload with `.part_size(5 << 20)`, so at most 500 MiB.
+- `place.abort(&job)` gives up. On Azure, whoever has the links can still write or replace this one file until they expire.
+- The writer checks the size, the storage doesn't. Hand an upload only to somebody who may decide what is in the file.
+- If the links come from a caller you don't trust, use `writer(&job)?.public_only()`.
+
 ## When a file arrives
 
 A handler can run for every new file in a bucket, however it got there: written by the app, through a
@@ -1435,7 +1459,8 @@ strictest value, and the core enforces it on every target. Your own machine has 
 | Queue delivery delay | 15 minutes | AWS SQS |
 | Upload in one request, with a presigned URL | 100 MB | Cloudflare, Free and Pro plans |
 | Upload in parts | 10,000 parts of 5 to 95 MiB, so 927 GiB; 7 days | S3, Cloudflare |
-| Presigned URL validity | 7 days | AWS S3 |
+| Presigned URL validity | 7 days; on AWS it can end earlier, with the temporary credentials of the function | AWS S3 |
+| Upload for somebody else | 100 parts, so 9500 MiB | Rondine |
 | Fan-out | 500 pieces, 32 at once; 1 MiB for each input and each answer | Cloudflare Free, AWS Lambda |
 | Outbound HTTP | 225 s timeout (10 s default), 20 MB responses | Rondine |
 

@@ -4,6 +4,7 @@ use crate::util::{b64, hex, now, pct, random_bytes, unb64, xml_all, xml_text};
 use async_trait::async_trait;
 use bytes::Bytes;
 use rondine::blob::{Blob, BlobInfo, BlobList, BlobRange, BlobStore, ByteRange, PresignMethod, PresignedRequest};
+use rondine::hand_over::{Finish, UploadLinks};
 use rondine::upload::{UploadAt, UploadPart};
 use rondine::{Error, Result};
 use reqwest::Method;
@@ -311,6 +312,18 @@ impl BlobStore for AzureBlobStore {
     async fn abort_upload(&self, at: UploadAt<'_>) -> Result<()> {
         self.parts(at).await?;
         self.put_block(at, ABORTED, Bytes::from_static(b"-")).await
+    }
+
+    /// One signature is good for everything about this file (see `presign_part`).
+    async fn presign_end(&self, at: UploadAt<'_>, parts: u32, expires_in: Duration) -> Result<UploadLinks> {
+        let abort = self.presign_part(at, ABORTED, expires_in).await?;
+        let (file, _) = abort.url.split_once("&comp=").ok_or_else(|| Error::internal("a link without its block"))?;
+        let mut headers = BTreeMap::from([("content-type".to_owned(), "application/xml".to_owned())]);
+        if let Some((_, ct)) = at.id.split_once(':').filter(|(_, ct)| !ct.is_empty()) {
+            headers.insert("x-ms-blob-content-type".to_owned(), ct.to_owned());
+        }
+        let complete = PresignedRequest { method: "PUT".to_owned(), url: format!("{file}&comp=blocklist"), headers, expires_at: abort.expires_at };
+        Ok(UploadLinks { complete, abort, how: Finish::Blocks { ids: (1..=parts).map(|n| block_id(at.id, n)).collect() } })
     }
 }
 

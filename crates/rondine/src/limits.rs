@@ -58,6 +58,8 @@ pub const MIN_PART_BYTES: u64 = 5 * 1024 * 1024;
 pub const MAX_PART_BYTES: u64 = 95 * 1024 * 1024;
 /// Parts in one upload (S3, Cloud Storage and R2).
 pub const MAX_PARTS: u32 = 10_000;
+/// Parts in an upload that somebody else finishes: every part is a link.
+pub const MAX_HANDED_PARTS: u32 = 100;
 /// The largest file, about 927 GiB: [`MAX_PARTS`] of [`MAX_PART_BYTES`].
 pub const MAX_UPLOAD_BYTES: u64 = MAX_PARTS as u64 * MAX_PART_BYTES;
 /// How long an upload in parts can take before the cloud deletes its parts.

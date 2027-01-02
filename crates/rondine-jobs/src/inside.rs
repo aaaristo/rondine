@@ -86,6 +86,16 @@ fn signed(r: &PresignedRequest, body: Bytes) -> Result<FetchRequest> {
     Ok(req)
 }
 
+/// A job can write an upload that an app handed over: `handed.writer(&job)`.
+impl rondine::hand_over::Sends for Job {
+    fn send(&self, req: FetchRequest) -> rondine::BoxFuture<'_, Result<FetchResponse>> {
+        Box::pin(self.fetch(req))
+    }
+    fn wait(&self, d: Duration) -> rondine::BoxFuture<'_, ()> {
+        Box::pin(self.sleep(d))
+    }
+}
+
 /// Sends a request to storage, again if that may help. Gives up after about a minute.
 async fn send(host: &dyn JobHost, req: FetchRequest) -> Result<FetchResponse> {
     let mark = host.env(MARK_VAR);

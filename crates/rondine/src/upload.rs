@@ -29,6 +29,9 @@
 //! let file: BlobRef = out.finish().await?;
 //! ```
 //!
+//! Somebody who has no access to the bucket can finish an upload with [`StartUpload::hand_over`], see
+//! [`crate::hand_over`].
+//!
 //! An upload that nobody completes or aborts is deleted by the cloud after [`UPLOAD_TTL`]. Until then its
 //! parts cost storage, although no list shows them. One key should have one upload at a time: on Azure,
 //! completing one, or a `put` of the same key, discards the parts of the others.
@@ -43,7 +46,7 @@ use std::marker::PhantomData;
 use std::sync::Arc;
 use std::time::Duration;
 
-const MIB: u64 = 1024 * 1024;
+pub(crate) const MIB: u64 = 1024 * 1024;
 /// The size of a part when the app doesn't choose one, unless a larger file needs larger parts.
 const DEFAULT_PART_BYTES: u64 = 16 * MIB;
 
@@ -91,7 +94,7 @@ fn count(size: u64, part_size: u64) -> u64 {
     size.div_ceil(part_size)
 }
 
-fn check_part_size(part_size: u64) -> Result<()> {
+pub(crate) fn check_part_size(part_size: u64) -> Result<()> {
     if part_size < MIN_PART_BYTES {
         return Err(Error::invalid(format!("a part has at least {} MiB (only the last one may be smaller)", MIN_PART_BYTES / MIB)));
     }
@@ -169,11 +172,11 @@ impl<B: Bucket> BucketHandle<B> {
 
 /// Builder returned by [`BucketHandle::upload`].
 pub struct StartUpload<B> {
-    store: Arc<dyn BlobStore>,
-    key: String,
+    pub(crate) store: Arc<dyn BlobStore>,
+    pub(crate) key: String,
     content_type: Option<String>,
-    part_size: Option<u64>,
-    size: Option<u64>,
+    pub(crate) part_size: Option<u64>,
+    pub(crate) size: Option<u64>,
     _b: PhantomData<fn() -> B>,
 }
 
@@ -224,7 +227,7 @@ impl<B: Bucket> Upload<B> {
         self.at.size.map(|s| count(s, self.at.part_size) as u32)
     }
 
-    fn at(&self) -> UploadAt<'_> {
+    pub(crate) fn at(&self) -> UploadAt<'_> {
         UploadAt { bucket: B::NAME, key: &self.at.key, id: &self.at.id }
     }
 

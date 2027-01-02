@@ -1,4 +1,5 @@
 use crate::bindings::Bindings;
+use crate::signer::Signer;
 use async_trait::async_trait;
 use aws_sdk_s3::config::http::HttpResponse;
 use aws_sdk_s3::config::{RequestChecksumCalculation, ResponseChecksumValidation};
@@ -8,10 +9,11 @@ use aws_sdk_s3::primitives::ByteStream;
 use aws_sdk_s3::Client;
 use bytes::Bytes;
 use rondine::blob::{Blob, BlobInfo, BlobList, BlobRange, BlobStore, ByteRange, PresignMethod, PresignedRequest};
+use rondine::hand_over::{Finish, UploadLinks};
 use rondine::upload::{UploadAt, UploadPart};
 use rondine::{Error, Result};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 fn s3_err<E: std::fmt::Debug>(e: SdkError<E>) -> Error {
     match &e {
@@ -42,6 +44,8 @@ pub struct S3BlobStore {
     /// refuses to mix. S3 computes one of the whole file itself.
     plain: Client,
     bindings: Arc<Bindings>,
+    /// For links that the SDK can't make.
+    signer: Option<Arc<Signer>>,
 }
 
 fn upload_err<E: ProvideErrorMetadata + std::fmt::Debug>(at: UploadAt<'_>, e: SdkError<E, HttpResponse>) -> Error {
@@ -65,7 +69,12 @@ fn presigned(req: &aws_sdk_s3::presigning::PresignedRequest, expires_in: Duratio
 impl S3BlobStore {
     pub fn new(client: Client, bindings: Arc<Bindings>) -> Self {
         let config = client.config().to_builder().request_checksum_calculation(RequestChecksumCalculation::WhenRequired).build();
-        S3BlobStore { plain: Client::from_conf(config), client, bindings }
+        S3BlobStore { plain: Client::from_conf(config), client, bindings, signer: None }
+    }
+
+    pub(crate) fn with_signer(mut self, signer: Arc<Signer>) -> Self {
+        self.signer = Some(signer);
+        self
     }
 }
 
@@ -228,6 +237,20 @@ impl BlobStore for S3BlobStore {
     async fn abort_upload(&self, at: UploadAt<'_>) -> Result<()> {
         self.client.abort_multipart_upload().bucket(self.bindings.bucket(at.bucket)?).key(at.key).upload_id(at.id).send().await.map_err(|e| upload_err(at, e))?;
         Ok(())
+    }
+
+    async fn presign_end(&self, at: UploadAt<'_>, _: u32, expires_in: Duration) -> Result<UploadLinks> {
+        let signer = self.signer.as_ref().ok_or_else(|| Error::internal("no credentials to sign links"))?;
+        // the SDK knows the address of the file
+        let part = self.presign_part(at, 1, expires_in).await?;
+        let file = part.url.split('?').next().unwrap_or_default();
+        let upload = [("uploadId", at.id)];
+        let link = async |method: &str, query: &[(&str, &str)]| {
+            let url = signer.presign("s3", method, file, query, expires_in, SystemTime::now()).await?;
+            Ok::<_, Error>(PresignedRequest { method: method.to_owned(), url, headers: Default::default(), expires_at: part.expires_at })
+        };
+        let how = Finish::Etags { check: link("HEAD", &[]).await? };
+        Ok(UploadLinks { complete: link("POST", &upload).await?, abort: link("DELETE", &upload).await?, how })
     }
 }
 

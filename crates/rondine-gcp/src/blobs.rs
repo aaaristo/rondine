@@ -4,6 +4,7 @@ use crate::sign::{signed_url, Signer};
 use async_trait::async_trait;
 use bytes::Bytes;
 use rondine::blob::{Blob, BlobInfo, BlobList, BlobStore, ByteRange, PresignMethod, PresignedRequest};
+use rondine::hand_over::{Finish, UploadLinks};
 use rondine::upload::{UploadAt, UploadPart};
 use rondine::{BlobRange, Error, Result};
 use reqwest::Method;
@@ -266,6 +267,17 @@ impl BlobStore for GcsBlobs {
     async fn abort_upload(&self, at: UploadAt<'_>) -> Result<()> {
         self.xml(Method::DELETE, at.bucket, at.key, &format!("uploadId={}", enc(at.id)), None, Bytes::new()).await.map_err(|e| upload_err(at, e))?;
         Ok(())
+    }
+
+    async fn presign_end(&self, at: UploadAt<'_>, _: u32, expires_in: Duration) -> Result<UploadLinks> {
+        let (now, base, bucket) = (crate::docs::now(), &self.bindings.endpoints.storage_public, self.bindings.bucket(at.bucket)?);
+        let upload = [("uploadId", at.id.to_owned())];
+        let link = async |method: &str, query: &[(&str, String)]| {
+            let url = signed_url(self.signer.as_ref(), base, method, bucket, at.key, query, now, expires_in).await?;
+            Ok::<_, Error>(PresignedRequest { method: method.to_owned(), url, headers: Default::default(), expires_at: now + expires_in })
+        };
+        let how = Finish::Etags { check: link("HEAD", &[]).await? };
+        Ok(UploadLinks { complete: link("POST", &upload).await?, abort: link("DELETE", &upload).await?, how })
     }
 }
 

@@ -227,6 +227,7 @@ checks![
     docs_get_many,
     blobs_range,
     blobs_upload,
+    blobs_hand_over,
     blobs_writer,
     blobs_on_upload,
     fetch_outbound,

@@ -489,7 +489,9 @@ registered with `.on_upload(shrink)`, runs for every new file in a bucket, howev
 optional, and the prefixes of two handlers must not overlap. Large files are uploaded in parts:
 `ctx.bucket::<Videos>().upload(key).size(n).start().await?`, then `presign_part(n, 1.hours())` for the client and
 `complete()`; keep `upload.reference()` in a document and go on with `resume_upload(&reference)`. A handler
-writes a large file with `ctx.bucket::<Exports>().writer(key)`, `write(..)` and `finish()`.
+writes a large file with `ctx.bucket::<Exports>().writer(key)`, `write(..)` and `finish()`. Somebody without
+access to the bucket finishes an upload with links: `upload(key).hand_over(max_bytes, 6.hours())` gives a serializable
+`HandedUpload`, and the other side uses `handed.writer(&job)?` (or `&ctx`, with `.part_size(5 << 20)`), `write(..)` and `finish()`.
 
 **Configuration:** `.var("NAME")`, `.var_or("NAME", "default")` and `.secret("NAME")` on `App`; read
 them with `ctx.var("NAME")` and `ctx.secret("NAME").await?`. Every environment in the deploy crate

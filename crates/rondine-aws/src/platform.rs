@@ -45,7 +45,7 @@ impl AwsPlatform {
         AwsPlatform {
             jobs: crate::jobs::FargateJobs::from_env(&signer).map(Arc::new),
             docs: Arc::new(DynamoDocStore::new(aws_sdk_dynamodb::Client::new(sdk), bindings.clone())),
-            blobs: Arc::new(S3BlobStore::new(aws_sdk_s3::Client::from_conf(s3), bindings.clone())),
+            blobs: Arc::new(S3BlobStore::new(aws_sdk_s3::Client::from_conf(s3), bindings.clone()).with_signer(signer.clone())),
             queues: Arc::new(SqsQueue::new(aws_sdk_sqs::Client::new(sdk), bindings.clone())),
             secrets: aws_sdk_secretsmanager::Client::new(sdk),
             lambda: aws_sdk_lambda::Client::from_conf(
