@@ -4,6 +4,7 @@ use super::api::{each, Api, Ref};
 use super::parts::{self, FEATURES, KNATIVE, KOURIER, OPERATOR, POSTGRES, TIMEOUT_SECONDS};
 use super::placement::{Node, Placement, Spread};
 use super::{diff, postgres, Change, ClusterSpec, Plan, Result, Step, APP, NAMESPACE, PART};
+use base64::Engine;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
@@ -153,15 +154,19 @@ fn keeps_what_it_had(p: &Placement, saved: &BTreeMap<String, String>) -> Result<
 
 impl Cluster {
     pub async fn connect(spec: ClusterSpec) -> Result<Cluster> {
-        let api = Api::connect(&spec.context).await?;
+        let api = Api::connect(spec.context.as_deref().ok_or("the cluster has no context")?).await?;
         Ok(Cluster { spec, api })
+    }
+
+    pub(super) fn new(spec: ClusterSpec, api: Api) -> Cluster {
+        Cluster { spec, api }
     }
 
     async fn saved(&self) -> Result<BTreeMap<String, String>> {
         let found = self.api.get(&Ref::new("v1", "ConfigMap", Some(NAMESPACE), "cluster")).await?;
         let saved: BTreeMap<String, String> = found.and_then(|v| serde_json::from_value(v["data"].clone()).ok()).unwrap_or_default();
         match saved.get("name") {
-            Some(n) if *n != self.spec.name => Err(format!("context `{}` leads to the cluster `{n}`, not to `{}`", self.spec.context, self.spec.name)),
+            Some(n) if *n != self.spec.name => Err(format!("`{}` leads to the cluster `{n}`, not to `{}`", self.spec.context.as_deref().unwrap_or(&self.api.address), self.spec.name)),
             _ => Ok(saved),
         }
     }
@@ -229,6 +234,8 @@ impl Cluster {
         }
 
         let mut wanted = vec![Ref::of(&parts::namespace()), Ref::of(&parts::settings(spec, &placement, &versions))];
+        // comes from the provider, and not from a manifest
+        wanted.extend(spec.on.as_ref().map(|_| Ref::new("v1", "Secret", Some(NAMESPACE), super::STORAGE)));
         let mut all = Vec::new();
         for part in ours {
             let objects = parts::objects(part, spec, &placement)?;
@@ -332,6 +339,7 @@ impl Cluster {
             steps,
             survives: format!("{} node{}, {zones}. {}", v.nodes.len(), if v.nodes.len() == 1 { "" } else { "s" }, v.placement.survives()),
             foreign: v.foreign.into_iter().map(|f| f.text).collect(),
+            costs: String::new(),
         })
     }
 
@@ -466,7 +474,7 @@ impl Cluster {
         all.iter().filter_map(part_of).for_each(|p| *count.entry(p).or_default() += 1);
         let kind = |p: &str| [KNATIVE, KOURIER, OPERATOR, POSTGRES].into_iter().find(|k| *k == p).unwrap_or("cluster");
         let steps = count.into_iter().map(|(p, n)| Step { kind: kind(p), logical: String::new(), physical: format!("{n} objects"), change: Change::Delete }).collect();
-        Ok(Plan { account: self.api.address.clone(), steps, survives: String::new(), foreign: Vec::new() })
+        Ok(Plan { account: self.api.address.clone(), steps, survives: String::new(), foreign: Vec::new(), costs: String::new() })
     }
 
     /// Refuses while anybody uses what would go.
@@ -489,6 +497,57 @@ impl Cluster {
             return Err(format!("PostgreSQL still has the databases {}", names(data)));
         }
         Ok(())
+    }
+
+    /// Nodes that take pods now, with their zones.
+    pub(super) async fn ready_nodes(&self) -> Result<Vec<Node>> {
+        let ready = |n: &Value| n["spec"]["unschedulable"] != true && n["status"]["conditions"].as_array().into_iter().flatten().any(|c| c["type"] == "Ready" && c["status"] == "True");
+        let all: Vec<Value> = self.api.list("v1", "Node", None, "").await?.into_iter().filter(ready).collect();
+        Ok(usable(&all))
+    }
+
+    /// What the provider made for somebody else than Rondine: load balancers and disks.
+    pub(super) async fn costly_of_others(&self) -> Result<Vec<String>> {
+        let services = self.api.list("v1", "Service", None, "").await?;
+        let balancers = services.iter().filter(|s| s["spec"]["type"] == "LoadBalancer" && part_of(s).is_none()).map(|s| format!("the load balancer of the service {}", Ref::of(s)));
+        let disks = self.api.list("v1", "PersistentVolume", None, "").await?;
+        let disks = disks.iter().filter(|v| !is_our_disk(v)).map(|v| {
+            let c = &v["spec"]["claimRef"];
+            format!("the disk {} of {}/{}", Ref::of(v), c["namespace"].as_str().unwrap_or("nobody"), c["name"].as_str().unwrap_or_default())
+        });
+        Ok(balancers.chain(disks).collect())
+    }
+
+    /// Lets the disks go with PostgreSQL, also if their storage class would keep them.
+    pub(super) async fn release_disks(&self) -> Result<()> {
+        for v in self.api.list("v1", "PersistentVolume", None, "").await?.iter().filter(|v| is_our_disk(v) && v["spec"]["persistentVolumeReclaimPolicy"] != "Delete") {
+            self.api.patch(&Ref::of(v), &json!({ "spec": { "persistentVolumeReclaimPolicy": "Delete" } })).await?;
+        }
+        Ok(())
+    }
+
+    /// Waits until the provider has taken back every load balancer and disk: without the cluster, nothing would.
+    pub(super) async fn costs_nothing(&self, log: fn(String)) -> Result<()> {
+        self.api
+            .wait("the provider to delete disks and load balancers", 900, log, || async {
+                let disks = self.api.list("v1", "PersistentVolume", None, "").await?;
+                let services = self.api.list("v1", "Service", None, "").await?;
+                let left = disks.iter().chain(services.iter().filter(|s| s["spec"]["type"] == "LoadBalancer")).next().map(|o| format!("{} is still there", Ref::of(o)));
+                Ok(left)
+            })
+            .await
+    }
+
+    pub(super) async fn secret(&self, name: &str) -> Result<BTreeMap<String, String>> {
+        let found = self.api.get(&Ref::new("v1", "Secret", Some(NAMESPACE), name)).await?.unwrap_or_default();
+        // written as text, and read as base64
+        let text = |v: &Value| v.as_str().and_then(|s| base64::engine::general_purpose::STANDARD.decode(s).ok()).and_then(|b| String::from_utf8(b).ok());
+        Ok(found["data"].as_object().into_iter().flatten().filter_map(|(k, v)| Some((k.clone(), text(v)?))).collect())
+    }
+
+    pub(super) async fn set_secret(&self, name: &str, data: &Value) -> Result<()> {
+        let object = json!({ "apiVersion": "v1", "kind": "Secret", "metadata": { "name": name, "namespace": NAMESPACE, "labels": { PART: "cluster" } }, "stringData": data });
+        self.api.apply(&object).await
     }
 
     /// Objects of the types that Rondine installed, but that it didn't create.
@@ -543,6 +602,10 @@ impl Cluster {
         }
         Ok(())
     }
+}
+
+fn is_our_disk(volume: &Value) -> bool {
+    volume["spec"]["claimRef"]["namespace"] == NAMESPACE
 }
 
 /// The first of the fields that change.

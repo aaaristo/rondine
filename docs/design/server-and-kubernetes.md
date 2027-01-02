@@ -572,7 +572,7 @@ provider offers **managed Kubernetes** and runs the control plane itself:
 
 ```rust
 k8s::cluster("own").on(infomaniak("dc4-a")).zones(["az-1", "az-2", "az-3"])
-k8s::cluster("own").on(digitalocean("fra1"))
+k8s::cluster("own").on(digitalocean("fra1").machine("s-4vcpu-8gb").nodes(3..=10))
 k8s::cluster("own").context("our-data-center")       // bring your own: Rondine only installs into it
 ```
 
@@ -585,8 +585,20 @@ running a control plane on bare machines is out of scope.
 
 - **It costs money from the first hour.** `preview` shows the price per month, or says that it doesn't know it. `cluster up` asks before it
   creates anything.
-- **Sizes and numbers of nodes have defaults,** which can be changed.
-- **`cluster down` refuses** while there are apps or data.
+- **Sizes and numbers of nodes have defaults:** 2 CPUs and 4 GB, and 3 to 6 nodes in all. `.machine(..)` and `.nodes(..)` change them, the second
+  for each zone. The provider adds and removes nodes between the two numbers.
+- **The control plane is highly available** unless `.single_control_plane()` says otherwise. Without a spare, no app starts and Postgres can't fail
+  over while it is down. On DigitalOcean the spare costs $40 a month.
+- **What a provider can't change, Rondine refuses to change:** the size of the machines, the region, and an older version of Kubernetes. The way
+  there is a second cluster. An upgrade of Kubernetes goes up by one minor version at a time. Without `.kubernetes(..)` a cluster keeps its version, and the provider
+  installs patches.
+- **A zone goes last and comes first.** `up` adds the nodes of a new zone before it moves the shared parts, and deletes those of an old zone after.
+- **Names.** The cluster is `rondine-<name>`, its nodes `rondine` or `rondine-<zone>`. That is how an interrupted `up` or `down` goes on, and two
+  clusters with the same name are an error. Groups of nodes with other names belong to somebody else, and stay until the cluster goes.
+- **An order that got no answer isn't sent again,** because it might create a second cluster. The next `up` finds the first one.
+- **The API token** comes from `DIGITALOCEAN_TOKEN` or `INFOMANIAK_TOKEN`, and is never saved.
+- **`cluster down` refuses** while there are apps or data, or load balancers and disks that Rondine didn't order. It waits until the provider has
+  taken back its own before it deletes the cluster: afterwards, nothing would.
 - **If there is no cluster yet,** `rondine up` names the command that is missing, so that an agent can go on by itself.
 - **`preview` says what the cluster survives.** With a provider without zones, `.zones(..)` is an error, and the sentence is "Survives the loss
   of one node, not of the data centre". It then suggests keeping backups in another one.
@@ -609,24 +621,31 @@ If Rondine creates the cluster, it sets up the files too. Without `.storage(..)`
 Postgres's backups are then still there when the cluster is lost. `.storage(s3(..))` chooses another one, and `in_cluster()` is only
 for places that have none. Deleting a cluster never deletes buckets, unless asked to with `--delete-data`.
 
+`cluster up` creates the bucket for Postgres's backups, `rondine-<name>-<hash>-<region>`, and a key for it, which only the cluster has. The hash is
+needed because all customers share the names of buckets. The bucket is found again by what holds its key, whose name is the bucket's: a key at
+DigitalOcean, a user at Infomaniak. `down` takes the key away and keeps the bucket. The backups themselves come with
+[the restore](#restore), and the buckets of the apps with their `up`.
+
 Read in the documentation on 2027-01-01, not tried:
 
 | | Infomaniak | DigitalOcean |
 |---|---|---|
-| Keys by API | Yes, [EC2 credentials](https://docs.infomaniak.cloud/object_storage/s3/) of OpenStack | Yes, [`/v2/spaces/keys`](https://github.com/digitalocean/openapi/blob/main/specification/resources/spaces/key_create.yml) |
-| A key for only one bucket | To check. The credentials belong to a user of a project | Yes, `read` or `readwrite` per bucket |
+| Keys by API | Yes, [EC2 credentials](https://docs.infomaniak.cloud/object_storage/s3/) of OpenStack, which [Infomaniak's own API](https://developer.infomaniak.com/docs/api) creates too | Yes, [`/v2/spaces/keys`](https://github.com/digitalocean/openapi/blob/main/specification/resources/spaces/key_create.yml) |
+| A key for only one bucket | No. All users of a project are the same to the storage, so a bucket policy can't tell them apart | Yes, `read` or `readwrite` per bucket |
+| Changing what a key may do | – | No, only its name. Rondine makes a new key and deletes the old one |
 | Presigned links, uploads in parts, versioning | [Yes](https://docs.infomaniak.cloud/s3aas/features/) | [Yes](https://docs.digitalocean.com/products/spaces/reference/s3-compatibility/) |
 | CORS, deleting unfinished uploads | Yes | Yes |
 | Events for new files | No, "not configured" | None found |
 
 - **No events on either,** so `#[on_upload]` [polls](#file-storage) there.
-- **One app must not read another one's files.** Where a key can't be limited to buckets, Rondine needs a bucket policy, or a project and user
-  per app. To settle before the adapter for Infomaniak is built.
+- **One app must not read another one's files.** At Infomaniak a key can't be limited to buckets, neither by itself nor by a policy. So each app gets
+  a project of its own there, which the API can create. Until then `preview` says what the key for the backups reaches: every bucket of
+  the cluster's project.
 - **Infomaniak has two generations.** The one on Swift (`s3.pub1`) is being replaced; use the one on Ceph, with an address per region such as
   `s3.gva2.infomaniak.cloud`.
-- **A second sign-in:** Infomaniak's clusters are managed with a token of its own API, its S3 keys with OpenStack's. To check whether the first can
-  create the second, so that `rondine login` asks only once.
-- **Backups go to another region** if the provider has one, such as `gva1` for a cluster in `gva2`.
+- **One sign-in is enough.** This design first assumed a second one at Infomaniak, for OpenStack. Its own API also creates the users and S3 keys of a
+  project.
+- **Backups go to another region** if the provider has one, such as `gva1` for a cluster in `gva2`. `.backups_in(..)` chooses it.
 
 #### The providers
 
@@ -635,18 +654,22 @@ documentation of all ten; no API was called. All of them create, find, change an
 
 | | Nodes in several zones | To note |
 |---|---|---|
-| Infomaniak | Yes, one zone per node group | No labels for clusters |
+| Infomaniak | Yes, one zone per node group | No labels for clusters. The API has prices, but its documentation doesn't say in which form |
 | Scaleway | Yes, one zone per node group | Can delete disks and load balancers with the cluster |
 | STACKIT | Yes, a list per node group | |
 | OVH | Yes, one zone per node group | Only with the `standard` plan, in some regions, and with a private network and gateway |
 | IONOS | To check whether its zones are separate buildings | Needs a data centre first. Cores and memory instead of a machine size |
-| DigitalOcean | No: [all nodes are in one data centre](https://docs.digitalocean.com/products/kubernetes/details/limits/) | The kubeconfig expires after 7 days by default. Can delete disks and load balancers too |
+| DigitalOcean | No: [all nodes are in one data centre](https://docs.digitalocean.com/products/kubernetes/details/limits/) | The kubeconfig expires after 7 days by default, so Rondine asks for 4 hours. Can delete disks and load balancers too, if asked to |
 | Exoscale | No, one zone per cluster | |
 | Akamai, Vultr, UpCloud | No field for it found | On Vultr, a highly available control plane is an option |
 
 **Infomaniak and DigitalOcean come first,** because they are opposites: one has zones, the other doesn't. If the same tasks fit both,
 they should fit most others, which can come as extensions. AWS, Azure and Google Cloud aren't a goal, since Rondine runs
 there without a cluster.
+
+**Not known until it is tried on real accounts:** whether nodes at Infomaniak have the label `topology.kubernetes.io/zone` with the same names as in the
+API (`up` stops if not), what Infomaniak does with disks and load balancers when a cluster goes, and how soon a new key works. The fake APIs of the
+tests are made from the documentation, and are only as right as that.
 
 OpenTofu knows all these providers, but it keeps a state file, which Rondine avoids.
 
@@ -670,12 +693,12 @@ The last test of the first version runs in a cluster that can't reach the intern
 
 ## Infomaniak
 
-None of this is confirmed by Infomaniak. It comes from excerpts of third-party pages, which should be read in full
+Only what links to Infomaniak's own documentation comes from there. The rest is from excerpts of third-party pages, which should be read in full
 or replaced by an answer from support.
 
 | Question | What was found |
 |---|---|
-| Does managed Kubernetes offer several AZs? | A [public configuration](https://github.com/brawer/production/pull/20) names `az-1` to `az-3` in `dc4-a` |
+| Does managed Kubernetes offer several AZs? | Yes, [its API](https://developer.infomaniak.com/docs/api) lists them for each region. A [public configuration](https://github.com/brawer/production/pull/20) names `az-1` to `az-3` in `dc4-a` |
 | Are the AZs separate sites? | [One review](https://c9group.dev/en/articles/infomaniak-european-cloud-review) suggests they may share a data centre |
 | Do the control plane and load balancer survive losing an AZ? | Unknown |
 | Can a volume move between AZs? | Unknown. The design works if it can't |

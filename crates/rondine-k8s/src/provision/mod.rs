@@ -6,19 +6,27 @@
 mod api;
 mod cluster;
 mod diff;
+mod hosted;
 pub mod local;
 mod parts;
 mod placement;
 mod postgres;
+mod provider;
+mod target;
 
 pub use cluster::{Cluster, Outcome};
+pub use hosted::Hosted;
 pub use placement::{Node, Placement, Spread};
+pub use provider::Endpoints;
+pub use target::Target;
 
 use serde::{Deserialize, Serialize};
 use std::fmt;
 
 /// Where Rondine keeps what belongs to no single app.
 pub const NAMESPACE: &str = "rondine-system";
+/// The secret with the address and the key of the storage that a new cluster gets for its backups.
+pub const STORAGE: &str = "storage";
 /// The label of everything that Rondine installed. Its value says for what.
 pub const PART: &str = "rondine/part";
 /// The label of an app's namespace. While there is one, the cluster can't be taken down.
@@ -31,8 +39,10 @@ pub const PUBLIC: &str = "rondine/public";
 #[serde(default)]
 pub struct ClusterSpec {
     pub name: String,
-    /// The context of the kubeconfig.
-    pub context: String,
+    /// The context of the kubeconfig, for a cluster that somebody else created.
+    pub context: Option<String>,
+    /// Where Rondine creates the cluster.
+    pub on: Option<On>,
     pub region: Option<String>,
     /// `None`: those that the nodes have.
     pub zones: Option<Vec<String>>,
@@ -41,6 +51,24 @@ pub struct ClusterSpec {
     /// A cluster on this computer: a port of its node instead of a load balancer.
     #[serde(skip)]
     pub local: bool,
+}
+
+/// A cluster at a provider of managed Kubernetes.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct On {
+    /// `digitalocean` or `infomaniak`.
+    pub provider: String,
+    pub region: String,
+    /// The project, where the provider has them and the token leads to more than one.
+    pub project: Option<String>,
+    pub machine: Option<String>,
+    /// The fewest and the most nodes, in each zone.
+    pub nodes: Option<(u32, u32)>,
+    /// Such as `1.36`.
+    pub kubernetes: Option<String>,
+    pub single_control_plane: bool,
+    pub backups_in: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -91,6 +119,8 @@ pub struct Plan {
     pub survives: String,
     /// Changes to a Knative that Rondine didn't install. They hold for everybody who uses it.
     pub foreign: Vec<String>,
+    /// What a cluster that Rondine creates costs, in words.
+    pub costs: String,
 }
 
 impl Plan {

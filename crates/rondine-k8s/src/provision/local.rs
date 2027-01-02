@@ -13,7 +13,7 @@ pub const PORT: u16 = 8080;
 pub const DOMAIN: &str = "localhost";
 
 pub fn spec() -> ClusterSpec {
-    ClusterSpec { name: NAME.into(), context: format!("kind-{NAME}"), region: Some("local".into()), domain: Some(DOMAIN.into()), local: true, ..Default::default() }
+    ClusterSpec { name: NAME.into(), context: Some(format!("kind-{NAME}")), region: Some("local".into()), domain: Some(DOMAIN.into()), local: true, ..Default::default() }
 }
 
 async fn kind(args: &[&str], input: &str) -> Result<String> {

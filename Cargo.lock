@@ -4391,16 +4391,26 @@ dependencies = [
 name = "rondine-k8s"
 version = "0.0.18"
 dependencies = [
+ "async-trait",
+ "base64 0.22.1",
+ "bytes",
  "futures",
+ "getrandom 0.2.17",
  "http",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
  "k8s-openapi",
  "kube",
+ "reqwest 0.12.28",
  "rondine-k8s",
  "rondine-postgres",
+ "rondine-s3",
  "rustls",
  "serde",
  "serde-saphyr",
  "serde_json",
+ "sha2 0.10.9",
  "tokio",
 ]
 
