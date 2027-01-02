@@ -160,6 +160,29 @@ async fn seaweedfs_can_do_everything() {
     can_do(s, &[]).await;
 }
 
+/// The one that `rondine cluster up` installs, through the gateway: `RONDINE_TEST_FILES` is its address, and
+/// `RONDINE_TEST_FILES_KEY` is `<access key>:<secret key>`.
+fn in_cluster() -> Option<Storage> {
+    let s = storage("RONDINE_TEST_FILES")?;
+    let key = std::env::var("RONDINE_TEST_FILES_KEY").expect("RONDINE_TEST_FILES_KEY");
+    let (access, secret) = key.split_once(':').expect("<access key>:<secret key>");
+    Some(Storage::new(s.endpoint, s.region, access, secret))
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a cluster made by `rondine cluster up`"]
+async fn in_cluster_conformance() {
+    let Some(s) = in_cluster() else { return };
+    conformance(s).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a cluster made by `rondine cluster up`"]
+async fn in_cluster_can_do_everything() {
+    let Some(s) = in_cluster() else { return };
+    can_do(s, &[]).await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn rustfs_conformance() {
     let Some(s) = storage("RONDINE_TEST_RUSTFS") else { return };

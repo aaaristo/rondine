@@ -896,8 +896,10 @@ async fn looking_for_work_is_cheap() {
         .unwrap();
     let stats = "SELECT seq_tup_read, idx_scan, idx_tup_fetch FROM pg_stat_user_tables WHERE relname = 'messages'";
     let before = client.query_one(stats, &[]).await.unwrap();
-    // the server adds to its statistics once per second
+    // the server adds to its statistics once per second, or later if it is busy
+    let looks = std::sync::atomic::AtomicI64::new(0);
     until("the statistics", async || {
+        looks.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         assert!(!p.worker.run_one(Kind::Message, &Stop::never()).await.unwrap());
         client.query_one(stats, &[]).await.unwrap().get::<_, i64>(1) > before.get::<_, i64>(1) + 4
     })
@@ -905,6 +907,7 @@ async fn looking_for_work_is_cheap() {
     let after = client.query_one(stats, &[]).await.unwrap();
     for column in [0, 2] {
         let read = after.get::<_, i64>(column) - before.get::<_, i64>(column);
-        assert!(read < 100, "{read} rows were read to find nothing");
+        let looks = looks.load(std::sync::atomic::Ordering::SeqCst);
+        assert!(read < 10 * looks, "{read} rows were read to find nothing {looks} times");
     }
 }

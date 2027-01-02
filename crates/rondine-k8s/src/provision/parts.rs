@@ -9,6 +9,10 @@ pub(super) const KNATIVE: &str = "knative";
 pub(super) const KOURIER: &str = "kourier";
 pub(super) const OPERATOR: &str = "cloudnative-pg";
 pub(super) const POSTGRES: &str = "postgres";
+/// Also the name of the storage for files, and of its address below the domain.
+pub(super) const FILES: &str = "files";
+/// The gateway that Rondine installs, as Knative calls it.
+pub(super) const GATEWAY: &str = "kourier.ingress.networking.knative.dev";
 
 const KNATIVE_CRDS: &str = include_str!("../../manifests/knative-crds.yaml");
 const KNATIVE_CORE: &str = include_str!("../../manifests/knative.yaml");
@@ -32,6 +36,7 @@ pub(super) fn version(part: &str) -> &'static str {
     let (text, before) = match part {
         KNATIVE => (KNATIVE_CORE, "app.kubernetes.io/version: \""),
         KOURIER => (KOURIER_ALL, "app.kubernetes.io/version: \""),
+        FILES => (super::files::IMAGE, ":"),
         _ => (OPERATOR_ALL, "image: ghcr.io/cloudnative-pg/cloudnative-pg:"),
     };
     text.split_once(before).and_then(|(_, rest)| rest.split(['"', '\n']).next()).unwrap_or_default()
@@ -69,11 +74,14 @@ pub(super) fn objects(part: &'static str, spec: &ClusterSpec, p: &Placement) -> 
         adapt(&mut all, spec, p);
         all.extend(budgets(&all, p));
     }
-    for o in &mut all {
-        o["metadata"]["labels"][PART] = json!(part);
-    }
+    own(&mut all, part);
     all.sort_by_key(rank);
     Ok(all)
+}
+
+/// Marks objects as installed by Rondine.
+pub(super) fn own(all: &mut [Value], part: &str) {
+    all.iter_mut().for_each(|o| o["metadata"]["labels"][PART] = json!(part));
 }
 
 fn name(o: &Value) -> &str {
@@ -104,7 +112,7 @@ fn adapt(all: &mut [Value], spec: &ClusterSpec, p: &Placement) {
             }
             ("ConfigMap", "config-defaults") => o["data"]["max-revision-timeout-seconds"] = json!(TIMEOUT_SECONDS.to_string()),
             ("ConfigMap", "config-features") => FEATURES.iter().for_each(|f| o["data"][*f] = json!("enabled")),
-            ("ConfigMap", "config-network") => o["data"]["ingress-class"] = json!("kourier.ingress.networking.knative.dev"),
+            ("ConfigMap", "config-network") => o["data"]["ingress-class"] = json!(GATEWAY),
             ("ConfigMap", "config-domain") => {
                 if let Some(d) = &spec.domain {
                     o["data"][d] = json!(domain_selector());
@@ -133,7 +141,7 @@ pub(super) fn domain_selector() -> String {
 }
 
 /// Puts the copies into different zones or on different nodes, and replaces them soon when a node is gone.
-fn spread(pod: &mut Value, selector: &Value, p: &Placement) {
+pub(super) fn spread(pod: &mut Value, selector: &Value, p: &Placement) {
     if p.spread != Spread::None {
         pod["topologySpreadConstraints"] = json!([{
             "maxSkew": 1,
@@ -170,7 +178,7 @@ fn budgets(all: &[Value], p: &Placement) -> Vec<Value> {
     all.iter().filter(|_| p.spread != Spread::None).filter(bare).map(|o| budget(&format!("{}-pdb", name(o)), o["metadata"]["namespace"].as_str().unwrap_or_default(), &o["spec"]["selector"])).collect()
 }
 
-fn budget(name: &str, namespace: &str, selector: &Value) -> Value {
+pub(super) fn budget(name: &str, namespace: &str, selector: &Value) -> Value {
     json!({
         "apiVersion": "policy/v1", "kind": "PodDisruptionBudget", "metadata": { "name": name, "namespace": namespace },
         "spec": { "selector": selector, "maxUnavailable": 1 },

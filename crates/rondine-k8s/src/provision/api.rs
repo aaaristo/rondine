@@ -6,6 +6,7 @@ use kube::config::{KubeConfigOptions, Kubeconfig};
 use kube::core::{ApiResource, GroupVersionKind};
 use serde_json::{json, Value};
 use std::time::Duration;
+use tokio::io::AsyncReadExt;
 
 /// Who set a field, as the API server records it.
 const MANAGER: &str = "rondine";
@@ -225,6 +226,24 @@ impl Api {
             Err(e) if code(&e) == 404 => Ok(()),
             Err(e) => Err(format!("{} {r}: {}", r.kind, text(e))),
         }
+    }
+
+    /// Runs a script in a pod, and returns what it prints.
+    pub(super) async fn exec(&self, namespace: &str, pod: &str, script: &str) -> Result<String> {
+        let pods: kube::Api<k8s_openapi::api::core::v1::Pod> = kube::Api::namespaced(self.client.clone(), namespace);
+        let options = kube::api::AttachParams::default().stdin(false).stdout(true).stderr(true);
+        let run = async {
+            let mut p = pods.exec(pod, ["sh", "-c", script], &options).await.map_err(text)?;
+            let (Some(status), Some(mut stdout), Some(mut stderr)) = (p.take_status(), p.stdout(), p.stderr()) else { return Err("no answer".to_owned()) };
+            let (mut out, mut log) = (Vec::new(), Vec::new());
+            tokio::try_join!(stdout.read_to_end(&mut out), stderr.read_to_end(&mut log)).map_err(|e| e.to_string())?;
+            if status.await.is_some_and(|s| s.status.as_deref() == Some("Success")) {
+                return Ok(String::from_utf8_lossy(&out).into_owned());
+            }
+            // the last line says why
+            Err([log, out].iter().filter_map(|t| String::from_utf8_lossy(t).lines().rfind(|l| !l.trim().is_empty()).map(str::to_owned)).next().unwrap_or_else(|| "it failed without a word".into()))
+        };
+        tokio::time::timeout(Duration::from_secs(120), run).await.unwrap_or_else(|_| Err("no answer after two minutes".into())).map_err(|e| format!("{namespace}/{pod}: {e}"))
     }
 
     /// Objects of one kind, in one namespace or in all. A kind that the cluster doesn't have has none.

@@ -23,7 +23,7 @@ pub enum Cmd {
         #[command(flatten)]
         which: Which,
     },
-    /// Create the cluster if it is described with `.on(..)`, and install or upgrade what the apps share: Knative with its gateway, and PostgreSQL.
+    /// Create the cluster if it is described with `.on(..)`, and install or upgrade what the apps share: Knative with its gateway, PostgreSQL, and a storage for files if the cluster has none.
     Up {
         #[command(flatten)]
         which: Which,
@@ -38,7 +38,8 @@ pub enum Cmd {
     Down {
         #[command(flatten)]
         which: Which,
-        /// Also delete the storage with the backups, which otherwise stays when Rondine deletes a cluster that it created.
+        /// Also delete files: those of a storage in the cluster, which otherwise keep it from being taken down, and the bucket for
+        /// backups, which otherwise stays when Rondine deletes a cluster that it created.
         #[arg(long, conflicts_with = "local")]
         delete_data: bool,
         #[arg(long)]
@@ -179,9 +180,6 @@ pub fn run(deploy: Option<&str>, cmd: Cmd) -> Result<(), String> {
             }
             Cmd::Down { yes, delete_data, .. } => {
                 let cluster = Target::connect(spec.clone()).await?;
-                if delete_data && matches!(cluster, Target::Given(_)) {
-                    return Err("--delete-data is for the storage of a cluster that Rondine created".into());
-                }
                 let plan = cluster.plan_down(delete_data).await?;
                 if !plan.has_changes() {
                     println!("There is nothing of `{}` to delete", spec.name);

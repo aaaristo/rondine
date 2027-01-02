@@ -6,6 +6,7 @@
 mod api;
 mod cluster;
 mod diff;
+mod files;
 mod hosted;
 pub mod local;
 mod parts;
@@ -27,6 +28,8 @@ use std::fmt;
 pub const NAMESPACE: &str = "rondine-system";
 /// The secret with the address and the key of the storage that a new cluster gets for its backups.
 pub const STORAGE: &str = "storage";
+/// The secret with the address and the key of the storage for the files of apps.
+pub const FILES_SECRET: &str = "files";
 /// The label of everything that Rondine installed. Its value says for what.
 pub const PART: &str = "rondine/part";
 /// The label of an app's namespace. While there is one, the cluster can't be taken down.
@@ -48,6 +51,8 @@ pub struct ClusterSpec {
     pub zones: Option<Vec<String>>,
     pub domain: Option<String>,
     pub postgres: PostgresSpec,
+    /// Where the files of apps go.
+    pub storage: Option<StorageSpec>,
     /// A cluster on this computer: a port of its node instead of a load balancer.
     #[serde(skip)]
     pub local: bool,
@@ -76,6 +81,15 @@ pub struct On {
 pub struct PostgresSpec {
     pub disk_gb: Option<u32>,
     pub storage_class: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StorageSpec {
+    /// Rondine installs one.
+    InCluster { disk_gb: Option<u32>, storage_class: Option<String> },
+    /// One that speaks the protocol of S3.
+    S3 { endpoint: String, region: String },
 }
 
 pub type Result<T> = std::result::Result<T, String>;

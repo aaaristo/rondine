@@ -52,6 +52,9 @@ pub struct S3BlobStore {
     /// For uploads in parts, without the SDK's own checksums: whoever uploads with a link sends none, and S3
     /// refuses to mix. S3 computes one of the whole file itself.
     plain: Client,
+    /// The same two for making links, which may need another address.
+    links: Client,
+    part_links: Client,
     names: Arc<dyn BucketNames>,
 }
 
@@ -80,7 +83,16 @@ fn presigned(req: &aws_sdk_s3::presigning::PresignedRequest, expires_in: Duratio
 impl S3BlobStore {
     pub fn new(client: Client, names: Arc<dyn BucketNames>) -> Self {
         let config = client.config().to_builder().request_checksum_calculation(RequestChecksumCalculation::WhenRequired).build();
-        S3BlobStore { plain: Client::from_conf(config), client, names }
+        let plain = Client::from_conf(config);
+        S3BlobStore { links: client.clone(), part_links: plain.clone(), client, plain, names }
+    }
+
+    /// Makes links with this address, for a storage that browsers reach under another one than the app. Both have to lead to the
+    /// same server, and nothing on the way may change the host name, because signatures contain it.
+    pub fn with_links_at(mut self, endpoint: &str) -> Self {
+        let at = |c: &Client| Client::from_conf(c.config().to_builder().endpoint_url(endpoint).build());
+        (self.links, self.part_links) = (at(&self.client), at(&self.plain));
+        self
     }
 
     /// Aborts the uploads in parts that started longer than `age` ago, for servers that can't do it by themselves
@@ -226,8 +238,8 @@ impl BlobStore for S3BlobStore {
         let cfg = PresigningConfig::expires_in(expires_in).map_err(|e| Error::invalid(e.to_string()))?;
         let bucket = self.names.bucket(bucket)?;
         let req = match method {
-            PresignMethod::Get => self.client.get_object().bucket(bucket).key(key).presigned(cfg).await.map_err(s3_err)?,
-            PresignMethod::Put => self.client.put_object().bucket(bucket).key(key).presigned(cfg).await.map_err(s3_err)?,
+            PresignMethod::Get => self.links.get_object().bucket(bucket).key(key).presigned(cfg).await.map_err(s3_err)?,
+            PresignMethod::Put => self.links.put_object().bucket(bucket).key(key).presigned(cfg).await.map_err(s3_err)?,
         };
         Ok(presigned(&req, expires_in))
     }
@@ -245,7 +257,7 @@ impl BlobStore for S3BlobStore {
 
     async fn presign_part(&self, at: UploadAt<'_>, number: u32, expires_in: Duration) -> Result<PresignedRequest> {
         let cfg = PresigningConfig::expires_in(expires_in).map_err(|e| Error::invalid(e.to_string()))?;
-        let req = self.plain.upload_part().bucket(self.names.bucket(at.bucket)?).key(at.key).upload_id(at.id).part_number(number as i32);
+        let req = self.part_links.upload_part().bucket(self.names.bucket(at.bucket)?).key(at.key).upload_id(at.id).part_number(number as i32);
         Ok(presigned(&req.presigned(cfg).await.map_err(s3_err)?, expires_in))
     }
 

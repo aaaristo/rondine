@@ -1,10 +1,11 @@
 //! `rondine cluster preview`, `up` and `down`.
 
 use super::api::{each, Api, Ref};
-use super::parts::{self, FEATURES, KNATIVE, KOURIER, OPERATOR, POSTGRES, TIMEOUT_SECONDS};
+use super::parts::{self, FEATURES, FILES, KNATIVE, KOURIER, OPERATOR, POSTGRES, TIMEOUT_SECONDS};
 use super::placement::{Node, Placement, Spread};
-use super::{diff, postgres, Change, ClusterSpec, Plan, Result, Step, APP, NAMESPACE, PART};
+use super::{diff, files, postgres, Change, ClusterSpec, Plan, Result, Step, StorageSpec, APP, FILES_SECRET, NAMESPACE, PART};
 use base64::Engine;
+use rondine_s3::check::{check, IfMissing};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
@@ -13,6 +14,8 @@ use std::time::{Duration, Instant};
 const KUBERNETES: (u32, u32) = (1, 35);
 const SERVING: &str = "knative-serving";
 const SERVICES: &str = "services.serving.knative.dev";
+/// The parts that come after the others, because they need them.
+const DATA: [&str; 2] = [POSTGRES, FILES];
 const CLUSTERS: &str = "clusters.postgresql.cnpg.io";
 
 pub struct Cluster {
@@ -45,6 +48,8 @@ struct View {
     saved: BTreeMap<String, String>,
     foreign: Vec<Foreign>,
     attention: Vec<(&'static str, String, String)>,
+    /// The storage in the cluster, if there should be one.
+    files: Option<files::Live>,
 }
 
 /// A change to a Knative that somebody else installed.
@@ -175,7 +180,11 @@ impl Cluster {
         let r = Ref::of(o);
         let Some(live) = self.api.get(&r).await? else { return Ok(State::New) };
         let Some(next) = self.api.try_out(o).await? else { return Ok(State::Differs(vec!["can't be compared now, because a webhook doesn't answer".into()], None)) };
-        let changes = diff::changes(&live, &next.object);
+        let mut changes = diff::changes(&live, &next.object);
+        if r.kind == "Secret" {
+            // only which field it is
+            changes.iter_mut().for_each(|c| *c = c.split(": ").next().unwrap_or_default().to_owned());
+        }
         Ok(if changes.is_empty() { State::Same } else { State::Differs(changes, next.conflict) })
     }
 
@@ -194,6 +203,7 @@ impl Cluster {
         let mut attention = Vec::new();
         let mut foreign = Vec::new();
 
+        let mut gateway = parts::GATEWAY.to_owned();
         let mut ours: Vec<&'static str> = Vec::new();
         match knative.filter(|k| part_of(k).is_none()) {
             Some(k) => {
@@ -207,6 +217,9 @@ impl Cluster {
                 foreign = foreign_changes(&configs, &activator, spec.domain.as_deref(), saved.get("domain").map(String::as_str))?;
                 let note = format!("installed by somebody else, and stays as it is, with its gateway. Tested with {}", parts::version(KNATIVE));
                 attention.push((KNATIVE, have, note));
+                // without a setting, Knative takes this one
+                let network = api.get(&config("config-network")).await?.unwrap_or_default();
+                gateway = network["data"]["ingress-class"].as_str().unwrap_or("istio.ingress.networking.knative.dev").to_owned();
                 attention.extend(self.single_copies(SERVING, &placement).await?.map(|t| (KNATIVE, SERVING.to_owned(), t)));
             }
             None => ours.extend([KNATIVE, KOURIER]),
@@ -221,12 +234,17 @@ impl Cluster {
             }
             None => ours.push(OPERATOR),
         }
+        let in_cluster = matches!(spec.storage, Some(StorageSpec::InCluster { .. }));
+        if in_cluster {
+            ours.push(FILES);
+        }
         let versions: Vec<(&str, &str)> = ours.iter().map(|p| (*p, parts::version(p))).collect();
         for (part, next) in &versions {
             if let Some(have) = saved.get(*part) {
                 step_from(part, have, next)?;
             }
         }
+        ours.retain(|p| *p != FILES);
         ours.push(POSTGRES);
         self.check_storage(&placement, &mut attention).await?;
         if let Some(d) = spec.domain.as_ref().filter(|_| !spec.local) {
@@ -243,10 +261,40 @@ impl Cluster {
             let states = each(&objects, |o| self.state(o)).await?;
             all.push((part, objects.into_iter().zip(states).collect::<Vec<_>>()));
         }
+        let secret = if spec.storage.is_some() { self.secret(FILES_SECRET).await? } else { BTreeMap::new() };
+        let mut live = None;
+        let described = match &spec.storage {
+            None => Vec::new(),
+            Some(StorageSpec::S3 { endpoint, region }) => files::outside(endpoint, region, &secret)?,
+            Some(StorageSpec::InCluster { .. }) => {
+                let l = files::look(api, secret, gateway).await?;
+                l.check(spec, &nodes, &placement)?;
+                if files::public(spec).is_none() {
+                    attention.push((FILES, "links".into(), "only work inside the cluster without a `.domain(..)`".into()));
+                }
+                attention.push((FILES, "backups".into(), "there are none outside the cluster: whoever loses it loses the files too".into()));
+                let all = files::objects(spec, &placement, &l)?;
+                live = Some(l);
+                all
+            }
+        };
+        if !in_cluster {
+            let left = files::buckets(api).await?;
+            if !left.is_empty() {
+                return Err(format!("the storage in the cluster still has the buckets {}, and the cluster is described without `.storage(in_cluster())`", left.join(", ")));
+            }
+        }
+        if !described.is_empty() {
+            let mut described = described;
+            parts::own(&mut described, FILES);
+            wanted.extend(described.iter().map(Ref::of));
+            let states = each(&described, |o| self.state(o)).await?;
+            all.push((FILES, described.into_iter().zip(states).collect::<Vec<_>>()));
+        }
         let extra = api.installed().await?.iter().map(Ref::of).filter(|r| !wanted.iter().any(|w| w.same(r))).collect();
         let settings = parts::settings(spec, &placement, &versions);
         let state = self.state(&settings).await?;
-        Ok(View { nodes, placement, parts: all, settings: (settings, state), extra, saved, foreign, attention })
+        Ok(View { nodes, placement, parts: all, settings: (settings, state), extra, saved, foreign, attention, files: live })
     }
 
     /// Rondine can only promise something for what it runs itself.
@@ -295,8 +343,11 @@ impl Cluster {
         for (part, objects) in &v.parts {
             let new = objects.iter().filter(|(_, s)| matches!(s, State::New)).count();
             let differ = objects.iter().filter(|(_, s)| matches!(s, State::Differs(..))).count();
-            let version = if *part == POSTGRES { "" } else { parts::version(part) };
-            let count = format!("{} objects", objects.len());
+            let version = if *part == POSTGRES || (*part == FILES && v.files.is_none()) { "" } else { parts::version(part) };
+            let count = match &self.spec.storage {
+                Some(StorageSpec::S3 { endpoint, .. }) if *part == FILES => endpoint.clone(),
+                _ => format!("{} objects", objects.len()),
+            };
             let old = v.saved.get(*part).filter(|o| !version.is_empty() && *o != version);
             if let Some(old) = old {
                 steps.push(step(part, version, count, Change::Update(format!("{old} → {version}"))));
@@ -317,6 +368,17 @@ impl Cluster {
         }
         for (i, why) in postgres::misplaced(&postgres::instances(&self.api).await?, &v.nodes, &v.placement) {
             steps.push(step(POSTGRES, "instance", i.name, Change::Update(format!("moves, {why}; this takes time"))));
+        }
+        if let Some(l) = &v.files {
+            for (i, why) in l.moves(&v.nodes, &v.placement) {
+                steps.push(step(FILES, "copy", i.name, Change::Update(format!("moves, {why}; this takes time"))));
+            }
+            for (claim, have, next) in l.small(&self.spec) {
+                steps.push(step(FILES, "disk", claim.to_owned(), Change::Update(format!("{have} GB → {next} GB"))));
+            }
+        }
+        if let Some(StorageSpec::S3 { .. }) = &self.spec.storage {
+            steps.extend(self.try_storage(&v).await?);
         }
         for f in &v.foreign {
             steps.push(step(KNATIVE, "settings", f.object.to_string(), Change::Update(f.text.clone())));
@@ -343,6 +405,30 @@ impl Cluster {
         })
     }
 
+    /// What the storage can't do that apps need.
+    async fn try_storage(&self, v: &View) -> Result<Vec<Step>> {
+        let secret = v.parts.iter().find(|(part, _)| *part == FILES).and_then(|(_, all)| all.first()).map(|(o, _)| texts(&o["data"])).unwrap_or_default();
+        let get = |k: &str| secret.get(k).cloned().unwrap_or_default();
+        let storage = rondine_s3::Storage::new(get("endpoint"), get("region"), get("access-key"), get("secret-key"));
+        let found = check(&storage.client(), "rondine-check").await.map_err(|e| format!("the storage at {}: {}", storage.endpoint, e.message()))?;
+        let mut out = Vec::new();
+        let mut say = |logical: &str, what: String| out.push(Step { kind: FILES, logical: logical.to_owned(), physical: String::new(), change: Change::Attention(what) });
+        for (need, tried) in found.needs {
+            let Err(why) = tried else { continue };
+            let what = need.what();
+            match need.if_missing() {
+                IfMissing::Refuse => return Err(format!("the storage at {} can't do {what}, which apps need: {why}", storage.endpoint)),
+                IfMissing::RefuseInProduction => say(what, format!("not possible, so apps in production can't use this storage: {why}")),
+                IfMissing::CleanUp => say(what, format!("the storage can't, so apps will do it: {why}")),
+                IfMissing::Warn => say(what, format!("not possible: {why}")),
+            }
+        }
+        if let Some((bucket, why)) = found.left {
+            say("left", format!("the bucket `{bucket}` was only for this check, and couldn't be deleted: {}", why.message()));
+        }
+        Ok(out)
+    }
+
     /// Installs what is missing and changes what differs. `foreign`: also the settings of a Knative that somebody else installed.
     pub async fn apply(&self, foreign: bool, log: fn(String)) -> Result<Outcome> {
         let v = self.look().await?;
@@ -351,7 +437,7 @@ impl Cluster {
         }
         let api = &self.api;
         api.apply(&parts::namespace()).await?;
-        let objects = |crds: bool| v.parts.iter().filter(|(part, _)| *part != POSTGRES).flat_map(|(_, all)| all).map(|(o, _)| o).filter(move |o| (o["kind"] == "CustomResourceDefinition") == crds);
+        let objects = |crds: bool| v.parts.iter().filter(|(part, _)| !DATA.contains(part)).flat_map(|(_, all)| all).map(|(o, _)| o).filter(move |o| (o["kind"] == "CustomResourceDefinition") == crds);
         each(objects(true), |o| api.apply(o)).await?;
         each(objects(true), |o| async move {
             let r = Ref::of(o);
@@ -365,7 +451,7 @@ impl Cluster {
         .await?;
         // refused, because the webhook that has to agree doesn't run: an `up` that was interrupted can leave it like that
         let mut later = Vec::new();
-        for (part, all) in v.parts.iter().filter(|(part, _)| *part != POSTGRES) {
+        for (part, all) in v.parts.iter().filter(|(part, _)| !DATA.contains(part)) {
             log(format!("{part} {}", parts::version(part)));
             for (o, _) in all.iter().filter(|(o, _)| o["kind"] != "CustomResourceDefinition") {
                 if !api.apply_now(o).await? {
@@ -402,13 +488,26 @@ impl Cluster {
             .await?;
             self.rollout(&pool, copies, log).await?;
         }
+        if let Some((_, all)) = v.parts.iter().find(|(part, _)| *part == FILES) {
+            log("files".into());
+            let all: Vec<&Value> = all.iter().map(|(o, _)| o).collect();
+            match &v.files {
+                Some(live) => files::apply(api, &all, &self.spec, live, &v.nodes, &v.placement, log).await?,
+                None => drop(each(all, |o| api.apply(o)).await?),
+            }
+        }
         for r in &v.extra {
             log(format!("delete {} {r}", r.kind));
             api.delete(r).await?;
         }
+        each(&v.extra, |r| self.gone(r, log)).await?;
         // last, so that it is there only if the rest is
         api.apply(&v.settings.0).await?;
         Ok(Outcome { address: self.address(log).await? })
+    }
+
+    async fn gone(&self, r: &Ref, log: fn(String)) -> Result<()> {
+        self.api.wait(&format!("{} {}", r.kind, r.name), 600, log, || async { Ok(self.api.get(r).await?.map(|_| "still being deleted".to_owned())) }).await
     }
 
     /// Waits until all copies run what was applied.
@@ -423,28 +522,10 @@ impl Cluster {
                     return Ok(None);
                 }
                 let labels: Vec<String> = d["spec"]["selector"]["matchLabels"].as_object().into_iter().flatten().map(|(k, v)| format!("{k}={}", v.as_str().unwrap_or_default())).collect();
-                let why = self.trouble(r.namespace.as_deref().unwrap_or_default(), &labels.join(",")).await?;
+                let why = self.api.trouble(r.namespace.as_deref().unwrap_or_default(), &labels.join(",")).await?;
                 Ok(Some(format!("{} of {wanted} ready{why}", n(&s["availableReplicas"]).min(n(&s["updatedReplicas"])))))
             })
             .await
-    }
-
-    /// Why pods don't start, if Kubernetes says so.
-    async fn trouble(&self, namespace: &str, selector: &str) -> Result<String> {
-        for p in self.api.list("v1", "Pod", Some(namespace), selector).await? {
-            for c in p["status"]["containerStatuses"].as_array().into_iter().flatten() {
-                let w = &c["state"]["waiting"];
-                if let Some(reason) = w["reason"].as_str().filter(|r| *r != "ContainerCreating" && *r != "PodInitializing") {
-                    return Ok(format!(": {reason} {}", w["message"].as_str().unwrap_or_default()));
-                }
-            }
-            for c in p["status"]["conditions"].as_array().into_iter().flatten() {
-                if c["type"] == "PodScheduled" && c["status"] == "False" {
-                    return Ok(format!(": {}", c["message"].as_str().unwrap_or_default()));
-                }
-            }
-        }
-        Ok(String::new())
     }
 
     /// Where the gateway answers, if it is ours. A provider needs some minutes to create a load balancer.
@@ -465,20 +546,20 @@ impl Cluster {
         Ok(self.api.get(&gateway).await?.and_then(|s| of(&s)))
     }
 
-    /// What `down` would delete, or why it can't.
-    pub async fn plan_down(&self) -> Result<Plan> {
+    /// What `down` would delete, or why it can't. `delete_data`: also the files of a storage in the cluster.
+    pub async fn plan_down(&self, delete_data: bool) -> Result<Plan> {
         self.saved().await?;
         let all = self.api.installed().await?;
-        self.unused(&all).await?;
+        self.unused(&all, delete_data).await?;
         let mut count: BTreeMap<&str, usize> = BTreeMap::new();
         all.iter().filter_map(part_of).for_each(|p| *count.entry(p).or_default() += 1);
-        let kind = |p: &str| [KNATIVE, KOURIER, OPERATOR, POSTGRES].into_iter().find(|k| *k == p).unwrap_or("cluster");
+        let kind = |p: &str| [KNATIVE, KOURIER, OPERATOR, POSTGRES, FILES].into_iter().find(|k| *k == p).unwrap_or("cluster");
         let steps = count.into_iter().map(|(p, n)| Step { kind: kind(p), logical: String::new(), physical: format!("{n} objects"), change: Change::Delete }).collect();
         Ok(Plan { account: self.api.address.clone(), steps, survives: String::new(), foreign: Vec::new(), costs: String::new() })
     }
 
     /// Refuses while anybody uses what would go.
-    async fn unused(&self, all: &[Value]) -> Result<()> {
+    async fn unused(&self, all: &[Value], delete_data: bool) -> Result<()> {
         let names = |v: Vec<Value>| v.iter().map(|o| Ref::of(o).to_string()).collect::<Vec<_>>().join(", ");
         let apps = self.api.list("v1", "Namespace", None, APP).await?;
         if !apps.is_empty() {
@@ -492,9 +573,16 @@ impl Cluster {
             return Err(format!("{} would be deleted too, and Rondine didn't create it; delete it first if nobody needs it", list.join(", ")));
         }
         // also where the types stay, because CloudNativePG was there before
-        let data = self.api.list("postgresql.cnpg.io/v1", "Database", Some(NAMESPACE), "").await?;
+        let mut data = self.api.list("postgresql.cnpg.io/v1", "Database", Some(NAMESPACE), "").await?;
+        data.retain(|d| part_of(d).is_none());
         if !data.is_empty() {
             return Err(format!("PostgreSQL still has the databases {}", names(data)));
+        }
+        if !delete_data {
+            let buckets = files::buckets(&self.api).await.map_err(|e| format!("{e}. `--delete-data` deletes it without asking"))?;
+            if !buckets.is_empty() {
+                return Err(format!("the storage in the cluster still has files, in the buckets {}; `--delete-data` deletes them too", buckets.join(", ")));
+            }
         }
         Ok(())
     }
@@ -540,9 +628,7 @@ impl Cluster {
 
     pub(super) async fn secret(&self, name: &str) -> Result<BTreeMap<String, String>> {
         let found = self.api.get(&Ref::new("v1", "Secret", Some(NAMESPACE), name)).await?.unwrap_or_default();
-        // written as text, and read as base64
-        let text = |v: &Value| v.as_str().and_then(|s| base64::engine::general_purpose::STANDARD.decode(s).ok()).and_then(|b| String::from_utf8(b).ok());
-        Ok(found["data"].as_object().into_iter().flatten().filter_map(|(k, v)| Some((k.clone(), text(v)?))).collect())
+        Ok(texts(&found["data"]))
     }
 
     pub(super) async fn set_secret(&self, name: &str, data: &Value) -> Result<()> {
@@ -561,30 +647,32 @@ impl Cluster {
     }
 
     /// Deletes what Rondine installed. Settings of a Knative that was there before stay as they are.
-    pub async fn down(&self, log: fn(String)) -> Result<()> {
+    pub async fn down(&self, delete_data: bool, log: fn(String)) -> Result<()> {
         self.saved().await?;
         let all = self.api.installed().await?;
-        self.unused(&all).await?;
+        self.unused(&all, delete_data).await?;
         let stage = |o: &Value| match (part_of(o), o["kind"].as_str().unwrap_or_default()) {
-            (_, "Namespace") => 4,
-            (_, "CustomResourceDefinition") => 3,
+            (_, "Namespace") => "namespaces",
+            (_, "CustomResourceDefinition") => "types",
+            // uses PostgreSQL
+            (Some(FILES), _) => FILES,
             // the operator has to be there to end PostgreSQL
-            (Some(POSTGRES), _) => 0,
+            (Some(POSTGRES), _) => POSTGRES,
             // nothing may ask a webhook whose server is gone
-            (_, "ValidatingWebhookConfiguration" | "MutatingWebhookConfiguration") => 1,
-            _ => 2,
+            (_, "ValidatingWebhookConfiguration" | "MutatingWebhookConfiguration") => "webhooks",
+            _ => "knative, kourier and cloudnative-pg",
         };
-        for (n, what) in ["postgres", "webhooks", "knative, kourier and cloudnative-pg", "types", "namespaces"].into_iter().enumerate() {
-            let now: Vec<Ref> = all.iter().filter(|o| stage(o) == n).map(Ref::of).collect();
+        for what in [FILES, POSTGRES, "webhooks", "knative, kourier and cloudnative-pg", "types", "namespaces"] {
+            let now: Vec<Ref> = all.iter().filter(|o| stage(o) == what).map(Ref::of).collect();
             if now.is_empty() {
                 continue;
             }
             log(format!("delete {what}"));
-            if n == 1 {
+            if what == "webhooks" {
                 // what belongs to a service that was deleted a moment ago: only a controller that still runs can end it
                 self.api.wait("leftovers", 300, log, || async { Ok(self.others(&all).await?.first().map(|o| format!("{} {} is still there", o["kind"].as_str().unwrap_or_default(), Ref::of(o)))) }).await?;
             }
-            if n == 4 {
+            if what == "namespaces" {
                 // Kubernetes looks at a namespace with pods again only after half of their time to end, and the activator has 15 minutes
                 each(&now, |r| {
                     self.api.wait(&r.name, 1200, log, move || async move {
@@ -595,13 +683,19 @@ impl Cluster {
                 .await?;
             }
             each(&now, |r| self.api.delete(r)).await?;
-            each(&now, |r| self.api.wait(&r.name, 600, log, move || async move { Ok(self.api.get(r).await?.map(|_| "still being deleted".to_owned())) })).await?;
-            if n == 0 {
+            each(&now, |r| self.gone(r, log)).await?;
+            if what == POSTGRES {
                 self.api.wait("pods of PostgreSQL", 300, log, || async { Ok((!self.api.list("v1", "Pod", Some(NAMESPACE), "cnpg.io/cluster").await?.is_empty()).then(|| "still there".to_owned())) }).await?;
             }
         }
         Ok(())
     }
+}
+
+/// The data of a secret, which is in base64.
+fn texts(data: &Value) -> BTreeMap<String, String> {
+    let text = |v: &Value| v.as_str().and_then(|s| base64::engine::general_purpose::STANDARD.decode(s).ok()).and_then(|b| String::from_utf8(b).ok());
+    data.as_object().into_iter().flatten().filter_map(|(k, v)| Some((k.clone(), text(v)?))).collect()
 }
 
 fn is_our_disk(volume: &Value) -> bool {
@@ -617,6 +711,24 @@ fn summary(changes: &[String], conflict: Option<&str>) -> String {
 }
 
 impl Api {
+    /// Why pods don't start, if Kubernetes says so.
+    pub(super) async fn trouble(&self, namespace: &str, selector: &str) -> Result<String> {
+        for p in self.list("v1", "Pod", Some(namespace), selector).await? {
+            for c in p["status"]["containerStatuses"].as_array().into_iter().flatten() {
+                let w = &c["state"]["waiting"];
+                if let Some(reason) = w["reason"].as_str().filter(|r| *r != "ContainerCreating" && *r != "PodInitializing") {
+                    return Ok(format!(": {reason} {}", w["message"].as_str().unwrap_or_default()));
+                }
+            }
+            for c in p["status"]["conditions"].as_array().into_iter().flatten() {
+                if c["type"] == "PodScheduled" && c["status"] == "False" {
+                    return Ok(format!(": {}", c["message"].as_str().unwrap_or_default()));
+                }
+            }
+        }
+        Ok(String::new())
+    }
+
     /// Asks every second until `check` has no more objection, and now and then says what it waits for.
     pub(super) async fn wait<F: std::future::Future<Output = Result<Option<String>>>>(&self, what: &str, seconds: u64, log: fn(String), check: impl Fn() -> F) -> Result<()> {
         let start = Instant::now();

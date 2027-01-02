@@ -34,14 +34,14 @@ impl Target {
     /// `delete_data`: also the storage, which otherwise stays when the cluster goes.
     pub async fn plan_down(&self, delete_data: bool) -> Result<Plan> {
         match self {
-            Target::Given(c) => c.plan_down().await,
+            Target::Given(c) => c.plan_down(delete_data).await,
             Target::Hosted(h) => h.plan_down(delete_data).await,
         }
     }
 
     pub async fn down(&self, delete_data: bool, log: fn(String)) -> Result<()> {
         match self {
-            Target::Given(c) => c.down(log).await,
+            Target::Given(c) => c.down(delete_data, log).await,
             Target::Hosted(h) => h.down(delete_data, log).await,
         }
     }
