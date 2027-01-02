@@ -24,6 +24,7 @@ use env::{select, Env};
 use secrets::with_telemetry;
 use serde_json::Value;
 
+pub(crate) use plan::confirm;
 pub use release::build;
 pub use secrets::missing_locally;
 pub use target::compute_of;
@@ -55,7 +56,7 @@ pub struct Selection {
 
 // ------------------------------------------------------------------- helpers
 
-fn runtime() -> Result<tokio::runtime::Runtime, String> {
+pub(crate) fn runtime() -> Result<tokio::runtime::Runtime, String> {
     tokio::runtime::Builder::new_multi_thread().enable_all().build().map_err(s)
 }
 

@@ -220,3 +220,54 @@ jobs:
       - name: Several apps go up and down
         if: matrix.cloud == 'aws'
         run: cargo test -p rondine-cli --locked --test up -- --nocapture
+
+  # `rondine cluster up` on real clusters: zones are labels of their nodes
+  cluster:
+    name: cluster (kind, ${{ matrix.test }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        test: [a_cluster_from_one_node_to_three_zones, a_cluster_that_has_knative, local]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with: { shared-key: cluster }
+      - name: Install kind
+        run: |
+          curl -fsSLo kind https://github.com/kubernetes-sigs/kind/releases/download/v0.33.0/kind-linux-amd64
+          echo "aee6151561422756b764a4ae28e7f44cda5af5a9eead3cc9985112b1de8d8e0d  kind" | sha256sum -c
+          sudo install kind /usr/local/bin/kind && rm kind
+      - name: Run the test
+        if: matrix.test != 'local'
+        run: |
+          cargo test -p rondine-k8s --all-features --locked --test cluster --no-run
+          kind create cluster --config crates/rondine-k8s/tests/kind.yaml --wait 120s
+          RONDINE_TEST_CLUSTER=kind-rondine-test cargo test -p rondine-k8s --all-features --locked --test cluster -- --nocapture "$TEST" 2>&1 | tee test.log
+          if grep -q 'skipped: set RONDINE_TEST' test.log || ! grep -q '1 passed' test.log; then exit 1; fi
+        env: { TEST: "${{ matrix.test }}" }
+      - name: A cluster on this computer
+        if: matrix.test == 'local'
+        run: |
+          cargo build -p rondine-cli --locked
+          rondine=target/debug/rondine
+          $rondine cluster preview --local | grep 'there is no local cluster yet'
+          $rondine cluster up --local --yes
+          $rondine cluster up --local --yes
+          $rondine cluster preview --local | tee plan.log
+          if grep -E '^  [+~-] ' plan.log; then echo "::error::the second up left something to do"; exit 1; fi
+          kubectl --context kind-rondine apply -f crates/rondine-k8s/tests/hello.yaml
+          kubectl --context kind-rondine wait ksvc/hello --for=condition=Ready --timeout=120s
+          curl -sSf -m 20 http://hello.default.localhost:8080/ | grep 'Directory listing'
+          $rondine cluster down --local --yes
+          if kind get clusters | grep -x rondine; then exit 1; fi
+      - name: What the cluster was doing
+        if: failure()
+        run: |
+          for c in $(kubectl config get-contexts -o name); do
+            kubectl --context "$c" get pods -A -o wide || true
+            kubectl --context "$c" get events -A --sort-by=.lastTimestamp | tail -60 || true
+          done

@@ -6,6 +6,7 @@
 mod assets;
 mod build;
 mod cloud;
+mod cluster;
 mod describe;
 mod extension;
 mod images;
@@ -201,6 +202,11 @@ enum Cmd {
         #[command(subcommand)]
         cmd: jobs::Cmd,
     },
+    /// Set up a Kubernetes cluster for apps, or take that away again.
+    Cluster {
+        #[command(subcommand)]
+        cmd: cluster::Cmd,
+    },
     /// Remove an environment's function and triggers; data is kept unless --delete-data.
     Down {
         env: String,
@@ -251,7 +257,7 @@ fn main() -> ExitCode {
     let project = || project::discover(deploy.as_deref());
     let cloud_cmd = |cmd: cloud::Command, env: Option<String>, target: Option<String>| cloud::run(&project()?, cmd, cloud::Selection { app: app.clone(), env, target });
     let result = match cli.cmd {
-        Cmd::Init { .. } | Cmd::Test { .. } | Cmd::Jobs { cmd: jobs::Cmd::Image { .. } } if app.is_some() => Err("this command doesn't take `--app`".to_owned()),
+        Cmd::Init { .. } | Cmd::Test { .. } | Cmd::Cluster { .. } | Cmd::Jobs { cmd: jobs::Cmd::Image { .. } } if app.is_some() => Err("this command doesn't take `--app`".to_owned()),
         Cmd::Init { dir, name, rondine_path, rondine_git } => init::init(&dir, name, rondine_path, rondine_git),
         Cmd::Describe { json } => project().and_then(|p| describe::run(&p, json, app.as_deref())),
         Cmd::Start { env, regions, port, chaos, no_watch, fresh, payloads } => {
@@ -291,6 +297,7 @@ fn main() -> ExitCode {
             let (env, target, ask) = cmd.split();
             cloud_cmd(cloud::Command::Operate(Box::new(ask)), env, target)
         }
+        Cmd::Cluster { cmd } => cluster::run(deploy.as_deref(), cmd),
         Cmd::Down { env, target, delete_data, yes } => cloud_cmd(cloud::Command::Down { yes, delete_data }, Some(env), target),
         Cmd::Login { env, target } => cloud_cmd(cloud::Command::Login, env, target),
         Cmd::Secret { cmd: SecretCmd::Set { env, name, target } } => cloud_cmd(cloud::Command::SecretSet { name }, Some(env), target),

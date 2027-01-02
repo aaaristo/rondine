@@ -2,6 +2,8 @@
 
 use deadpool_postgres::{Manager, ManagerConfig, Object, Pool, PoolError, RecyclingMethod, Runtime};
 use rondine::{Error, Result, Timestamp};
+use rustls::pki_types::{pem::PemObject, CertificateDer};
+use rustls::{ClientConfig, RootCertStore};
 use sha2::{Digest, Sha256};
 use std::ops::Deref;
 use std::sync::atomic::{AtomicI64, Ordering};
@@ -9,7 +11,10 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio_postgres::error::SqlState;
 use tokio_postgres::types::{ToSql, Type};
-use tokio_postgres::{NoTls, Row};
+use tokio_postgres::config::SslMode;
+use tokio_postgres::tls::{MakeTlsConnect, TlsConnect};
+use tokio_postgres::{NoTls, Row, Socket};
+use tokio_postgres_rustls::MakeRustlsConnect;
 
 /// A parameter with its type: the server isn't asked for it, which would need a prepared statement.
 pub(crate) type Param<'a> = (&'a (dyn ToSql + Sync), Type);
@@ -73,6 +78,15 @@ const MIGRATING: i64 = 0x726f_6e64_696e_6501;
 /// How long to wait for a connection, a new one or one of the pool.
 const WAIT: Duration = Duration::from_secs(10);
 
+fn config(url: &str) -> Result<tokio_postgres::Config> {
+    // without the URL, which has the password in it
+    let mut config: tokio_postgres::Config = url.parse().map_err(|e| Error::internal(format!("the address of the database: {e}")))?;
+    config.connect_timeout(Duration::from_secs(5)).keepalives_idle(Duration::from_secs(10));
+    // a node that is gone doesn't answer: find out in seconds, not in the 15 minutes of TCP
+    config.tcp_user_timeout(Duration::from_secs(15));
+    Ok(config)
+}
+
 /// The database of one app.
 #[derive(Clone)]
 pub struct Db {
@@ -83,14 +97,40 @@ pub struct Db {
 
 impl Db {
     /// Connects when it is first needed. `url` is like `postgres://user:password@host/database`; `connections` is how many
-    /// this process has at most.
+    /// this process has at most. Nothing is encrypted, unlike [`with_ca`](Self::with_ca).
     pub fn new(url: &str, connections: usize) -> Result<Self> {
-        // without the URL, which has the password in it
-        let mut config: tokio_postgres::Config = url.parse().map_err(|e| Error::internal(format!("the address of the database: {e}")))?;
-        config.connect_timeout(Duration::from_secs(5)).keepalives_idle(Duration::from_secs(10));
-        // a node that is gone doesn't answer: find out in seconds, not in the 15 minutes of TCP
-        config.tcp_user_timeout(Duration::from_secs(15));
-        let manager = Manager::from_config(config, NoTls, ManagerConfig { recycling_method: RecyclingMethod::Fast });
+        Self::open(config(url)?, NoTls, connections)
+    }
+
+    /// The same, but only with TLS, and only to a server whose certificate is for the host in `url` and signed by `ca` (PEM).
+    pub fn with_ca(url: &str, connections: usize, ca: &str) -> Result<Self> {
+        let bad = |e: String| Error::internal(format!("the certificate authority of the database: {e}"));
+        let mut roots = RootCertStore::empty();
+        for cert in CertificateDer::pem_slice_iter(ca.as_bytes()) {
+            roots.add(cert.map_err(|e| bad(e.to_string()))?).map_err(|e| bad(e.to_string()))?;
+        }
+        if roots.is_empty() {
+            return Err(bad("no certificate in it".into()));
+        }
+        // named here, because with several compiled in there is no default
+        let tls = ClientConfig::builder_with_provider(Arc::new(rustls::crypto::aws_lc_rs::default_provider()))
+            .with_safe_default_protocol_versions()
+            .map_err(|e| bad(e.to_string()))?
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        let mut config = config(url)?;
+        config.ssl_mode(SslMode::Require);
+        Self::open(config, MakeRustlsConnect::new(tls), connections)
+    }
+
+    fn open<T>(config: tokio_postgres::Config, tls: T, connections: usize) -> Result<Self>
+    where
+        T: MakeTlsConnect<Socket> + Clone + Send + Sync + 'static,
+        T::Stream: Send + Sync,
+        T::TlsConnect: Send + Sync,
+        <T::TlsConnect as TlsConnect<Socket>>::Future: Send,
+    {
+        let manager = Manager::from_config(config, tls, ManagerConfig { recycling_method: RecyclingMethod::Fast });
         let pool = Pool::builder(manager).max_size(connections).runtime(Runtime::Tokio1).wait_timeout(Some(WAIT)).create_timeout(Some(WAIT)).build();
         Ok(Db { pool: pool.map_err(|e| Error::internal(format!("PostgreSQL: {e}")))?, offset: Arc::default() })
     }

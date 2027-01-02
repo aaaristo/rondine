@@ -1,0 +1,363 @@
+//! The objects that a cluster gets: the releases of Knative, Kourier and CloudNativePG, changed for the number of copies, and the
+//! PostgreSQL that the apps share.
+
+use super::placement::{Placement, Spread};
+use super::{ClusterSpec, Result, NAMESPACE, PART, PUBLIC};
+use serde_json::{json, Map, Value};
+
+pub(super) const KNATIVE: &str = "knative";
+pub(super) const KOURIER: &str = "kourier";
+pub(super) const OPERATOR: &str = "cloudnative-pg";
+pub(super) const POSTGRES: &str = "postgres";
+
+const KNATIVE_CRDS: &str = include_str!("../../manifests/knative-crds.yaml");
+const KNATIVE_CORE: &str = include_str!("../../manifests/knative.yaml");
+const KOURIER_ALL: &str = include_str!("../../manifests/kourier.yaml");
+const OPERATOR_ALL: &str = include_str!("../../manifests/cloudnative-pg.yaml");
+
+const POSTGRES_IMAGE: &str = "ghcr.io/cloudnative-pg/postgresql:18.7-minimal-trixie";
+const DISK_GB: u32 = 20;
+/// Connections of PostgreSQL. Each app gets up to [`APP_CONNECTIONS`] of them, and gives them back after a minute without work.
+const CONNECTIONS: u32 = 300;
+const APP_CONNECTIONS: u32 = 20;
+/// Streams and scheduled runs have up to 14 minutes.
+pub(super) const TIMEOUT_SECONDS: u32 = 900;
+/// The features of Knative that Rondine's options need, and that are off in its release.
+pub(super) const FEATURES: [&str; 3] = ["kubernetes.podspec-nodeselector", "kubernetes.podspec-tolerations", "kubernetes.podspec-topologyspreadconstraints"];
+/// The port of the node where the gateway of a cluster on this computer listens.
+pub(super) const LOCAL_NODE_PORT: u16 = 31080;
+
+/// The version in a manifest: what it puts into the label that everybody uses for it, or the one of its image.
+pub(super) fn version(part: &str) -> &'static str {
+    let (text, before) = match part {
+        KNATIVE => (KNATIVE_CORE, "app.kubernetes.io/version: \""),
+        KOURIER => (KOURIER_ALL, "app.kubernetes.io/version: \""),
+        _ => (OPERATOR_ALL, "image: ghcr.io/cloudnative-pg/cloudnative-pg:"),
+    };
+    text.split_once(before).and_then(|(_, rest)| rest.split(['"', '\n']).next()).unwrap_or_default()
+}
+
+fn parse(yaml: &str) -> Result<Vec<Value>> {
+    let all: Vec<Value> = serde_saphyr::from_multiple(yaml).map_err(|e| format!("a manifest: {e}"))?;
+    Ok(all.into_iter().filter(Value::is_object).collect())
+}
+
+/// A webhook that has no server yet would refuse what comes after it, so those go last.
+fn rank(o: &Value) -> u8 {
+    match o["kind"].as_str().unwrap_or_default() {
+        "CustomResourceDefinition" => 0,
+        "Namespace" => 1,
+        "ServiceAccount" | "ClusterRole" | "Role" => 2,
+        "ClusterRoleBinding" | "RoleBinding" | "ConfigMap" | "Secret" => 3,
+        "ValidatingWebhookConfiguration" | "MutatingWebhookConfiguration" => 5,
+        _ => 4,
+    }
+}
+
+/// What a part consists of, in the order to apply it.
+pub(super) fn objects(part: &'static str, spec: &ClusterSpec, p: &Placement) -> Result<Vec<Value>> {
+    let mut all = match part {
+        KNATIVE => [parse(KNATIVE_CRDS)?, parse(KNATIVE_CORE)?].concat(),
+        KOURIER => parse(KOURIER_ALL)?,
+        OPERATOR => parse(OPERATOR_ALL)?,
+        _ => database(spec, p),
+    };
+    // the release has its CRDs in both files of Knative
+    let mut seen = std::collections::BTreeSet::new();
+    all.retain(|o| seen.insert(super::api::Ref::of(o)));
+    if part != POSTGRES {
+        adapt(&mut all, spec, p);
+        all.extend(budgets(&all, p));
+    }
+    for o in &mut all {
+        o["metadata"]["labels"][PART] = json!(part);
+    }
+    all.sort_by_key(rank);
+    Ok(all)
+}
+
+fn name(o: &Value) -> &str {
+    o["metadata"]["name"].as_str().unwrap_or_default()
+}
+
+fn adapt(all: &mut [Value], spec: &ClusterSpec, p: &Placement) {
+    // the HorizontalPodAutoscaler of a Deployment decides its copies; two that set them would fight
+    let scaled: Vec<String> = all.iter().filter(|o| o["kind"] == "HorizontalPodAutoscaler").map(|o| o["spec"]["scaleTargetRef"]["name"].as_str().unwrap_or_default().to_owned()).collect();
+    for o in all.iter_mut() {
+        match (o["kind"].as_str().unwrap_or_default(), name(o).to_owned().as_str()) {
+            ("Deployment", deployment) => {
+                if !scaled.iter().any(|s| s == deployment) {
+                    o["spec"]["replicas"] = json!(p.copies());
+                }
+                let selector = o["spec"]["selector"].clone();
+                let pod = &mut o["spec"]["template"]["spec"];
+                spread(pod, &selector, p);
+                if deployment == "activator" {
+                    pod["terminationGracePeriodSeconds"] = json!(TIMEOUT_SECONDS);
+                }
+            }
+            ("HorizontalPodAutoscaler", _) => o["spec"]["minReplicas"] = json!(p.copies()),
+            ("PodDisruptionBudget", _) => {
+                // the releases have `minAvailable: 80%`, which with one or two copies means that no node can ever be emptied
+                let selector = o["spec"]["selector"].clone();
+                o["spec"] = json!({ "selector": selector, "maxUnavailable": 1 });
+            }
+            ("ConfigMap", "config-defaults") => o["data"]["max-revision-timeout-seconds"] = json!(TIMEOUT_SECONDS.to_string()),
+            ("ConfigMap", "config-features") => FEATURES.iter().for_each(|f| o["data"][*f] = json!("enabled")),
+            ("ConfigMap", "config-network") => o["data"]["ingress-class"] = json!("kourier.ingress.networking.knative.dev"),
+            ("ConfigMap", "config-domain") => {
+                if let Some(d) = &spec.domain {
+                    o["data"][d] = json!(domain_selector());
+                }
+            }
+            // the webhook of Knative writes its own rules
+            ("ValidatingWebhookConfiguration" | "MutatingWebhookConfiguration", n) if n.ends_with("knative.dev") => {
+                for w in o["webhooks"].as_array_mut().into_iter().flatten() {
+                    w.as_object_mut().map(|w| w.remove("rules"));
+                }
+            }
+            ("Service", "kourier") if spec.local => {
+                o["spec"]["type"] = json!("NodePort");
+                for port in o["spec"]["ports"].as_array_mut().into_iter().flatten().filter(|p| p["port"] == 80) {
+                    port["nodePort"] = json!(LOCAL_NODE_PORT);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Only what Rondine deploys gets an address below the domain.
+pub(super) fn domain_selector() -> String {
+    format!("selector:\n  {PUBLIC}: \"true\"\n")
+}
+
+/// Puts the copies into different zones or on different nodes, and replaces them soon when a node is gone.
+fn spread(pod: &mut Value, selector: &Value, p: &Placement) {
+    if p.spread != Spread::None {
+        pod["topologySpreadConstraints"] = json!([{
+            "maxSkew": 1,
+            "topologyKey": p.topology(),
+            "whenUnsatisfiable": "DoNotSchedule",
+            // otherwise the nodes of a dead zone still count, and a new pod waits for them
+            "nodeTaintsPolicy": "Honor",
+            "labelSelector": selector,
+            // during an update, old and new pods are counted apart
+            "matchLabelKeys": ["pod-template-hash"],
+        }]);
+        let gone = |key: &str| json!({ "key": key, "operator": "Exists", "effect": "NoExecute", "tolerationSeconds": 30 });
+        let mut tolerations = pod["tolerations"].as_array().cloned().unwrap_or_default();
+        tolerations.extend([gone("node.kubernetes.io/not-ready"), gone("node.kubernetes.io/unreachable")]);
+        pod["tolerations"] = json!(tolerations);
+    }
+    if let Some(nodes) = nodes(p) {
+        pod["affinity"]["nodeAffinity"] = nodes;
+    }
+}
+
+/// Keeps pods in the zones that the cluster lists.
+fn nodes(p: &Placement) -> Option<Value> {
+    p.pinned.then(|| {
+        let zones = json!({ "key": "topology.kubernetes.io/zone", "operator": "In", "values": p.zones });
+        json!({ "requiredDuringSchedulingIgnoredDuringExecution": { "nodeSelectorTerms": [{ "matchExpressions": [zones] }] } })
+    })
+}
+
+/// So that emptying nodes one after the other leaves a copy, also of what has no such rule in its release.
+fn budgets(all: &[Value], p: &Placement) -> Vec<Value> {
+    let covered: Vec<&Value> = all.iter().filter(|o| o["kind"] == "PodDisruptionBudget").map(|o| &o["spec"]["selector"]["matchLabels"]["app"]).collect();
+    let bare = |o: &&Value| o["kind"] == "Deployment" && !covered.contains(&&o["spec"]["selector"]["matchLabels"]["app"]);
+    all.iter().filter(|_| p.spread != Spread::None).filter(bare).map(|o| budget(&format!("{}-pdb", name(o)), o["metadata"]["namespace"].as_str().unwrap_or_default(), &o["spec"]["selector"])).collect()
+}
+
+fn budget(name: &str, namespace: &str, selector: &Value) -> Value {
+    json!({
+        "apiVersion": "policy/v1", "kind": "PodDisruptionBudget", "metadata": { "name": name, "namespace": namespace },
+        "spec": { "selector": selector, "maxUnavailable": 1 },
+    })
+}
+
+/// The name of the PostgreSQL that all apps share, and of the PgBouncer in front of it.
+pub(super) const CLUSTER: &str = "postgres";
+pub(super) const POOL: &str = "pool";
+
+/// Says for which placement the operator has made the pods of PgBouncer, because it takes a moment to make new ones.
+pub(super) const PLACEMENT: &str = "rondine/placement";
+
+pub(super) fn placement(p: &Placement) -> String {
+    let zones = if p.pinned { p.zones.join(",") } else { "any".to_owned() };
+    format!("{} in {zones}", p.topology())
+}
+
+fn database(spec: &ClusterSpec, p: &Placement) -> Vec<Value> {
+    let many = p.spread != Spread::None;
+    let hosts: Vec<String> = ["", ".{}", ".{}.svc", ".{}.svc.cluster.local"].iter().map(|s| format!("{POOL}{}", s.replace("{}", NAMESPACE))).collect();
+    let mut cluster = json!({
+        "apiVersion": "postgresql.cnpg.io/v1", "kind": "Cluster", "metadata": { "name": CLUSTER, "namespace": NAMESPACE },
+        "spec": {
+            "instances": p.instances(),
+            "imageName": POSTGRES_IMAGE,
+            // not `app`, which could be the name of an app
+            "bootstrap": { "initdb": { "database": "rondine", "owner": "rondine", "localeCollate": "C", "localeCType": "C" } },
+            // apps check the name of the server, and they connect to the pool
+            "certificates": { "serverAltDNSNames": hosts },
+            "storage": { "size": format!("{}Gi", disk_gb(spec)) },
+            "resources": { "requests": { "cpu": "100m", "memory": "512Mi" } },
+            "postgresql": { "parameters": { "max_connections": CONNECTIONS.to_string() } },
+            "affinity": { "enablePodAntiAffinity": true, "podAntiAffinityType": "required", "topologyKey": p.topology() },
+            // with one instance it would keep its node from being emptied for ever
+            "enablePDB": many,
+        },
+    });
+    let s = &mut cluster["spec"];
+    if let Some(class) = &spec.postgres.storage_class {
+        s["storage"]["storageClass"] = json!(class);
+    }
+    if many {
+        // when PostgreSQL has to restart, another instance takes over, which is shorter
+        s["primaryUpdateMethod"] = json!("switchover");
+        // a commit waits for one of the two others, and only one that has it can take over
+        s["postgresql"]["synchronous"] = json!({ "method": "any", "number": 1, "dataDurability": "required", "failoverQuorum": true });
+    }
+    if let Some(nodes) = nodes(p) {
+        s["affinity"]["nodeAffinity"] = nodes;
+    }
+    let selector = json!({ "matchLabels": { "cnpg.io/poolerName": POOL } });
+    let mut pod = json!({ "containers": [] });
+    spread(&mut pod, &selector, p);
+    let pool = json!({
+        "apiVersion": "postgresql.cnpg.io/v1", "kind": "Pooler", "metadata": { "name": POOL, "namespace": NAMESPACE },
+        "spec": {
+            "cluster": { "name": CLUSTER }, "type": "rw", "instances": p.copies(),
+            "pgbouncer": {
+                "poolMode": "transaction",
+                "parameters": {
+                    "client_tls_sslmode": "require",
+                    // for each app, and in each copy of PgBouncer
+                    "default_pool_size": (APP_CONNECTIONS / p.copies()).to_string(),
+                    "max_client_conn": "5000",
+                    "max_prepared_statements": "0",
+                    "server_idle_timeout": "60",
+                },
+            },
+            "template": { "metadata": { "annotations": { PLACEMENT: placement(p) } }, "spec": pod },
+        },
+    });
+    let mut all = vec![cluster, pool];
+    if many {
+        all.push(budget("pool-pdb", NAMESPACE, &selector));
+    }
+    all
+}
+
+pub(super) fn disk_gb(spec: &ClusterSpec) -> u32 {
+    spec.postgres.disk_gb.unwrap_or(if spec.local { 2 } else { DISK_GB })
+}
+
+/// The namespace, which comes first.
+pub(super) fn namespace() -> Value {
+    json!({ "apiVersion": "v1", "kind": "Namespace", "metadata": { "name": NAMESPACE, "labels": { PART: "cluster" } } })
+}
+
+/// What the apps' `up` reads, and the next `cluster up`.
+pub(super) fn settings(spec: &ClusterSpec, p: &Placement, versions: &[(&str, &str)]) -> Value {
+    let mut data = Map::new();
+    let mut set = |k: &str, v: String| drop(data.insert(k.to_owned(), Value::String(v)));
+    set("name", spec.name.clone());
+    set("zones", p.zones.join(","));
+    set("spread", serde_json::to_value(p.spread).ok().and_then(|v| v.as_str().map(str::to_owned)).unwrap_or_default());
+    if let Some(r) = &spec.region {
+        set("region", r.clone());
+    }
+    if let Some(d) = &spec.domain {
+        set("domain", d.clone());
+    }
+    versions.iter().for_each(|(part, v)| set(part, (*v).to_owned()));
+    json!({ "apiVersion": "v1", "kind": "ConfigMap", "metadata": { "name": "cluster", "namespace": NAMESPACE, "labels": { PART: "cluster" } }, "data": data })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::placement::Node;
+    use super::*;
+
+    fn place(zones: &[&str], pinned: bool) -> Placement {
+        let nodes: Vec<Node> = zones.iter().enumerate().map(|(i, z)| Node { name: format!("n{i}"), zone: Some((*z).to_owned()) }).collect();
+        let listed: Vec<String> = zones.iter().map(|z| (*z).to_owned()).collect();
+        Placement::new(&nodes, pinned.then_some(&listed[..])).unwrap()
+    }
+
+    fn of<'a>(all: &'a [Value], kind: &str, wanted: &str) -> &'a Value {
+        all.iter().find(|o| o["kind"] == kind && name(o) == wanted).unwrap_or_else(|| panic!("no {kind} {wanted}"))
+    }
+
+    #[test]
+    fn every_document_of_the_releases_is_read() {
+        let spec = ClusterSpec::default();
+        for (part, texts) in [(KNATIVE, vec![KNATIVE_CRDS, KNATIVE_CORE]), (KOURIER, vec![KOURIER_ALL]), (OPERATOR, vec![OPERATOR_ALL])] {
+            let all = objects(part, &spec, &place(&["a"], false)).unwrap();
+            let mut names: Vec<(String, String)> = Vec::new();
+            for doc in texts.join("\n---\n").split("\n---") {
+                let line = |k: &str| doc.lines().find_map(|l| l.strip_prefix(k)).map(|v| v.trim().trim_matches('"').to_owned());
+                if let (Some(kind), Some(name)) = (line("kind: "), line("  name: ")) {
+                    names.push((kind, name));
+                }
+            }
+            names.sort();
+            names.dedup();
+            let mut got: Vec<(String, String)> = all.iter().map(|o| (o["kind"].as_str().unwrap().to_owned(), name(o).to_owned())).collect();
+            got.sort();
+            got.dedup();
+            assert_eq!(got, names, "{part}");
+            assert!(all.iter().all(|o| o["metadata"]["labels"][PART] == part));
+            assert!(version(part).split('.').count() == 3, "{part}: {}", version(part));
+            assert!(all.windows(2).all(|w| rank(&w[0]) <= rank(&w[1])));
+        }
+    }
+
+    #[test]
+    fn two_copies_apart_from_each_other() {
+        let spec = ClusterSpec { domain: Some("apps.example.com".into()), ..Default::default() };
+        for (p, key) in [(place(&["a", "b", "c"], true), "topology.kubernetes.io/zone"), (place(&["a", "a", "a"], false), "kubernetes.io/hostname")] {
+            let all: Vec<Value> = [KNATIVE, KOURIER, OPERATOR].iter().flat_map(|part| objects(part, &spec, &p).unwrap()).collect();
+            let scaled: Vec<&str> = all.iter().filter(|o| o["kind"] == "HorizontalPodAutoscaler").map(|o| o["spec"]["scaleTargetRef"]["name"].as_str().unwrap()).collect();
+            let budgets: Vec<&Value> = all.iter().filter(|o| o["kind"] == "PodDisruptionBudget").collect();
+            let deployments: Vec<&Value> = all.iter().filter(|o| o["kind"] == "Deployment").collect();
+            assert_eq!(deployments.len(), 7);
+            for d in deployments {
+                let pod = &d["spec"]["template"]["spec"];
+                assert_eq!(pod["topologySpreadConstraints"][0]["topologyKey"], key);
+                assert_eq!(pod["topologySpreadConstraints"][0]["labelSelector"], d["spec"]["selector"]);
+                assert_eq!(pod["affinity"]["nodeAffinity"].is_object(), p.pinned);
+                assert_eq!(budgets.iter().filter(|b| b["spec"]["selector"] == d["spec"]["selector"] || b["spec"]["selector"]["matchLabels"]["app"].as_str().is_some_and(|a| d["spec"]["selector"]["matchLabels"]["app"] == a)).count(), 1, "{}", name(d));
+                match scaled.contains(&name(d)) {
+                    true => assert!(d["spec"]["replicas"].is_null()),
+                    false => assert_eq!(d["spec"]["replicas"], 2),
+                }
+            }
+            assert!(all.iter().filter(|o| o["kind"] == "HorizontalPodAutoscaler").all(|o| o["spec"]["minReplicas"] == 2));
+            assert!(budgets.iter().all(|b| b["spec"]["maxUnavailable"] == 1 && b["spec"]["minAvailable"].is_null()));
+            assert_eq!(of(&all, "ConfigMap", "config-domain")["data"]["apps.example.com"], "selector:\n  rondine/public: \"true\"\n");
+            assert_eq!(of(&all, "ConfigMap", "config-defaults")["data"]["max-revision-timeout-seconds"], "900");
+            assert_eq!(of(&all, "Deployment", "activator")["spec"]["template"]["spec"]["terminationGracePeriodSeconds"], 900);
+        }
+    }
+
+    #[test]
+    fn postgres_has_three_instances_or_one() {
+        let spec = ClusterSpec { postgres: super::super::PostgresSpec { disk_gb: Some(50), storage_class: Some("fast".into()) }, ..Default::default() };
+        let all = objects(POSTGRES, &spec, &place(&["a", "b", "c"], false)).unwrap();
+        let (pg, pool) = (&of(&all, "Cluster", CLUSTER)["spec"], &of(&all, "Pooler", POOL)["spec"]);
+        assert_eq!(pg["instances"], 3);
+        assert_eq!(pg["storage"], json!({ "size": "50Gi", "storageClass": "fast" }));
+        assert_eq!(pg["postgresql"]["synchronous"]["dataDurability"], "required");
+        assert_eq!(pg["affinity"]["topologyKey"], "topology.kubernetes.io/zone");
+        assert_eq!((&pool["instances"], &pool["pgbouncer"]["parameters"]["default_pool_size"]), (&json!(2), &json!("10")));
+        let all = objects(POSTGRES, &spec, &place(&["a"], false)).unwrap();
+        let (pg, pool) = (&of(&all, "Cluster", CLUSTER)["spec"], &of(&all, "Pooler", POOL)["spec"]);
+        assert_eq!((&pg["instances"], &pg["enablePDB"]), (&json!(1), &json!(false)));
+        assert!(pg["postgresql"]["synchronous"].is_null());
+        assert_eq!((&pool["instances"], &pool["pgbouncer"]["parameters"]["default_pool_size"]), (&json!(1), &json!("20")));
+        assert_eq!(all.len(), 2);
+    }
+}
