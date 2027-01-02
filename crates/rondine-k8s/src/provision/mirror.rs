@@ -14,6 +14,9 @@ const ORIGINS: [&str; 3] = ["docker.io/", "gcr.io/", "ghcr.io/"];
 /// The one that this version of CloudNativePG takes if nobody says another.
 const PGBOUNCER: &str = "ghcr.io/cloudnative-pg/pgbouncer:1.26.1";
 
+/// An annotation that changes with the certificate.
+pub(super) const CERTIFICATE: &str = "rondine/certificate";
+
 /// An image that the cluster gets from its own registry.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct Moved {
@@ -116,7 +119,7 @@ pub(super) async fn certificate(api: &Api, name: &str) -> Result<String> {
 /// at once, because the part that reads it starts again. The one that answers requests goes on.
 pub(super) fn mark(all: &mut [Value], certificate: &str) {
     for o in all.iter_mut().filter(|o| o["kind"] == "Deployment" && o["metadata"]["name"] == "net-kourier-controller") {
-        o["spec"]["template"]["metadata"]["annotations"]["rondine/certificate"] = json!(certificate);
+        o["spec"]["template"]["metadata"]["annotations"][CERTIFICATE] = json!(certificate);
     }
 }
 

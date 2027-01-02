@@ -149,9 +149,11 @@ fn keeps_what_it_had(p: &Placement, saved: &BTreeMap<String, String>) -> Result<
 
 /// The preview line of options that end up in these objects.
 pub(super) fn same(states: &[&State]) -> Change {
+    // no option is about what the certificate says
+    let as_it_was = |s: &State| matches!(s, State::Same) || matches!(s, State::Differs(fields, _) if fields.iter().all(|f| f.contains(mirror::CERTIFICATE)));
     if states.iter().all(|s| matches!(s, State::New)) {
         Change::Create
-    } else if states.iter().all(|s| matches!(s, State::Same)) {
+    } else if states.iter().all(|s| as_it_was(s)) {
         Change::Keep
     } else {
         Change::Update("see above".into())
