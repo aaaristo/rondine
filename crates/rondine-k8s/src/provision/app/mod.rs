@@ -186,7 +186,12 @@ impl Clients {
         let api = Api::connect(context).await?;
         let found = api.get(&Ref::new("v1", "ConfigMap", Some(NAMESPACE), "cluster")).await?;
         let shared = found.and_then(|v| serde_json::from_value(v["data"].clone()).ok());
-        Ok(Clients { api, shared: shared.ok_or_else(|| format!("the cluster of context `{context}` has nothing for apps yet; run `rondine cluster up` first"))? })
+        let shared: BTreeMap<String, String> = shared.ok_or_else(|| format!("the cluster of context `{context}` has nothing for apps yet; run `rondine cluster up` first"))?;
+        if let Some(a) = shared.get("authority") {
+            // the registry and the storage may have a certificate of it
+            rondine_fetch::trust(a).map_err(text)?;
+        }
+        Ok(Clients { api, shared })
     }
 
     async fn secret(&self, namespace: &str, name: &str) -> Result<Option<BTreeMap<String, String>>> {
@@ -338,7 +343,7 @@ async fn wanted(c: &Clients, t: &TargetSpec, m: &ManifestSpec, live: &Live, imag
     if files.is_none() && !m.buckets.is_empty() {
         return Err("the app has files, but the cluster has no storage for them; add `.storage(..)` to the cluster or to the app".into());
     }
-    let pull = match &t.pull_secret {
+    let pull = match t.pull_secret.as_ref().or(c.shared.get("pull")) {
         Some(name) => Some(dispatcher::pull_secret(&c.api, name).await?),
         None => None,
     };

@@ -13,23 +13,28 @@ rust-version.workspace = true
 [features]
 default = []
 # Settings of buckets, and the check of what a server can do (used by the CLI and tests).
-provision = ["dep:getrandom", "dep:rondine-fetch", "dep:tokio"]
+provision = ["dep:getrandom", "dep:tokio"]
 
 [dependencies]
 rondine.workspace = true
-rondine-fetch = { workspace = true, optional = true }
+rondine-fetch.workspace = true
 async-trait.workspace = true
 aws-sdk-s3.workspace = true
+aws-smithy-http-client = { version = "1.6", features = ["rustls-aws-lc"] }
+base64.workspace = true
 bytes.workspace = true
 getrandom = { workspace = true, optional = true }
 tokio = { workspace = true, optional = true }
+webpki-root-certs = "1"
 
 [dev-dependencies]
 rondine-s3 = { path = ".", features = ["provision"] }
 rondine-conformance.workspace = true
 rondine-local.workspace = true
+rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem"] }
 getrandom.workspace = true
 http-body-util.workspace = true
 hyper.workspace = true
 hyper-util = { workspace = true, features = ["client-legacy", "http1"] }
-tokio.workspace = true
+tokio = { workspace = true, features = ["io-util"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs", "tls12"] }

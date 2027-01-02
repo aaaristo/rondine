@@ -113,7 +113,7 @@ impl LocalBuilder {
     /// Gives emails to a provider, as in the cloud, instead of keeping them: to try what the
     /// app does when a provider refuses one. Needs a [`fetch_handler`](Self::fetch_handler), which plays the provider;
     /// there is no way to send an email from here. `cloud` is the one that the target pretends to be in, such as `aws`: it
-    /// decides who sends (tests).
+    /// decides who sends. With `k8s` and the variable `EMAIL_SMTP`, the handler gets a request to `smtp://..` that has only the text (tests).
     pub fn emails_to_fetch_handler(mut self, cloud: &'static str) -> Self {
         self.emails_as_in = Some(cloud);
         self

@@ -43,5 +43,17 @@ fn environments() -> Environments {
     };
     let env = if var("NOTES_PRODUCTION").is_some() { Env::new().production().no_backups() } else { Env::new() };
     let env = if var("NOTES_PRIVATE").is_some() { env.private() } else { env };
+    let env = match var("NOTES_RECEIPTS") {
+        // next to the cluster
+        Some(_) => env
+            .sign_in(oidc("https://sign-in.acme.test:8443/realms/acme").audience("notes"))
+            .telemetry(otlp("https://models.acme.test:8443"))
+            .var("MODEL_ASSISTANT", "openai:tiny@https://models.acme.test:8443/v1")
+            .var("EMAIL_RECEIPTS", "Acme <orders@acme.test>")
+            .var("EMAIL_SMTP", "smtp://shop@mail.acme.test:1025")
+            .secret("MODEL_KEY")
+            .secret("EMAIL_KEY"),
+        None => env,
+    };
     Environments::new().env("test", env.target(target).secret("PASSWORD")).default_env("test")
 }

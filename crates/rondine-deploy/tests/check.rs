@@ -375,6 +375,16 @@ fn every_cloud_target_has_somebody_to_send_emails() {
     let e = errs(&app, default().target(&gcp)).join("\n");
     assert!(e.contains("`EMAIL_CLOUDFLARE_ACCOUNT` is not the ID of an account") && e.contains("does not provide the secret `KEY`"), "{e}");
     assert_eq!(errs(&app, default().target(&gcp).var("EMAIL_CLOUDFLARE_ACCOUNT", "0123456789abcdef0123456789abcdef").secret("KEY")), none);
+
+    // your own mail server, only in a cluster
+    let app = App::new("shop").var_or("EMAIL_RECEIPTS", "local").var_or("EMAIL_CLOUDFLARE_ACCOUNT", "none").var_or("EMAIL_SMTP", "").secret("KEY").email_info(EmailInfo { var: "EMAIL_RECEIPTS", key: Some("KEY") });
+    let cluster = k8s::target("k8s").context("prod").registry("ghcr.io/acme");
+    let by = |smtp: &str| default().target(&cluster).var("EMAIL_SMTP", smtp);
+    assert_eq!(errs(&app, by("smtp://mail.acme.com")), none);
+    assert_eq!(errs(&app, by("smtp://shop@mail.acme.com").secret("KEY")), none);
+    assert!(errs(&app, by("smtp://shop@mail.acme.com")).join("\n").contains("does not provide the secret `KEY`"));
+    assert!(errs(&app, by("smtp://shop:pw@mail.acme.com").secret("KEY")).join("\n").contains("the password doesn't belong here"));
+    assert_eq!(errs(&app, default().target(&aws).var("EMAIL_SMTP", "smtp://mail.acme.com")), none);
 }
 
 #[test]

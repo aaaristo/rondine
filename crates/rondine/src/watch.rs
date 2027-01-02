@@ -489,6 +489,9 @@ impl Platform for Watch {
     fn email_service(&self) -> Option<&'static str> {
         self.platform.email_service()
     }
+    fn send_by_smtp(&self, server: crate::email::SmtpServer, password: String, email: crate::email::Email) -> BoxFuture<'static, Result<String>> {
+        self.platform.send_by_smtp(server, password, email)
+    }
     fn region(&self) -> &str {
         self.platform.region()
     }

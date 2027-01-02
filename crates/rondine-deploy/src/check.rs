@@ -305,8 +305,9 @@ pub fn check(manifest: &Manifest, envs: &Environments) -> Vec<String> {
         }
         for m in &manifest.emails {
             for t in &env.targets {
-                use rondine::email::{is_account, keyless, own_service, Sender, Setting, ACCOUNT_VAR};
-                let setting = setting_of(t, m.var);
+                use rondine::email::{is_account, keyless, service_of, Sender, Setting, SmtpServer, ACCOUNT_VAR, SMTP_VAR};
+                let (setting, smtp) = (setting_of(t, m.var), setting_of(t, SMTP_VAR));
+                let by = Sender::of(service_of(t.provider(), &smtp));
                 match Setting::parse(&setting) {
                     Err(e) => errs.push(p(format!("`{}` on target `{}`: {e}", m.var, t.name()))),
                     // it keeps them, whoever would send them
@@ -316,7 +317,11 @@ pub fn check(manifest: &Manifest, envs: &Environments) -> Vec<String> {
                         t.name(),
                         m.var
                     ))),
-                    Ok(_) if Sender::of(own_service(t.provider())) == Sender::CloudflareApi && !is_account(&setting_of(t, ACCOUNT_VAR)) => {
+                    Ok(_) if by == Sender::Smtp => {
+                        let e = SmtpServer::parse(&smtp).err().map(|e| p(format!("`{SMTP_VAR}` on target `{}`: {e}", t.name())));
+                        errs.extend(e.filter(|e| !errs.contains(e)));
+                    }
+                    Ok(_) if by == Sender::CloudflareApi && !is_account(&setting_of(t, ACCOUNT_VAR)) => {
                         let e = p(format!(
                             "target `{}` sends its emails with Cloudflare, but `{ACCOUNT_VAR}` is not the ID of an account (32 characters, on the account's page). Add `.var(\"{ACCOUNT_VAR}\", ..)`",
                             t.name()
@@ -327,7 +332,7 @@ pub fn check(manifest: &Manifest, envs: &Environments) -> Vec<String> {
                     }
                     Ok(_) => {}
                 }
-                chosen.push((!keyless(&setting, t.provider()), m.key.map(str::to_owned)));
+                chosen.push((!keyless(&setting, t.provider(), &smtp), m.key.map(str::to_owned)));
             }
         }
         let unneeded = rondine::hosted::unneeded_keys(chosen.iter().map(|(needs, k)| (*needs, k.as_deref())));

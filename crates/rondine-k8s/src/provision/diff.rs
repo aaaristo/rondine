@@ -47,6 +47,8 @@ fn walk(path: &str, a: &Value, b: &Value, out: &mut Vec<String>) {
 fn short(v: &Value) -> String {
     let text = match v {
         Value::Null => "none".to_owned(),
+        // what a certificate says can't be read
+        Value::String(s) if s.contains("-----BEGIN CERTIFICATE") => return "a certificate".to_owned(),
         Value::String(s) => s.replace('\n', " "),
         v => v.to_string(),
     };
@@ -65,5 +67,7 @@ mod tests {
         let next = json!({ "metadata": { "uid": "2", "labels": { "a": "1", "b": "2" } }, "spec": { "replicas": 2, "list": [{ "x": 1 }, { "x": 3 }] } });
         assert_eq!(changes(&live, &next), ["metadata.labels.b: none → 2", "spec.list[1].x: 2 → 3", "spec.replicas: 1 → 2"]);
         assert_eq!(changes(&json!({ "data": { "k": "v" } }), &json!({})), ["data.k: v → none"]);
+        let pem = json!({ "data": { "k": "\n-----BEGIN CERTIFICATE-----\nabc" } });
+        assert_eq!(changes(&json!({}), &pem), ["data.k: none → a certificate"]);
     }
 }

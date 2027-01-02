@@ -500,7 +500,9 @@ name = "notes"
 version = "0.0.0"
 dependencies = [
  "rondine",
+ "rondine-email",
  "rondine-jobs",
+ "rondine-models",
  "serde",
  "tokio",
 ]
@@ -510,6 +512,7 @@ name = "notes-cluster"
 version = "0.0.0"
 dependencies = [
  "rondine-deploy",
+ "serde_json",
 ]
 
 [[package]]
@@ -752,6 +755,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "rondine-email"
+version = "0.0.18"
+dependencies = [
+ "base64",
+ "rondine",
+ "serde_json",
+]
+
+[[package]]
 name = "rondine-jobs"
 version = "0.0.18"
 dependencies = [
@@ -775,6 +787,17 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 2.0.119",
+]
+
+[[package]]
+name = "rondine-models"
+version = "0.0.18"
+dependencies = [
+ "base64",
+ "futures",
+ "rondine",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

@@ -73,7 +73,20 @@ impl Platform for LocalPlatform {
         Some(self.outbox.clone())
     }
     fn email_service(&self) -> Option<&'static str> {
-        self.emails_as_in.and_then(rondine::email::own_service)
+        let smtp = self.var(rondine::email::SMTP_VAR).unwrap_or_default();
+        self.emails_as_in.and_then(|cloud| rondine::email::service_of(cloud, &smtp))
+    }
+    /// There is no way to send one from here: the `fetch_handler` gets a request with its text, and plays the server.
+    fn send_by_smtp(&self, server: rondine::email::SmtpServer, _: String, email: rondine::email::Email) -> BoxFuture<'static, Result<String>> {
+        let url = format!("{}://{}:{}", if server.tls_first { "smtps" } else { "smtp" }, server.host, server.port);
+        let asked = self.fetch_handler.as_ref().map(|h| {
+            let (method, body) = (rondine::http::Method::POST, email.text.unwrap_or_default().into());
+            h(FetchRequest { method, url, headers: Default::default(), body, timeout: std::time::Duration::from_secs(20), follow_redirects: false, service: None, confidential: true, public_only: false })
+        });
+        Box::pin(async move {
+            let res = asked.ok_or_else(|| Error::internal("a local target never sends an email"))?.await?;
+            if res.status.is_success() { Ok("<1@smtp>".into()) } else { Err(Error::invalid(format!("the mail server refuses the email (code {})", res.status.as_u16()))) }
+        })
     }
     fn region(&self) -> &str {
         &self.region

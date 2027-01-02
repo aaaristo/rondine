@@ -32,10 +32,15 @@ pub trait Platform: Send + Sync + 'static {
     fn outbox(&self) -> Option<Arc<dyn crate::email::Outbox>> {
         None
     }
-    /// The target's own service for emails, if it has one: [`SES`](crate::email::SES) or
-    /// [`CLOUDFLARE`](crate::email::CLOUDFLARE).
+    /// The target's own service for emails, if it has one: [`SES`](crate::email::SES),
+    /// [`CLOUDFLARE`](crate::email::CLOUDFLARE) or [`SMTP`](crate::email::SMTP).
     fn email_service(&self) -> Option<&'static str> {
         None
+    }
+    /// Hands an email to a mail server, and returns its ID. Only a target whose [`email_service`](Platform::email_service) is `SMTP` can.
+    fn send_by_smtp(&self, server: crate::email::SmtpServer, password: String, email: crate::email::Email) -> BoxFuture<'static, Result<String>> {
+        let _ = (server, password, email);
+        Box::pin(async { Err(Error::internal("this target can't send emails by SMTP")) })
     }
     /// Region name, used as the origin of writes for replication.
     fn region(&self) -> &str;

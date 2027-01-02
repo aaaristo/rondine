@@ -287,7 +287,7 @@ async fn only_the_newest(namespace: &str) {
 }
 
 fn no_more_apps() {
-    for a in ["notes", "other", "pulled", "set", "alone", "sleeper", "shop", "bills", "scanner"] {
+    for a in ["notes", "other", "pulled", "set", "alone", "sleeper", "shop", "bills", "scanner", "apart"] {
         let _ = App::new(a).rondine(&["down", "test", "--delete-data", "--yes"], "");
         k(&["delete", "namespace", &format!("{a}-test-here"), "--ignore-not-found"]);
     }
@@ -618,8 +618,17 @@ async fn images_from_a_registry() {
     // the dispatcher comes from there too
     std::env::set_var("DOCKER_CONFIG", &config);
     cluster_with(Some("localhost:5001/acme")).await;
-    let image = k(&["-n", SYSTEM, "get", "pods", "-l", "app=dispatcher", "--field-selector=status.phase=Running", "-o", "jsonpath={.items[0].spec.containers[0].image}"]);
-    assert!(image.starts_with("localhost:5001/acme/dispatcher@sha256:"), "{image}");
+    // (pods of the one before count as running until they have ended)
+    let started = Instant::now();
+    loop {
+        let images = k(&["-n", SYSTEM, "get", "pods", "-l", "app=dispatcher", "--field-selector=status.phase=Running", "-o", "jsonpath={.items[*].spec.containers[0].image}"]);
+        let mut all = images.split_whitespace().peekable();
+        if all.peek().is_some() && all.all(|i| i.starts_with("localhost:5001/acme/dispatcher@sha256:")) {
+            break;
+        }
+        assert!(started.elapsed().as_secs() < 90, "{images}");
+        std::thread::sleep(Duration::from_secs(1));
+    }
     assert_eq!(app.ask("POST", "/notes/one").await.unwrap().0, 201);
     app.happened("change", &BTreeSet::from(["one".to_owned()]), 60).await;
     std::env::remove_var("DOCKER_CONFIG");
@@ -966,4 +975,265 @@ async fn a_job_survives_a_deploy() {
     k(&["-n", &base, "wait", "--for=delete", "pod", "--all", "--timeout=120s"]);
     app.version("2").rondine(&["down", "test", "--delete-data", "--yes"], "").unwrap();
     no_more_apps();
+}
+
+/// Something outside the cluster that is there for the tests, with a certificate from an authority that only they have.
+struct Beside {
+    name: &'static str,
+    host: &'static str,
+    ip: String,
+}
+
+struct Authority {
+    cert: rcgen::Certificate,
+    issuer: rcgen::Issuer<'static, rcgen::KeyPair>,
+}
+
+impl Authority {
+    fn new() -> Authority {
+        let mut of = rcgen::CertificateParams::default();
+        of.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        of.distinguished_name.push(rcgen::DnType::CommonName, "Acme");
+        let key = rcgen::KeyPair::generate().unwrap();
+        Authority { cert: of.self_signed(&key).unwrap(), issuer: rcgen::Issuer::new(of, key) }
+    }
+    /// Writes a certificate and its key into a directory.
+    fn issue(&self, names: &[&str], at: &std::path::Path) {
+        let mut of = rcgen::CertificateParams::new(names.iter().map(|n| (*n).to_owned()).collect::<Vec<_>>()).unwrap();
+        of.serial_number = Some((now() as u64).into());
+        of.use_authority_key_identifier_extension = true;
+        let key = rcgen::KeyPair::generate().unwrap();
+        let _ = std::fs::remove_dir_all(at);
+        std::fs::create_dir_all(at).unwrap();
+        std::fs::write(at.join("cert.pem"), of.signed_by(&key, &self.issuer).unwrap().pem()).unwrap();
+        std::fs::write(at.join("key.pem"), key.serialize_pem()).unwrap();
+    }
+}
+
+impl Beside {
+    /// A container that waits for its certificate, because that has its address.
+    fn start(a: &Authority, name: &'static str, host: &'static str, image: &str, options: &[&str], command: &str) -> Beside {
+        let _ = run(Command::new("docker").args(["rm", "-f", name]), "");
+        let wait = format!("until [ -f /tls/ready ]; do sleep 0.2; done; {command}");
+        let mut args = vec!["run", "-d", "--name", name, "--network", "kind", "--network-alias", host, "--user", "0", "--entrypoint", "sh"];
+        args.extend(options);
+        args.extend([image, "-c", &wait]);
+        docker(&args);
+        let ip = docker(&["inspect", "-f", "{{.NetworkSettings.Networks.kind.IPAddress}}", name]);
+        let dir = std::env::temp_dir().join(name);
+        a.issue(&[host, &ip], &dir);
+        std::fs::write(dir.join("ready"), "").unwrap();
+        docker(&["cp", &dir.display().to_string(), &format!("{name}:/tls")]);
+        Beside { name, host, ip }
+    }
+    fn at(&self, port: u16) -> (&str, std::net::SocketAddr) {
+        (self.host, std::net::SocketAddr::new(self.ip.parse().unwrap(), port))
+    }
+}
+
+impl Drop for Beside {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            eprintln!("{}:\n{}", self.name, run(Command::new("docker").args(["logs", "--tail", "40", self.name]), "").unwrap_or_else(|e| e));
+        }
+        let _ = run(Command::new("docker").args(["rm", "-f", self.name]), "");
+    }
+}
+
+/// From now on, neither the nodes nor the pods reach anything but each other and what is beside them.
+fn cut_off(nodes: &[String]) {
+    let around = docker(&["network", "inspect", "kind", "-f", "{{range .IPAM.Config}}{{.Subnet}} {{end}}"]);
+    for node in nodes {
+        for (tool, near) in [("iptables", "127.0.0.0/8 10.0.0.0/8 224.0.0.0/4"), ("ip6tables", "::1 fe80::/10 fd00::/8 ff00::/8")] {
+            let nets = around.split_whitespace().filter(|n| n.contains(':') == (tool == "ip6tables")).chain(near.split(' '));
+            let mut all = format!("set -e; {tool} -N APART; ");
+            nets.for_each(|n| all += &format!("{tool} -A APART -d {n} -j RETURN; "));
+            all += &format!("{tool} -A APART -j REJECT; {tool} -I OUTPUT 1 -j APART; {tool} -I FORWARD 1 -j APART");
+            docker(&["exec", node, "sh", "-c", &format!("{tool} -nL APART >/dev/null 2>&1 || {{ {all}; }}")]);
+        }
+    }
+}
+
+/// Sign-in, a model, emails, files and telemetry, with nothing but what somebody runs on their own.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_app_without_the_internet() {
+    let Some(context) = context() else { return };
+    let name = context.trim_start_matches("kind-").to_owned();
+    let nodes: Vec<String> = docker(&["ps", "--filter", &format!("label=io.x-k8s.kind.cluster={name}"), "--format", "{{.Names}}"]).lines().map(str::to_owned).collect();
+    let a = Authority::new();
+    let registry = Beside::start(
+        &a, "rondine-apart-registry", "registry.acme.test", "registry:2",
+        &["-e", "REGISTRY_AUTH=htpasswd", "-e", "REGISTRY_AUTH_HTPASSWD_REALM=rondine", "-e", "REGISTRY_AUTH_HTPASSWD_PATH=/users", "-e", "REGISTRY_HTTP_TLS_CERTIFICATE=/tls/cert.pem", "-e", "REGISTRY_HTTP_TLS_KEY=/tls/key.pem", "-e", &format!("USERS={REGISTRY_USERS}")],
+        "printf '%s' \"$USERS\" > /users; exec registry serve /etc/docker/registry/config.yml",
+    );
+    let sign_in = Beside::start(
+        &a, "rondine-apart-sign-in", "sign-in.acme.test", "keycloak/keycloak:26.4", &["-e", "KC_BOOTSTRAP_ADMIN_USERNAME=admin", "-e", "KC_BOOTSTRAP_ADMIN_PASSWORD=admin"],
+        "exec /opt/keycloak/bin/kc.sh start-dev --https-certificate-file=/tls/cert.pem --https-certificate-key-file=/tls/key.pem --hostname=https://sign-in.acme.test:8443",
+    );
+    let mail = Beside::start(
+        &a, "rondine-apart-mail", "mail.acme.test", "axllent/mailpit:v1.30", &[],
+        "echo shop:of-the-mailer > /users; exec /mailpit --smtp-auth-file /users --smtp-tls-cert /tls/cert.pem --smtp-tls-key /tls/key.pem --smtp-require-starttls",
+    );
+    let models = Beside::start(&a, "rondine-apart-models", "models.acme.test", "python:3.13-alpine", &["-e", concat!("SERVER=", include_str!("outside.py"))], "exec python -c \"$SERVER\"");
+
+    let dir = std::env::temp_dir().join("rondine-apart");
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = |n: &str, content: &str| {
+        std::fs::write(dir.join(n), content).unwrap();
+        dir.join(n).display().to_string()
+    };
+    let ca = file("ca.pem", &a.cert.pem());
+    let at = format!("{}:5000", registry.ip);
+    file("config.json", &format!(r#"{{"auths":{{"{at}":{{"auth":"cm9uZGluZTpyb25kaW5lLXNlY3JldA=="}}}}}}"#));
+    // what whoever runs the cluster does: its nodes trust the authority too
+    for node in &nodes {
+        docker(&["exec", node, "mkdir", "-p", &format!("/etc/containerd/certs.d/{at}")]);
+        docker(&["cp", &ca, &format!("{node}:/etc/containerd/certs.d/{at}/ca.crt")]);
+        let hosts = file("hosts.toml", &format!("server = \"https://{at}\"\n[host.\"https://{at}\"]\nca = \"/etc/containerd/certs.d/{at}/ca.crt\"\n"));
+        docker(&["cp", &hosts, &format!("{node}:/etc/containerd/certs.d/{at}/hosts.toml")]);
+    }
+    cut_off(&nodes);
+    let e = run(Command::new("docker").args(["exec", &nodes[0], "crictl", "pull", "docker.io/library/busybox:latest"]), "").unwrap_err();
+    eprintln!("cut off: {e}");
+
+    let apart = App { more: vec![("NOTES_REGISTRY", at.clone()), ("NOTES_AUTHORITY", ca.clone()), ("NOTES_RECEIPTS", "1".into()), ("DOCKER_CONFIG", dir.display().to_string())], ..App::new("apart") };
+    let _ = try_k(&["-n", SYSTEM, "delete", "secret", "apps-tls"]);
+    let e = apart.rondine(&["cluster", "up", "--yes"], "").unwrap_err();
+    assert!(e.contains("there is no secret `apps-tls`"), "{e}");
+    let make = |args: &[&str]| {
+        let mut all = vec!["-n", SYSTEM, "create", "secret"];
+        all.extend(args);
+        all.extend(["--dry-run=client", "-o", "yaml"]);
+        run(Command::new("kubectl").arg("--context").arg(&context).args(["apply", "-f", "-"]), &k(&all)).unwrap();
+    };
+    let _ = try_k(&["create", "namespace", SYSTEM]);
+    make(&["docker-registry", "pull", &format!("--docker-server={at}"), "--docker-username=rondine", "--docker-password=rondine-secret"]);
+    let wildcard = dir.join("wildcard");
+    let certificate = || {
+        a.issue(&["*.apps.example.com"], &wildcard);
+        make(&["tls", "apps-tls", &format!("--cert={}", wildcard.join("cert.pem").display()), &format!("--key={}", wildcard.join("key.pem").display())]);
+        std::fs::read_to_string(wildcard.join("cert.pem")).unwrap()
+    };
+    certificate();
+
+    let p = apart.rondine(&["cluster", "preview"], "").unwrap();
+    assert!(p.contains(&format!("{at}/mirror/gcr.io/knative-releases/")) && !p.contains("without encryption") && !p.contains("BEGIN CERTIFICATE"), "{p}");
+    apart.rondine(&["cluster", "up", "--yes"], "").unwrap();
+    let p = apart.rondine(&["cluster", "preview"], "").unwrap();
+    assert!(!p.contains("/mirror/") && !p.lines().any(|l| l.trim_start().starts_with(['+', '~', '-'])), "{p}");
+
+    // pods can't get out either, and do get to what is beside the cluster
+    let reach = |to: &str, port: u16| {
+        let try_it = format!("timeout 5 bash -c '</dev/tcp/{to}/{port}'");
+        try_k(&["-n", SYSTEM, "exec", "postgres-1", "-c", "postgres", "--", "bash", "-c", &try_it]).is_ok()
+    };
+    assert!(reach(&mail.ip, 1025) && !reach("1.1.1.1", 443) && !reach("140.82.121.4", 443));
+
+    for (secret, value) in [("PASSWORD", "x"), ("MODEL_KEY", "of the model"), ("EMAIL_KEY", "of-the-mailer")] {
+        apart.rondine(&["secret", "set", "test", secret], value).unwrap();
+    }
+    apart.up().await.unwrap();
+    let p = apart.preview();
+    assert!(!p.lines().any(|l| l.trim_start().starts_with(['+', '~', '-'])) && p.contains(&format!("https://{}.{DOMAIN}", apart.base())), "{p}");
+    let strange = k(&["get", "pods", "-A", "-o", r#"jsonpath={range .items[*]}{.metadata.namespace}{range .spec.containers[*]}{" "}{.image}{end}{"\n"}{end}"#]);
+    let strange: Vec<&str> = strange.lines().filter(|l| !l.starts_with("kube-system ") && !l.starts_with("local-path-storage ")).filter(|l| l.split(' ').skip(1).any(|i| !i.starts_with(&at))).collect();
+    assert!(strange.is_empty(), "{strange:#?}");
+
+    // as a browser of somebody who has the authority
+    let node: std::net::IpAddr = node().parse().unwrap();
+    let (host, files) = (format!("{}.{DOMAIN}", apart.base()), format!("files.{DOMAIN}"));
+    let browser = || {
+        let trust = reqwest::Certificate::from_pem(a.cert.pem().as_bytes()).unwrap();
+        let c = reqwest::Client::builder().no_proxy().timeout(Duration::from_secs(30)).redirect(reqwest::redirect::Policy::none()).tls_info(true).add_root_certificate(trust);
+        let c = [&host, &files].into_iter().fold(c, |c, h| c.resolve(h, (node, 31443).into()));
+        [sign_in.at(8443), mail.at(8025)].into_iter().fold(c, |c, (h, to)| c.resolve(h, to)).build().unwrap()
+    };
+    let http = browser();
+    let about: Value = http.get(format!("https://{host}/about")).send().await.unwrap().json().await.unwrap();
+    assert_eq!(about["app"], "apart");
+    for h in [&host, &files] {
+        let res = http.get(format!("http://{node}:31080/about?a=b")).header("host", h).send().await.unwrap();
+        let to = res.headers().get("location").map(|l| l.to_str().unwrap().to_owned());
+        assert_eq!((res.status().as_u16(), to), (301, Some(format!("https://{h}/about?a=b"))));
+    }
+
+    // somebody signs in
+    let started = Instant::now();
+    while http.get("https://sign-in.acme.test:8443/realms/master").send().await.is_ok_and(|r| r.status().is_success()) == false {
+        assert!(started.elapsed().as_secs() < 180, "Keycloak doesn't start");
+        tokio::time::sleep(Duration::from_secs(2)).await;
+    }
+    let token = async |realm: &str, client: &str, user: &str| {
+        let form = [("grant_type", "password"), ("client_id", client), ("username", user), ("password", user), ("scope", "openid")];
+        let res = http.post(format!("https://sign-in.acme.test:8443/realms/{realm}/protocol/openid-connect/token")).header("content-type", "application/x-www-form-urlencoded").body(form.map(|(k, v)| format!("{k}={v}")).join("&")).send().await.unwrap();
+        let all: Value = res.json().await.unwrap();
+        all["access_token"].as_str().unwrap_or_else(|| panic!("{all}")).to_owned()
+    };
+    let realm = serde_json::json!({
+        "realm": "acme", "enabled": true,
+        "clients": [{ "clientId": "web", "publicClient": true, "directAccessGrantsEnabled": true, "protocolMappers": [{ "name": "to-notes", "protocol": "openid-connect", "protocolMapper": "oidc-audience-mapper", "config": { "included.custom.audience": "notes", "access.token.claim": "true" } }] }],
+        "users": [{ "username": "ada", "enabled": true, "email": "ada@acme.test", "emailVerified": true, "firstName": "Ada", "lastName": "L", "credentials": [{ "type": "password", "value": "ada", "temporary": false }] }],
+    });
+    let admin = token("master", "admin-cli", "admin").await;
+    assert_eq!(http.post("https://sign-in.acme.test:8443/admin/realms").bearer_auth(admin).json(&realm).send().await.unwrap().status(), 201);
+    let ada = token("acme", "web", "ada").await;
+    let receipts = |id: &str| http.post(format!("https://{host}/receipts/{id}"));
+    assert_eq!(receipts("none").send().await.unwrap().status(), 401);
+    let res = receipts("seven").bearer_auth(&ada).send().await.unwrap();
+    let (status, got) = (res.status().as_u16(), res.text().await.unwrap());
+    assert_eq!(status, 200, "{got}\n{}", k(&["-n", &apart.base(), "logs", "-l", "serving.knative.dev/service=web", "-c", "user-container", "--tail=30"]));
+    let got: Value = serde_json::from_str(&got).unwrap();
+    let text = "tiny says thank you for seven";
+    assert_eq!((&got["user"], &got["text"]), (&"ada".into(), &text.into()));
+
+    // the file, by a link for the browser
+    let link = got["link"].as_str().unwrap();
+    assert!(link.starts_with(&format!("https://{files}/")), "{link}");
+    assert_eq!(http.get(link).send().await.unwrap().text().await.unwrap(), text);
+    // the email, with the file
+    let all: Value = http.get("http://mail.acme.test:8025/api/v1/messages").send().await.unwrap().json().await.unwrap();
+    let m = &all["messages"][0];
+    assert_eq!((&all["total"], &m["Subject"], &m["To"][0]["Address"], &m["From"]["Name"], &m["Attachments"]), (&1.into(), &"Receipt seven".into(), &"ada@acme.test".into(), &"Acme".into(), &1.into()), "{all}");
+    let one: Value = http.get(format!("http://mail.acme.test:8025/api/v1/message/{}", m["ID"].as_str().unwrap())).send().await.unwrap().json().await.unwrap();
+    assert_eq!((one["Text"].as_str().unwrap().trim(), &one["Attachments"][0]["FileName"]), (text, &"receipt.txt".into()));
+    // all else that can happen, and where it is reported
+    assert_eq!(http.post(format!("https://{host}/notes/one")).send().await.unwrap().status(), 201);
+    let started = Instant::now();
+    let (mut events, mut told) = (String::new(), String::new());
+    while !["one.txt", "seven.receipt"].iter().all(|f| events.contains(f)) || !["logs", "traces"].iter().all(|w| told.contains(&format!("answered /v1/{w} 200"))) {
+        assert!(started.elapsed().as_secs() < 120, "{events}\n{told}");
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        events = http.get(format!("https://{host}/events/file")).send().await.unwrap().text().await.unwrap();
+        told = docker(&["logs", models.name]);
+    }
+
+    // a new certificate. The gateway would read it some time, and does with `up`
+    let fresh = certificate();
+    let p = apart.rondine(&["cluster", "preview"], "").unwrap();
+    let change: Vec<&str> = p.lines().filter(|l| l.trim_start().starts_with(['+', '~', '-'])).collect();
+    assert!(matches!(change[..], [one] if one.contains("rondine/certificate")), "{p}");
+    apart.rondine(&["cluster", "up", "--yes"], "").unwrap();
+    let fresh = reqwest::Certificate::from_pem(fresh.as_bytes()).map(|_| der_of(&fresh)).unwrap();
+    let started = Instant::now();
+    loop {
+        let res = browser().get(format!("https://{host}/about")).send().await.unwrap();
+        let shown = res.extensions().get::<reqwest::tls::TlsInfo>().and_then(|t| t.peer_certificate().map(<[u8]>::to_vec)).unwrap();
+        if shown == fresh {
+            break;
+        }
+        assert!(started.elapsed().as_secs() < 60, "the gateway still has the certificate from before");
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+    eprintln!("new certificate after {} ms", started.elapsed().as_millis());
+
+    apart.rondine(&["down", "test", "--delete-data", "--yes"], "").unwrap();
+    k(&["delete", "domainmapping,ksvc,clusterdomainclaim", "--all", "-A"]);
+    apart.rondine(&["cluster", "down", "--delete-data", "--yes"], "").unwrap();
+}
+
+/// The bytes of a certificate.
+fn der_of(pem: &str) -> Vec<u8> {
+    use base64::Engine;
+    let text: String = pem.lines().filter(|l| !l.starts_with("-----")).collect();
+    base64::engine::general_purpose::STANDARD.decode(text).unwrap()
 }

@@ -130,7 +130,7 @@ pub(super) async fn install(api: &Api, spec: &ClusterSpec, program: &Program, al
 /// The secret with which the cluster pulls images.
 pub(super) async fn pull_secret(api: &Api, name: &str) -> Result<Value> {
     let found = api.get(&Ref::new("v1", "Secret", Some(NAMESPACE), name)).await?;
-    found.ok_or_else(|| format!("there is no secret `{name}` in the namespace `{NAMESPACE}` to pull images with. Make one with `kubectl create secret docker-registry {name} -n {NAMESPACE} ..`"))
+    found.ok_or_else(|| format!("there is no secret `{name}` in the namespace `{NAMESPACE}` to pull images with. After `kubectl create namespace {NAMESPACE}`, if that is missing, make one with `kubectl create secret docker-registry {name} -n {NAMESPACE} ..`"))
 }
 
 /// Waits until CloudNativePG has done what a role or a database says.

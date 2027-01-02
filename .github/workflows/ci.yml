@@ -229,7 +229,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        test: [a_cluster_from_one_node_to_three_zones, a_cluster_that_has_knative, a_cluster_in_three_zones, a_cluster_without_zones_and_its_storage, files_survive_a_node, settings_of_a_cluster, apps_come_and_go, settings_of_an_app, data_of_its_own, images_from_a_registry, an_app_sleeps_and_wakes, a_private_app_is_called, a_job_survives_a_deploy, local]
+        test: [a_cluster_from_one_node_to_three_zones, a_cluster_that_has_knative, a_cluster_in_three_zones, a_cluster_without_zones_and_its_storage, files_survive_a_node, settings_of_a_cluster, apps_come_and_go, settings_of_an_app, data_of_its_own, images_from_a_registry, an_app_sleeps_and_wakes, a_private_app_is_called, a_job_survives_a_deploy, an_app_without_the_internet, local]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with: { persist-credentials: false }

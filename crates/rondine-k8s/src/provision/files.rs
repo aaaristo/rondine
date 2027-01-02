@@ -59,7 +59,8 @@ fn class(spec: &ClusterSpec) -> Option<&str> {
 /// Where browsers reach the files.
 pub(super) fn public(spec: &ClusterSpec) -> Option<String> {
     let port = if spec.local && spec.domain.as_deref() == Some(super::local::DOMAIN) { format!(":{}", super::local::PORT) } else { String::new() };
-    spec.domain.as_ref().map(|d| format!("http://{FILES}.{d}{port}"))
+    let scheme = if spec.certificate.is_some() { "https" } else { "http" };
+    spec.domain.as_ref().map(|d| format!("{scheme}://{FILES}.{d}{port}"))
 }
 
 /// What the cluster has already, and keeps.
@@ -360,7 +361,7 @@ pub(super) fn objects(spec: &ClusterSpec, p: &Placement, live: &Live) -> Result<
             "apiVersion": "networking.internal.knative.dev/v1alpha1", "kind": "Ingress",
             "metadata": { "name": FILES, "namespace": NAMESPACE, "annotations": { "networking.knative.dev/ingress.class": live.gateway } },
             "spec": {
-                "httpOption": "Enabled",
+                "httpOption": if spec.certificate.is_some() { "Redirected" } else { "Enabled" },
                 "rules": [{
                     "hosts": [format!("{FILES}.{d}")],
                     "visibility": "ExternalIP",

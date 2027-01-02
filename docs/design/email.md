@@ -25,6 +25,7 @@ Env::new().var("EMAIL_RECEIPTS", "Acme <orders@acme.com>")
 - **Postmark and Resend** are only compared here, as examples of providers with a key. They aren't built.
 - **Azure's service isn't built.** Microsoft [switches it off on 2028-09-30](https://learn.microsoft.com/en-us/azure/communication-services/acs-retirement-and-breaking-changes-guide),
   and new customers can't start with it since 2026-10-23.
+- **On Kubernetes, your own mail server** can send instead, by SMTP.
 - **Google Cloud has no service for this.**
 
 ## The providers
@@ -95,9 +96,14 @@ sends, and the app's code never names a provider:
 | AWS | Amazon SES | The app's identity |
 | Cloudflare | Cloudflare, by the binding | The app's binding |
 | Azure, Google Cloud, servers and Kubernetes | Cloudflare, by its [REST API](https://developers.cloudflare.com/email-service/api/send-emails/rest-api/) | An API token, in the secret `EMAIL_KEY` |
+| Kubernetes, with `EMAIL_SMTP` | Your own mail server, by SMTP | A name in that variable, and the password in `EMAIL_KEY` |
 
-Planned for servers and Kubernetes: your own mail server by SMTP, see
-[without outside services](server-and-kubernetes.md#without-outside-services).
+**Your own mail server** is for clusters that [can't or may not use a service outside](server-and-kubernetes.md#without-outside-services):
+`.var("EMAIL_SMTP", "smtp://shop@mail.acme.com:587")`, or `smtps://` if the server expects TLS from the first byte, as on port 465. The name before the last `@` is for signing in.
+Without one there is no sign-in, and no key. Nothing is ever sent without encryption: a server without `STARTTLS` is an error. The adapter
+sends it, not `ctx.fetch`, which only speaks HTTP. Everything in this page holds for it too: nothing is repeated once the server has the whole email
+and hasn't answered, and its words aren't passed on. `preview` doesn't look up DNS records for it, since a server of one's own
+may deliver only inside.
 
 There is nothing else to choose, and the crate has no SDK of anybody. Postmark and Resend were built first and removed again: with
 Cloudflare for every cloud without its own service, they were two more companies without a need. The price is that an app outside AWS

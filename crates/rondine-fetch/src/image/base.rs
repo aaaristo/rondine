@@ -13,7 +13,7 @@ use std::time::Duration;
 const MAX_JSON: usize = 8 * 1024 * 1024;
 /// For one layer, which can have hundreds of megabytes.
 const COPY: Duration = Duration::from_secs(3600);
-const ACCEPT: &str = "application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.list.v2+json, \
+pub(super) const ACCEPT: &str = "application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.list.v2+json, \
     application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -122,8 +122,13 @@ impl Source {
         }
     }
 
-    /// A JSON file, checked against its digest.
     async fn json(&mut self, kind: &str, id: &str) -> Result<(Value, String)> {
+        let (body, digest) = self.bytes(kind, id).await?;
+        Ok((serde_json::from_slice(&body)?, digest))
+    }
+
+    /// A small file, checked against its digest.
+    async fn bytes(&mut self, kind: &str, id: &str) -> Result<(Vec<u8>, String)> {
         let mut res = self.get(&format!("{kind}/{id}")).await?;
         let mut body = Vec::new();
         while let Some(c) = res.chunk().await.map_err(|e| self.fail("read", e))? {
@@ -136,7 +141,7 @@ impl Source {
         if is_digest(id) && digest != id {
             return Err(self.fail("read", format!("{kind} {id} has another content than its digest says")));
         }
-        Ok((serde_json::from_slice(&body)?, digest))
+        Ok((body, digest))
     }
 
     /// The manifest for one kind of processor; `None`: for any.
@@ -153,6 +158,36 @@ impl Source {
             return Err(self.fail("read", "a manifest without a digest"));
         }
         Ok((self.json("manifests", one).await?.0, digest))
+    }
+
+    /// Copies what is missing of these, without keeping it in memory or on disk. `what` is for errors.
+    async fn copy_all(&self, all: &[Layer], to: &Target<'_>, what: &str) -> Result<()> {
+        for l in all {
+            let (mut attempt, mut first) = (1, None);
+            while !to.has(&l.digest).await? {
+                match self.copy(l, to).await {
+                    Ok(()) => break,
+                    Err(e) if attempt >= 3 => {
+                        // the first error often says more than what follows from it
+                        let first = first.filter(|f| f != e.message()).map(|f| format!("{f}; then ")).unwrap_or_default();
+                        return Err(Error::new(e.kind(), format!("copy the {what}: {first}{}", e.message())));
+                    }
+                    Err(e) => {
+                        first.get_or_insert_with(|| e.message().to_owned());
+                        attempt += 1;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    async fn copy(&self, l: &Layer, to: &Target<'_>) -> Result<()> {
+        // with a token of its own: the last one may have expired during the layer before
+        let res = Source { auth: None, ..self.clone() }.get(&format!("blobs/{}", l.digest)).await?;
+        let body = futures::stream::try_unfold(res, |mut res| async move { Ok::<_, reqwest::Error>(res.chunk().await?.map(|c| (c, res))) });
+        // the registry compares the content with the digest
+        to.put(&l.digest, l.size, body, COPY).await
     }
 }
 
@@ -195,44 +230,44 @@ impl BaseImage {
         self.layers.iter().map(|l| l.size).sum()
     }
 
-    /// Copies the layers that are missing, without keeping them in memory or on disk.
+    /// Copies the layers that are missing.
     pub(super) async fn copy_to(&self, to: &Target<'_>) -> Result<()> {
-        for l in &self.layers {
-            let (mut attempt, mut first) = (1, None);
-            while !to.has(&l.digest).await? {
-                match self.copy(l, to).await {
-                    Ok(()) => break,
-                    Err(e) if attempt >= 3 => {
-                        // the first error often says more than what follows from it
-                        let first = first.filter(|f| f != e.message()).map(|f| format!("{f}; then ")).unwrap_or_default();
-                        return Err(Error::new(e.kind(), format!("copy the base image {}: {first}{}", self.reference, e.message())));
-                    }
-                    Err(e) => {
-                        first.get_or_insert_with(|| e.message().to_owned());
-                        attempt += 1;
-                    }
-                }
-            }
-        }
-        Ok(())
+        self.source.copy_all(&self.layers, to, &format!("base image {}", self.reference)).await
     }
+}
 
-    async fn copy(&self, l: &Layer, to: &Target<'_>) -> Result<()> {
-        // with a token of its own: the last one may have expired during the layer before
-        let res = Source { auth: None, ..self.source.clone() }.get(&format!("blobs/{}", l.digest)).await?;
-        let body = futures::stream::try_unfold(res, |mut res| async move { Ok::<_, reqwest::Error>(res.chunk().await?.map(|c| (c, res))) });
-        // the registry compares the content with the digest
-        to.put(&l.digest, l.size, body, COPY).await
+/// Copies an image as it is, for one kind of processor, to `path` under `tag`. `reference` has a tag or a digest, and `auth` is the
+/// `Authorization` header for `path`.
+pub async fn copy(reference: &str, architecture: &str, path: &str, auth: &str, tag: &str) -> Result<()> {
+    let (mut source, to) = (Source::new(reference)?, Target::new(path, auth)?);
+    let (mut body, _) = source.bytes("manifests", &id_of(reference)).await?;
+    let mut manifest: Value = serde_json::from_slice(&body)?;
+    if let Some(all) = manifest["manifests"].as_array() {
+        let one = all.iter().find(|m| m["platform"]["os"] == "linux" && m["platform"]["architecture"] == architecture).and_then(|m| m["digest"].as_str()).filter(|d| is_digest(d));
+        let one = one.ok_or_else(|| Error::invalid(format!("the image {reference} has no version for {architecture}")))?;
+        body = source.bytes("manifests", one).await?.0;
+        manifest = serde_json::from_slice(&body)?;
     }
+    let part = |v: &Value| match (v["digest"].as_str().filter(|d| is_digest(d)), v["size"].as_u64()) {
+        (Some(d), Some(size)) => Ok(Layer { media_type: String::new(), digest: d.to_owned(), size }),
+        _ => Err(Error::invalid(format!("a part of the image {reference} has no digest or no size"))),
+    };
+    let parts = manifest["layers"].as_array().into_iter().flatten().chain([&manifest["config"]]).map(part).collect::<Result<Vec<_>>>()?;
+    source.copy_all(&parts, &to, &format!("image {reference}")).await?;
+    to.name(tag, manifest["mediaType"].as_str().unwrap_or(super::MANIFEST_TYPE), body).await
+}
+
+/// The digest of an image, or its tag.
+fn id_of(reference: &str) -> String {
+    let tag = || reference.rsplit_once(':').map(|(_, t)| t).filter(|t| !t.contains('/')).unwrap_or("latest");
+    reference.split_once('@').map_or_else(tag, |(_, d)| d).to_owned()
 }
 
 /// Looks an image up by tag or digest.
 pub async fn look_up(reference: &str) -> Result<Found> {
     let mut source = Source::new(reference)?;
     let name = base_name(reference);
-    let tag = || reference.rsplit_once(':').map(|(_, t)| t).filter(|t| !t.contains('/')).unwrap_or("latest");
-    let id = reference.split_once('@').map_or_else(tag, |(_, d)| d);
-    let (manifest, digest) = source.manifest(id, None).await?;
+    let (manifest, digest) = source.manifest(&id_of(reference), None).await?;
     let created = match manifest["config"]["digest"].as_str() {
         Some(c) if is_digest(c) => source.json("blobs", c).await?.0["created"].as_str().map(str::to_owned),
         _ => None,
@@ -429,6 +464,18 @@ mod tests {
         assert_eq!(there(&id(&big)), big);
         let asked = r.lock().unwrap().asked.clone();
         assert_eq!(asked.iter().filter(|a| a.starts_with("patch")).count(), 4, "{asked:?}");
+
+        // an image as it is, with the digest that it had
+        r.lock().unwrap().limit = None;
+        for from in [format!("{host}/me/base:stable"), format!("{host}/me/base@{index}"), format!("{host}/me/base@{one}")] {
+            r.lock().unwrap().blobs.retain(|k, _| !k.starts_with("to "));
+            copy(&from, "amd64", &format!("{host}/mine/copy"), "Basic pw", "c").await.unwrap();
+            assert_eq!(id(&r.lock().unwrap().manifests["to c"]), one);
+            assert_eq!((there(&id(&big)), there(&id(b"first")).len()), (big.clone(), 5));
+            assert_eq!(r.lock().unwrap().blobs.keys().filter(|k| k.starts_with("to ")).count(), 3);
+        }
+        let e = copy(&format!("{host}/me/base:stable"), "riscv64", &format!("{host}/mine/copy"), "Basic pw", "c").await.unwrap_err();
+        assert!(e.message().contains("no version for riscv64"), "{e}");
 
         // the digest of one version doesn't fit every cloud
         let only = format!("{host}/me/base@{one}");

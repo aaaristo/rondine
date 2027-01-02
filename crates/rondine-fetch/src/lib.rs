@@ -7,13 +7,16 @@ pub mod job;
 mod public;
 #[cfg(feature = "server")]
 pub mod server;
+#[cfg(feature = "smtp")]
+pub mod smtp;
 
 use rondine::fetch::{FetchRequest, FetchResponse, FetchStream};
 use rondine::limits::MAX_FETCH_RESPONSE_BYTES;
 use rondine::{BoxFuture, Error, Result};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, LazyLock, RwLock};
 
 /// Which client a request needs.
+#[derive(Clone, Copy, PartialEq)]
 enum Kind {
     Following,
     Direct,
@@ -21,27 +24,66 @@ enum Kind {
     PublicOnly,
 }
 
-fn client(follow_redirects: bool) -> &'static reqwest::Client {
+/// The variable with the certificates of an authority of one's own, as PEM, for programs in a cluster.
+pub const AUTHORITY_VAR: &str = "RONDINE_AUTHORITY";
+
+static AUTHORITY: LazyLock<RwLock<String>> = LazyLock::new(|| RwLock::new(std::env::var(AUTHORITY_VAR).unwrap_or_default()));
+static CLIENTS: RwLock<[Option<reqwest::Client>; 3]> = RwLock::new([const { None }; 3]);
+
+/// The certificates that are trusted besides those of the public authorities.
+pub fn authority() -> Option<String> {
+    Some(AUTHORITY.read().unwrap_or_else(|e| e.into_inner()).clone()).filter(|a| !a.trim().is_empty())
+}
+
+/// Reads certificates, as PEM.
+fn certificates(pem: &str) -> Result<Vec<reqwest::Certificate>> {
+    let all = reqwest::Certificate::from_pem_bundle(pem.as_bytes()).unwrap_or_default();
+    // one that isn't a certificate is only noticed here
+    let usable = !all.is_empty() && all.iter().cloned().fold(reqwest::Client::builder(), |b, c| b.add_root_certificate(c)).build().is_ok();
+    if usable { Ok(all) } else { Err(Error::invalid("the authority is no certificate as PEM, which begins with `-----BEGIN CERTIFICATE-----`")) }
+}
+
+/// Trusts one more authority in this process.
+pub fn trust(pem: &str) -> Result<()> {
+    certificates(pem)?;
+    let mut all = AUTHORITY.write().unwrap_or_else(|e| e.into_inner());
+    if !all.contains(pem.trim()) {
+        *all = format!("{all}\n{}\n", pem.trim());
+        *CLIENTS.write().unwrap_or_else(|e| e.into_inner()) = [const { None }; 3];
+    }
+    Ok(())
+}
+
+/// The client that follows redirects.
+pub fn http() -> reqwest::Client {
+    client(true)
+}
+
+fn client(follow_redirects: bool) -> reqwest::Client {
     client_of(if follow_redirects { Kind::Following } else { Kind::Direct })
 }
 
-fn client_of(kind: Kind) -> &'static reqwest::Client {
-    static FOLLOWING: OnceLock<reqwest::Client> = OnceLock::new();
-    static DIRECT: OnceLock<reqwest::Client> = OnceLock::new();
-    static PUBLIC: OnceLock<reqwest::Client> = OnceLock::new();
-    let builder = || reqwest::Client::builder().user_agent(concat!("rondine/", env!("CARGO_PKG_VERSION")));
+fn client_of(kind: Kind) -> reqwest::Client {
+    let at = kind as usize;
+    if let Some(c) = &CLIENTS.read().unwrap_or_else(|e| e.into_inner())[at] {
+        return c.clone();
+    }
+    let builder = reqwest::Client::builder().user_agent(concat!("rondine/", env!("CARGO_PKG_VERSION")));
     let none = reqwest::redirect::Policy::none;
-    let (client, builder): (_, Box<dyn FnOnce() -> reqwest::ClientBuilder>) = match kind {
-        Kind::Following => (&FOLLOWING, Box::new(move || builder().redirect(reqwest::redirect::Policy::limited(10)))),
-        Kind::Direct => (&DIRECT, Box::new(move || builder().redirect(none()))),
+    let builder = match kind {
+        Kind::Following => builder.redirect(reqwest::redirect::Policy::limited(10)),
+        Kind::Direct => builder.redirect(none()),
         // a proxy would resolve the name itself
-        Kind::PublicOnly => (&PUBLIC, Box::new(move || builder().redirect(none()).no_proxy().dns_resolver(Arc::new(public::Resolver)))),
+        Kind::PublicOnly => builder.redirect(none()).no_proxy().dns_resolver(Arc::new(public::Resolver)),
     };
-    client.get_or_init(|| builder().build().expect("the HTTP client builds"))
+    // what is on the public internet has a public authority
+    let own = authority().filter(|_| kind != Kind::PublicOnly).and_then(|a| certificates(&a).ok()).unwrap_or_default();
+    let client = own.into_iter().fold(builder, |b, c| b.add_root_certificate(c)).build().expect("the HTTP client builds");
+    CLIENTS.write().unwrap_or_else(|e| e.into_inner())[at].get_or_insert(client).clone()
 }
 
 /// The client for a request whose address is allowed.
-fn client_for(req: &FetchRequest) -> Result<&'static reqwest::Client> {
+fn client_for(req: &FetchRequest) -> Result<reqwest::Client> {
     req.check_address()?;
     Ok(client_of(match (req.public_only, req.follow_redirects) {
         (true, _) => Kind::PublicOnly,

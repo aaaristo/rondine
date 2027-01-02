@@ -6,3 +6,4 @@ publish = false
 
 [dependencies]
 rondine-deploy = { path = "../../../../rondine-deploy" }
+serde_json = "1"

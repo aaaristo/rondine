@@ -30,7 +30,8 @@
 //! |---|---|---|
 //! | AWS | [Amazon SES](https://aws.amazon.com/ses/) | nothing: the app has its own identity |
 //! | Cloudflare | [Cloudflare Email Sending](https://developers.cloudflare.com/email-service/) | nothing: the app has its own binding |
-//! | Azure, Google Cloud, servers | Cloudflare Email Sending | the variable `EMAIL_CLOUDFLARE_ACCOUNT`, and the secret `EMAIL_KEY` with an API token that may only send emails |
+//! | Kubernetes, if the variable `EMAIL_SMTP` is set | your own mail server, by SMTP: `smtp://shop@mail.acme.com:587`, or `smtps://` for port 465 | the secret `EMAIL_KEY` with the password, if there is a name before the `@` |
+//! | Azure, Google Cloud, servers, Kubernetes | Cloudflare Email Sending | the variable `EMAIL_CLOUDFLARE_ACCOUNT`, and the secret `EMAIL_KEY` with an API token that may only send emails |
 //! | local | nobody | nothing |
 //!
 //! [`Mailer::key`] chooses another name for the secret. If no address is set, the deploy check refuses a cloud target.
@@ -67,7 +68,7 @@ mod provider;
 pub use draft::{Draft, Sent};
 pub use rondine::email::{Address, Attachment, Email, MAX_EMAIL_BYTES, MAX_RECIPIENTS};
 
-use rondine::email::{EmailInfo, Setting, ACCOUNT_VAR};
+use rondine::email::{EmailInfo, Setting, ACCOUNT_VAR, SMTP_VAR};
 use rondine::{App, Ctx};
 
 pub mod prelude {
@@ -121,7 +122,7 @@ impl AppEmail for App {
             let var: &'static str = Box::leak(var.into_boxed_str());
             self = self.var_or(var, Setting::DEFAULT);
             if !self.var_descriptors().iter().any(|v| v.name == ACCOUNT_VAR) {
-                self = self.var_or(ACCOUNT_VAR, "none");
+                self = self.var_or(ACCOUNT_VAR, "none").var_or(SMTP_VAR, "");
             }
             if !self.secret_descriptors().iter().any(|s| s.name == m.key) {
                 self = self.secret(m.key);
