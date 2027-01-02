@@ -176,6 +176,18 @@ pub(crate) async fn presigned(blobs: &SqliteBlobStore, now: Timestamp, req: RawR
     if method != req.method.as_str() {
         return forbidden();
     }
+    if let Some(id) = q.get("upload").filter(|_| method != "PUT") {
+        if !blobs.presigner.verify(&crate::blobs::end_scope(id, method), bucket, &key, exp, sig, now) {
+            return forbidden();
+        }
+        let at = rondine::upload::UploadAt { bucket, key: &key, id };
+        let done = match method.as_str() {
+            "POST" => rondine::hand_over::finish_handed(blobs, at, &req.body).await,
+            "DELETE" => blobs.abort_upload(at).await,
+            _ => return forbidden(),
+        };
+        return done.map_or_else(|e| e.into_response(), |()| RawResponse::new(StatusCode::OK));
+    }
     if let Some(id) = q.get("upload") {
         let Some(number) = q.get("part").and_then(|n| n.parse().ok()) else { return forbidden() };
         if method != "PUT" || !blobs.presigner.verify(&crate::blobs::part_scope(id, number), bucket, &key, exp, sig, now) {

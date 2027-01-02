@@ -4,6 +4,7 @@ use async_trait::async_trait;
 use bytes::Bytes;
 use rondine::blob::{Blob, BlobInfo, BlobList, BlobRange, BlobStore, ByteRange, PresignMethod, PresignedRequest};
 use rondine::limits::UPLOAD_TTL;
+use rondine::hand_over::{Finish, UploadLinks};
 use rondine::upload::{UploadAt, UploadPart};
 use rondine::{Error, Result, Timestamp};
 use hmac::{Hmac, Mac};
@@ -54,6 +55,13 @@ impl Presigner {
         format!("{base}?method=PUT&exp={exp}&upload={}&part={number}&sig={sig}", at.id)
     }
 
+    /// Allows to finish (`POST`) or give up (`DELETE`) one upload.
+    fn end_url(&self, at: UploadAt<'_>, method: &str, exp: i64) -> String {
+        let url = self.url(method, at.bucket, at.key, exp);
+        let sig = hex(&self.mac(&end_scope(at.id, method), at.bucket, at.key, exp).finalize().into_bytes());
+        format!("{}?method={method}&exp={exp}&upload={}&sig={sig}", url.split('?').next().unwrap_or_default(), at.id)
+    }
+
     pub fn verify(&self, method: &str, bucket: &str, key: &str, exp: i64, sig: &str, now: Timestamp) -> bool {
         let Some(sig) = crate::db::unhex(sig) else { return false };
         exp > now.as_millis() && self.mac(method, bucket, key, exp).verify_slice(&sig).is_ok()
@@ -63,6 +71,11 @@ impl Presigner {
 /// What the signature of a part's URL covers in place of the method.
 pub fn part_scope(upload: &str, number: u32) -> String {
     format!("PUT part {number} of {upload}")
+}
+
+/// What the signature of a URL that ends an upload covers in place of the method.
+pub fn end_scope(upload: &str, method: &str) -> String {
+    format!("{method} upload {upload}")
 }
 
 fn encode_key(key: &str) -> String {
@@ -333,6 +346,12 @@ impl BlobStore for SqliteBlobStore {
         let conn = lock(&self.db);
         Self::check_upload(&conn, at)?;
         Self::drop_upload(&conn, at.id)
+    }
+
+    async fn presign_end(&self, at: UploadAt<'_>, _: u32, expires_in: Duration) -> Result<UploadLinks> {
+        let expires_at = self.clock.now() + expires_in;
+        let link = |method: &str| PresignedRequest { method: method.to_owned(), url: self.presigner.end_url(at, method, expires_at.as_millis()), headers: Default::default(), expires_at };
+        Ok(UploadLinks { complete: link("POST"), abort: link("DELETE"), how: Finish::Rondine })
     }
 }
 

@@ -24,6 +24,7 @@ use crate::patch::PatchOp;
 use crate::queue::QueueStore;
 use crate::store::{DocStore, QueryPage, QueryRequest, ReplicatedWrite, StoredDoc, WriteKind, WriteOp};
 use crate::time::Timestamp;
+use crate::hand_over::UploadLinks;
 use crate::upload::{UploadAt, UploadPart};
 use crate::BoxFuture;
 use async_trait::async_trait;
@@ -741,6 +742,12 @@ impl BlobStore for Blobs {
         let started = self.w.platform.now();
         let done = self.inner.abort_upload(at).await;
         self.end("abort_upload", at.bucket, at.key, started, &done, |l| l);
+        done
+    }
+    async fn presign_end(&self, at: UploadAt<'_>, parts: u32, expires_in: Duration) -> Result<UploadLinks> {
+        let started = self.w.platform.now();
+        let done = self.inner.presign_end(at, parts, expires_in).await;
+        self.end("presign_end", at.bucket, at.key, started, &done, |l| l);
         done
     }
 }

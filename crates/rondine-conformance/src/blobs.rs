@@ -60,6 +60,54 @@ pub(super) async fn blobs_range(h: Arc<dyn Harness>) -> R {
     Ok(Outcome::Passed)
 }
 
+/// An upload that somebody else finishes with links, twice, and one that is given up.
+pub(super) async fn blobs_hand_over(h: Arc<dyn Harness>) -> R {
+    const PART: usize = rondine::limits::MIN_PART_BYTES as usize;
+    const KEY: &str = "handed/a file.bin";
+    if h.fetch_url().is_none() {
+        return Ok(Outcome::Skipped("the harness has no address"));
+    }
+    let ctx = h.ctx();
+    let files = ctx.bucket::<Files>();
+    let data: Vec<u8> = (0..PART + 1000).map(|i| (i % 251) as u8).collect();
+    let start = |key: &str| files.upload(key).content_type("video/quicktime").part_size(PART as u64);
+    let handed = start(KEY).hand_over(3 * PART as u64, 5.minutes()).await.map_err(e2s)?;
+    let handed: rondine::HandedUpload = serde_json::from_value(serde_json::to_value(&handed).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
+
+    // started, and never finished
+    let mut out = handed.writer(&ctx).map_err(e2s)?;
+    out.write(vec![7u8; PART + 1]).await.map_err(e2s)?;
+    drop(out);
+    ensure!(files.head(KEY).await.map_err(e2s)?.is_none(), "the file is there before it was finished");
+
+    for again in [false, true] {
+        let mut out = handed.writer(&ctx).map_err(e2s)?;
+        for piece in data.chunks(1_000_003) {
+            out.write(piece).await.map_err(e2s)?;
+        }
+        out.finish().await.map_err(|e| format!("finish (again: {again}): {e}"))?;
+        let info = files.head(KEY).await.map_err(e2s)?.ok_or("no file after finish")?;
+        ensure!(info.size == data.len() as u64 && info.content_type.as_deref() == Some("video/quicktime"), "the file is {info:?}");
+    }
+    let middle = files.get_range(KEY, PART as u64 - 10..PART as u64 + 10).await.map_err(e2s)?;
+    ensure!(middle.bytes[..] == data[PART - 10..PART + 10], "the parts don't fit together");
+    kind(start(KEY).hand_over(1, 5.minutes()).await, ErrorKind::Conflict)?;
+    let mut out = handed.writer(&ctx).map_err(e2s)?;
+    kind(out.write(vec![0u8; 3 * PART + 1]).await, ErrorKind::LimitExceeded)?;
+
+    // given up
+    let handed = start("handed/never.bin").hand_over(10, 5.minutes()).await.map_err(e2s)?;
+    handed.abort(&ctx).await.map_err(e2s)?;
+    handed.abort(&ctx).await.map_err(e2s)?;
+    if h.cloud() != Some(rondine::app::Cloud::Azure) {
+        let mut out = handed.writer(&ctx).map_err(e2s)?;
+        out.write("too late").await.map_err(e2s)?;
+        kind(out.finish().await, ErrorKind::NotFound)?;
+        ensure!(files.head("handed/never.bin").await.map_err(e2s)?.is_none(), "an upload that was given up made a file");
+    }
+    Ok(Outcome::Passed)
+}
+
 /// A file uploaded in parts: in any order, one of them twice, and after an interruption.
 pub(super) async fn blobs_upload(h: Arc<dyn Harness>) -> R {
     const PART: usize = rondine::limits::MIN_PART_BYTES as usize;

@@ -6,12 +6,13 @@ use super::platform::now;
 use super::send::{again, r2, send};
 use super::worker_err;
 use crate::bindings::{Bindings, SIGNING_KEY_BINDING};
-use crate::presign::{parse_range, sign_part_url, sign_url, verify};
+use crate::presign::{parse_range, sign_end_url, sign_part_url, sign_url, verify};
 use async_trait::async_trait;
 use bytes::Bytes;
 use rondine::blob::{Blob, BlobInfo, BlobList, BlobRange, BlobStore, ByteRange, PresignMethod, PresignedRequest};
 use rondine::limits::{MAX_PART_BYTES, MAX_QUERY_LIMIT, UPLOAD_TTL};
 use rondine::store::{Condition, DocStore, QueryRequest, WriteKind, WriteOp};
+use rondine::hand_over::{Finish, UploadLinks};
 use rondine::upload::{UploadAt, UploadPart};
 use rondine::{Error, Result};
 use sha2::Digest;
@@ -313,6 +314,16 @@ impl BlobStore for R2Blobs {
         send(async move { Ok::<_, Error>(upload.abort().await) }).await?.map_err(|e| upload_err(at, e))?;
         self.record(at, STARTED.to_owned(), WriteKind::Delete).await
     }
+
+    async fn presign_end(&self, at: UploadAt<'_>, _: u32, expires_in: Duration) -> Result<UploadLinks> {
+        self.bindings.bucket(at.bucket)?;
+        let (expires_at, key, base) = (now() + expires_in, self.signing_key()?, self.base_url()?);
+        let link = |method: &str| {
+            let url = sign_end_url(&base, key.as_bytes(), at, method, expires_at.as_millis().div_euclid(1000));
+            PresignedRequest { method: method.to_owned(), url, headers: BTreeMap::new(), expires_at }
+        };
+        Ok(UploadLinks { complete: link("POST"), abort: link("DELETE"), how: Finish::Rondine })
+    }
 }
 
 /// Serves a presigned request on [`crate::presign::BLOB_ROUTE`].
@@ -399,6 +410,25 @@ pub async fn serve(blobs: &R2Blobs, mut req: Request) -> worker::Result<Response
                 }
                 None => res.with_headers(headers),
             })
+        }
+        "POST" | "DELETE" => {
+            let Some((id, _)) = v.part else { return Response::error("method not allowed", 405) };
+            let at = UploadAt { bucket: &v.bucket, key: &v.key, id: &id };
+            let done = if method == "POST" {
+                let body = req.bytes().await?;
+                rondine::hand_over::finish_handed(blobs, at, &body).await
+            } else {
+                blobs.abort_upload(at).await
+            };
+            match done {
+                Ok(()) => Ok(Response::empty()?.with_status(200)),
+                Err(e) if e.kind() == rondine::ErrorKind::NotFound => Response::error(e.message(), 404),
+                Err(e) if e.kind() == rondine::ErrorKind::Invalid => Response::error(e.message(), 400),
+                Err(e) => {
+                    worker::console_error!("rondine: ending an upload: {e}");
+                    Response::error("storage unavailable", 503)
+                }
+            }
         }
         "PUT" if v.part.is_some() => {
             let (id, number) = v.part.unwrap_or_default();

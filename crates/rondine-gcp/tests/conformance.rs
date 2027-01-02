@@ -213,8 +213,10 @@ async fn storage_with_uploads(emulator: String) -> String {
                 let Some(upload) = all.get_mut(&id).filter(|u| u.0 == path) else { return missing() };
                 match head.method.as_str() {
                     "PUT" => {
+                        let mut done = reply(200, String::new());
+                        done.headers_mut().insert("etag", etag(&body).replace("&quot;", "\"").parse().unwrap());
                         upload.2.insert(param("partNumber").unwrap().parse().unwrap(), body);
-                        return reply(200, String::new());
+                        return done;
                     }
                     "GET" => {
                         // pages of one part, to see that all are read
@@ -242,6 +244,7 @@ async fn storage_with_uploads(emulator: String) -> String {
             assert!(res.status().is_success(), "{}", res.status());
             return reply(200, "<CompleteMultipartUploadResult></CompleteMultipartUploadResult>".into());
         }
+        let only_head = head.method == hyper::Method::HEAD;
         let mut out = http.request(head.method, format!("{emulator}{}", head.uri)).body(body);
         for (k, v) in &head.headers {
             if !["host", "content-length", "transfer-encoding"].contains(&k.as_str()) {
@@ -251,7 +254,7 @@ async fn storage_with_uploads(emulator: String) -> String {
         let res = out.send().await.expect("the storage emulator");
         let mut back = hyper::Response::builder().status(res.status());
         for (k, v) in res.headers() {
-            if !["content-length", "transfer-encoding", "connection"].contains(&k.as_str()) {
+            if !["content-length", "transfer-encoding", "connection"].contains(&k.as_str()) || (only_head && k == "content-length") {
                 back = back.header(k, v);
             }
         }

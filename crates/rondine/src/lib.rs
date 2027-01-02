@@ -28,6 +28,7 @@ pub mod exchange;
 pub mod fan_out;
 pub mod fetch;
 pub mod front;
+pub mod hand_over;
 pub mod hosted;
 pub mod http;
 pub mod id;
@@ -58,6 +59,7 @@ pub mod watch;
 
 pub use app::App;
 pub use blob::{Blob, BlobRange, BlobRef, Bucket, PresignedRequest};
+pub use hand_over::HandedUpload;
 pub use upload::UploadRef;
 pub use change::Change;
 pub use ctx::{Ctx, Platform};
@@ -83,6 +85,7 @@ pub type BoxFuture<'a, T> = futures::future::BoxFuture<'a, T>;
 pub mod prelude {
     pub use crate::app::App;
     pub use crate::blob::{Blob, BlobInfo, BlobRange, BlobRef, PresignedRequest};
+    pub use crate::hand_over::HandedUpload;
     pub use crate::upload::UploadRef;
     pub use crate::fetch::{FetchResponse, FetchStream};
     pub use crate::change::Change;

@@ -13,6 +13,7 @@
 //!   is stored with the object. It can be replayed until it expires (the same bytes give
 //!   the same object).
 //! - One part of an upload has `&u=<upload>&n=<number>` too, and the signature covers both.
+//! - Finishing an upload (`POST`) or giving it up (`DELETE`) has `&u=<upload>`.
 //! - Trade-off: transfers go through the Worker (Workers request bodies are limited to
 //!   100 MB on the Free and Pro plans), and each one is billed as a request.
 
@@ -71,12 +72,24 @@ pub fn sign_part_url(base: &str, key: &[u8], at: rondine::upload::UploadAt<'_>, 
     format!("{}{BLOB_ROUTE}{}/{}?x={expires}&u={id}&n={number}&s={sig}", base.trim_end_matches('/'), at.bucket, encode_path(at.key))
 }
 
+/// What the signature of a URL that ends an upload covers in place of the method.
+fn end_scope(upload: &str, method: &str) -> String {
+    format!("{method} upload {upload}")
+}
+
+/// The presigned URL that finishes (`POST`) or gives up (`DELETE`) one upload.
+pub fn sign_end_url(base: &str, key: &[u8], at: rondine::upload::UploadAt<'_>, method: &str, expires: i64) -> String {
+    let sig = hex(&mac(key, &end_scope(at.id, method), at.bucket, at.key, expires).finalize().into_bytes());
+    let id = encode_path(at.id).replace('/', "%2F");
+    format!("{}{BLOB_ROUTE}{}/{}?x={expires}&u={id}&s={sig}", base.trim_end_matches('/'), at.bucket, encode_path(at.key))
+}
+
 /// A verified presigned request: logical bucket and key.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Verified {
     pub bucket: String,
     pub key: String,
-    /// The upload and the number of the part, if it uploads one.
+    /// The upload and the number of the part, if it uploads one. The number is 0 if it ends the upload.
     pub part: Option<(String, u32)>,
 }
 
@@ -98,11 +111,12 @@ pub fn verify(key: &[u8], method: &str, path: &str, query: Option<&str>, now: i6
     }
     let (expires, sig) = (expires.ok_or("missing expiry")?, sig.ok_or("missing signature")?);
     let part = match upload {
+        Some(u) if method == "POST" || method == "DELETE" => Some((u, 0)),
         Some(_) if method != "PUT" => return Err("bad signature"),
         Some(u) => Some((u, number.ok_or("missing part number")?)),
         None => None,
     };
-    let scope = part.as_ref().map_or_else(|| method.to_owned(), |(u, n)| part_scope(u, *n));
+    let scope = part.as_ref().map_or_else(|| method.to_owned(), |(u, n)| if method == "PUT" { part_scope(u, *n) } else { end_scope(u, method) });
     mac(key, &scope, bucket, &blob_key, expires).verify_slice(&sig).map_err(|_| "bad signature")?;
     if now > expires {
         return Err("expired");
@@ -171,5 +185,21 @@ mod tests {
         assert!(verify(b"k", "GET", path, Some(query), 999).is_err(), "reading");
         let whole = query.split('&').filter(|p| !p.starts_with("u=") && !p.starts_with("n=")).collect::<Vec<_>>().join("&");
         assert!(verify(b"k", "PUT", path, Some(&whole), 999).is_err(), "the whole file");
+    }
+
+    #[test]
+    fn a_link_that_ends_an_upload_is_only_that() {
+        let at = rondine::upload::UploadAt { bucket: "videos", key: "a.mov", id: "x/y" };
+        let query = |url: &str| url.split_once('?').unwrap().1.to_owned();
+        let (post, delete, part) = (sign_end_url("https://w.dev", b"k", at, "POST", 1000), sign_end_url("https://w.dev", b"k", at, "DELETE", 1000), sign_part_url("https://w.dev", b"k", at, 1, 1000));
+        let path = format!("{BLOB_ROUTE}videos/a.mov");
+        let check = |method, query: &str, now| verify(b"k", method, &path, Some(query), now);
+        assert_eq!(check("POST", &query(&post), 999).unwrap().part, Some(("x/y".into(), 0)));
+        assert!(check("DELETE", &query(&delete), 999).is_ok());
+        for (method, q) in [("DELETE", &post), ("POST", &delete), ("POST", &part), ("GET", &post), ("PUT", &post)] {
+            assert!(check(method, &query(q), 999).is_err(), "{method} {q}");
+        }
+        assert!(check("PUT", &(query(&post) + "&n=0"), 999).is_err() && check("POST", &query(&post).replace("&u=x%2Fy", ""), 999).is_err());
+        assert_eq!(check("POST", &query(&post), 1001), Err("expired"));
     }
 }

@@ -8,6 +8,7 @@ use async_trait::async_trait;
 use bytes::Bytes;
 use serde::{Deserialize, Serialize};
 use crate::time::Timestamp;
+use crate::hand_over::UploadLinks;
 use crate::upload::{UploadAt, UploadPart};
 use std::collections::BTreeMap;
 use std::future::IntoFuture;
@@ -137,6 +138,10 @@ pub trait BlobStore: Send + Sync {
     /// Makes the file out of `parts`, which are in order and came from [`BlobStore::parts`].
     async fn complete_upload(&self, at: UploadAt<'_>, parts: &[UploadPart]) -> Result<()>;
     async fn abort_upload(&self, at: UploadAt<'_>) -> Result<()>;
+    /// Links with which somebody else finishes or gives up an upload of up to `parts` parts (see [`crate::hand_over`]).
+    async fn presign_end(&self, _at: UploadAt<'_>, _parts: u32, _expires_in: Duration) -> Result<UploadLinks> {
+        Err(Error::internal("this storage can't hand over uploads"))
+    }
 }
 
 /// Something that names a blob in a bucket: a key, or a [`BlobRef`] to that bucket.
