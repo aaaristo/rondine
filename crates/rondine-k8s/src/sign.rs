@@ -1,5 +1,5 @@
 //! Proves that a request comes from the app itself or from the `rondine` command, which both can read the app's key. It is in a
-//! Secret of the app's namespace.
+//! Secret of the app's namespace. The dispatcher has another key, which follows from it and is only good for waking the app.
 
 use hmac::{Hmac, Mac};
 use rondine::http::RawRequest;
@@ -20,6 +20,21 @@ pub enum Purpose {
     Operate,
     /// The end of a deploy.
     Settle,
+    /// The dispatcher starts a piece of work. With [`waking`]'s key, like the next one.
+    Work,
+    /// The app tells the dispatcher that it has left some.
+    Tell,
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// The key that the dispatcher shares with the app that has `key`.
+pub fn waking(key: &[u8]) -> String {
+    let mut mac = Hmac::<Sha256>::new_from_slice(key).expect("HMAC takes keys of any length");
+    mac.update(b"dispatcher");
+    if key.is_empty() { String::new() } else { hex(&mac.finalize().into_bytes()) }
 }
 
 fn mac(key: &[u8], purpose: Purpose, until: i64, body: &[u8]) -> Hmac<Sha256> {
@@ -32,8 +47,7 @@ fn mac(key: &[u8], purpose: Purpose, until: i64, body: &[u8]) -> Hmac<Sha256> {
 /// The value of [`HEADER`] for a request with this body.
 pub fn sign(key: &[u8], purpose: Purpose, body: &[u8], now: Timestamp) -> String {
     let until = now.as_millis() + VALID_MS;
-    let code: String = mac(key, purpose, until, body).finalize().into_bytes().iter().map(|b| format!("{b:02x}")).collect();
-    format!("{until}.{code}")
+    format!("{until}.{}", hex(&mac(key, purpose, until, body).finalize().into_bytes()))
 }
 
 /// Whether the request has a signature for `purpose`.
@@ -76,6 +90,10 @@ mod tests {
         for wrong in [String::new(), ".".into(), code.into(), format!("{}.{code}", i64::MAX), format!("{}.{}", now.as_millis() + 1000, "é".repeat(32))] {
             assert!(!allows(b"key", Purpose::Piece, &req(&wrong, "a"), now), "{wrong}");
         }
+        // what the dispatcher has is no key of the app
+        let waking = waking(b"key");
+        assert!(!allows(b"key", Purpose::Piece, &req(&sign(waking.as_bytes(), Purpose::Piece, b"a", now), "a"), now));
+        assert!(super::waking(b"").is_empty() && super::waking(b"other") != waking);
         // an app without a key trusts nobody
         assert!(!allows(b"", Purpose::Piece, &req(&sign(b"", Purpose::Piece, b"a", now), "a"), now));
     }

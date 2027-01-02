@@ -30,7 +30,7 @@ pub fn target(name: &str) -> K8sTarget {
 
 /// A cluster: one that exists, with [`context`](Cluster::context), or one that Rondine creates, with [`on`](Cluster::on).
 pub fn cluster(name: &str) -> Cluster {
-    Cluster { name: name.to_owned(), context: None, on: None, region: None, zones: None, domain: None, postgres: Postgres::default(), storage: None, replicas: None, connections_per_app: None, patches: Vec::new() }
+    Cluster { name: name.to_owned(), context: None, on: None, region: None, zones: None, domain: None, postgres: Postgres::default(), storage: None, replicas: None, connections_per_app: None, registry: None, pull_secret: None, dispatcher_interval: None, patches: Vec::new() }
 }
 
 /// A part of an app that [`K8sTarget::patch`] can change.
@@ -84,6 +84,9 @@ pub struct Cluster {
     storage: Option<Storage>,
     replicas: Option<u32>,
     connections_per_app: Option<u32>,
+    registry: Option<String>,
+    pull_secret: Option<String>,
+    dispatcher_interval: Option<u32>,
     patches: Vec<(String, String, Value)>,
 }
 
@@ -190,7 +193,25 @@ impl Cluster {
 }
 
 impl Cluster {
-    /// Copies of Knative, its gateway, the operator of PostgreSQL and PgBouncer. Two with three nodes or more, otherwise one. With
+    /// Where the image of the dispatcher goes, which wakes the apps, such as `ghcr.io/acme`. `rondine cluster up` builds it and pushes it
+    /// there with the sign-in of `docker login`. Only a cluster made with kind needs none.
+    pub fn registry(mut self, registry: &str) -> Self {
+        self.registry = Some(registry.to_owned());
+        self
+    }
+    /// The name of a secret in the namespace `rondine-system` with which the cluster pulls that image, if the registry asks for one. Make
+    /// it with `kubectl create secret docker-registry`.
+    pub fn pull_secret(mut self, name: &str) -> Self {
+        self.pull_secret = Some(name.to_owned());
+        self
+    }
+    /// How often the dispatcher asks every app whether it has something to do, a minute otherwise. Apps tell it themselves, so this only
+    /// matters for what a process leaves that dies in that moment.
+    pub fn dispatcher_interval(mut self, every: std::time::Duration) -> Self {
+        self.dispatcher_interval = Some(every.as_secs().min(u64::from(u32::MAX)) as u32);
+        self
+    }
+    /// Copies of Knative, its gateway, the dispatcher, the operator of PostgreSQL and PgBouncer. Two with three nodes or more, otherwise one. With
     /// one, no app answers while it is replaced.
     pub fn replicas(mut self, n: u32) -> Self {
         self.replicas = Some(n);
@@ -432,6 +453,9 @@ fn errors(clusters: &[Cluster]) -> Vec<String> {
         if c.replicas.is_some_and(|n| !(1..=10).contains(&n)) {
             error(c, "`.replicas(..)` is 1 to 10".into());
         }
+        if c.dispatcher_interval.is_some_and(|s| !(1..=3600).contains(&s)) {
+            error(c, "`.dispatcher_interval(..)` is a second to an hour".into());
+        }
         if c.connections_per_app.is_some_and(|n| !(2..=200).contains(&n)) {
             error(c, "`.connections_per_app(..)` is 2 to 200".into());
         }
@@ -479,12 +503,12 @@ mod tests {
     #[test]
     fn settings_of_the_shared_parts() {
         let c = || cluster("x").context("prod");
-        let ok = c().replicas(3).connections_per_app(40).patch("Deployment", "activator", json!({ "spec": {} })).postgres(|p| p.instances(5).memory_mb(4096).cpu(1.5).parameter("work_mem", "8MB").durability(Durability::Preferred));
+        let ok = c().replicas(3).connections_per_app(40).registry("ghcr.io/acme").pull_secret("pull").dispatcher_interval(std::time::Duration::from_secs(30)).patch("Deployment", "activator", json!({ "spec": {} })).postgres(|p| p.instances(5).memory_mb(4096).cpu(1.5).parameter("work_mem", "8MB").durability(Durability::Preferred));
         assert!(errors(&[ok.clone()]).is_empty());
         let j = serde_json::to_value(&ok).unwrap();
         assert_eq!((&j["postgres"]["durability"], &j["patches"][0][1]), (&json!("preferred"), &json!("activator")));
-        let wrong = c().replicas(0).connections_per_app(1).patch("Deployment", "activator", json!("x")).postgres(|p| p.instances(2).memory_mb(64).cpu(0.0).parameter("fsync", "off"));
-        assert_eq!(errors(&[wrong]).len(), 7);
+        let wrong = c().replicas(0).dispatcher_interval(std::time::Duration::ZERO).connections_per_app(1).patch("Deployment", "activator", json!("x")).postgres(|p| p.instances(2).memory_mb(64).cpu(0.0).parameter("fsync", "off"));
+        assert_eq!(errors(&[wrong]).len(), 8);
     }
 
     #[test]

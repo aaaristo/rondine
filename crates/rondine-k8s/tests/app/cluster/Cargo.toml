@@ -1,0 +1,8 @@
+[package]
+name = "notes-cluster"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+rondine-deploy = { path = "../../../../rondine-deploy" }

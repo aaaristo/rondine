@@ -1,4 +1,5 @@
-//! Writes down everything that happens to it. Two variables choose what is built: `NOTES_APP`, its name, and `NOTES_VERSION`.
+//! Writes down everything that happens to it. Three variables choose what is built: `NOTES_APP`, its name, `NOTES_VERSION`, and
+//! `NOTES_SLEEPS`, with which its schedule leaves it time to sleep.
 
 use rondine::prelude::*;
 
@@ -36,6 +37,14 @@ struct Print {
 #[bucket(name = "papers")]
 struct Papers;
 
+#[derive(Debug, Clone, Serialize, Deserialize, Message)]
+#[message(queue = "slow")]
+struct Slow {
+    id: String,
+    /// How long it takes, in seconds.
+    takes: u64,
+}
+
 async fn write(ctx: &Ctx, kind: &str, what: String) -> Result<()> {
     ctx.table::<Event>().put(&Event { kind: kind.into(), what, version: VERSION.into() }).await.map(drop)
 }
@@ -47,6 +56,20 @@ async fn add(ctx: Ctx, Path(id): Path<String>) -> ApiResult<Created<Note>> {
     ctx.table::<Note>().put(&note).await?;
     ctx.send(Print { id: note.id.clone() }).await?;
     Ok(Created(note))
+}
+
+#[derive(Deserialize)]
+struct Later {
+    after: u64,
+    takes: u64,
+}
+
+/// Something to do later. The answer is when, in milliseconds.
+#[endpoint(POST "/later/{id}")]
+async fn later(ctx: Ctx, Path(id): Path<String>, Json(l): Json<Later>) -> ApiResult<Json<i64>> {
+    let after = std::time::Duration::from_secs(l.after);
+    ctx.send_delayed(Slow { id, takes: l.takes }, after).await?;
+    Ok(Json(ctx.now().as_millis() + after.as_millis() as i64))
 }
 
 #[endpoint(GET "/events/{kind}")]
@@ -94,6 +117,13 @@ async fn print(ctx: Ctx, m: Print) -> Result<()> {
     write(&ctx, "message", m.id).await
 }
 
+#[on_message]
+async fn slow(ctx: Ctx, m: Slow) -> Result<()> {
+    write(&ctx, "begin", format!("{} {}", m.id, ctx.now().as_millis())).await?;
+    tokio::time::sleep(std::time::Duration::from_secs(m.takes)).await;
+    write(&ctx, "end", format!("{} {}", m.id, ctx.now().as_millis())).await
+}
+
 #[on_upload(Papers)]
 async fn arrived(ctx: Ctx, file: BlobRef) -> Result<()> {
     write(&ctx, "file", file.key).await
@@ -104,9 +134,14 @@ async fn minute(ctx: Ctx, tick: Tick) -> Result<()> {
     write(&ctx, "schedule", tick.scheduled_at.to_string()).await
 }
 
+#[schedule(cron = "*/3 * * * *")]
+async fn now_and_then(ctx: Ctx, tick: Tick) -> Result<()> {
+    write(&ctx, "schedule", tick.scheduled_at.to_string()).await
+}
+
 pub fn app() -> App {
     let app = App::new(NAME)
-        .endpoints(endpoints![add, events, about])
+        .endpoints(endpoints![add, later, events, about])
         .var_or("CLOUD", "none")
         .var_on(rondine::app::Cloud::K8s, "CLOUD", "k8s")
         .secret("PASSWORD")
@@ -114,8 +149,9 @@ pub fn app() -> App {
         .bucket::<Papers>()
         .on_change(noted)
         .on_message(print)
-        .on_upload(arrived)
-        .schedule(minute);
+        .on_message(slow)
+        .on_upload(arrived);
+    let app = if option_env!("NOTES_SLEEPS").is_some() { app.schedule(now_and_then) } else { app.schedule(minute) };
     if VERSION != "broken" {
         return app;
     }

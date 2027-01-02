@@ -229,7 +229,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        test: [a_cluster_from_one_node_to_three_zones, a_cluster_that_has_knative, a_cluster_in_three_zones, a_cluster_without_zones_and_its_storage, files_survive_a_node, settings_of_a_cluster, apps_come_and_go, settings_of_an_app, data_of_its_own, images_from_a_registry, local]
+        test: [a_cluster_from_one_node_to_three_zones, a_cluster_that_has_knative, a_cluster_in_three_zones, a_cluster_without_zones_and_its_storage, files_survive_a_node, settings_of_a_cluster, apps_come_and_go, settings_of_an_app, data_of_its_own, images_from_a_registry, an_app_sleeps_and_wakes, local]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with: { persist-credentials: false }
@@ -262,6 +262,7 @@ jobs:
           kubectl --context kind-rondine apply -f crates/rondine-k8s/tests/hello.yaml
           kubectl --context kind-rondine wait ksvc/hello domainmapping/hello.localhost --for=condition=Ready --timeout=120s
           curl -sSf -m 20 http://hello.localhost:8080/ | grep 'Directory listing'
+          kubectl --context kind-rondine -n rondine-system rollout status deployment/dispatcher --timeout=10s
           # the files of apps, as a browser reaches them
           echo '127.0.0.1 files.localhost' | sudo tee -a /etc/hosts
           secret() { kubectl --context kind-rondine -n rondine-system get secret files -o "go-template={{index .data \"$1\" | base64decode}}"; }

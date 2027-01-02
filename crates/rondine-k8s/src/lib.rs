@@ -10,9 +10,13 @@
 //! | files | any storage that speaks the protocol of S3, see `rondine-s3` |
 //! | secrets | a Secret, as a volume |
 //!
+//! Both stop when nobody needs them. [`dispatcher`] wakes `work`: one program for the whole cluster, from the feature `dispatcher`.
+//!
 //! With the feature `provision` it installs what all apps of a cluster share: Knative with its gateway, PostgreSQL with
 //! CloudNativePG, and a storage for files. At some providers it creates the cluster too. The `rondine cluster` commands use it.
 
+#[cfg(feature = "dispatcher")]
+pub mod dispatcher;
 pub mod platform;
 #[cfg(feature = "provision")]
 pub mod provision;
@@ -33,6 +37,11 @@ const TRIES: u32 = 30;
 
 /// The entry point of the image that `rondine up` builds.
 pub fn run(app: App) {
+    finish(serve(app))
+}
+
+/// Runs the program until its end.
+fn finish(program: impl std::future::Future<Output = Result<(), String>>) {
     let rt = match tokio::runtime::Builder::new_multi_thread().enable_all().build() {
         Ok(rt) => rt,
         Err(e) => {
@@ -40,7 +49,7 @@ pub fn run(app: App) {
             std::process::exit(1);
         }
     };
-    if let Err(e) = rt.block_on(serve(app)) {
+    if let Err(e) = rt.block_on(program) {
         eprintln!("rondine-k8s: {e}");
         std::process::exit(1);
     }
@@ -54,7 +63,7 @@ async fn serve(app: App) -> Result<(), String> {
     }
     let text = |e: rondine::Error| e.message().to_owned();
     let is = |name: &str, value: &str| std::env::var(name).is_ok_and(|v| v == value);
-    let platform = K8sPlatform::new(Settings::from_env().map_err(text)?, platform::database().map_err(text)?).with_var_defaults(app.var_descriptors());
+    let platform = K8sPlatform::new(Settings::from_env().map_err(text)?, platform::database().map_err(text)?).with_var_defaults(app.var_descriptors()).watching(&app);
     let service = Service::new(app, platform, is(platform::LEADER_VAR, "1"));
     let stop = rondine_fetch::server::sigterm("rondine-k8s", STOP_LIMIT).map_err(|e| format!("cannot listen for SIGTERM: {e}"))?;
     let mut stop = std::pin::pin!(stop);
@@ -77,6 +86,6 @@ async fn serve(app: App) -> Result<(), String> {
     }
     let port: u16 = std::env::var("PORT").ok().and_then(|p| p.parse().ok()).unwrap_or(8080);
     let listener = tokio::net::TcpListener::bind(("0.0.0.0", port)).await.map_err(|e| format!("cannot listen on port {port}: {e}"))?;
-    service.serve_until(listener, is(platform::ROLE_VAR, "work"), stop, STOP_LIMIT).await;
+    service.serve_until(listener, stop, STOP_LIMIT).await;
     Ok(())
 }

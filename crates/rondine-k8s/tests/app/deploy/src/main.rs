@@ -26,6 +26,11 @@ fn environments() -> Environments {
             .work(|w| w.memory_mb(160).max_instances(5).requests_per_instance(4).cpu(0.06).scale_to_zero_after(8.minutes()))
             .patch(k8s::Part::Web, json!({ "metadata": { "annotations": { "example.com/team": "shop" } }, "spec": { "template": { "spec": { "containers": [{ "env": [{ "name": "EXTRA", "value": "1" }] }] } } } }))
             .patch(k8s::Part::Work, json!({ "spec": { "template": { "spec": { "timeoutSeconds": 600 } } } })),
+        // Knative looks at the last seconds instead of the last minute
+        Some("sleepy") => {
+            let soon = || json!({ "spec": { "template": { "metadata": { "annotations": { "autoscaling.knative.dev/window": "10s" } } } } });
+            target.scale_to_zero_after(1.seconds()).patch(k8s::Part::Web, soon()).patch(k8s::Part::Work, soon())
+        }
         Some("another image") => target.patch(k8s::Part::Web, json!({ "spec": { "template": { "spec": { "containers": [{ "image": "x" }] } } } })),
         Some("a feature") => target.patch(k8s::Part::Web, json!({ "spec": { "template": { "spec": { "hostNetwork": true } } } })),
         Some("dedicated") => target.postgres(k8s::dedicated().disk_gb(1).memory_mb(300).parameter("work_mem", "5MB")),

@@ -16,11 +16,14 @@ const NOWHERE: &str = "kind.local";
 
 /// The name of the image in the cluster.
 pub(super) fn reference(t: &TargetSpec, digest: &str) -> Result<String> {
-    let base = Names::new(t).base;
-    match &t.registry {
-        Some(r) => Ok(format!("{}/{base}@{digest}", r.trim_end_matches('/'))),
-        None if kind(t).is_some() => Ok(format!("{NOWHERE}/{base}:{}", &digest.trim_start_matches("sha256:")[..40])),
-        None => Err(format!("target `{}` needs a registry that the cluster can pull images from: `.registry(\"ghcr.io/acme\")`", t.target)),
+    place(t.registry.as_deref(), &t.context, &Names::new(t).base, digest).ok_or_else(|| format!("target `{}` needs a registry that the cluster can pull images from: `.registry(\"ghcr.io/acme\")`", t.target))
+}
+
+/// The same for any image. `None`: without a registry, it can only go to a cluster made with kind.
+pub(in crate::provision) fn place(registry: Option<&str>, context: &str, name: &str, digest: &str) -> Option<String> {
+    match registry {
+        Some(r) => Some(format!("{}/{name}@{digest}", r.trim_end_matches('/'))),
+        None => kind(context).map(|_| format!("{NOWHERE}/{name}:{}", &digest.trim_start_matches("sha256:")[..40])),
     }
 }
 
@@ -30,8 +33,8 @@ pub(super) fn code(reference: &str) -> String {
 }
 
 /// The name of a cluster that was made with kind.
-fn kind(t: &TargetSpec) -> Option<&str> {
-    t.context.strip_prefix("kind-")
+fn kind(context: &str) -> Option<&str> {
+    context.strip_prefix("kind-")
 }
 
 /// A program for another processor only runs where the node can emulate it, as with Docker Desktop.
@@ -41,21 +44,25 @@ pub(super) async fn note(c: &Clients) -> Result<Option<Step>> {
     Ok(other.map(|a| step("image", "processor", "", Change::Attention(format!("the program is built for amd64, and a node has {a}; there it only runs if the node can emulate it")))))
 }
 
-pub(super) async fn ship(c: &Clients, t: &TargetSpec, image: &ContainerImage, log: Log<'_>) -> Result<()> {
+pub(super) async fn ship(t: &TargetSpec, image: &ContainerImage, log: Log<'_>) -> Result<()> {
     let to = reference(t, &image.digest)?;
-    match &t.registry {
+    deliver(t.registry.as_deref(), &t.context, &to, image).await?;
+    log(format!("image {to}"));
+    Ok(())
+}
+
+/// Brings an image to its [`place`].
+pub(in crate::provision) async fn deliver(registry: Option<&str>, context: &str, to: &str, image: &ContainerImage) -> Result<()> {
+    match registry {
         Some(registry) => {
             let path = to.split('@').next().unwrap_or_default();
             let host = registry.split('/').next().unwrap_or_default();
             let auth = sign_in(path, login(host).await?).await?;
             // not `latest`, which somebody could pull by accident
-            push(path, &auth, image, &format!("rondine-{}", code(&image.digest))).await.map_err(text)?;
+            push(path, &auth, image, &format!("rondine-{}", code(&image.digest))).await.map(drop).map_err(text)
         }
-        None => load(kind(t).unwrap_or_default(), &to, image).await?,
+        None => load(kind(context).unwrap_or_default(), to, image).await,
     }
-    let _ = c;
-    log(format!("image {to}"));
-    Ok(())
 }
 
 async fn run(program: &str, args: &[&str], input: &[u8]) -> Result<Vec<u8>> {

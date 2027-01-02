@@ -42,6 +42,7 @@ impl QueueStore for PgQueue {
         let sql = format!("INSERT INTO messages (id, queue, body, free_at) VALUES ($1, $2, $3, {} + $4) ON CONFLICT DO NOTHING", self.0.sql_now());
         let delay = delay.as_millis() as i64;
         self.0.query(&sql, &[(&id, Type::TEXT), (&queue, Type::TEXT), (&&body[..], Type::BYTEA), (&delay, Type::INT8)]).await?;
+        self.0.work().notify_one();
         Ok(())
     }
 }

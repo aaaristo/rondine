@@ -7,6 +7,7 @@ mod api;
 pub mod app;
 mod cluster;
 mod diff;
+mod dispatcher;
 mod files;
 mod hosted;
 pub mod local;
@@ -18,6 +19,7 @@ mod provider;
 mod target;
 
 pub use cluster::{Cluster, Outcome};
+pub use dispatcher::Program;
 pub use hosted::Hosted;
 pub use placement::{Node, Placement, Spread};
 pub use provider::Endpoints;
@@ -56,6 +58,15 @@ pub struct ClusterSpec {
     /// Copies of everything but PostgreSQL and the files.
     pub replicas: Option<u32>,
     pub connections_per_app: Option<u32>,
+    /// Where the image of the dispatcher goes, such as `ghcr.io/acme`. `None`: straight into the nodes of a cluster made with kind.
+    pub registry: Option<String>,
+    /// A secret in [`NAMESPACE`] with which the cluster pulls it.
+    pub pull_secret: Option<String>,
+    /// How often it asks every app, in seconds.
+    pub dispatcher_interval: Option<u32>,
+    /// What wakes the apps. Without it, they only wake for requests (tests).
+    #[serde(skip)]
+    pub dispatcher: Option<Program>,
     /// Kind, name, and the fields of it.
     pub patches: Vec<(String, String, serde_json::Value)>,
     /// A cluster on this computer: a port of its node instead of a load balancer.

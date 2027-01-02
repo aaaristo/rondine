@@ -4,12 +4,13 @@ mod common;
 
 use common::Database;
 use rondine::field;
+use rondine::blob::{BlobStore, PresignMethod};
 use rondine::prelude::*;
 use rondine::store::{Condition, DocStore, QueryRequest, WriteKind, WriteOp};
 use rondine::{BlobRef, ErrorKind, SortKey};
 use rondine_fetch::server::Stop;
 use rondine_local::LocalRuntime;
-use rondine_postgres::{Db, Kind, PgDocs, PgQueue, Uploads, Worker};
+use rondine_postgres::{Db, Due, Kind, PgDocs, PgQueue, Uploads, Waiting, Watched, Worker, UPKEEP};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 use std::sync::{Arc, Mutex};
@@ -680,7 +681,7 @@ async fn an_old_version_leaves_the_work_of_the_new_one() {
     new.ctx.table::<Counter>().insert(&counter("removed", "n", "")).await.unwrap();
     new.ctx.send(Task { name: "removed-task".into(), hang: 0, block_ms: 0 }).await.unwrap();
     old.worker.settle().await.unwrap();
-    assert_eq!((count("schedules").await, count("handlers").await), (0, 1));
+    assert_eq!((count("schedules").await, count("handlers").await), (0, 2));
     assert_eq!((count("changes").await, count("feeds").await), (0, 0), "nobody wants them any more");
     old.ctx.table::<Counter>().insert(&counter("removed", "later", "")).await.unwrap();
     assert_eq!(count("changes").await, 0);
@@ -951,4 +952,142 @@ async fn new_files_are_found_once() {
     put("found-without", "a").await;
     uploads.start().await.unwrap();
     assert_eq!(uploads.look().await.unwrap(), 0);
+}
+
+/// As whoever wakes the app asks: how much of each kind is due, and the seconds until the next.
+async fn due(db: &Db) -> BTreeMap<&'static str, (u32, Option<u64>)> {
+    let all = Due::new(db.clone()).ask(3).await.unwrap();
+    all.into_iter().map(|Waiting { kind, now, next }| (kind, (now, next.map(|n| n.as_secs_f64().round() as u64)))).collect()
+}
+
+/// Whoever wakes the app sees that there is something to do, and nothing else.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_is_due_and_who_may_know() {
+    let Some(database) = common::database().await else { return };
+    let p = Process::with(&database, app().schedule(quiet), None).await;
+    let told = p.db.work();
+    let is_told = async || tokio::time::timeout(Duration::from_millis(50), told.notified()).await.is_ok();
+    let of = async |kind: &str| due(&p.db).await[kind];
+    assert_eq!((of("message").await, of("change").await, of(UPKEEP).await), ((0, None), (0, None), (0, None)));
+    assert!(of("schedule").await.0 == 0 && of("schedule").await.1.is_some_and(|s| s <= 3600));
+
+    let name = format!("rn_ask_{:x}", p.ctx.platform().random_u128());
+    database.direct().await.batch_execute(&format!("CREATE ROLE {name} LOGIN PASSWORD 'ask'; REVOKE CONNECT ON DATABASE {} FROM PUBLIC", database.address().1)).await.unwrap();
+    p.db.let_ask("rn_there_is_no_such_role").await.unwrap();
+    futures::future::try_join_all((0..5).map(|_| p.db.let_ask(&name))).await.unwrap();
+    let url = std::env::var("RONDINE_TEST_POSTGRES").unwrap().replace("postgres:rondine", &format!("{name}:ask"));
+    let asks = Db::new(&format!("{url}/{}", database.address().1), 1).unwrap();
+    assert_eq!(due(&asks).await, due(&p.db).await);
+    let (client, connection) = tokio_postgres::connect(&format!("{url}/{}", database.address().1), tokio_postgres::NoTls).await.unwrap();
+    tokio::spawn(connection);
+    for table in ["messages", "changes", "docs", "feeds", "schedules", "handlers", "dead_letters"] {
+        let e = client.query(&format!("SELECT * FROM {table}"), &[]).await.unwrap_err();
+        assert!(e.as_db_error().unwrap().message().contains("permission denied"), "{table}: {e}");
+    }
+
+    // only what leaves work tells somebody, such as the schedules of a new version
+    assert!(is_told().await && !is_told().await);
+    for i in 0..5 {
+        p.ctx.send(Task { name: format!("due-{i}"), hang: 0, block_ms: 0 }).await.unwrap();
+    }
+    assert!(is_told().await && !is_told().await);
+    p.ctx.send_delayed(Task { name: "due-later".into(), hang: 0, block_ms: 0 }, Duration::from_secs(600)).await.unwrap();
+    assert_eq!(of("message").await, (3, Some(600)), "it counts no further than asked for");
+    p.ctx.table::<Counter>().insert(&counter("due", "n", "")).await.unwrap();
+    assert!(is_told().await);
+    assert_eq!(of("change").await, (1, None));
+    p.drain().await;
+    assert_eq!((of("message").await, of("change").await), ((0, Some(600)), (0, None)));
+    p.ctx.table::<Counter>().get(&Counter::key(&"due".to_owned(), &"n".to_owned())).await.unwrap();
+    while is_told().await {}
+
+    // what nobody has a handler for only counts after a week
+    p.ctx.platform().queues().send("nobody", "{}".into(), Duration::ZERO).await.unwrap();
+    assert_eq!(of("message").await, (0, Some(600)));
+    p.db.advance(Duration::from_secs(7 * 24 * 3600 + 1));
+    assert_eq!(of("message").await.0, 2);
+    p.drain().await;
+    assert_eq!(of("message").await, (0, None));
+
+    // an expired document can wait for a day
+    p.ctx.table::<Counter>().delete(&Counter::key(&"due".to_owned(), &"n".to_owned())).await.unwrap();
+    p.drain().await;
+    p.db.advance(rondine::limits::TOMBSTONE_TTL + Duration::from_secs(60));
+    assert_eq!(of(UPKEEP).await, (0, None));
+    p.db.advance(Duration::from_secs(24 * 3600));
+    assert_eq!(of(UPKEEP).await, (1, None));
+    p.docs.purge_expired(10).await.unwrap();
+    assert_eq!(of(UPKEEP).await, (0, None));
+}
+
+/// Looking for new files would keep an app awake, so it happens when there can be some.
+#[tokio::test(flavor = "multi_thread")]
+async fn when_to_look_for_files() {
+    let Some(database) = common::database().await else { return };
+    let app = || App::new("work").tables(tables![Counter]).on_upload(picture);
+    let p = Process::with(&database, app(), None).await;
+    let blobs = Watched::new(&app(), p.db.clone(), p.ctx.platform().blobs());
+    let uploads = Uploads::new(&app(), p.db.clone(), p.ctx.platform().blobs());
+    uploads.start().await.unwrap();
+    let next = async || due(&p.db).await[UPKEEP];
+    let told = p.db.work();
+    assert_eq!(next().await, (1, None));
+    assert_eq!(uploads.look_if_due().await.unwrap(), Some(0));
+    assert_eq!(next().await, (0, Some(3600)));
+    assert_eq!(uploads.look_if_due().await.unwrap(), None);
+    blobs.put("papers", "looked-paper", "a".into(), None).await.unwrap();
+    blobs.presign("pictures", "looked-link", PresignMethod::Get, Duration::from_secs(3600)).await.unwrap();
+    assert_eq!(next().await, (0, Some(3600)), "no handler, and no upload");
+
+    // the app stores one itself
+    blobs.put("pictures", "looked-own", "a".into(), None).await.unwrap();
+    told.notified().await;
+    assert_eq!(next().await.0, 1);
+    assert_eq!(uploads.look_if_due().await.unwrap(), Some(1));
+    assert_eq!(next().await, (0, Some(10)), "a look that began before the file could have missed it");
+    assert_eq!(uploads.look_if_due().await.unwrap(), None);
+    p.db.advance(Duration::from_secs(11));
+    assert_eq!(uploads.look_if_due().await.unwrap(), Some(0));
+    p.db.advance(Duration::from_secs(31));
+    uploads.look_if_due().await.unwrap();
+    assert_eq!(next().await, (0, Some(3600)));
+
+    // somebody has a link that is valid for an hour: less and less often, and once more at the end
+    blobs.presign("pictures", "looked-later", PresignMethod::Put, Duration::from_secs(3600)).await.unwrap();
+    assert_eq!(next().await, (0, Some(10)));
+    let (mut looks, mut passed) = (0, 0);
+    while passed < 3600 + 300 {
+        let seconds = next().await.1.unwrap().max(1);
+        assert!(seconds <= 301, "{seconds}");
+        p.db.advance(Duration::from_secs(seconds + 1));
+        uploads.look_if_due().await.unwrap();
+        (looks, passed) = (looks + 1, passed + seconds + 1);
+    }
+    assert!((15..45).contains(&looks), "{looks}");
+    assert_eq!(next().await, (0, Some(3600)));
+}
+
+/// Asking stays cheap with a lot of work and many documents, or one app would slow down the others.
+#[tokio::test(flavor = "multi_thread")]
+async fn asking_is_cheap() {
+    let Some(database) = common::database().await else { return };
+    let p = Process::start(&database).await;
+    let client = database.direct().await;
+    client
+        .batch_execute(
+            "INSERT INTO messages (id, queue, body, free_at) SELECT 'm' || n, CASE WHEN n % 2 = 0 THEN 'tasks' ELSE 'nobody' END, '', (extract(epoch FROM now()) * 1000)::bigint + (n - 150000) * 100 FROM generate_series(1, 300000) n;
+             INSERT INTO docs SELECT sha256(('d' || n)::bytea), 's', 't', 'd' || n, '{}', 'e', 0, 0, 'x', 0, false, (extract(epoch FROM now()) * 1000)::bigint + n * 1000 FROM generate_series(1, 300000) n;
+             ANALYZE",
+        )
+        .await
+        .unwrap();
+    due(&p.db).await;
+    let started = Instant::now();
+    for _ in 0..20 {
+        let all = due(&p.db).await;
+        assert_eq!(all["message"].0, 3);
+    }
+    let each = started.elapsed() / 20;
+    eprintln!("asking with 300 000 messages and as many documents: {each:?}");
+    assert!(each < Duration::from_millis(50), "{each:?}");
 }
