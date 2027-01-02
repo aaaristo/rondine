@@ -1,0 +1,44 @@
+---
+import { getEntry } from 'astro:content';
+import Default from '@astrojs/starlight/components/Head.astro';
+import { markdownPath } from '../markdown.mjs';
+
+const { id, entry } = Astro.locals.starlightRoute;
+const isPage = id !== '404';
+
+// The start page's button "Prime your agent" copies the prompt that the page for agents shows.
+let prompt: string | undefined;
+if (entry.data.hero?.actions?.some((a) => a.attrs && 'data-copy-prompt' in a.attrs)) {
+	prompt = (await getEntry('docs', 'agents'))?.body?.match(/^```text wrap\n([\s\S]*?)\n```$/m)?.[1];
+	if (!prompt) throw new Error('agents/index.md has no prompt (a code block `text wrap`) for the button on the start page');
+}
+---
+
+<Default><slot /></Default>
+{isPage && <link rel="alternate" type="text/markdown" href={markdownPath(id || 'index')} />}
+{prompt && <meta name="rondine-prompt" content={prompt} />}
+<script>
+	// without this script, or without access to the clipboard, the button leads to the prompt
+	const prompt = document.querySelector<HTMLMetaElement>('meta[name="rondine-prompt"]')?.content;
+	for (const button of document.querySelectorAll<HTMLAnchorElement>('a[data-copy-prompt]')) {
+		const label = [...button.childNodes].find((n) => n.textContent?.trim());
+		if (!prompt || !label) continue;
+		const text = label.textContent;
+		let back: ReturnType<typeof setTimeout>;
+		button.setAttribute('aria-live', 'polite');
+		button.addEventListener('click', async (event) => {
+			// opening it in a new tab stays possible
+			if (event.ctrlKey || event.metaKey || event.shiftKey) return;
+			event.preventDefault();
+			try {
+				await navigator.clipboard.writeText(prompt);
+			} catch {
+				location.href = button.href;
+				return;
+			}
+			label.textContent = 'Copied: paste it into your agent';
+			clearTimeout(back);
+			back = setTimeout(() => (label.textContent = text), 4000);
+		});
+	}
+</script>

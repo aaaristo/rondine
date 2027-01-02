@@ -1,0 +1,106 @@
+---
+title: Rondine
+description: "A Rust framework: one app runs on AWS, Azure, Google Cloud, Cloudflare and locally."
+template: splash
+hero:
+  title: Write a backend once. Run it on any cloud.
+  tagline: Rondine is a Rust framework. One app runs on AWS, Azure, Google Cloud, Cloudflare and your own computer.
+  image:
+    light: ../../../../assets/logo/rondine-mark.svg
+    dark: ../../../../assets/logo/rondine-mark-dark.svg
+    alt: ""
+  actions:
+    - text: Get started
+      link: start/install/
+      icon: right-arrow
+    # copies the prompt of the page it links to, see `Head.astro`
+    - text: Prime your agent
+      link: agents/#prime-your-agent
+      variant: secondary
+      icon: document
+      attrs:
+        data-copy-prompt: ""
+    - text: GitHub
+      link: https://github.com/aaaristo/rondine
+      variant: minimal
+      icon: external
+---
+
+import { Card, CardGrid, LinkCard } from '@astrojs/starlight/components';
+
+:::caution[Status: early]
+Rondine is at version 0.0.x and young. The API can still change. All four cloud adapters pass the same conformance suite
+on local emulators, and the example app has been deployed to a real account on each cloud. Copying data *between*
+clouds isn't implemented: replication works only between local regions today.
+:::
+
+Your app declares HTTP endpoints, JSON documents, files, queues and cron jobs against one API. Rondine runs them on each
+cloud's own serverless services, with the same behaviour and the same limits everywhere. Where clouds really differ, it
+tells you what to do. App code never names a provider, and everything runs locally with no cloud account and no containers.
+
+## One example
+
+```rust
+use rondine::prelude::*;
+
+#[derive(Debug, Clone, Serialize, Deserialize, Entity)]
+#[entity(table = "notes", partition_key = owner, sort_key = id)]
+pub struct Note {
+    pub owner: String,
+    pub id: Ulid,
+    pub text: String,
+}
+
+#[derive(Deserialize)]
+pub struct NewNote {
+    pub text: String,
+}
+
+#[endpoint(POST "/notes/{owner}")]
+pub async fn add_note(ctx: Ctx, Path(owner): Path<String>, Json(req): Json<NewNote>) -> ApiResult<Created<Note>> {
+    let note = Note { owner, id: ctx.ulid(), text: req.text };
+    ctx.table::<Note>().insert(&note).await?;
+    Ok(Created(note))
+}
+
+pub fn app() -> App {
+    App::new("notes").endpoints(endpoints![add_note]).tables(tables![Note])
+}
+```
+
+A second, small crate says where it runs: environments, accounts and regions, also in Rust.
+
+## The four clouds
+
+<CardGrid>
+	<Card title="AWS">Lambda, DynamoDB, S3, SQS, EventBridge Scheduler, Secrets Manager</Card>
+	<Card title="Azure">Functions, Cosmos DB, Blob Storage, Storage Queues, Key Vault</Card>
+	<Card title="Google Cloud">Cloud Run, Firestore, Cloud Storage, Pub/Sub, Cloud Tasks, Secret Manager</Card>
+	<Card title="Cloudflare">Workers, Durable Objects, D1, R2, Queues, Cron Triggers</Card>
+</CardGrid>
+
+Locally it is one process, with SQLite and the filesystem. See [what differs between clouds](/look-up/clouds/).
+
+## Install
+
+You need Rust 1.94.1 or newer.
+
+```sh
+curl -fsSL https://github.com/aaaristo/rondine/releases/latest/download/install.sh | sh
+
+rondine init my-app
+cd my-app
+rondine start          # http://127.0.0.1:8700, rebuilds when files change
+rondine test           # runs in-process, no network
+```
+
+## Where to go
+
+<CardGrid>
+	<LinkCard title="Get started" description="Install, make a first app, test it and deploy it." href="start/install/" />
+	<LinkCard title="Build" description="Endpoints, tables, files, queues, schedules, workflows and jobs." href="build/endpoints/" />
+	<LinkCard title="Run" description="One page for each cloud, secrets, domains, logs, backups and costs." href="run/environments/" />
+	<LinkCard title="For coding agents" description="AGENTS.md, llms.txt and every page as Markdown." href="agents/" />
+</CardGrid>
+
+[This page as Markdown](/index.md)

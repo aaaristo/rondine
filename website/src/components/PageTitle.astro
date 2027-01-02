@@ -1,0 +1,9 @@
+---
+import Default from '@astrojs/starlight/components/PageTitle.astro';
+import { markdownPath } from '../markdown.mjs';
+
+const { id } = Astro.locals.starlightRoute;
+---
+
+<Default><slot /></Default>
+{id !== '404' && <p class="as-markdown"><a href={markdownPath(id || 'index')}>View this page as Markdown</a></p>}

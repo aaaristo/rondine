@@ -1,0 +1,9 @@
+node_modules/
+dist/
+.astro/
+# written at build time from files of the repository (scripts/repo-files.mjs)
+/src/content/docs/look-up/changelog.md
+/src/content/docs/agents/agents-md.md
+/public/favicon.svg
+/public/limits.svg
+/public/limits-dark.svg
