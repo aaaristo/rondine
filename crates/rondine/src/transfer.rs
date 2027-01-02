@@ -232,14 +232,24 @@ pub struct FileItem {
     pub size: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub content_type: Option<String>,
+    /// What the source's listing says it is, to see that it is still the same file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub etag: Option<String>,
     pub source: Source,
 }
 
-/// A large file that a step didn't finish.
+/// The file that the next step goes on with. It is named by its key, not by its place in a listing: the
+/// bucket is live, and a file that is deleted before it would move every later one forward.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Resume {
-    /// Which of the step's files.
-    pub index: usize,
+    /// The key at the destination. Files with a key before it are done.
+    pub key: String,
+    /// The size and the etag that the file had when its upload began. If it has others now, it was replaced, and
+    /// its parts so far are of another file.
+    pub size: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub etag: Option<String>,
+    /// The upload in parts that is begun; empty if the file isn't begun.
     pub upload: String,
     pub next_part: u32,
 }
@@ -301,6 +311,8 @@ pub struct Listed {
     pub size: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub content_type: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub etag: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub url: Option<String>,
 }
@@ -615,24 +627,25 @@ impl Work<'_> {
         let deadline = self.ctx.now() + Duration::from_secs(step.seconds);
         let prefix = files_prefix(name, from);
         while !state.done {
-            // the listing is in the same order each time, so a position in a page holds
+            // the page is listed again in each step, and may have changed: the position in it is a key
             let page = self.blobs.list(from, "", state.cursor.clone(), 20).await?;
             let files: Vec<FileItem> = page
                 .items
                 .iter()
-                .map(|f| FileItem { key: format!("{prefix}{}", f.key), size: f.size, content_type: f.content_type.clone(), source: Source::Own { bucket: from.to_owned(), key: f.key.clone() } })
+                .map(|f| FileItem { key: format!("{prefix}{}", f.key), size: f.size, content_type: f.content_type.clone(), etag: Some(f.etag.clone()), source: Source::Own { bucket: from.to_owned(), key: f.key.clone() } })
                 .collect();
-            let resume = state.resume.take().filter(|r| r.index < files.len());
-            let going = resume.as_ref().is_some_and(|r| !r.upload.is_empty());
-            let copied = match self.copy_files(bucket, &files, true, resume, deadline, step).await {
-                Ok(copied) => copied,
+            let resume = state.resume.take();
+            let going = resume.clone().filter(|r| !r.upload.is_empty());
+            let copied = match (self.copy_files(bucket, &files, true, resume, deadline, step).await, going) {
+                (Ok(copied), _) => copied,
                 // the upload was completed by a step whose answer was lost, or by one that ran at the same time:
-                // the page begins again
-                Err(e) if going && e.kind() == ErrorKind::NotFound => {
+                // that file begins again
+                (Err(e), Some(was)) if e.kind() == ErrorKind::NotFound => {
+                    state.resume = Some(Resume { upload: String::new(), next_part: 0, ..was });
                     self.put_json(bucket, &state_key, pretty(&state)).await?;
                     continue;
                 }
-                Err(e) => return Err(e),
+                (Err(e), _) => return Err(e),
             };
             if copied.resume.is_some() {
                 // the time is over inside the page: the next step goes on at this file, and at this part of it
@@ -682,7 +695,7 @@ impl Work<'_> {
                 true => Some(self.blobs.presign(bucket, &key, PresignMethod::Get, URL_LIFE).await?.url),
                 false => None,
             };
-            items.push(Listed { key, size: 0, content_type: None, url });
+            items.push(Listed { key, size: 0, content_type: None, etag: None, url });
         }
         let next = from + items.len();
         Ok(Listing { items, cursor: (next < files.len()).then(|| next.to_string()) })
@@ -696,7 +709,7 @@ impl Work<'_> {
                 true => Some(self.blobs.presign(bucket, &f.key, PresignMethod::Get, URL_LIFE).await?.url),
                 false => None,
             };
-            items.push(Listed { key: f.key, size: f.size, content_type: f.content_type, url });
+            items.push(Listed { key: f.key, size: f.size, content_type: f.content_type, etag: Some(f.etag), url });
         }
         Ok(Listing { items, cursor: page.cursor })
     }
@@ -765,6 +778,7 @@ impl Work<'_> {
         match res.status.as_u16() {
             s @ (200 | 206) => Ok((s, res.body)),
             s @ (401 | 403) => Err(Error::unavailable(format!("the source refused its own URL with HTTP {s}; it may have expired, so run the command again"))),
+            404 => Err(Error::not_found("the source doesn't have the file any more")),
             s => Err(Error::unavailable(format!("the source answered with HTTP {s}"))),
         }
     }
@@ -869,22 +883,44 @@ impl Work<'_> {
         Ok(ReplicatedWrite { table, pk: keys.pk, sk: keys.sk, body: Some(body), meta, indexes: keys.indexes, expires_at: keys.expires_at })
     }
 
+    /// A part of a source; `None` if the file is gone, which in a live bucket is no error.
+    async fn piece_if_there(&self, source: &Source, start: u64, end: u64, size: u64) -> Result<Option<Bytes>> {
+        match self.piece(source, start, end, size).await {
+            Ok(bytes) => Ok(Some(bytes)),
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
     /// Copies files into `bucket`, small ones whole and large ones as an upload in parts, until the time is over.
+    /// `files` are in the order of their keys, as a listing gives them. With `resume`, the files before its key
+    /// are done, whatever the listing has there now.
     async fn copy_files(&self, bucket: &str, files: &[FileItem], all: bool, resume: Option<Resume>, deadline: Timestamp, step: Step) -> Result<FilesDone> {
         let chunk = step.chunk_bytes.max(crate::limits::MIN_PART_BYTES);
         let mut done = FilesDone::default();
-        let first = resume.as_ref().map_or(0, |r| r.index);
+        let first = resume.as_ref().map_or(0, |r| files.iter().position(|f| f.key >= r.key).unwrap_or(files.len()));
         let mut resume = resume;
         for (index, file) in files.iter().enumerate().skip(first) {
             crate::names::validate_blob_key(&file.key).map_err(Error::invalid)?;
             if let Source::Own { bucket, .. } = &file.source {
                 self.bucket(bucket)?;
             }
-            let going = resume.take();
+            // An upload goes on only for the file it was begun for: the same key, and the same size and etag.
+            // Otherwise the file was deleted or replaced, and the parts so far are of something else.
+            let mut going = None;
+            if let Some(was) = resume.take().filter(|r| !r.upload.is_empty()) {
+                let same = was.key == file.key && was.size == file.size && (was.etag.is_none() || file.etag.is_none() || was.etag == file.etag);
+                match same {
+                    true => going = Some(was),
+                    false => {
+                        let _ = self.blobs.abort_upload(UploadAt { bucket, key: &was.key, id: &was.upload }).await;
+                    }
+                }
+            }
             if going.is_none() {
                 if self.ctx.now() >= deadline && index > first {
                     // nothing of it is started: the next step begins with it
-                    done.resume = Some(Resume { index, upload: String::new(), next_part: 0 });
+                    done.resume = Some(Resume { key: file.key.clone(), size: file.size, etag: file.etag.clone(), upload: String::new(), next_part: 0 });
                     return Ok(done);
                 }
                 let there = if all { None } else { self.blobs.head(bucket, &file.key).await? };
@@ -895,26 +931,39 @@ impl Work<'_> {
             }
             if file.size <= chunk {
                 let bytes = match file.size {
-                    0 => Bytes::new(),
-                    size => self.piece(&file.source, 0, size, size).await?,
+                    0 => Some(Bytes::new()),
+                    size => self.piece_if_there(&file.source, 0, size, size).await?,
+                };
+                let Some(bytes) = bytes else {
+                    done.skipped += 1;
+                    continue;
                 };
                 self.blobs.put(bucket, &file.key, bytes, file.content_type.clone()).await?;
             } else {
-                let (upload, mut number) = match going.filter(|g| !g.upload.is_empty()) {
+                let (upload, mut number) = match going {
                     Some(g) => (g.upload, g.next_part),
                     None => (self.blobs.create_upload(bucket, &file.key, file.content_type.clone()).await?, 1),
                 };
                 let at = UploadAt { bucket, key: &file.key, id: &upload };
                 let parts = file.size.div_ceil(chunk) as u32;
+                let mut gone = false;
                 while number <= parts {
                     let start = (number as u64 - 1) * chunk;
-                    let bytes = self.piece(&file.source, start, (start + chunk).min(file.size), file.size).await?;
+                    let Some(bytes) = self.piece_if_there(&file.source, start, (start + chunk).min(file.size), file.size).await? else {
+                        gone = true;
+                        break;
+                    };
                     self.blobs.put_part(at, number, bytes).await?;
                     number += 1;
                     if number <= parts && self.ctx.now() >= deadline {
-                        done.resume = Some(Resume { index, upload, next_part: number });
+                        done.resume = Some(Resume { key: file.key.clone(), size: file.size, etag: file.etag.clone(), upload, next_part: number });
                         return Ok(done);
                     }
+                }
+                if gone {
+                    let _ = self.blobs.abort_upload(at).await;
+                    done.skipped += 1;
+                    continue;
                 }
                 let mut stored = self.blobs.parts(at).await?;
                 stored.sort_by_key(|p| p.number);
@@ -1164,26 +1213,28 @@ pub async fn import(dest: &dyn Target, source: Option<&dyn Target>, o: &ImportOp
                         key: f.key[prefix.len()..].to_owned(),
                         size: f.size,
                         content_type: f.content_type,
+                        etag: f.etag,
                         source: match f.url {
                             Some(url) => Source::Url(url),
                             None => Source::Own { bucket: from.clone(), key: f.key },
                         },
                     })
                     .collect();
-                // where this page was cut off, if it was: the listing is in the same order each time
-                let mut resume = state.lock().unwrap_or_else(|p| p.into_inner()).0.resume.get(bucket).cloned().filter(|r| r.index < files.len());
+                // where this page was cut off, if it was: a key, because the source's bucket may have changed
+                let mut resume = state.lock().unwrap_or_else(|p| p.into_inner()).0.resume.get(bucket).cloned();
                 loop {
-                    let going = resume.as_ref().is_some_and(|r| !r.upload.is_empty());
+                    let going = resume.clone().filter(|r| !r.upload.is_empty());
                     let step = Ask::ImportFiles { bucket: bucket.clone(), files: files.clone(), all: o.all_files, resume, step: o.step };
                     let done: FilesDone = match ask(dest, step).await {
                         Ok(done) => done,
                         // The upload is gone: it was completed by a step whose answer was lost, or it is too old.
-                        // The page begins again, and a file that arrived is skipped by its size.
-                        Err(e) if going && e.kind() == ErrorKind::NotFound => {
+                        // That file begins again, and if it arrived it is skipped by its size.
+                        Err(e) if going.is_some() && e.kind() == ErrorKind::NotFound => {
+                            let again = going.map(|was| Resume { upload: String::new(), next_part: 0, ..was });
                             update(&mut |p, _| {
-                                p.resume.remove(bucket);
+                                p.resume.extend(again.clone().map(|r| (bucket.clone(), r)));
                             });
-                            resume = None;
+                            resume = again;
                             continue;
                         }
                         Err(e) => return Err(e),

@@ -169,7 +169,8 @@ so it can be read at the destination if the destination has **the same keys unde
 - **Cloudflare:** a Worker may make 1000 requests to other services per invocation. The command limits a step
   there to 30 pages of an export and 200 lines of an import. Not measured on a real account.
 - **Azure:** the vault has one secret for the ticket of a command, so the steps of one run share a ticket for a
-  minute at a time.
+  minute at a time. If another command on the same app replaces it, the app refuses the run's key once, and the
+  run stores a new ticket for the repeat.
 - **Versions:** a line whose `version` is more than ten minutes ahead of the destination's clock is refused,
   because the store's clock follows what it writes.
 - **`--since 2h`:** the time is the one of the first run; a run that goes on keeps it.
@@ -185,8 +186,10 @@ so it can be read at the destination if the destination has **the same keys unde
   So if the command repeats a step while the first one still runs in the app, each writes files of its own, and
   whichever state is written last is whole: its files and its cursor belong together. Files that no state names
   stay in the folder and are never read. If a state is written after the export seemed complete, the command
-  says that it isn't, and the next run completes it. `--with-files` keeps its position inside a page of files and
-  inside a large file in the same way. The manifest gets the states at the end, and
+  says that it isn't, and the next run completes it. `--with-files` and the import keep their position among the files as
+  the key of the next file, with its size and etag, and the upload and part of a large one. Not as a place in a
+  listing: the bucket is live, and a file that is deleted would move the later ones forward. A file that was
+  replaced or deleted meanwhile begins again or is left out; its parts so far are thrown away. The manifest gets the states at the end, and
   an import refuses an export that isn't complete. The import remembers finished parts, and where a part or a large
   file was cut off, in `.rondine/transfers/` on the computer with the command, and deletes the file when it is
   complete. Without that file it starts over, which is slower and changes nothing. The command repeats a step five

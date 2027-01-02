@@ -650,3 +650,68 @@ async fn a_version_in_the_future_is_refused() {
     let written = dst.ctx().table::<Note>().put(&note(1)).await.unwrap();
     assert!(written.version.millis < ahead);
 }
+
+/// From the review: a file is deleted from the live bucket while an export is inside a page of files. The
+/// position in the page is a key, so no other file is left out.
+#[tokio::test]
+async fn a_deleted_file_hides_no_other() {
+    let src = served("local-a").await;
+    let photos = src.ctx().bucket::<Photos>();
+    for key in ["a", "b", "c", "d"] {
+        photos.put(key, key.as_bytes().to_vec()).await.unwrap();
+    }
+    let begin = Ask::Begin { bucket: "exports".into(), name: "live".into(), tables: data_tables(), buckets: Some(vec!["photos".into()]), since: None, with_files: true, restart: false };
+    src.ask(begin).await.unwrap();
+    let step = Ask::ExportFiles { bucket: "exports".into(), name: "live".into(), from: "photos".into(), step: Step { seconds: 0, ..Step::default() } };
+    let first: transfer::FilesState = serde_json::from_value(src.ask(step.clone()).await.unwrap()).unwrap();
+    assert_eq!(first.resume.as_ref().map(|r| r.key.as_str()), Some("live/files/photos/b"), "the step ended inside the page");
+    photos.delete("a").await.unwrap();
+    for _ in 0..20 {
+        let s: transfer::FilesState = serde_json::from_value(src.ask(step.clone()).await.unwrap()).unwrap();
+        if s.done {
+            break;
+        }
+    }
+    let m = transfer::export(&src, &ExportOptions { with_files: true, ..export_options("live", Step::default()) }, &say).await.unwrap();
+    assert!(m.finished_at.is_some());
+    let page = src.ctx().bucket::<Exports>().list("live/files/", None).await.unwrap();
+    let keys: Vec<_> = page.items.iter().map(|f| f.key.clone()).collect();
+    for key in ["b", "c", "d"] {
+        assert!(keys.iter().any(|k| k.ends_with(&format!("/{key}"))), "`{key}` is missing in a complete export: {keys:?}");
+    }
+}
+
+/// A large file is replaced, or deleted, while its upload is half done: the parts so far are not mixed with the
+/// new file's, and the files after it arrive.
+#[tokio::test]
+async fn a_replaced_file_begins_again() {
+    let src = served("local-a").await;
+    let photos = src.ctx().bucket::<Photos>();
+    let (old, new): (Vec<u8>, Vec<u8>) = (vec![1; BIG], vec![2; BIG]);
+    for (name, replace) in [("same-size", Some(new.clone())), ("other-size", Some(vec![3; BIG + 7])), ("deleted", None)] {
+        photos.put("big", old.clone()).await.unwrap();
+        photos.put("z", "last").await.unwrap();
+        let begin = Ask::Begin { bucket: "exports".into(), name: name.into(), tables: data_tables(), buckets: Some(vec!["photos".into()]), since: None, with_files: true, restart: false };
+        src.ask(begin).await.unwrap();
+        let step = Ask::ExportFiles { bucket: "exports".into(), name: name.into(), from: "photos".into(), step: Step { seconds: 0, ..Step::default() } };
+        let first: transfer::FilesState = serde_json::from_value(src.ask(step.clone()).await.unwrap()).unwrap();
+        assert!(first.resume.as_ref().is_some_and(|r| !r.upload.is_empty() && r.next_part == 2), "{name}: the step ended inside the file: {first:?}");
+        match &replace {
+            Some(bytes) => drop(photos.put("big", bytes.clone()).await.unwrap()),
+            None => photos.delete("big").await.unwrap(),
+        }
+        for _ in 0..20 {
+            let s: transfer::FilesState = serde_json::from_value(src.ask(step.clone()).await.unwrap()).unwrap();
+            if s.done {
+                break;
+            }
+        }
+        let exports = src.ctx().bucket::<Exports>();
+        let copied = exports.head(format!("{name}/files/photos/big")).await.unwrap();
+        match replace {
+            Some(bytes) => assert!(exports.get(format!("{name}/files/photos/big")).await.unwrap().bytes == bytes, "{name}: old and new parts are mixed"),
+            None => assert!(copied.is_none(), "{name}: a file that is gone was exported"),
+        }
+        assert_eq!(&exports.get(format!("{name}/files/photos/z")).await.unwrap().bytes[..], b"last", "{name}");
+    }
+}
