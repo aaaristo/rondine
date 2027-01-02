@@ -132,6 +132,11 @@ impl App {
         up.wait().unwrap();
         eprintln!("{} {}: rondine up killed", self.name, self.version);
     }
+    fn with(&self, options: &str) -> App {
+        let mut a = self.clone();
+        a.more.push(("NOTES_OPTIONS", options.to_owned()));
+        a
+    }
     async fn up(&self) -> Result<String, String> {
         // requests go on meanwhile
         let own = self.clone();
@@ -249,7 +254,7 @@ async fn only_the_newest(namespace: &str) {
 }
 
 fn no_more_apps() {
-    for a in ["notes", "other", "pulled"] {
+    for a in ["notes", "other", "pulled", "set", "alone"] {
         let _ = App::new(a).rondine(&["down", "test", "--delete-data", "--yes"], "");
         k(&["delete", "namespace", &format!("{a}-test-here"), "--ignore-not-found"]);
     }
@@ -337,6 +342,142 @@ async fn apps_come_and_go() {
     assert!(!all.contains("notes-test") && all.contains("other-test"), "{all}");
     assert_eq!(other.ask("POST", "/notes/alone").await.unwrap().0, 201);
     other.happened("file", &BTreeSet::from(["alone.txt".to_owned()]), 60).await;
+    no_more_apps();
+}
+
+/// The lines of a preview that say that something changes, or that something needs attention.
+fn changes(preview: &str) -> Vec<&str> {
+    preview.lines().filter(|l| ["  + ", "  ~ ", "  - ", "  ! "].iter().any(|m| l.starts_with(m))).collect()
+}
+
+fn services(base: &str) -> (Value, Value) {
+    let of = |name: &str| serde_json::from_str::<Value>(&k(&["-n", base, "get", "ksvc", name, "-o", "json"])).unwrap()["spec"].clone();
+    (of("web"), of("work"))
+}
+
+/// Every option of an app is in the preview, gets into the cluster, and goes away again. Patches can't take what Rondine relies on.
+#[tokio::test(flavor = "multi_thread")]
+async fn settings_of_an_app() {
+    if context().is_none() {
+        return;
+    }
+    cluster().await;
+    no_more_apps();
+    let plain = App::new("set");
+    plain.rondine(&["secret", "set", "test", "PASSWORD"], "x").unwrap();
+    plain.up().await.unwrap();
+    let before = services("set-test-here");
+
+    let all = plain.with("all");
+    let p = all.preview();
+    let words = |part: &str, kind: &str| p.lines().find(|l| l.contains(kind) && l.contains(&format!(" {part} "))).unwrap_or_else(|| panic!("no {kind} of {part}: {p}")).to_owned();
+    for w in ["memory 128 MB", "CPU 0.05", "CPU limit 1.5", "maximum instances 7", "requests per instance 33", "scale to zero after 420 s", "scale down delay 20 s", "nodes with kubernetes.io/os=linux", "tolerates for", "always on 1"] {
+        assert!(words("web", "options").contains(w), "{w}: {p}");
+    }
+    for w in ["memory 160 MB", "CPU 0.06", "CPU limit 1.5", "maximum instances 5", "requests per instance 4", "scale to zero after 480 s", "tolerates for"] {
+        assert!(words("work", "options").contains(w), "{w}: {p}");
+    }
+    assert!(words("web", "patch").contains("metadata.annotations.example.com/team") && words("work", "patch").contains("timeoutSeconds"), "{p}");
+    all.up().await.unwrap();
+    assert!(changes(&all.preview()).is_empty());
+    assert_eq!(all.about().await["app"], "set");
+    let (web, work) = services("set-test-here");
+    let of = |s: &Value| {
+        let (t, c) = (&s["template"], &s["template"]["spec"]["containers"][0]["resources"]);
+        let scale = |k: &str| t["metadata"]["annotations"][format!("autoscaling.knative.dev/{k}")].as_str().unwrap_or_default().to_owned();
+        let limits = ["requests", "limits"].map(|k| format!("{} {}", c[k]["cpu"].as_str().unwrap(), c[k]["memory"].as_str().unwrap())).join(", ");
+        format!("{limits}, {} {} {} {}, {} {} {}", scale("min-scale"), scale("max-scale"), scale("scale-to-zero-pod-retention-period"), scale("scale-down-delay"), t["spec"]["containerConcurrency"], t["spec"]["nodeSelector"], t["spec"]["tolerations"][0]["value"])
+    };
+    assert_eq!(of(&web), r#"50m 128Mi, 1500m 128Mi, 1 7 420s 20s, 33 {"kubernetes.io/os":"linux"} "apps""#);
+    assert_eq!(of(&work), r#"60m 160Mi, 1500m 160Mi, 1 5 480s 20s, 4 {"kubernetes.io/os":"linux"} "apps""#);
+    assert_eq!(work["template"]["spec"]["timeoutSeconds"], 600);
+    assert!(web["template"]["spec"]["containers"][0]["env"].to_string().contains("EXTRA"));
+
+    // without them, everything is as it was
+    assert!(!changes(&plain.preview()).is_empty());
+    plain.up().await.unwrap();
+    assert_eq!(services("set-test-here"), before);
+    assert_eq!(k(&["-n", "set-test-here", "get", "ksvc", "web", "-o", r"jsonpath={.metadata.annotations.example\.com/team}"]), "");
+    assert!(changes(&plain.preview()).is_empty());
+
+    let refused = |a: &App| a.rondine(&["preview", "test"], "").unwrap_err();
+    let e = refused(&plain.with("another image"));
+    assert!(e.contains("the patch of `web` can't change `spec.template.spec.containers.0.image`"), "{e}");
+    let e = refused(&plain.with("a feature"));
+    assert!(e.contains("kubernetes.podspec-hostnetwork"), "{e}");
+    let e = refused(&plain.with("dedicated"));
+    assert!(e.contains("Rondine doesn't move them"), "{e}");
+    plain.rondine(&["down", "test", "--delete-data", "--yes"], "").unwrap();
+}
+
+/// An app with a PostgreSQL of its own, and one whose documents and files are where somebody else looks after them.
+#[tokio::test(flavor = "multi_thread")]
+async fn data_of_its_own() {
+    if context().is_none() {
+        return;
+    }
+    cluster().await;
+    no_more_apps();
+    let app = App::new("alone");
+    let production = |options: &str| App { more: vec![("NOTES_PRODUCTION", "1".into()), ("NOTES_OPTIONS", options.into())], ..app.clone() };
+    let e = production("one instance").rondine(&["preview", "test"], "").unwrap_err();
+    assert!(e.contains("PostgreSQL has one instance") && e.contains(".accept_data_loss()"), "{e}");
+    let p = production("one instance is fine").preview();
+    assert!(changes(&p).iter().any(|l| l.contains("PostgreSQL has one instance")), "{p}");
+
+    let own = app.with("dedicated");
+    own.rondine(&["secret", "set", "test", "PASSWORD"], "x").unwrap();
+    let p = own.preview();
+    assert!(p.contains("memory 300 MB, disk 1 GB, work_mem = 5MB"), "{p}");
+    own.up().await.unwrap();
+    assert!(changes(&own.preview()).is_empty());
+    let first = BTreeSet::from(["first".to_owned()]);
+    assert_eq!(own.ask("POST", "/notes/first").await.unwrap().0, 201);
+    own.happened("change", &first, 20).await;
+    own.happened("message", &first, 20).await;
+    assert_eq!(sql("postgres", "select count(*) from pg_database where datname like 'alone%'"), "0", "nothing of it is in the shared one");
+    let names = k(&["-n", SYSTEM, "get", "cluster", "-l", "rondine/app=alone", "-o", "jsonpath={.items[*].metadata.name}"]);
+    assert_eq!(k(&["-n", SYSTEM, "get", "cluster", &names, "-o", "jsonpath={.status.readyInstances} {.spec.postgresql.parameters.work_mem}"]), "3 5MB");
+    let m = own.rondine(&["metrics", "test"], "").unwrap();
+    assert!(m.contains("waiting"), "{m}");
+    let e = app.rondine(&["preview", "test"], "").unwrap_err();
+    assert!(e.contains("are in the PostgreSQL `dedicated`"), "{e}");
+    own.rondine(&["down", "test", "--delete-data", "--yes"], "").unwrap();
+    assert_eq!(k(&["-n", SYSTEM, "get", "cluster,pooler,database,databaserole,secret,pvc,pod", "-o", "name"]).lines().filter(|l| l.contains("alone")).count(), 0);
+
+    // somebody else's: here a database and a storage that Rondine didn't make for this app
+    let there = app.with("elsewhere");
+    run(Command::new("kubectl").arg("--context").arg(context().unwrap()).args(["apply", "-f", "-"]), &format!("apiVersion: v1\nkind: Service\nmetadata: {{ name: files-test, namespace: {SYSTEM} }}\nspec: {{ type: NodePort, selector: {{ app: files }}, ports: [{{ port: 8333, nodePort: 31333 }}] }}\n")).unwrap();
+    while tokio::net::TcpStream::connect(format!("{}:31333", node())).await.is_err() {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+    let key = |k8s: &str| k(&["-n", SYSTEM, "get", "secret", "files", "-o", &format!(r#"go-template={{{{index .data "{k8s}" | base64decode}}}}"#)]);
+    let there = App { more: [there.more, vec![("NOTES_STORAGE", format!("http://{}:31333", node())), ("RONDINE_STORAGE_ACCESS_KEY", key("access-key")), ("RONDINE_STORAGE_SECRET_KEY", key("secret-key"))]].concat(), ..app.clone() };
+    k(&["-n", SYSTEM, "delete", "secret", "elsewhere", "--ignore-not-found"]);
+    let e = there.rondine(&["preview", "test"], "").unwrap_err();
+    assert!(e.contains("there is no secret `elsewhere`"), "{e}");
+    sql("postgres", "drop database if exists elsewhere with (force)");
+    sql("postgres", "drop role if exists elsewhere");
+    sql("postgres", "create role elsewhere login password 'theirs'");
+    sql("postgres", "create database elsewhere owner elsewhere template template0 lc_collate 'C' lc_ctype 'C'");
+    let ca = k(&["-n", SYSTEM, "get", "secret", "postgres-ca", "-o", r#"go-template={{index .data "ca.crt" | base64decode}}"#]);
+    k(&["-n", SYSTEM, "create", "secret", "generic", "elsewhere", &format!("--from-literal=url=postgres://elsewhere:theirs@postgres-rw.{SYSTEM}.svc:5432/elsewhere"), &format!("--from-literal=ca.crt={ca}")]);
+    there.rondine(&["secret", "set", "test", "PASSWORD"], "x").unwrap();
+    there.up().await.unwrap();
+    assert!(!there.preview().lines().any(|l| l.starts_with("  ~ ") || l.starts_with("  + ")));
+    assert_eq!(there.ask("POST", "/notes/first").await.unwrap().0, 201);
+    there.happened("change", &first, 20).await;
+    there.happened("file", &BTreeSet::from(["first.txt".to_owned()]), 60).await;
+    assert_ne!(sql("elsewhere", "select count(*) from docs"), "0");
+    let second = App { name: "other", ..there.clone() };
+    let e = second.rondine(&["preview", "test"], "").unwrap_err();
+    assert!(e.contains("every app needs one of its own"), "{e}");
+    there.rondine(&["down", "test", "--delete-data", "--yes"], "").unwrap();
+    assert_ne!(sql("elsewhere", "select count(*) from docs"), "0", "Rondine didn't make it, so it doesn't delete it");
+    assert!(!k(&["-n", SYSTEM, "exec", "files-0", "--", "sh", "-c", "printf 's3.bucket.list\\n' | weed shell -master=localhost:9333"]).contains("alone"));
+    sql("postgres", "drop database elsewhere with (force)");
+    sql("postgres", "drop role elsewhere");
+    k(&["-n", SYSTEM, "delete", "secret", "elsewhere"]);
     no_more_apps();
 }
 

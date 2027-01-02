@@ -25,6 +25,9 @@ pub struct Placement {
     pub zones: Vec<String>,
     /// Keep to these zones, because the cluster lists them.
     pub pinned: bool,
+    /// Copies and instances that somebody has chosen.
+    pub replicas: Option<u32>,
+    pub postgres: Option<u32>,
 }
 
 const SAFE: &str = "No confirmed write is lost.";
@@ -56,16 +59,21 @@ impl Placement {
             (_, 3..) => Spread::Nodes,
             _ => Spread::None,
         };
-        Ok(Placement { spread, zones, pinned: listed.is_some() })
+        Ok(Placement { spread, zones, pinned: listed.is_some(), replicas: None, postgres: None })
     }
 
     /// Copies of everything but PostgreSQL.
     pub fn copies(&self) -> u32 {
-        if self.spread == Spread::None { 1 } else { 2 }
+        self.replicas.unwrap_or(if self.spread == Spread::None { 1 } else { 2 })
     }
 
     /// Instances of PostgreSQL. With three, writes go on when one is lost, and none of them is lost.
     pub fn instances(&self) -> u32 {
+        self.postgres.unwrap_or(self.spread_over())
+    }
+
+    /// The places that what has copies of its data is spread over.
+    pub fn spread_over(&self) -> u32 {
         if self.spread == Spread::None { 1 } else { 3 }
     }
 
@@ -74,11 +82,16 @@ impl Placement {
         if self.spread == Spread::Zones { "topology.kubernetes.io/zone" } else { "kubernetes.io/hostname" }
     }
 
-    pub fn survives(&self) -> String {
+    /// `preferred`: writes are also confirmed while no other instance has them.
+    pub fn survives(&self, preferred: bool) -> String {
         let two = if self.zones.len() == 2 { " Two zones count as one: if they lose contact, neither can know whether the other is down." } else { "" };
+        if self.spread != Spread::None && self.instances() == 1 {
+            return format!("Survives no loss of a disk of PostgreSQL, because it has one instance: the data would be gone.{two}");
+        }
+        let safe = if preferred { "If more is lost at the same time, so may be the last confirmed writes." } else { SAFE };
         match self.spread {
-            Spread::Zones => format!("Survives the loss of one zone. {SAFE}"),
-            Spread::Nodes => format!("Survives the loss of one node, but not of a zone. {SAFE}{two}"),
+            Spread::Zones => format!("Survives the loss of one zone. {safe}"),
+            Spread::Nodes => format!("Survives the loss of one node, but not of a zone. {safe}{two}"),
             Spread::None => format!("Survives nothing: there is one copy of everything, and if its disk is lost, so is the data. Three nodes or more change that.{two}"),
         }
     }
@@ -129,8 +142,8 @@ mod tests {
 
     #[test]
     fn says_what_it_survives() {
-        assert_eq!(place(&["a", "b", "c"], None).unwrap().survives(), "Survives the loss of one zone. No confirmed write is lost.");
-        assert!(place(&["a", "b", "b"], None).unwrap().survives().contains("Two zones count as one"));
-        assert!(place(&["a"], None).unwrap().survives().starts_with("Survives nothing"));
+        assert_eq!(place(&["a", "b", "c"], None).unwrap().survives(false), "Survives the loss of one zone. No confirmed write is lost.");
+        assert!(place(&["a", "b", "b"], None).unwrap().survives(false).contains("Two zones count as one"));
+        assert!(place(&["a"], None).unwrap().survives(false).starts_with("Survives nothing"));
     }
 }

@@ -245,6 +245,8 @@ pub(super) async fn target_ctx(app: &str, env: &Env<'_>, t: &Value, assets: Opti
                 compute: compute.clone(),
                 private,
                 callees,
+                production: env.production,
+                options: serde_json::from_value(t["options"].clone()).map_err(|e| format!("the options of this target: {e}"))?,
             };
             let clients = k8s::Clients::connect(&spec.context).await?;
             TargetCtx::K8s(spec, clients)

@@ -2,7 +2,7 @@
 //! PostgreSQL that the apps share.
 
 use super::placement::{Placement, Spread};
-use super::{ClusterSpec, Result, NAMESPACE, PART};
+use super::{ClusterSpec, Durability, PostgresSpec, Result, NAMESPACE, PART};
 use serde_json::{json, Map, Value};
 
 pub(super) const KNATIVE: &str = "knative";
@@ -20,10 +20,12 @@ const KOURIER_ALL: &str = include_str!("../../manifests/kourier.yaml");
 const OPERATOR_ALL: &str = include_str!("../../manifests/cloudnative-pg.yaml");
 
 const POSTGRES_IMAGE: &str = "ghcr.io/cloudnative-pg/postgresql:18.7-minimal-trixie";
-const DISK_GB: u32 = 20;
+pub(super) const DISK_GB: u32 = 20;
 /// Connections of PostgreSQL. Each app gets up to [`APP_CONNECTIONS`] of them, and gives them back after a minute without work.
 const CONNECTIONS: u32 = 300;
 const APP_CONNECTIONS: u32 = 20;
+/// For an app with a PostgreSQL of its own.
+const OWN_CONNECTIONS: u32 = 100;
 /// Streams and scheduled runs have up to 14 minutes.
 pub(super) const TIMEOUT_SECONDS: u32 = 900;
 /// The features of Knative that Rondine's options need, and that are off in its release.
@@ -65,7 +67,7 @@ pub(super) fn objects(part: &'static str, spec: &ClusterSpec, p: &Placement) -> 
         KNATIVE => [parse(KNATIVE_CRDS)?, parse(KNATIVE_CORE)?].concat(),
         KOURIER => parse(KOURIER_ALL)?,
         OPERATOR => parse(OPERATOR_ALL)?,
-        _ => database(spec, p),
+        _ => database(&Postgres::shared(spec), p),
     };
     // the release has its CRDs in both files of Knative
     let mut seen = std::collections::BTreeSet::new();
@@ -75,8 +77,19 @@ pub(super) fn objects(part: &'static str, spec: &ClusterSpec, p: &Placement) -> 
         all.extend(budgets(&all, p));
     }
     own(&mut all, part);
+    patch_all(&mut all, spec)?;
     all.sort_by_key(rank);
     Ok(all)
+}
+
+/// What `.patch(..)` on the cluster changes in these objects.
+pub(super) fn patch_all(all: &mut [Value], spec: &ClusterSpec) -> Result<()> {
+    for (kind, n, patch) in &spec.patches {
+        for o in all.iter_mut().filter(|o| o["kind"] == kind.as_str() && name(o) == n) {
+            super::patch::apply(&format!("the {kind} {n}"), o, patch, if kind == "Cluster" { OWN_OF_POSTGRES } else { &["spec/selector"] })?;
+        }
+    }
+    Ok(())
 }
 
 /// Marks objects as installed by Rondine.
@@ -187,11 +200,36 @@ pub(super) fn placement(p: &Placement) -> String {
     format!("{} in {zones}", p.topology())
 }
 
-fn database(spec: &ClusterSpec, p: &Placement) -> Vec<Value> {
-    let many = p.spread != Spread::None;
-    let hosts: Vec<String> = ["", ".{}", ".{}.svc", ".{}.svc.cluster.local"].iter().map(|s| format!("{POOL}{}", s.replace("{}", NAMESPACE))).collect();
+/// There are options for these, which also take care of the data.
+const OWN_OF_POSTGRES: &[&str] = &["spec/instances", "spec/bootstrap", "spec/certificates", "spec/storage", "spec/postgresql/synchronous", "spec/affinity"];
+
+/// A PostgreSQL with a PgBouncer in front of it: the one that the apps share, or one for a single app.
+pub(super) struct Postgres<'a> {
+    pub(super) name: &'a str,
+    pub(super) pool: &'a str,
+    /// Connections for each app.
+    pub(super) connections: u32,
+    /// Without the option.
+    pub(super) disk_gb: u32,
+    pub(super) options: &'a PostgresSpec,
+}
+
+impl Postgres<'_> {
+    fn shared(spec: &ClusterSpec) -> Postgres<'_> {
+        Postgres { name: CLUSTER, pool: POOL, connections: spec.connections_per_app.unwrap_or(APP_CONNECTIONS), disk_gb: disk_gb(spec), options: &spec.postgres }
+    }
+
+    pub(super) fn dedicated<'a>(name: &'a str, pool: &'a str, options: &'a PostgresSpec) -> Postgres<'a> {
+        Postgres { name, pool, connections: OWN_CONNECTIONS, disk_gb: options.disk_gb.unwrap_or(DISK_GB), options }
+    }
+}
+
+pub(super) fn database(of: &Postgres<'_>, p: &Placement) -> Vec<Value> {
+    let many = p.instances() > 1;
+    let (cluster_name, pool_name, options) = (of.name, of.pool, of.options);
+    let hosts: Vec<String> = ["", ".{}", ".{}.svc", ".{}.svc.cluster.local"].iter().map(|s| format!("{pool_name}{}", s.replace("{}", NAMESPACE))).collect();
     let mut cluster = json!({
-        "apiVersion": "postgresql.cnpg.io/v1", "kind": "Cluster", "metadata": { "name": CLUSTER, "namespace": NAMESPACE },
+        "apiVersion": "postgresql.cnpg.io/v1", "kind": "Cluster", "metadata": { "name": cluster_name, "namespace": NAMESPACE },
         "spec": {
             "instances": p.instances(),
             "imageName": POSTGRES_IMAGE,
@@ -199,8 +237,8 @@ fn database(spec: &ClusterSpec, p: &Placement) -> Vec<Value> {
             "bootstrap": { "initdb": { "database": "rondine", "owner": "rondine", "localeCollate": "C", "localeCType": "C" } },
             // apps check the name of the server, and they connect to the pool
             "certificates": { "serverAltDNSNames": hosts },
-            "storage": { "size": format!("{}Gi", disk_gb(spec)) },
-            "resources": { "requests": { "cpu": "100m", "memory": "512Mi" } },
+            "storage": { "size": format!("{}Gi", of.disk_gb) },
+            "resources": { "requests": { "cpu": cpu(options.cpu.unwrap_or(0.1)), "memory": format!("{}Mi", options.memory_mb.unwrap_or(512)) } },
             "postgresql": { "parameters": { "max_connections": CONNECTIONS.to_string() } },
             "affinity": { "enablePodAntiAffinity": true, "podAntiAffinityType": "required", "topologyKey": p.topology() },
             // with one instance it would keep its node from being emptied for ever
@@ -208,7 +246,14 @@ fn database(spec: &ClusterSpec, p: &Placement) -> Vec<Value> {
         },
     });
     let s = &mut cluster["spec"];
-    if let Some(class) = &spec.postgres.storage_class {
+    if let Some(mb) = options.memory_mb {
+        // it may use what is free only as long as nobody has said how much it has
+        s["resources"]["limits"]["memory"] = json!(format!("{mb}Mi"));
+    }
+    for (k, v) in &options.parameters {
+        s["postgresql"]["parameters"][k] = json!(v);
+    }
+    if let Some(class) = &options.storage_class {
         s["storage"]["storageClass"] = json!(class);
     }
     if many {
@@ -216,23 +261,26 @@ fn database(spec: &ClusterSpec, p: &Placement) -> Vec<Value> {
         s["primaryUpdateMethod"] = json!("switchover");
         // a commit waits for one of the two others, and only one that has it can take over
         s["postgresql"]["synchronous"] = json!({ "method": "any", "number": 1, "dataDurability": "required", "failoverQuorum": true });
+        if options.durability == Durability::Preferred {
+            s["postgresql"]["synchronous"] = json!({ "method": "any", "number": 1, "dataDurability": "preferred" });
+        }
     }
     if let Some(nodes) = nodes(p) {
         s["affinity"]["nodeAffinity"] = nodes;
     }
-    let selector = json!({ "matchLabels": { "cnpg.io/poolerName": POOL } });
+    let selector = json!({ "matchLabels": { "cnpg.io/poolerName": pool_name } });
     let mut pod = json!({ "containers": [] });
     spread(&mut pod, &selector, p);
     let pool = json!({
-        "apiVersion": "postgresql.cnpg.io/v1", "kind": "Pooler", "metadata": { "name": POOL, "namespace": NAMESPACE },
+        "apiVersion": "postgresql.cnpg.io/v1", "kind": "Pooler", "metadata": { "name": pool_name, "namespace": NAMESPACE },
         "spec": {
-            "cluster": { "name": CLUSTER }, "type": "rw", "instances": p.copies(),
+            "cluster": { "name": cluster_name }, "type": "rw", "instances": p.copies(),
             "pgbouncer": {
                 "poolMode": "transaction",
                 "parameters": {
                     "client_tls_sslmode": "require",
                     // for each app, and in each copy of PgBouncer
-                    "default_pool_size": (APP_CONNECTIONS / p.copies()).to_string(),
+                    "default_pool_size": (of.connections / p.copies()).max(1).to_string(),
                     "max_client_conn": "5000",
                     "max_prepared_statements": "0",
                     "server_idle_timeout": "60",
@@ -243,13 +291,18 @@ fn database(spec: &ClusterSpec, p: &Placement) -> Vec<Value> {
     });
     let mut all = vec![cluster, pool];
     if many {
-        all.push(budget("pool-pdb", NAMESPACE, &selector));
+        all.push(budget(&format!("{pool_name}-pdb"), NAMESPACE, &selector));
     }
     all
 }
 
 pub(super) fn disk_gb(spec: &ClusterSpec) -> u32 {
     spec.postgres.disk_gb.unwrap_or(if spec.local { 2 } else { DISK_GB })
+}
+
+/// As Kubernetes writes it.
+pub(super) fn cpu(cores: f64) -> String {
+    format!("{}m", (cores * 1000.0).round().max(1.0) as u64)
 }
 
 /// The namespace, which comes first.
@@ -272,6 +325,14 @@ pub(super) fn settings(spec: &ClusterSpec, p: &Placement, versions: &[(&str, &st
     }
     if spec.local {
         set("port", super::local::PORT.to_string());
+    }
+    if p.pinned {
+        set("pinned", "1".into());
+    }
+    // what apps in production have to know
+    set("instances", p.instances().to_string());
+    if spec.postgres.durability == Durability::Preferred {
+        set("durability", "preferred".into());
     }
     versions.iter().for_each(|(part, v)| set(part, (*v).to_owned()));
     json!({ "apiVersion": "v1", "kind": "ConfigMap", "metadata": { "name": "cluster", "namespace": NAMESPACE, "labels": { PART: "cluster" } }, "data": data })
@@ -345,7 +406,7 @@ mod tests {
 
     #[test]
     fn postgres_has_three_instances_or_one() {
-        let spec = ClusterSpec { postgres: super::super::PostgresSpec { disk_gb: Some(50), storage_class: Some("fast".into()) }, ..Default::default() };
+        let spec = ClusterSpec { postgres: super::super::PostgresSpec { disk_gb: Some(50), storage_class: Some("fast".into()), ..Default::default() }, ..Default::default() };
         let all = objects(POSTGRES, &spec, &place(&["a", "b", "c"], false)).unwrap();
         let (pg, pool) = (&of(&all, "Cluster", CLUSTER)["spec"], &of(&all, "Pooler", POOL)["spec"]);
         assert_eq!(pg["instances"], 3);

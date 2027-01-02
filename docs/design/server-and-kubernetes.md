@@ -419,10 +419,11 @@ For an app:
 | `scale_to_zero_after` | 5 minutes | `scale-to-zero-pod-retention-period`: how long the last pod stays when there is nothing to do |
 | `scale_down_delay` | 0 | `scale-down-delay`: how long to keep instances after a peak |
 | `work(..)` | as `web`, but 10 requests per instance and never `always_on` | The same options for `work` alone |
-| `storage` | the cluster's | [File storage](#file-storage) of this app |
-| `postgres` | shared | `dedicated()`, or `existing(..)` with an address and a secret |
-| `node_selector`, `tolerations` | none | Which nodes the pods may use |
+| `storage` | the cluster's | [File storage](#file-storage) of this app, with a key of its own |
+| `postgres` | shared | `dedicated()`, or `existing(..)` with the name of a secret that has the address and the certificate authority |
+| `node_selector`, `toleration` | none | Which nodes the pods may use |
 | `patch(part, ..)` | none | Any other field of `web`, `work`, or the pods of jobs |
+| `accept_data_loss` | no | Needed in production if the PostgreSQL can lose confirmed writes, see below |
 
 For a cluster:
 
@@ -430,13 +431,13 @@ For a cluster:
 |---|---|---|
 | `zones` | those found on the nodes | Where the shared parts are spread, and [what they survive](#cluster-and-apps) |
 | `replicas` | 2 with three nodes or more, else 1 | Copies of Knative, the gateway and the dispatcher |
-| `postgres(..)` | 3 instances with three nodes or more, else 1 | Instances, memory, CPU, disk, storage class and Postgres's own parameters |
-| `durability` | `required` | `preferred` keeps accepting writes with no standby, and can then lose the last ones |
+| `postgres(..)` | 3 instances with three nodes or more, else 1 | Instances, memory, CPU, disk, storage class and Postgres's own parameters. `dedicated()` has the same options |
+| `postgres(..durability(..))` | `required` | `preferred` keeps accepting writes with no standby, and can then lose the last ones |
 | `backups` | 7 days | How long backups are kept, and where |
 | `connections_per_app` | 20 | The limit in PgBouncer. Each of its copies counts for itself, so two copies get half of it each |
 | `dispatcher(..)` | 1 second, 1 minute | How often it asks apps that are awake, and all apps |
 | `domain`, `certificates` | none, required | Addresses of the apps, and who issues their certificates |
-| `patch(part, ..)` | none | Any other field of a shared part |
+| `patch(kind, name, ..)` | none | Any other field of an object that `cluster up` installs, such as the Deployment `activator` |
 
 The numbers are a start, to be corrected once they are measured.
 
@@ -447,6 +448,14 @@ Rules:
   that mark what it owns, the image, the service account and the `cluster-local` visibility of `work` and of private apps.
 - **What Rondine doesn't set, it leaves alone.** Server-side apply records who set each field, so changes by other tools
   stay unless Rondine sets the same field. Then `preview` names the other tool.
+- **A patch is merged.** `null` takes a field away, and in a list whose entries have names, such as variables, the entry of the same
+  name is changed. Everything else is replaced.
+- **Settings don't move data.** `postgres` and `storage` of an app are chosen before its first `up`. After that, another value is
+  refused, because the app would begin without its data. `rondine down --delete-data` makes a new choice possible.
+- **A database of somebody else belongs to one app.** Two apps with the same secret are refused, because they would mix their
+  documents. `down --delete-data` leaves the database as it is, since Rondine didn't make it.
+- **Numbers of instances.** PostgreSQL has one instance, or three and more: of two, neither could know whether the other is down. Each has
+  a zone of its own, or a node without three zones. Going back to one isn't supported.
 - **Weaker guarantees are said out loud.** With `preferred`, one Postgres instance or one replica, `preview` says what is
   lost. An environment with `.production()` has to confirm it with `.accept_data_loss()` for the first two.
 - Some options need a Knative feature that is off by default, such as `podspec-nodeselector` and `podspec-tolerations`.

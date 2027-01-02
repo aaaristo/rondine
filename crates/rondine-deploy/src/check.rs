@@ -36,6 +36,39 @@ fn compute_problems(provider: &str, c: &rondine::compute::Compute) -> Vec<String
     out
 }
 
+fn k8s_problems(t: &crate::k8s::K8sTarget) -> Vec<String> {
+    use crate::providers::k8s::AppPostgres;
+    let (o, mut out) = (&t.options, Vec::new());
+    for (of, p) in [("", &o.pods), (" of `.work(..)`", &o.work)] {
+        let size = rondine::compute::Compute { memory_mb: p.memory_mb, max_instances: p.max_instances, requests_per_instance: p.requests_per_instance, always_on: None };
+        out.extend(compute_problems("k8s", &size).into_iter().map(|e| format!("{e}{of}")));
+        for (what, cpus) in [("cpu", p.cpu), ("cpu_limit", p.cpu_limit)] {
+            if cpus.is_some_and(|c| !(0.01..=1000.0).contains(&c)) {
+                out.push(format!("`.{what}(..)`{of} is 0.01 to 1000"));
+            }
+        }
+        let (cpu, limit) = (p.cpu.or(o.pods.cpu).unwrap_or(0.1), p.cpu_limit.or(o.pods.cpu_limit));
+        if limit.is_some_and(|l| l < cpu) {
+            out.push(format!("`.cpu_limit(..)`{of} is less than the {cpu} CPUs that a pod is sure to get"));
+        }
+        for (what, seconds) in [("scale_to_zero_after", p.scale_to_zero_after), ("scale_down_delay", p.scale_down_delay)] {
+            if seconds.is_some_and(|s| s > 3600) {
+                out.push(format!("`.{what}(..)`{of} is at most an hour"));
+            }
+        }
+    }
+    if o.patches.iter().any(|(_, p)| !p.is_object()) {
+        out.push("a `.patch(..)` is not an object of fields".into());
+    }
+    if let AppPostgres::Dedicated(p) = &o.postgres {
+        out.extend(crate::k8s::postgres_problems(p));
+    }
+    if o.storage.as_ref().is_some_and(|s| !s.is_address()) {
+        out.push("`s3(..)` is the address of the storage without a bucket, such as `https://s3.example.com`".into());
+    }
+    out
+}
+
 /// Checks a topology against the app before anything is deployed.
 pub fn check(manifest: &Manifest, envs: &Environments) -> Vec<String> {
     let mut errs = Vec::new();
@@ -330,6 +363,11 @@ pub fn check(manifest: &Manifest, envs: &Environments) -> Vec<String> {
             let Some(compute) = t.compute() else { continue };
             for e in compute_problems(t.provider(), compute) {
                 errs.push(p(format!("target `{}` ({}): {e}", t.name(), t.provider())));
+            }
+            if let crate::Target::K8s(k) = t {
+                for e in k8s_problems(k) {
+                    errs.push(p(format!("target `{}` (k8s): {e}", k.name)));
+                }
             }
             if t.provider() == "aws" && env.private && compute.always_on.is_some() {
                 errs.push(p(format!("target `{}`: `always_on` has no use here, because on AWS it only serves requests from the internet and the app is private", t.name())));
