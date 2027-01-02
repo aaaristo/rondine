@@ -38,6 +38,11 @@ pub struct Import {
     pub yes: bool,
 }
 
+/// Pages of a scan per step on Cloudflare: a page asks up to 24 Durable Objects, and a registry.
+const CLOUDFLARE_PAGES: usize = 30;
+/// Lines of an import per step on Cloudflare.
+const CLOUDFLARE_LINES: usize = 200;
+
 /// One app: a deployed target, or a region of a local environment.
 enum Endpoint {
     Cloud(Box<TargetCtx>),
@@ -54,7 +59,15 @@ struct App {
 #[async_trait::async_trait]
 impl transfer::Target for App {
     /// Sends one step, and again if the way to the app failed: every step can be repeated.
-    async fn ask(&self, ask: Ask) -> rondine::Result<Value> {
+    async fn ask(&self, mut ask: Ask) -> rondine::Result<Value> {
+        // A Worker may make 1000 requests to other services per invocation, and each document it reads or writes
+        // is at least one: to its partition's Durable Object, and to D1 for index entries.
+        if let (Endpoint::Cloud(ctx), Some(step)) = (&self.endpoint, ask.step_mut()) {
+            if matches!(**ctx, TargetCtx::Cloudflare(..)) {
+                step.pages = step.pages.min(CLOUDFLARE_PAGES);
+                step.lines = step.lines.min(CLOUDFLARE_LINES);
+            }
+        }
         let input = serde_json::to_value(&ask).map_err(|e| Error::internal(e.to_string()))?;
         let op = rondine::operate::Operation { name: transfer::OPERATION.to_owned(), input };
         let mut wait = Duration::from_secs(1);
@@ -164,11 +177,15 @@ fn say(line: String) {
     println!("    {line}");
 }
 
-fn parse_since(since: Option<&str>) -> Result<Option<rondine::Timestamp>, String> {
+/// The time of `--since`, and whether it was given as a distance from now.
+fn parse_since(since: Option<&str>) -> Result<Option<(rondine::Timestamp, bool)>, String> {
     let Some(text) = since else { return Ok(None) };
     match rondine::Timestamp::parse_rfc3339(text) {
-        Some(at) => Ok(Some(at)),
-        None => Ok(Some(now() - crate::logs::parse_since(text).map_err(|_| format!("`--since {text}`: give a time such as 2027-01-01T10:00:00Z, or how far back, such as 2h or 3d"))?)),
+        Some(at) => Ok(Some((at, false))),
+        None => {
+            let back = crate::logs::parse_since(text).map_err(|_| format!("`--since {text}`: give a time such as 2027-01-01T10:00:00Z, or how far back, such as 2h or 3d"))?;
+            Ok(Some((now() - back, true)))
+        }
     }
 }
 
@@ -188,6 +205,17 @@ pub fn export(p: &Project, sel: Selection, o: Export) -> Result<(), String> {
     runtime()?.block_on(async {
         let source = app_of(p, &app, &env, &sel).await?;
         println!("rondine: exporting {} into the bucket `{}` as `{name}`", source.label, o.bucket);
+        // `--since 2h` is another time on every run: an export that goes on keeps the time of its first run
+        let since = match since {
+            Some((_, true)) if !o.restart => match transfer::show(&source, &o.bucket, &name).await.map_err(|e| e.message().to_owned())? {
+                Some(m) if m.since.is_some() => {
+                    println!("  going on with the export that was started at {}: changes since {}", m.started_at, m.since.map(|s| s.to_string()).unwrap_or_default());
+                    m.since
+                }
+                _ => since.map(|(at, _)| at),
+            },
+            other => other.map(|(at, _)| at),
+        };
         let options = ExportOptions {
             bucket: o.bucket.clone(),
             name: name.clone(),

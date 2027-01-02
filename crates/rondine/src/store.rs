@@ -170,6 +170,10 @@ pub struct ScanRequest {
     pub cursor: Option<String>,
     /// The most items in the page.
     pub limit: usize,
+    /// The page also ends once its documents have about this many bytes, though it has at least one document: a
+    /// page of 500 documents of 400 KB doesn't fit into every runtime's memory. Stores that limit the size of a
+    /// page themselves (DynamoDB at 1 MB, Cosmos DB at 4 MB) ignore it.
+    pub max_bytes: Option<usize>,
 }
 
 #[derive(Debug, Clone, PartialEq)]

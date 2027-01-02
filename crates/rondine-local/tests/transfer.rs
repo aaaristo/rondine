@@ -128,7 +128,7 @@ async fn all(rt: &LocalRuntime, table: &str) -> BTreeMap<(String, String), Store
     let docs = rt.ctx().platform().docs();
     let (mut out, mut cursor) = (BTreeMap::new(), None);
     loop {
-        let page = docs.scan(ScanRequest { table: table.into(), cursor, limit: 100 }).await.unwrap();
+        let page = docs.scan(ScanRequest { table: table.into(), cursor, limit: 100, max_bytes: None }).await.unwrap();
         for d in page.items {
             assert!(out.insert((d.pk.clone(), d.sk.clone()), d).is_none(), "twice in one scan");
         }
@@ -171,7 +171,7 @@ async fn one_local_app_to_another() {
     // 299 live notes and a tombstone; the expired one is not there
     assert_eq!((m.tables["notes"].docs, m.tables["logins"].docs), (NOTES as u64, 3));
     assert_eq!(m.keys.len(), 1, "a fingerprint of the key of the encrypted fields");
-    let first = src.ctx().bucket::<Exports>().get("first/tables/logins/000001.jsonl").await.unwrap();
+    let first = src.ctx().bucket::<Exports>().get(transfer::part_key("first", "logins", &m.tables["logins"].files[0])).await.unwrap();
     let text = String::from_utf8(first.bytes.to_vec()).unwrap();
     assert!(text.contains("_rn_sealed") && !text.contains("secret of"), "an export has the ciphertext: {text}");
 
@@ -300,7 +300,7 @@ async fn an_interrupted_copy_continues() {
     // the files of documents have each document once
     let exports = src.ctx().bucket::<Exports>();
     let mut keys = std::collections::BTreeSet::new();
-    for n in 1..=m.tables["notes"].parts {
+    for n in &m.tables["notes"].files {
         let file = exports.get(transfer::part_key("shaky", "notes", n)).await.unwrap();
         for line in std::str::from_utf8(&file.bytes).unwrap().lines() {
             let line: transfer::Line = serde_json::from_str(line).unwrap();
@@ -482,4 +482,171 @@ async fn rondine_fetch_post(address: &str, req: RawRequest) -> (u16, String) {
     let status = text.split_whitespace().nth(1).unwrap().parse().unwrap();
     let body = text.split("\r\n\r\n").nth(1).unwrap_or_default().to_owned();
     (status, body)
+}
+
+/// Every document of the source's notes, once, in the files that the export's state names.
+async fn assert_export_has_each_once(src: &LocalRuntime, name: &str, m: &Manifest) {
+    let exports = src.ctx().bucket::<Exports>();
+    let mut keys = std::collections::BTreeSet::new();
+    for file in &m.tables["notes"].files {
+        let file = exports.get(transfer::part_key(name, "notes", file)).await.unwrap();
+        for line in std::str::from_utf8(&file.bytes).unwrap().lines() {
+            let line: transfer::Line = serde_json::from_str(line).unwrap();
+            assert!(keys.insert((line.pk.unwrap(), line.sk.unwrap())), "a document is in the export twice");
+        }
+    }
+    let there: std::collections::BTreeSet<_> = all(src, "notes").await.into_keys().collect();
+    assert_eq!(keys, there, "the export doesn't have what the table has");
+}
+
+/// A step is repeated while the first one still runs, as after a connection that broke: both begin at the same
+/// place, with pages of another size, and the state of the first is written last. With one file name for both,
+/// the file of the second and the cursor of the first would remain, and four documents would be missing.
+#[tokio::test]
+async fn two_steps_at_once_lose_nothing() {
+    let src = served("local-a").await;
+    fill(&src).await;
+    let exports = src.ctx().bucket::<Exports>();
+    let begin = Ask::Begin { bucket: "exports".into(), name: "twice".into(), tables: data_tables(), buckets: None, since: None, with_files: false, restart: false };
+    src.ask(begin).await.unwrap();
+    let one = |page: usize| Ask::ExportTable { bucket: "exports".into(), name: "twice".into(), table: "notes".into(), step: Step { seconds: 0, page, pages: 1, ..Step::default() } };
+    let state = "twice/state/tables/notes.json";
+    // the first step, as far as its state
+    src.ask(one(11)).await.unwrap();
+    let first = exports.get(state).await.unwrap().bytes;
+    // the second begins where the first began
+    exports.delete(state).await.unwrap();
+    src.ask(one(7)).await.unwrap();
+    // and the first writes its state after it
+    exports.put(state, first).await.unwrap();
+
+    let m = transfer::export(&src, &ExportOptions { buckets: None, ..export_options("twice", Step { seconds: 0, page: 13, pages: 1, ..Step::default() }) }, &say).await.unwrap();
+    assert_eq!(m.tables["notes"].docs, NOTES as u64);
+    assert_export_has_each_once(&src, "twice", &m).await;
+}
+
+/// The same with real steps that run at the same time, many times over.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn exports_that_overlap_end_whole() {
+    let src = served("local-a").await;
+    fill(&src).await;
+    let mut complete = None;
+    for round in 0..50 {
+        let runs = [5usize, 7, 11].map(|page| {
+            let src = src.clone();
+            tokio::spawn(async move {
+                let step = Step { seconds: 0, page, pages: 1, part_bytes: 1500, ..Step::default() };
+                transfer::export(&src, &ExportOptions { buckets: None, ..export_options("crowd", step) }, &say).await
+            })
+        });
+        for run in runs {
+            // one that ends while another still writes isn't complete, and says so
+            match run.await.unwrap() {
+                Ok(m) => complete = Some(m),
+                Err(e) => assert!(transfer::passes(&e), "round {round}: {e}"),
+            }
+        }
+        if complete.is_some() {
+            break;
+        }
+    }
+    // whatever was written last is what an import reads
+    let m = transfer::show(&src, "exports", "crowd").await.unwrap().unwrap();
+    assert!(m.finished_at.is_some() && complete.is_some(), "the export never ended");
+    assert_export_has_each_once(&src, "crowd", &m).await;
+}
+
+/// `--with-files`: a step ends inside a page of files, and inside a large file, and the next one goes on there.
+#[tokio::test]
+async fn files_of_an_export_go_on_inside_a_page() {
+    let (src, dst) = (served("local-a").await, served("local-b").await);
+    fill(&src).await;
+    let begin = Ask::Begin { bucket: "exports".into(), name: "slow".into(), tables: data_tables(), buckets: Some(vec!["photos".into()]), since: None, with_files: true, restart: false };
+    src.ask(begin).await.unwrap();
+    let step = Ask::ExportFiles { bucket: "exports".into(), name: "slow".into(), from: "photos".into(), step: Step { seconds: 0, ..Step::default() } };
+    let (mut steps, mut inside) = (0, 0);
+    loop {
+        let state: transfer::FilesState = serde_json::from_value(src.ask(step.clone()).await.unwrap()).unwrap();
+        steps += 1;
+        inside += usize::from(state.resume.as_ref().is_some_and(|r| !r.upload.is_empty()));
+        assert!(steps < 50, "the files never end");
+        if state.done {
+            assert_eq!((state.files, state.resume), (3, None));
+            break;
+        }
+    }
+    assert!(steps >= 4 && inside >= 1, "{steps} steps, {inside} of them ended inside the large file");
+    let m = transfer::export(&src, &ExportOptions { with_files: true, ..export_options("slow", Step::default()) }, &say).await.unwrap();
+    assert!(m.finished_at.is_some());
+    let (from, to) = (src.ctx().bucket::<Exports>(), dst.ctx().bucket::<Exports>());
+    let (mut cursor, mut keys) = (None, Vec::new());
+    loop {
+        let page = from.list("slow/", cursor).await.unwrap();
+        keys.extend(page.items.into_iter().map(|f| f.key));
+        cursor = page.cursor;
+        if cursor.is_none() {
+            break;
+        }
+    }
+    for key in keys {
+        let blob = from.get(&key).await.unwrap();
+        let put = to.put(&key, blob.bytes);
+        match blob.content_type {
+            Some(t) => put.content_type(t).await.unwrap(),
+            None => put.await.unwrap(),
+        };
+    }
+    transfer::import(&dst, None, &import_options("slow", Step::default()), &(), &say).await.unwrap();
+    assert_same(&src, &dst).await;
+}
+
+/// Large documents: a page of a scan and a file of the export end at a number of bytes, not only of documents.
+#[tokio::test]
+async fn large_documents_make_small_pages_and_files() {
+    let (src, dst) = (served("local-a").await, served("local-b").await);
+    let notes = src.ctx().table::<Note>();
+    for i in 0..40 {
+        let mut n = note(i);
+        n.text = "y".repeat(300_000);
+        notes.put(&n).await.unwrap();
+    }
+    let docs = src.ctx().platform().docs();
+    let (mut cursor, mut seen) = (None, 0);
+    loop {
+        let page = docs.scan(ScanRequest { table: "notes".into(), cursor, limit: 500, max_bytes: Some(1_000_000) }).await.unwrap();
+        // the one that reaches the limit is the last of its page
+        assert!((1..=4).contains(&page.items.len()), "a page of {} documents of 300 KB", page.items.len());
+        seen += page.items.len();
+        cursor = page.cursor;
+        if cursor.is_none() {
+            break;
+        }
+    }
+    assert_eq!(seen, 40);
+    // without a limit of bytes, all of them are one page
+    assert_eq!(docs.scan(ScanRequest { table: "notes".into(), cursor: None, limit: 500, max_bytes: None }).await.unwrap().items.len(), 40);
+
+    let m = transfer::export(&src, &ExportOptions { buckets: None, ..export_options("large", Step::default()) }, &say).await.unwrap();
+    assert!(m.tables["notes"].files.len() >= 3, "{} files for 12 MB", m.tables["notes"].files.len());
+    for file in &m.tables["notes"].files {
+        let size = src.ctx().bucket::<Exports>().head(transfer::part_key("large", "notes", file)).await.unwrap().unwrap().size;
+        assert!(size <= (4 << 20) + 400_000, "a file of {size} bytes");
+    }
+    transfer::import(&dst, Some(&src), &import_options("large", Step::default()), &(), &say).await.unwrap();
+    assert_eq!(all(&dst, "notes").await.len(), 40);
+}
+
+#[tokio::test]
+async fn a_version_in_the_future_is_refused() {
+    let dst = served("local-b").await;
+    let exports = dst.ctx().bucket::<Exports>();
+    let ahead = dst.now().as_millis() + 3_600_000;
+    let line = json!({ "body": { "owner": "zoe", "id": "a", "tag": "red", "text": "", "expires": null }, "version": format!("{ahead}-0") });
+    exports.put("future/tables/notes/1.jsonl", format!("{line}\n")).await.unwrap();
+    let e = transfer::import(&dst, None, &import_options("future", Step::default()), &(), &say).await.unwrap_err();
+    assert!(e.kind() == ErrorKind::Invalid && e.message().contains("is in the future"), "{e}");
+    assert!(all(&dst, "notes").await.is_empty());
+    // and the clock stayed where it was
+    let written = dst.ctx().table::<Note>().put(&note(1)).await.unwrap();
+    assert!(written.version.millis < ahead);
 }

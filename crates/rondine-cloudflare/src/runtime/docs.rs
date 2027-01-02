@@ -232,7 +232,7 @@ impl DocStore for PartitionDocs {
         };
         let (ns, table) = (self.bindings.namespace.clone(), req.table.clone());
         let mut items: Vec<StoredDoc> = Vec::new();
-        let mut asked = 0;
+        let (mut asked, mut bytes) = (0, 0);
         let cursor = 'all: loop {
             let mut ids: Vec<String> = at.iter().map(|(id, _)| id.clone()).collect();
             if ids.is_empty() {
@@ -252,13 +252,15 @@ impl DocStore for PartitionDocs {
             for id in ids {
                 let here = |done: &str, at: Option<&str>| Some(encode_cursor(&[&registry.to_string(), done, at.map_or("", |_| id.as_str()), at.unwrap_or("")]));
                 let after = at.take().map(|(_, sk)| sk);
-                if items.len() >= limit || asked >= SCAN_OBJECTS {
+                if items.len() >= limit || asked >= SCAN_OBJECTS || req.max_bytes.is_some_and(|max| bytes >= max) {
                     break 'all here(&done, after.as_deref());
                 }
                 asked += 1;
-                let step = ScanStep::Rows { ns: ns.clone(), table: table.clone(), after, limit: limit - items.len() };
+                let max_bytes = req.max_bytes.map(|max| max.saturating_sub(bytes).max(1));
+                let step = ScanStep::Rows { ns: ns.clone(), table: table.clone(), after, limit: limit - items.len(), max_bytes };
                 match self.ask_scan(ScanObject::Partition(id.clone()), step).await? {
-                    ScanAnswer::Rows { items: found, more } => {
+                    ScanAnswer::Rows { items: found, more, bytes: size } => {
+                        bytes += size;
                         let last = found.last().map(|d| d.sk.clone());
                         items.extend(found.into_iter().map(StoredDoc::from));
                         if let (true, Some(last)) = (more, last) {

@@ -105,7 +105,11 @@ impl Line {
 /// How far the export of one table is.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct TableState {
-    /// The files written so far: `000001.jsonl` up to this number.
+    /// The names of the files written so far, in `tables/<table>/`, in order. Only these belong to the export:
+    /// a step that was repeated while the first one still ran leaves files that no state names.
+    #[serde(default)]
+    pub files: Vec<String>,
+    /// How many those are.
     pub parts: u32,
     pub docs: u64,
     pub bytes: u64,
@@ -123,6 +127,9 @@ pub struct FilesState {
     pub done: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cursor: Option<String>,
+    /// Where the page of files after `cursor` goes on, if a step ended inside it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resume: Option<Resume>,
 }
 
 /// `<name>/manifest.json`.
@@ -154,9 +161,9 @@ impl Manifest {
     }
 }
 
-/// The key of a table's file with this number.
-pub fn part_key(name: &str, table: &str, number: u32) -> String {
-    format!("{name}/tables/{table}/{number:06}.jsonl")
+/// The key of a table's file with this name.
+pub fn part_key(name: &str, table: &str, file: &str) -> String {
+    format!("{name}/tables/{table}/{file}")
 }
 
 fn tables_prefix(name: &str, table: &str) -> String {
@@ -189,6 +196,8 @@ pub struct Step {
     pub part_bytes: usize,
     /// Documents per page of a scan.
     pub page: usize,
+    /// A page of a scan ends at this many bytes, where the store has no limit of its own.
+    pub page_bytes: usize,
     /// The most pages of a scan in a step.
     pub pages: usize,
     /// The most lines of an import in a step.
@@ -201,7 +210,7 @@ pub struct Step {
 
 impl Default for Step {
     fn default() -> Self {
-        Step { seconds: 12, part_bytes: 4 << 20, page: 500, pages: usize::MAX, lines: usize::MAX, chunk_bytes: 8 << 20, writes: 16 }
+        Step { seconds: 12, part_bytes: 4 << 20, page: 500, page_bytes: 4 << 20, pages: usize::MAX, lines: usize::MAX, chunk_bytes: 8 << 20, writes: 16 }
     }
 }
 
@@ -333,6 +342,33 @@ fn pretty<T: Serialize>(value: &T) -> Result<Vec<u8>> {
     Ok(serde_json::to_vec_pretty(value)?)
 }
 
+impl Ask {
+    /// The limits of the step, if it has some: the command lowers them for a runtime that allows less.
+    pub fn step_mut(&mut self) -> Option<&mut Step> {
+        match self {
+            Ask::ExportTable { step, .. } | Ask::ExportFiles { step, .. } | Ask::ImportPart { step, .. } | Ask::ImportFiles { step, .. } => Some(step),
+            _ => None,
+        }
+    }
+}
+
+/// A version that is further ahead of the destination's clock than this is refused: the store's clock follows
+/// what it writes, so one wrong line would move every later write into the future.
+const AHEAD_MS: i64 = 10 * 60 * 1000;
+
+/// Cuts lines into files of about `bytes`, at the end of a line.
+fn files_of(lines: &[u8], bytes: usize) -> Vec<&[u8]> {
+    let (mut files, mut start, mut at) = (Vec::new(), 0, 0);
+    while at < lines.len() {
+        at = lines[at..].iter().position(|b| *b == b'\n').map_or(lines.len(), |n| at + n + 1);
+        if at - start >= bytes.max(1) || at == lines.len() {
+            files.push(&lines[start..at]);
+            start = at;
+        }
+    }
+    files
+}
+
 fn answer<T: Serialize>(value: T) -> Result<Value> {
     Ok(serde_json::to_value(value)?)
 }
@@ -362,9 +398,7 @@ async fn step(app: &App, ctx: &Ctx, input: Value) -> Result<Value> {
         Ask::Parts { bucket, name, table, cursor, presign } => {
             w.export_bucket(&bucket)?;
             check_name(&name)?;
-            let mut found = w.list(&bucket, &tables_prefix(&name, &table), cursor, 20, presign).await?;
-            found.items.retain(|i| i.key.ends_with(".jsonl"));
-            answer(found)
+            answer(w.parts(&bucket, &name, &table, cursor, presign).await?)
         }
         Ask::Files { bucket, prefix, cursor, limit, presign } => {
             w.bucket(&bucket)?;
@@ -531,29 +565,35 @@ impl Work<'_> {
         let deadline = self.ctx.now() + Duration::from_secs(step.seconds);
         let mut pages = 0;
         while !state.done {
-            let (mut file, mut count, mut cursor) = (Vec::new(), 0u64, state.cursor.clone());
+            let (mut lines, mut count, mut cursor) = (Vec::new(), 0u64, state.cursor.clone());
             let end = loop {
-                let page = docs.scan(ScanRequest { table: table.to_owned(), cursor, limit: step.page.max(1) }).await?;
+                let request = ScanRequest { table: table.to_owned(), cursor, limit: step.page.max(1), max_bytes: Some(step.page_bytes.max(1)) };
+                let page = docs.scan(request).await?;
                 pages += 1;
                 for doc in page.items.iter().filter(|d| m.since.is_none_or(|since| d.meta.updated_at >= since)) {
-                    serde_json::to_writer(&mut file, &Line::of(doc))?;
-                    file.push(b'\n');
+                    serde_json::to_writer(&mut lines, &Line::of(doc))?;
+                    lines.push(b'\n');
                     count += 1;
                 }
                 cursor = page.cursor;
                 if cursor.is_none() {
                     break true;
                 }
-                if file.len() >= step.part_bytes || pages >= step.pages || self.ctx.now() >= deadline {
+                if lines.len() >= step.part_bytes || pages >= step.pages || self.ctx.now() >= deadline {
                     break false;
                 }
             };
-            // The file first, then the state: a step that is repeated writes the same file again.
-            if !file.is_empty() {
+            // The files first, then the state, which names them and says where the scan goes on. A file has a
+            // name that no other step uses: if a step is repeated while the first one still runs, each writes
+            // files of its own, and whichever state is written last is whole: its files and its cursor belong
+            // together. With one name for both, the file of one and the cursor of the other could remain.
+            for file in files_of(&lines, step.part_bytes) {
+                let file_name = format!("{:06}-{}.jsonl", state.files.len() + 1, self.ctx.ulid().to_string().to_lowercase());
+                self.blobs.put(bucket, &part_key(name, table, &file_name), Bytes::copy_from_slice(file), Some("application/x-ndjson".into())).await?;
                 state.bytes += file.len() as u64;
-                self.blobs.put(bucket, &part_key(name, table, state.parts + 1), file.into(), Some("application/x-ndjson".into())).await?;
-                state.parts += 1;
+                state.files.push(file_name);
             }
+            state.parts = state.files.len() as u32;
             state.docs += count;
             state.cursor = cursor;
             state.done = end;
@@ -575,20 +615,30 @@ impl Work<'_> {
         let deadline = self.ctx.now() + Duration::from_secs(step.seconds);
         let prefix = files_prefix(name, from);
         while !state.done {
+            // the listing is in the same order each time, so a position in a page holds
             let page = self.blobs.list(from, "", state.cursor.clone(), 20).await?;
             let files: Vec<FileItem> = page
                 .items
                 .iter()
                 .map(|f| FileItem { key: format!("{prefix}{}", f.key), size: f.size, content_type: f.content_type.clone(), source: Source::Own { bucket: from.to_owned(), key: f.key.clone() } })
                 .collect();
-            // a page is finished in one go, however long it takes: the state has no place inside a page
-            let mut resume = None;
-            loop {
-                let done = self.copy_files(bucket, &files, true, resume, self.ctx.now() + Duration::from_secs(step.seconds), step).await?;
-                resume = done.resume;
-                if resume.is_none() {
-                    break;
+            let resume = state.resume.take().filter(|r| r.index < files.len());
+            let going = resume.as_ref().is_some_and(|r| !r.upload.is_empty());
+            let copied = match self.copy_files(bucket, &files, true, resume, deadline, step).await {
+                Ok(copied) => copied,
+                // the upload was completed by a step whose answer was lost, or by one that ran at the same time:
+                // the page begins again
+                Err(e) if going && e.kind() == ErrorKind::NotFound => {
+                    self.put_json(bucket, &state_key, pretty(&state)).await?;
+                    continue;
                 }
+                Err(e) => return Err(e),
+            };
+            if copied.resume.is_some() {
+                // the time is over inside the page: the next step goes on at this file, and at this part of it
+                state.resume = copied.resume;
+                self.put_json(bucket, &state_key, pretty(&state)).await?;
+                break;
             }
             state.files += files.len() as u64;
             state.bytes += files.iter().map(|f| f.size).sum::<u64>();
@@ -610,6 +660,32 @@ impl Work<'_> {
         }
         self.put_json(bucket, &manifest_key(name), pretty(&m)).await?;
         Ok(m)
+    }
+
+    /// The files of a table that an import reads: the ones the export's state names, or, in a folder that
+    /// Rondine didn't write, every `.jsonl` file.
+    async fn parts(&self, bucket: &str, name: &str, table: &str, cursor: Option<String>, presign: bool) -> Result<Listing> {
+        let Some(m) = self.manifest(bucket, name).await? else {
+            let mut found = self.list(bucket, &tables_prefix(name, table), cursor, 20, presign).await?;
+            found.items.retain(|i| i.key.ends_with(".jsonl"));
+            return Ok(found);
+        };
+        let files = m.tables.get(table).map(|t| t.files.as_slice()).unwrap_or_default();
+        let from: usize = match cursor {
+            Some(c) => c.parse().map_err(|_| Error::invalid("malformed cursor"))?,
+            None => 0,
+        };
+        let mut items = Vec::new();
+        for file in files.iter().skip(from).take(20) {
+            let key = part_key(name, table, file);
+            let url = match presign {
+                true => Some(self.blobs.presign(bucket, &key, PresignMethod::Get, URL_LIFE).await?.url),
+                false => None,
+            };
+            items.push(Listed { key, size: 0, content_type: None, url });
+        }
+        let next = from + items.len();
+        Ok(Listing { items, cursor: (next < files.len()).then(|| next.to_string()) })
     }
 
     async fn list(&self, bucket: &str, prefix: &str, cursor: Option<String>, limit: usize, presign: bool) -> Result<Listing> {
@@ -753,6 +829,9 @@ impl Work<'_> {
     async fn to_write(&self, desc: &TableDescriptor, seal: &Seal, line: &str, begun: i64) -> Result<ReplicatedWrite> {
         let line: Line = serde_json::from_str(line).map_err(|e| Error::invalid(format!("not a document: {e}")))?;
         let version = line.version()?.unwrap_or(Hlc { millis: begun, counter: 0 });
+        if version.millis > self.ctx.now().as_millis() + AHEAD_MS {
+            return Err(Error::invalid(format!("the version `{}` is in the future", line.version.as_deref().unwrap_or_default())));
+        }
         let mut meta = Meta {
             etag: format!("{}-{}", version.millis, version.counter),
             version,
@@ -915,7 +994,12 @@ pub async fn export(target: &dyn Target, o: &ExportOptions, say: &(dyn Fn(String
     while let Some(done) = running.next().await {
         done?;
     }
-    ask(target, Ask::Finish { bucket, name }).await
+    let m: Manifest = ask(target, Ask::Finish { bucket, name: name.clone() }).await?;
+    match m.finished_at {
+        Some(_) => Ok(m),
+        // a step that was repeated while the first one still ran has written its state last
+        None => Err(Error::unavailable(format!("the export `{name}` isn't complete: a step was still running in the app when its repeat ended; run the command again"))),
+    }
 }
 
 /// What an import has done, kept where the command runs. Without it an import starts over, which only takes longer.
@@ -1013,20 +1097,14 @@ pub async fn import(dest: &dyn Target, source: Option<&dyn Target>, o: &ImportOp
     };
     update(&mut |_, _| {});
 
-    let (state, update, manifest) = (&state, &update, &manifest);
+    let (state, update) = (&state, &update);
     let table_jobs = tables.iter().map(|table| {
         Box::pin(async move {
-            let count = manifest.as_ref().and_then(|m| m.tables.get(table)).map(|t| t.parts);
             let mut cursor = None;
             loop {
                 let list = Ask::Parts { bucket: o.bucket.clone(), name: o.name.clone(), table: table.clone(), cursor, presign: source.is_some() };
                 let page: Listing = ask(has, list).await?;
                 for part in page.items {
-                    // a file beyond the ones the manifest counts is left from an export before a restart
-                    let number: Option<u32> = part.key.rsplit('/').next().and_then(|f| f.strip_suffix(".jsonl")).and_then(|n| n.parse().ok());
-                    if count.is_some_and(|c| number.is_none_or(|n| n > c)) {
-                        continue;
-                    }
                     if state.lock().unwrap_or_else(|p| p.into_inner()).0.parts.contains(&part.key) {
                         continue;
                     }

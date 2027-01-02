@@ -288,18 +288,45 @@ pub(super) async fn remove_compute(c: &Clients, t: &TargetSpec, m: &ManifestSpec
 }
 
 /// Asks the deployed app to do something (see [`rondine::operate`]); the ticket is in the Key Vault.
+/// How long one ticket serves the requests of this process. A ticket is valid for two minutes, so a request
+/// arrives with at least one of them left.
+const TICKET_SHARED_MS: i64 = 60_000;
+
+/// The key of a ticket in the app's vault. The vault has one secret for the ticket, so requests that run at the
+/// same time share a ticket: with one each, a later one would replace an earlier one that the app hasn't checked
+/// yet. `rondine export` and `rondine import` send several steps at once, for minutes or hours.
+async fn ticket_key(c: &Clients, t: &TargetSpec, n: &Names, ids: &Ids) -> Result<String> {
+    use std::collections::HashMap;
+    use std::sync::LazyLock;
+    // by vault: the key, and when its ticket was stored
+    static SHARED: LazyLock<tokio::sync::Mutex<HashMap<String, (String, i64)>>> = LazyLock::new(Default::default);
+    let vault = vault_uri(n);
+    // held while a ticket is stored, so that those who wait get the new one
+    let mut shared = SHARED.lock().await;
+    let now = rondine::Timestamp::from_millis(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis() as i64);
+    if let Some((key, at)) = shared.get(&vault) {
+        if now.as_millis() - at < TICKET_SHARED_MS {
+            return Ok(key.clone());
+        }
+    }
+    if !shared.contains_key(&vault) {
+        let (oid, kind) = deployer(c).await?;
+        assign_role(c, ids, &ids.vault(n), roles::KEY_VAULT_SECRETS_OFFICER, &oid, kind).await?;
+    }
+    let key = crate::util::hex(&crate::util::random_bytes::<32>());
+    let ticket = serde_json::to_string(&rondine::operate::Ticket::new(crate::util::sha256_hex(key.as_bytes()), now))?;
+    let secret = crate::platform::OPERATE_SECRET;
+    store_secret(c, t, secret, &secret_url(&vault, secret), &ticket, false).await?;
+    shared.insert(vault, (key.clone(), now.as_millis()));
+    Ok(key)
+}
+
 pub async fn operate(c: &Clients, t: &TargetSpec, op: &rondine::operate::Operation) -> Result<Value> {
     let st = status(c, t).await?;
     let url = st.url.filter(|_| st.deployed).ok_or_else(|| Error::invalid("nothing is deployed here; run `rondine up` first"))?;
     let n = Names::new(t);
     let ids = Ids::new(&st.account, &n);
-    let key = crate::util::hex(&crate::util::random_bytes::<32>());
-    let (oid, kind) = deployer(c).await?;
-    assign_role(c, &ids, &ids.vault(&n), roles::KEY_VAULT_SECRETS_OFFICER, &oid, kind).await?;
-    let now = rondine::Timestamp::from_millis(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis() as i64);
-    let ticket = serde_json::to_string(&rondine::operate::Ticket::new(crate::util::sha256_hex(key.as_bytes()), now))?;
-    let secret = crate::platform::OPERATE_SECRET;
-    store_secret(c, t, secret, &secret_url(&vault_uri(&n), secret), &ticket, false).await?;
+    let key = ticket_key(c, t, &n, &ids).await?;
     let mut req = c.http.post(format!("{}{}", url.trim_end_matches('/'), rondine::operate::ROUTE)).header(rondine::operate::KEY_HEADER, &key).header("content-type", "application/json").body(serde_json::to_vec(op)?);
     if t.private && t.app_registration.is_none() {
         req = req.header("x-functions-key", access::default_key(c, &ids.site(&n)).await?);

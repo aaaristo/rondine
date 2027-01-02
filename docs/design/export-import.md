@@ -29,7 +29,7 @@ Both apps need this version of Rondine, and the source app needs a bucket for th
 `DocStore` gets one method. Today it has only `get` and `query`, both for one partition.
 
 ```rust
-pub struct ScanRequest { pub table: String, pub cursor: Option<String>, pub limit: usize }
+pub struct ScanRequest { pub table: String, pub cursor: Option<String>, pub limit: usize, pub max_bytes: Option<usize> }
 pub struct ScanPage { pub items: Vec<StoredDoc>, pub cursor: Option<String> }
 
 async fn scan(&self, req: ScanRequest) -> Result<ScanPage>;
@@ -45,6 +45,9 @@ The contract, checked by `docs_scan` in `rondine-conformance`:
   which is `TOMBSTONE_TTL`, 7 days. Expired documents are never returned.
 - `meta.version`, `origin` and `updated_at` are those of the stored version.
 - A page has at most `limit` items, and can have fewer, or none, and still have a cursor.
+- With `max_bytes`, a page also ends once its documents have about that many bytes, after at least one document.
+  500 documents of 400 KB are 200 MB, more than a Worker's memory. DynamoDB (1 MB) and Cosmos DB (4 MB) limit a
+  page themselves and ignore it. Firestore can't end a query at bytes, so it is asked for 50 documents at a time.
 - A cursor is valid in another process and a week later, and says nothing about the order.
 
 The test writes 250 documents in 40 partitions, deletes some, lets one expire, scans with pages of 7 and of 1000,
@@ -89,7 +92,7 @@ An export is a folder in a bucket:
 
 ```
 <name>/manifest.json                    format 1, app, tables with their state, buckets, fingerprints of the keys
-<name>/tables/<table>/000001.jsonl      one document per line, about 4 MB per file
+<name>/tables/<table>/000001-<id>.jsonl one document per line, about 4 MB per file; the manifest names them
 <name>/files/<bucket>/<key>             a file, as it is; only with `export --with-files`, or put there by hand
 <name>/state/                           how far each table and bucket is, while the export runs; an import ignores it
 ```
@@ -161,6 +164,15 @@ so it can be read at the destination if the destination has **the same keys unde
 
 - **Size:** documents up to 400 KB as everywhere. Files up to the 950 GB of uploads in parts, copied in ranges of
   8 MB, so the app needs 8 MB of memory for it.
+- **Memory:** a page of a scan ends at 4 MB, and so does a file of the export, so that another cloud can fetch it
+  (a fetch answers with at most 20 MB).
+- **Cloudflare:** a Worker may make 1000 requests to other services per invocation. The command limits a step
+  there to 30 pages of an export and 200 lines of an import. Not measured on a real account.
+- **Azure:** the vault has one secret for the ticket of a command, so the steps of one run share a ticket for a
+  minute at a time.
+- **Versions:** a line whose `version` is more than ten minutes ahead of the destination's clock is refused,
+  because the store's clock follows what it writes.
+- **`--since 2h`:** the time is the one of the first run; a run that goes on keeps it.
 - **Time:** one step is about 12 seconds, inside the 25 seconds of a request. `--parallel 4` runs so many tables and
   files at once. Within one table there is one reader; DynamoDB's parallel scan isn't used. How long a table of
   10 GB takes isn't measured.
@@ -168,8 +180,13 @@ so it can be read at the destination if the destination has **the same keys unde
   command doesn't do. The import writes every document once, with its index entries and its change record. Between
   clouds the source's cloud bills the traffic out. A table with a fixed capacity can be throttled for the app too;
   use `--parallel 1`.
-- **After a failure:** the export's state is in `<name>/state/`, one file per table, and a part is written before
-  the state moves on, so a repeated step writes the same part again. The manifest gets the states at the end, and
+- **After a failure:** the export's state is in `<name>/state/`, one file per table. It names the files written so
+  far and says where the scan goes on. A file is written before the state, under a name that no other step uses.
+  So if the command repeats a step while the first one still runs in the app, each writes files of its own, and
+  whichever state is written last is whole: its files and its cursor belong together. Files that no state names
+  stay in the folder and are never read. If a state is written after the export seemed complete, the command
+  says that it isn't, and the next run completes it. `--with-files` keeps its position inside a page of files and
+  inside a large file in the same way. The manifest gets the states at the end, and
   an import refuses an export that isn't complete. The import remembers finished parts, and where a part or a large
   file was cut off, in `.rondine/transfers/` on the computer with the command, and deletes the file when it is
   complete. Without that file it starts over, which is slower and changes nothing. The command repeats a step five

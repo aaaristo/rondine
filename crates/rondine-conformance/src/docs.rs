@@ -426,14 +426,15 @@ pub(super) async fn docs_scan(h: Arc<dyn Harness>) -> R {
 
     // the documents of this check: other tests may have left theirs
     let own = |d: &StoredDoc| d.pk.starts_with("scan-");
-    let page = |cursor: Option<String>, limit: usize| {
+    let page = |cursor: Option<String>, limit: usize, max_bytes: Option<usize>| {
         let docs = docs.clone();
-        async move { docs.scan(ScanRequest { table: Item::TABLE.into(), cursor, limit }).await.map_err(e2s) }
+        async move { docs.scan(ScanRequest { table: Item::TABLE.into(), cursor, limit, max_bytes }).await.map_err(e2s) }
     };
-    for limit in [7, 1000] {
+    // the last with a limit of bytes, which ends a page early where the store has no limit of its own
+    for (limit, max_bytes) in [(7, None), (1000, None), (1000, Some(300))] {
         let (mut found, mut cursor, mut pages) = (Vec::new(), None, 0);
         loop {
-            let p = page(cursor, limit).await?;
+            let p = page(cursor, limit, max_bytes).await?;
             ensure!(p.items.len() <= limit, "a page of {} items, the limit was {limit}", p.items.len());
             found.extend(p.items.into_iter().filter(own));
             pages += 1;
@@ -476,7 +477,7 @@ pub(super) async fn docs_scan(h: Arc<dyn Harness>) -> R {
     let mut count = |items: Vec<StoredDoc>| items.into_iter().filter(own).for_each(|d| *seen.entry((d.pk, d.sk)).or_default() += 1);
     let (mut cursor, mut pages) = (None, 0);
     for _ in 0..5 {
-        let p = page(cursor, 20).await?;
+        let p = page(cursor, 20, None).await?;
         count(p.items);
         cursor = Some(p.cursor.ok_or("the table ended after less than 100 of 250 documents")?);
     }
@@ -489,7 +490,7 @@ pub(super) async fn docs_scan(h: Arc<dyn Harness>) -> R {
     }
     t.put(&Item::new("scan-new", "new", "blue", 0)).await.map_err(e2s)?;
     loop {
-        let p = page(cursor, 20).await?;
+        let p = page(cursor, 20, None).await?;
         count(p.items);
         pages += 1;
         ensure!(pages <= 20 * ITEMS, "the scan doesn't end");
@@ -503,6 +504,6 @@ pub(super) async fn docs_scan(h: Arc<dyn Harness>) -> R {
         let n = seen.get(&(it.group.clone(), it.id.clone())).copied().unwrap_or(0);
         ensure!(n == 1, "{}/{} was returned {n} times by a scan during which other documents changed", it.group, it.id);
     }
-    kind(docs.scan(ScanRequest { table: Item::TABLE.into(), cursor: Some("not a cursor".into()), limit: 10 }).await, ErrorKind::Invalid)?;
+    kind(docs.scan(ScanRequest { table: Item::TABLE.into(), cursor: Some("not a cursor".into()), limit: 10, max_bytes: None }).await, ErrorKind::Invalid)?;
     Ok(Outcome::Passed)
 }

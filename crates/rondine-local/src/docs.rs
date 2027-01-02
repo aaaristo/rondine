@@ -418,7 +418,7 @@ impl DocStore for SqliteDocStore {
     }
 
     async fn scan(&self, req: ScanRequest) -> Result<ScanPage> {
-        let limit = req.limit.clamp(1, rondine::limits::MAX_QUERY_LIMIT);
+        let mut limit = req.limit.clamp(1, rondine::limits::MAX_QUERY_LIMIT);
         let mut args = vec![SqlValue::Text(req.table.clone()), SqlValue::Integer(self.clock.now().as_millis())];
         // tombstones have an expiry too: that of the tombstone
         let mut text = format!("SELECT {} FROM docs WHERE tbl = ? AND (expires_at IS NULL OR expires_at > ?)", cols(""));
@@ -431,7 +431,21 @@ impl DocStore for SqliteDocStore {
             let conn = lock(&self.db);
             let mut stmt = conn.prepare(&text).map_err(sql)?;
             let mapped = stmt.query_map(params_from_iter(args.iter()), Row::read).map_err(sql)?;
-            mapped.collect::<rusqlite::Result<_>>().map_err(sql)?
+            // up to the limit of bytes, and one row more to know whether this is the end
+            let (mut rows, mut bytes, mut enough) = (Vec::new(), 0, None);
+            for row in mapped {
+                let row: Row = row.map_err(sql)?;
+                bytes += row.body.as_ref().map_or(0, String::len);
+                rows.push(row);
+                if enough.is_some() {
+                    break;
+                }
+                if req.max_bytes.is_some_and(|max| bytes >= max) {
+                    enough = Some(rows.len());
+                }
+            }
+            limit = limit.min(enough.unwrap_or(limit));
+            rows
         };
         let more = rows.len() > limit;
         let items = rows.into_iter().take(limit).map(Row::into_doc).collect::<Result<Vec<_>>>()?;
