@@ -4,6 +4,17 @@ All notable changes to this project are documented in this file. All crates shar
 
 ## [Unreleased]
 
+## [0.0.19](https://github.com/aaaristo/rondine/compare/v0.0.18...v0.0.19) - 2027-01-02
+
+### Fixed
+
+- read decimal numbers exactly ([#88](https://github.com/aaaristo/rondine/pull/88))
+- *(cloudflare)* set the alarms of partitions for the right time ([#87](https://github.com/aaaristo/rondine/pull/87))
+
+### Other
+
+- update Cargo.toml dependencies
+
 ## [0.0.18](https://github.com/aaaristo/rondine/compare/v0.0.17...v0.0.18) - 2027-01-02
 
 ### Added
