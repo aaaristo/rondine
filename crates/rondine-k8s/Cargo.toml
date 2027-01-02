@@ -13,15 +13,15 @@ rust-version.workspace = true
 [features]
 default = []
 # The program that wakes the apps of a cluster.
-dispatcher = ["dep:base64", "dep:reqwest", "dep:serde"]
+dispatcher = ["dep:base64", "dep:serde"]
 # Creates clusters, and installs and changes what their apps share.
-provision = ["dep:async-trait", "dep:http", "dep:k8s-openapi", "dep:kube", "dep:rcgen", "dep:rustls", "dispatcher", "dep:serde-saphyr", "rondine-fetch/images", "rondine-s3/provision", "tokio/io-util", "tokio/process"]
+provision = ["dep:http", "dep:k8s-openapi", "dep:kube", "dep:rcgen", "dep:rustls", "dispatcher", "dep:serde-saphyr", "rondine-fetch/images", "rondine-s3/provision", "tokio/io-util", "tokio/process"]
 
 [dependencies]
 bytes.workspace = true
 http-body-util.workspace = true
 hyper.workspace = true
-async-trait = { workspace = true, optional = true }
+async-trait.workspace = true
 base64 = { workspace = true, optional = true }
 futures.workspace = true
 getrandom.workspace = true
@@ -32,9 +32,9 @@ k8s-openapi = { version = "0.29", default-features = false, features = ["v1_35"]
 # 5.1 needs a newer Rust than the workspace
 kube = { version = "5.0", default-features = false, features = ["aws-lc-rs", "client", "http-proxy", "rustls-tls", "ws"], optional = true }
 rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem"], optional = true }
-reqwest = { version = "0.12.28", default-features = false, features = ["rustls-tls-webpki-roots", "json"], optional = true }
+reqwest = { version = "0.12.28", default-features = false, features = ["rustls-tls-webpki-roots", "json"] }
 rondine.workspace = true
-rondine-fetch = { workspace = true, features = ["server"] }
+rondine-fetch = { workspace = true, features = ["jobs", "server"] }
 rondine-postgres.workspace = true
 rondine-s3.workspace = true
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"], optional = true }
@@ -45,7 +45,6 @@ sha2.workspace = true
 tokio.workspace = true
 
 [dev-dependencies]
-async-trait.workspace = true
 hyper-util.workspace = true
 rondine-conformance.workspace = true
 rondine-s3 = { workspace = true, features = ["provision"] }

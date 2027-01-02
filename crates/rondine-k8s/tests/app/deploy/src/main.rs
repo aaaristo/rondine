@@ -7,6 +7,7 @@ fn main() {
 
 fn environments() -> Environments {
     let var = |name: &str| std::env::var(name).ok();
+    let small = || json!({ "spec": { "template": { "spec": { "containers": [{ "resources": { "requests": { "cpu": "100m", "memory": "64Mi" }, "limits": { "memory": "64Mi" } } }] } } } });
     let mut target = k8s::target("here").context(&var("NOTES_CONTEXT").unwrap_or_else(|| "kind-rondine".into())).memory_mb(128);
     if let Some(r) = var("NOTES_REGISTRY") {
         target = target.registry(&r).pull_secret("pull");
@@ -37,8 +38,10 @@ fn environments() -> Environments {
         Some("one instance") => target.postgres(k8s::dedicated().disk_gb(1).instances(1)),
         Some("one instance is fine") => target.postgres(k8s::dedicated().disk_gb(1).instances(1)).accept_data_loss(),
         Some("elsewhere") => target.postgres(k8s::existing("elsewhere")).storage(k8s::s3(&var("NOTES_STORAGE").unwrap())),
+        Some("small jobs") => target.patch(k8s::Part::Jobs, small()),
         _ => target,
     };
     let env = if var("NOTES_PRODUCTION").is_some() { Env::new().production().no_backups() } else { Env::new() };
+    let env = if var("NOTES_PRIVATE").is_some() { env.private() } else { env };
     Environments::new().env("test", env.target(target).secret("PASSWORD")).default_env("test")
 }

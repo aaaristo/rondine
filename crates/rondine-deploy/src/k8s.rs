@@ -41,6 +41,8 @@ pub enum Part {
     Web,
     /// The one that works on queues, changes, schedules and files.
     Work,
+    /// The Kubernetes Job of every attempt at a long job, whatever its size.
+    Jobs,
 }
 
 /// A PostgreSQL for one app alone, which Rondine installs beside the shared one:

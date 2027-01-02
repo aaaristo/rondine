@@ -153,6 +153,11 @@ impl App {
         up.wait().unwrap();
         eprintln!("{} {}: rondine up killed", self.name, self.version);
     }
+    fn built_with(&self, what: &'static str) -> App {
+        let mut a = self.clone();
+        a.more.push((what, "1".to_owned()));
+        a
+    }
     fn with(&self, options: &str) -> App {
         let mut a = self.clone();
         a.more.push(("NOTES_OPTIONS", options.to_owned()));
@@ -282,7 +287,7 @@ async fn only_the_newest(namespace: &str) {
 }
 
 fn no_more_apps() {
-    for a in ["notes", "other", "pulled", "set", "alone", "sleeper"] {
+    for a in ["notes", "other", "pulled", "set", "alone", "sleeper", "shop", "bills", "scanner"] {
         let _ = App::new(a).rondine(&["down", "test", "--delete-data", "--yes"], "");
         k(&["delete", "namespace", &format!("{a}-test-here"), "--ignore-not-found"]);
     }
@@ -590,6 +595,24 @@ async fn images_from_a_registry() {
     let image = k(&["-n", "pulled-test-here", "get", "ksvc", "web", "-o", "jsonpath={.spec.template.spec.containers[0].image}"]);
     assert!(image.starts_with("localhost:5001/acme/pulled-test-here@sha256:"), "{image}");
 
+    // and so does the image of a job with a base
+    let tool = app.with("small jobs").built_with("NOTES_TOOL");
+    tool.up().await.unwrap();
+    assert!(changes(&tool.preview()).is_empty());
+    assert_eq!(tool.ask("POST", "/tools/one").await.unwrap().0, 200);
+    let started = Instant::now();
+    let done = loop {
+        let i = tool.ask("GET", "/tools/one").await.unwrap().1;
+        if !i["finished"].is_null() {
+            break i;
+        }
+        assert!(started.elapsed().as_secs() < 180, "{i} {}", k(&["-n", &tool.base(), "get", "jobs,pods", "-o", "wide"]));
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    };
+    assert!(done["output"].as_str().is_some_and(|o| o.starts_with("on tool-")), "{done}");
+    let image = job_pods(&tool.base())[0]["spec"]["containers"][0]["image"].as_str().unwrap().to_owned();
+    assert!(image.starts_with("localhost:5001/acme/pulled-test-here-"), "{image}");
+
     // the dispatcher comes from there too
     std::env::set_var("DOCKER_CONFIG", &config);
     cluster_with(Some("localhost:5001/acme")).await;
@@ -748,4 +771,196 @@ async fn an_app_sleeps_and_wakes() {
     no_more_apps();
     Cluster::connect(spec).await.unwrap().down(true, |l| eprintln!("    {l}")).await.unwrap();
     assert_eq!(k(&["get", "clusterrole,clusterrolebinding,namespace", "-o", "name"]).lines().filter(|l| l.contains("rondine") || l.contains("dispatcher")).count(), 0);
+}
+
+/// A private app answers the app that declares a call to it, also when it has to wake up for that, and nobody else.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_private_app_is_called() {
+    if context().is_none() {
+        return;
+    }
+    cluster().await;
+    no_more_apps();
+    let bills = App::new("bills").with("sleepy").built_with("NOTES_SLEEPS").built_with("NOTES_PRIVATE");
+    let shop = App::new("shop").built_with("NOTES_CALLS");
+    let other = App::new("other");
+    for a in [&bills, &shop, &other] {
+        a.rondine(&["secret", "set", "test", "PASSWORD"], "x").unwrap();
+    }
+    // the other one has to be there first
+    assert!(shop.preview().contains("`bills` isn't deployed in this cluster"));
+    let e = shop.up().await.unwrap_err();
+    assert!(e.contains("deploy it first") && services_of("shop-test-here") == 0, "{e}");
+
+    bills.up().await.unwrap();
+    assert!(shop.preview().contains("+ call      bills"));
+    shop.up().await.unwrap();
+    other.up().await.unwrap();
+    for a in [&shop, &bills] {
+        let p = a.preview();
+        assert!(changes(&p).is_empty(), "{p}");
+    }
+    let get = |app: &App, path: String| {
+        let app = app.clone();
+        async move {
+            let (status, v) = app.ask("GET", &path).await.unwrap();
+            assert_eq!(status, 200, "{v}");
+            (v["status"].as_u64().unwrap(), v["body"].as_str().unwrap().to_owned())
+        }
+    };
+    let (status, about) = get(&shop, "/call?path=/about".into()).await;
+    assert!(status == 200 && about.contains(r#""app":"bills""#), "{status} {about}");
+    // an answer that isn't a success comes back too, and a query string is part of what is signed
+    assert_eq!(get(&shop, "/call?path=/nothing%3Fa=b%26c=%2525".into()).await.0, 404);
+
+    // those who only know the address, which is the same for everybody: another app, and this one without its key
+    for a in [&other, &shop] {
+        let (status, why) = get(a, "/reach?path=/about".into()).await;
+        assert!(status == 403 && why.contains("this app is private"), "{status} {why}");
+        assert_eq!(get(a, "/reach?path=/_rondine/settle".into()).await.0, 404);
+    }
+    assert_eq!(bills.ask("GET", "/about").await.unwrap().0, 404, "it has no public name");
+
+    // a call later, which wakes it
+    asleep("bills-test-here").await;
+    let started = Instant::now();
+    assert_eq!(get(&shop, "/call?path=/about".into()).await.0, 200);
+    eprintln!("a call woke it in {} ms", started.elapsed().as_millis());
+    asleep("bills-test-here").await;
+    assert_eq!(shop.ask("POST", "/call/later").await.unwrap().0, 200);
+    while !get(&shop, "/call?path=/events/change".into()).await.1.contains("later") {
+        assert!(started.elapsed().as_secs() < 300);
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+
+    // with its data its key is gone too, so the caller gets the new one
+    bills.rondine(&["down", "test", "--delete-data", "--yes"], "").unwrap();
+    bills.up().await.unwrap();
+    assert!(shop.preview().contains("~ call      bills"));
+    assert_eq!(get(&shop, "/call?path=/about".into()).await.0, 403);
+    shop.up().await.unwrap();
+    assert_eq!(get(&shop, "/call?path=/about".into()).await.0, 200);
+    no_more_apps();
+}
+
+fn services_of(base: &str) -> usize {
+    k(&["-n", base, "get", "ksvc", "-o", "name"]).lines().count()
+}
+
+/// The pods of an app's jobs.
+fn job_pods(base: &str) -> Vec<Value> {
+    serde_json::from_str::<Value>(&k(&["-n", base, "get", "pods", "-l", "batch.kubernetes.io/job-name", "-o", "json"])).unwrap()["items"].as_array().unwrap().clone()
+}
+
+/// A long job goes on while its app gets another version, and uses the one it began with. One that is killed goes on from its checkpoint.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_job_survives_a_deploy() {
+    if context().is_none() {
+        return;
+    }
+    cluster().await;
+    no_more_apps();
+    let app = App::new("scanner").with("small jobs").built_with("NOTES_JOBS");
+    let base = app.base();
+    app.rondine(&["secret", "set", "test", "PASSWORD"], "of the job").unwrap();
+    let p = app.preview();
+    assert!(p.contains("+ jobs      small") && p.contains("+ patch     jobs"), "{p}");
+    app.up().await.unwrap();
+    let p = app.preview();
+    assert!(changes(&p).is_empty(), "{p}");
+
+    // what runs here gets hold of no node, and only `work` may start jobs
+    let pod = |spec: Value| run(Command::new("kubectl").args(["--context", &context().unwrap(), "-n", &base, "create", "--dry-run=server", "-f", "-"]), &serde_json::json!({ "apiVersion": "v1", "kind": "Pod", "metadata": { "name": "x" }, "spec": spec }).to_string());
+    let e = pod(serde_json::json!({ "containers": [{ "name": "x", "image": "x" }], "volumes": [{ "name": "x", "hostPath": { "path": "/" } }] })).unwrap_err();
+    assert!(e.contains("violates PodSecurity"), "{e}");
+    let may = |what: &[&str]| try_k(&[&["auth", "can-i", "-n", &base, "--as", &format!("system:serviceaccount:{base}:app")], what].concat()).is_ok();
+    assert!(may(&["create", "jobs"]) && may(&["list", "pods"]) && !may(&["get", "secrets"]) && !may(&["create", "pods"]));
+    let token = |service: &str| k(&["-n", &base, "get", "pods", "-l", &format!("serving.knative.dev/service={service}"), "-o", "json"]).contains("serviceAccountToken");
+    assert!(!token("web") && token("work"));
+
+    let scan = |id: &'static str| {
+        let app = app.clone();
+        async move { app.ask("GET", &format!("/scans/{id}")).await.unwrap().1 }
+    };
+    let until = |id: &'static str, state: &'static str, attempt: u64, seconds: u64| async move {
+        let started = Instant::now();
+        loop {
+            let i = scan(id).await;
+            if i["state"] == state && i["attempt"] == attempt {
+                eprintln!("{id}: {state} after {} ms", started.elapsed().as_millis());
+                return i;
+            }
+            assert!(started.elapsed().as_secs() < seconds, "{id} is not {state}: {i}\n{}", k(&["-n", "scanner-test-here", "get", "jobs,pods", "-o", "wide"]));
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+    };
+    for id in ["long", "killed", "cancelled"] {
+        assert_eq!(app.ask("POST", &format!("/scans/{id}")).await.unwrap().0, 200);
+    }
+    for id in ["long", "killed", "cancelled"] {
+        until(id, "running", 1, 120).await;
+    }
+    // once it has copied its file, the checkpoint is there
+    let started = Instant::now();
+    while sql(&base, "select count(*) from docs where body like '%\"checkpoint\":1%' or body like '%\"checkpoint\": 1%'").parse::<usize>().unwrap() < 3 {
+        assert!(started.elapsed().as_secs() < 90, "no checkpoints: {}", sql(&base, "select body from docs where tbl = 'jobs'"));
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+    let of = |pods: &[Value]| pods.iter().map(|p| (p["metadata"]["uid"].as_str().unwrap().to_owned(), p["status"]["phase"].as_str().unwrap().to_owned())).collect::<BTreeMap<_, _>>();
+    let before = of(&job_pods(&base));
+    assert!(before.len() == 3 && before.values().all(|p| p == "Running"), "{before:?}");
+
+    app.version("2").up().await.unwrap();
+    assert_eq!(app.about().await["version"], "2");
+    only_the_newest(&base).await;
+    assert_eq!(of(&job_pods(&base)), before);
+
+    // the new version looks after them
+    let finish = |id: &'static str| {
+        let app = app.clone();
+        async move {
+            let started = Instant::now();
+            loop {
+                match app.ask("POST", &format!("/scans/{id}/finish")).await.unwrap() {
+                    (200, v) => return v,
+                    (503, _) if started.elapsed().as_secs() < 180 => {}
+                    e => panic!("{id}: {e:?}"),
+                }
+            }
+        }
+    };
+    assert_eq!(finish("long").await, "1");
+    let i = until("long", "completed", 1, 120).await;
+    assert_eq!(i["output"], serde_json::json!({ "version": "1", "bytes": 100_000, "secret": "of the job", "began": 1 }));
+    app.happened("job", &BTreeSet::from(["long 1".to_owned()]), 60).await;
+
+    // one dies, and its next attempt is of the new version
+    let name = |id: &str| {
+        let handle = sql(&base, &format!("select body::jsonb from docs where tbl = 'jobs' and body like '%\"id\":\"{id}\"%' and body like '%handle%'"));
+        let at = handle.find("scan-").unwrap_or_else(|| panic!("no handle: {handle}"));
+        handle[at..].split('"').next().unwrap().to_owned()
+    };
+    k(&["-n", &base, "delete", "pod", "-l", &format!("batch.kubernetes.io/job-name={}", name("killed")), "--grace-period=0", "--force"]);
+    let i = until("killed", "interrupted", 1, 180).await;
+    assert!(i["error"]["message"].as_str().unwrap().contains("the container is gone"), "{i}");
+    app.version("2").rondine(&["jobs", "again", "test", "scan", "killed"], "").unwrap();
+    assert_eq!(finish("killed").await, "2");
+    let i = until("killed", "completed", 2, 120).await;
+    assert_eq!((&i["output"]["version"], &i["output"]["began"]), (&"2".into(), &1.into()), "{i}");
+
+    let job = name("cancelled");
+    app.version("2").rondine(&["jobs", "cancel", "test", "scan", "cancelled", "--yes"], "").unwrap();
+    until("cancelled", "cancelled", 1, 180).await;
+    assert!(try_k(&["-n", &base, "get", "job", &job]).is_err(), "its Job is gone");
+
+    let log = app.version("2").rondine(&["logs", "test", "--since", "1h"], "").unwrap();
+    assert!(log.contains("scanning with version 1") && log.contains("scanning with version 2"), "{log}");
+
+    // `down` ends what runs
+    assert_eq!(app.ask("POST", "/scans/last").await.unwrap().0, 200);
+    until("last", "running", 1, 120).await;
+    app.version("2").rondine(&["down", "test", "--yes"], "").unwrap();
+    k(&["-n", &base, "wait", "--for=delete", "pod", "--all", "--timeout=120s"]);
+    app.version("2").rondine(&["down", "test", "--delete-data", "--yes"], "").unwrap();
+    no_more_apps();
 }

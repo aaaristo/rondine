@@ -1,7 +1,8 @@
-//! Writes down everything that happens to it. Three variables choose what is built: `NOTES_APP`, its name, `NOTES_VERSION`, and
-//! `NOTES_SLEEPS`, with which its schedule leaves it time to sleep.
+//! Writes down everything that happens to it. These variables choose what is built: `NOTES_APP`, its name, `NOTES_VERSION`,
+//! `NOTES_SLEEPS`, with which its schedule leaves it time to sleep, `NOTES_CALLS`, with which it calls the app `bills`, `NOTES_JOBS`, with
+//! which it has a long job, and `NOTES_TOOL`, with which that job uses a program from a base image.
 
-use rondine::prelude::*;
+use rondine_jobs::prelude::*;
 
 const NAME: &str = match option_env!("NOTES_APP") {
     Some(n) => n,
@@ -139,9 +140,120 @@ async fn now_and_then(ctx: Ctx, tick: Tick) -> Result<()> {
     write(&ctx, "schedule", tick.scheduled_at.to_string()).await
 }
 
+#[derive(Deserialize)]
+struct Where {
+    path: String,
+}
+
+#[derive(Serialize)]
+struct Answer {
+    status: u16,
+    body: String,
+}
+
+/// What `bills` answers.
+#[endpoint(GET "/call")]
+async fn call(ctx: Ctx, Query(w): Query<Where>) -> ApiResult<Json<Answer>> {
+    let res = ctx.app("bills").get(w.path).await?;
+    Ok(Json(Answer { status: res.status.as_u16(), body: String::from_utf8_lossy(&res.body).into_owned() }))
+}
+
+/// The same for somebody who only knows its address, as any pod does.
+#[endpoint(GET "/reach")]
+async fn reach(ctx: Ctx, Query(w): Query<Where>) -> ApiResult<Json<Answer>> {
+    let res = ctx.fetch(rondine::http::Method::GET, format!("http://web.bills-test-here.svc.cluster.local{}", w.path)).await?;
+    Ok(Json(Answer { status: res.status.as_u16(), body: String::from_utf8_lossy(&res.body).into_owned() }))
+}
+
+/// Adds a note there, later.
+#[endpoint(POST "/call/{id}")]
+async fn call_later(ctx: Ctx, Path(id): Path<String>) -> ApiResult<Json<()>> {
+    ctx.app("bills").post(format!("/notes/{id}")).send_later().await?;
+    Ok(Json(()))
+}
+
+#[derive(Serialize, Deserialize)]
+struct Finish;
+impl JobMessage for Finish {
+    type Reply = String;
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct Scanned {
+    version: String,
+    bytes: u64,
+    secret: String,
+    /// The attempt that made the checkpoint.
+    began: u32,
+}
+
+/// Copies its file, and then goes on until it is told to finish.
+#[job]
+async fn scan(job: Job, _: ()) -> Result<Scanned> {
+    job.log(rondine::log::Level::Info, format!("scanning with version {VERSION}"));
+    let began = match job.checkpoint::<u32>()? {
+        Some(n) => n,
+        None => {
+            let (mut from, mut to) = (job.open("in").await?, job.create("copy").await?);
+            while let Some(b) = from.chunk().await? {
+                to.write(b).await?;
+            }
+            to.finish().await?;
+            job.save_checkpoint(&job.attempt()).await?;
+            job.attempt()
+        }
+    };
+    if let Some(m) = job.next_message::<Finish>(std::time::Duration::from_secs(1200)).await? {
+        m.reply(Ok(VERSION.into())).await?;
+    }
+    Ok(Scanned { version: VERSION.into(), bytes: job.open("copy").await?.size(), secret: job.secret("PASSWORD").await?, began })
+}
+
+/// What a program of its base image says.
+#[job(size = "medium", base = "docker.io/library/busybox@sha256:73aaf090f3d85aa34ee199857f03fa3a95c8ede2ffd4cc2cdb5b94e566b11662")]
+async fn tool(_: Job, text: String) -> Result<String> {
+    let out = std::process::Command::new("/bin/rev").env("PATH", "/bin").arg("/etc/hostname").output();
+    let said = |o: std::process::Output| String::from_utf8_lossy(&o.stdout).trim().chars().rev().collect::<String>();
+    out.map(|o| format!("{text} {}", said(o))).map_err(|e| Error::internal(e.to_string()))
+}
+
+#[endpoint(POST "/tools/{id}")]
+async fn start_tool(ctx: Ctx, Path(id): Path<String>) -> ApiResult<Json<()>> {
+    ctx.job(tool).start(&id, &"on".to_owned()).await?;
+    Ok(Json(()))
+}
+
+#[endpoint(GET "/tools/{id}")]
+async fn get_tool(ctx: Ctx, Path(id): Path<String>) -> ApiResult<Json<Option<Info<String>>>> {
+    Ok(Json(ctx.job(tool).get(&id).await?))
+}
+
+async fn scanned(ctx: Ctx, run: Info<Scanned>) -> Result<()> {
+    write(&ctx, "job", format!("{} {}", run.id, run.attempt)).await
+}
+
+#[endpoint(POST "/scans/{id}")]
+async fn start_scan(ctx: Ctx, Path(id): Path<String>) -> ApiResult<Json<()>> {
+    let file = ctx.bucket::<Papers>().put(format!("{id}.in"), vec![7u8; 100_000]).await?;
+    let plan = scan.input(&()).file_in("in", &BlobRef { bucket: "papers".into(), key: file.key }).app_secret("PASSWORD");
+    ctx.job(scan).start_plan(&id, plan).await?;
+    Ok(Json(()))
+}
+
+#[endpoint(GET "/scans/{id}")]
+async fn get_scan(ctx: Ctx, Path(id): Path<String>) -> ApiResult<Json<Option<Info<Scanned>>>> {
+    Ok(Json(ctx.job(scan).get(&id).await?))
+}
+
+/// The answer of the job. `503` until there is one.
+#[endpoint(POST "/scans/{id}/finish")]
+async fn finish_scan(ctx: Ctx, Path(id): Path<String>) -> ApiResult<Json<String>> {
+    Ok(Json(ctx.job(scan).ask(&id, "finish", &Finish).await?))
+}
+
 pub fn app() -> App {
     let app = App::new(NAME)
-        .endpoints(endpoints![add, later, events, about])
+        .endpoints(endpoints![add, later, events, about, reach])
         .var_or("CLOUD", "none")
         .var_on(rondine::app::Cloud::K8s, "CLOUD", "k8s")
         .secret("PASSWORD")
@@ -151,6 +263,9 @@ pub fn app() -> App {
         .on_message(print)
         .on_message(slow)
         .on_upload(arrived);
+    let app = if option_env!("NOTES_CALLS").is_some() { app.calls("bills").endpoints(endpoints![call, call_later]) } else { app };
+    let app = if option_env!("NOTES_JOBS").is_some() { app.jobs(jobs![scan.on_end(scanned)]).endpoints(endpoints![start_scan, get_scan, finish_scan]) } else { app };
+    let app = if option_env!("NOTES_TOOL").is_some() { app.jobs(jobs![tool]).endpoints(endpoints![start_tool, get_tool]) } else { app };
     let app = if option_env!("NOTES_SLEEPS").is_some() { app.schedule(now_and_then) } else { app.schedule(minute) };
     if VERSION != "broken" {
         return app;

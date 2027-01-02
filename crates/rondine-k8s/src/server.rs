@@ -1,7 +1,7 @@
 //! What runs in the app's pods: a server for requests. Those of the dispatcher run the handlers of changes, messages and schedules.
 
 use crate::platform::K8sPlatform;
-use crate::sign::{allows, sign, waking, Purpose, HEADER};
+use crate::sign::{allows, is_call, sign, waking, Purpose, CALLER, HEADER};
 use futures::{FutureExt, StreamExt};
 use http_body_util::{BodyExt, Limited};
 use hyper::body::Incoming;
@@ -87,6 +87,14 @@ impl Service {
         if req.path.starts_with("/_rondine/") && req.path != rondine::front::PROBE {
             return self.own(&req).await.unwrap_or_else(|| ApiError::not_found(format!("no route for {}", req.path)).into_response());
         }
+        // every pod in the cluster can get here
+        if self.ctx.var(rondine::calls::PRIVATE_VAR).as_deref() == Some("1") && !is_call(self.platform.key(), &req, self.platform.now()) {
+            return ApiError::new(StatusCode::FORBIDDEN, "this app is private: only apps that declare a call to it can reach it").into_response();
+        }
+        // neither the app nor its log needs to see them
+        for h in [HEADER, CALLER] {
+            req.headers.remove(h);
+        }
         if let Some(res) = rondine::front::refuse(&self.ctx, &mut req).await {
             return res;
         }
@@ -124,7 +132,7 @@ impl Service {
                 Err(e) => ApiError::new(StatusCode::SERVICE_UNAVAILABLE, e.message()).into_response(),
             },
             Purpose::Work => self.work(&req.path[EVENTS.len()..]).await?,
-            Purpose::Tell => return None,
+            Purpose::Tell | Purpose::Call => return None,
         })
     }
 

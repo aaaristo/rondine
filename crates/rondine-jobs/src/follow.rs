@@ -457,7 +457,7 @@ pub(crate) async fn get_json<T: serde::de::DeserializeOwned>(ctx: &Ctx, key: &st
 
 /// Writes the links that the container needs next, and returns the one to them.
 async fn write_sheet(ctx: &Ctx, run: &Run) -> Result<String> {
-    let blobs = ctx.platform().blobs();
+    let blobs = runner(ctx)?.blobs().unwrap_or_else(|| ctx.platform().blobs());
     let get = |file: BlobRef| {
         let blobs = blobs.clone();
         async move { Ok::<_, Error>(blobs.presign(&file.bucket, &file.key, PresignMethod::Get, LINKS).await?.url) }

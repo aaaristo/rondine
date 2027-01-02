@@ -16,13 +16,14 @@ use super::api::{each, Api, Ref, State};
 use super::cluster::{has_room, same, summary, texts, try_storage, usable};
 use super::placement::{Node, Placement};
 use super::{dispatcher, files, parts, patch, postgres, Durability, PostgresSpec, Result, APP, FILES_SECRET, NAMESPACE};
+use rondine::jobs::JobSpec;
 use rondine::log::{Query, Stored, MAX_STORED};
 use rondine::metrics::{Metrics, QueueMetrics};
 use rondine::Timestamp;
 use rondine_fetch::image::ContainerImage;
 use serde::Deserialize;
 use serde_json::{json, Value};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 type Log<'a> = &'a (dyn Fn(String) + Sync);
@@ -61,21 +62,12 @@ pub struct ManifestSpec {
     #[serde(default)]
     pub calls: Vec<String>,
     #[serde(default)]
-    pub jobs: Vec<Value>,
+    pub jobs: Vec<JobSpec>,
 }
 
 impl ManifestSpec {
     pub fn from_json(v: &Value) -> Result<Self> {
         serde_json::from_value(rondine::app::manifest_on(v, rondine::app::Cloud::K8s)).map_err(|e| format!("unexpected manifest: {e}"))
-    }
-
-    fn check(&self) -> Result<()> {
-        // these come with the next steps of docs/design/server-and-kubernetes.md
-        let missing = [(!self.jobs.is_empty(), "long jobs"), (!self.calls.is_empty(), "calls to other apps")];
-        match missing.iter().find(|(used, _)| *used) {
-            Some((_, what)) => Err(format!("`{}` has {what}, which don't work on Kubernetes yet", self.app)),
-            None => Ok(()),
-        }
     }
 }
 
@@ -113,7 +105,7 @@ pub struct Options {
     pub pods: Pods,
     /// Of `work` alone, instead of those.
     pub work: Pods,
-    /// `web` or `work`, and fields of its Knative Service.
+    /// `web` or `work`, and fields of its Knative Service, or `jobs`, and fields of every Kubernetes Job.
     pub patches: Vec<(String, Value)>,
     pub postgres: AppPostgres,
     /// A storage for this app alone.
@@ -229,11 +221,21 @@ pub struct Status {
 /// The app's program in an image.
 pub struct Artifact {
     pub image: ContainerImage,
+    binary: Vec<u8>,
 }
 
 impl Artifact {
     pub fn from_binary(binary: &[u8]) -> Result<Self> {
-        Ok(Artifact { image: rondine_fetch::image::build(binary, "amd64").map_err(text)? })
+        Ok(Artifact { image: rondine_fetch::image::build(binary, "amd64").map_err(text)?, binary: binary.to_vec() })
+    }
+
+    /// The images of jobs that have a base, by that base. The base itself stays in its registry until the image is pushed.
+    async fn for_jobs(&self, m: &ManifestSpec) -> Result<BTreeMap<String, ContainerImage>> {
+        let mut out = BTreeMap::new();
+        for base in JobSpec::bases(&m.jobs).into_iter().flatten() {
+            out.insert(base.to_owned(), rondine_fetch::image::build_for_job(&self.binary, "amd64", Some(base)).await.map_err(text)?);
+        }
+        Ok(out)
     }
 }
 
@@ -306,8 +308,7 @@ fn lock_change(want: Option<bool>, have: bool) -> Option<Change> {
 }
 
 /// Everything that an app gets, from what is there and what the code says.
-async fn wanted(c: &Clients, t: &TargetSpec, m: &ManifestSpec, live: &Live, image: &str) -> Result<objects::Objects> {
-    m.check()?;
+async fn wanted(c: &Clients, t: &TargetSpec, m: &ManifestSpec, live: &Live, images: &Images, called: &[Called]) -> Result<objects::Objects> {
     stays_where_it_is(t, live)?;
     let ca;
     let mut url = None;
@@ -342,7 +343,66 @@ async fn wanted(c: &Clients, t: &TargetSpec, m: &ManifestSpec, live: &Live, imag
         None => None,
     };
     let password = c.secret(NAMESPACE, dispatcher::NAME).await?.and_then(|mut s| s.remove("password")).ok_or("the cluster has nothing that wakes apps yet; run `rondine cluster up` again")?;
-    objects::wanted(&objects::Inputs { t, m, shared: &c.shared, dispatcher: &password, live_buckets: live.buckets(), locked: live.locked(), own: &live.own, ca: &ca, url: url.as_deref(), files: files.as_ref(), image, pull: pull.as_ref() })
+    let calls = called.iter().filter_map(|a| Some((a.base.clone(), a.key.clone()?))).collect();
+    objects::wanted(&objects::Inputs { t, m, shared: &c.shared, dispatcher: &password, live_buckets: live.buckets(), locked: live.locked(), own: &live.own, ca: &ca, url: url.as_deref(), files: files.as_ref(), image: &images.app, job_images: &images.jobs, calls: &calls, pull: pull.as_ref() })
+}
+
+/// The names of the images in the cluster.
+struct Images {
+    app: String,
+    /// By the places of the jobs.
+    jobs: BTreeMap<String, String>,
+}
+
+impl Images {
+    fn new(t: &TargetSpec, m: &ManifestSpec, artifact: &Artifact, based: &BTreeMap<String, ContainerImage>) -> Result<Images> {
+        let app = ship::reference(t, &artifact.image.digest)?;
+        let mut jobs = BTreeMap::new();
+        for job in JobSpec::places(&m.jobs) {
+            let image = match job.base.as_deref().and_then(|b| Some((b, based.get(b)?))) {
+                Some((base, image)) => ship::reference_on(t, base, &image.digest)?,
+                None => app.clone(),
+            };
+            jobs.insert(job.place(), image);
+        }
+        Ok(Images { app, jobs })
+    }
+
+    /// Those that run.
+    fn live(service: Option<&Value>) -> Images {
+        let image = |j: &Value| j["spec"]["template"]["spec"]["containers"][0]["image"].as_str().unwrap_or_default().to_owned();
+        Images { app: service.and_then(objects::image).unwrap_or_default().to_owned(), jobs: service.map(objects::jobs_of).unwrap_or_default().iter().map(|(p, j)| (p.clone(), image(j))).collect() }
+    }
+}
+
+/// An app in the cluster that this one calls.
+struct Called {
+    app: String,
+    /// Its namespace.
+    base: String,
+    /// For calls from this app. None: the other one isn't there.
+    key: Option<String>,
+}
+
+impl Called {
+    async fn find(c: &Clients, t: &TargetSpec, m: &ManifestSpec) -> Result<Vec<Called>> {
+        let own = Names::new(t).base;
+        let all: Vec<(String, TargetSpec)> = m.calls.iter().map(|app| (app, t.callees.get(app).cloned().unwrap_or_default())).filter(|(_, at)| at.url.is_none()).map(|(app, at)| (app.clone(), objects::callee(t, app, &at))).collect();
+        each(&all, |(app, at)| {
+            let (n, own, app) = (Names::new(at), &own, app.clone());
+            async move {
+                let web = objects::service_ref(&n, objects::WEB);
+                let (secret, web) = tokio::try_join!(c.secret(NAMESPACE, &n.base), c.api.get(&web))?;
+                let key = secret.filter(|_| web.is_some()).and_then(|mut s| s.remove(crate::platform::own::KEY));
+                Ok(Called { app, key: key.map(|k| crate::sign::calling(k.as_bytes(), own)), base: n.base })
+            }
+        })
+        .await
+    }
+
+    fn missing(&self) -> String {
+        format!("`{}` isn't deployed in this cluster, where it would be `{}`; deploy it first", self.app, self.base)
+    }
 }
 
 /// Options can't move data.
@@ -400,15 +460,17 @@ fn change(state: &State) -> Change {
     }
 }
 
-/// `digest`: of the image that is to run. Without one, the image that runs.
-pub async fn plan(c: &Clients, t: &TargetSpec, m: &ManifestSpec, digest: Option<&str>) -> Result<Plan> {
+/// Without an `artifact`, with the images that run.
+pub async fn plan(c: &Clients, t: &TargetSpec, m: &ManifestSpec, artifact: Option<&Artifact>) -> Result<Plan> {
     let n = Names::new(t);
     let live = Live::look(c, t).await?;
-    let image = match digest {
-        Some(d) => ship::reference(t, d)?,
-        None => c.api.get(&objects::service_ref(&n, objects::WEB)).await?.and_then(|s| objects::image(&s).map(str::to_owned)).unwrap_or_default(),
+    let running = c.api.get(&objects::service_ref(&n, objects::WORK)).await?;
+    let images = match artifact {
+        Some(a) => Images::new(t, m, a, &a.for_jobs(m).await?)?,
+        None => Images::live(running.as_ref()),
     };
-    let w = wanted(c, t, m, &live, &image).await?;
+    let called = Called::find(c, t, m).await?;
+    let w = wanted(c, t, m, &live, &images, &called).await?;
     let mut steps = vec![step("namespace", &t.app, &n.base, if live.namespace.is_some() { Change::Keep } else { Change::Create })];
     if let Some(what) = can_be_lost(c, t) {
         if t.production && !t.options.accept_data_loss {
@@ -428,6 +490,20 @@ pub async fn plan(c: &Clients, t: &TargetSpec, m: &ManifestSpec, digest: Option<
         let change = if secrets.contains_key(&s.name) { Change::Keep } else { Change::Attention(format!("no value yet: rondine secret set {} {}", t.env, s.name)) };
         steps.push(step("secret", &s.name, &format!("{}/{}", n.base, objects::SECRETS), change));
     }
+    let keys: BTreeMap<String, String> = match called.is_empty() {
+        true => BTreeMap::new(),
+        false => c.secret(&n.base, objects::OWN).await?.and_then(|s| serde_json::from_str(s.get(crate::platform::own::CALLS)?).ok()).unwrap_or_default(),
+    };
+    for a in &called {
+        let change = match (&a.key, keys.get(&a.base)) {
+            (None, _) => Change::Attention(a.missing()),
+            (Some(_), None) => Change::Create,
+            (Some(key), Some(have)) if key == have => Change::Keep,
+            (Some(_), Some(_)) => Change::Update("a new key".into()),
+        };
+        steps.push(step("call", &a.app, &a.base, change));
+    }
+    steps.extend(jobs(t, &running.as_ref().map(objects::jobs_of).unwrap_or_default(), &w));
     for s in &w.services {
         let r = Ref::of(s);
         let state = c.api.state(s).await.map_err(patch::hint)?;
@@ -463,6 +539,30 @@ pub async fn plan(c: &Clients, t: &TargetSpec, m: &ManifestSpec, digest: Option<
         steps.push(step("lock", "data", &n.base, change));
     }
     Ok(Plan { account: c.api.address.clone(), steps })
+}
+
+/// A line for every place of jobs, and one for every patch of them.
+fn jobs(t: &TargetSpec, have: &BTreeMap<String, Value>, w: &objects::Objects) -> Vec<Step> {
+    let wanted = w.services.first().map(objects::jobs_of).unwrap_or_default();
+    let image = |j: &Value| j["spec"]["template"]["spec"]["containers"][0]["image"].clone();
+    let change = |place: &String| match (wanted.get(place), have.get(place)) {
+        (None, _) => Change::Delete,
+        (_, None) => Change::Create,
+        (Some(a), Some(b)) if a == b => Change::Keep,
+        (Some(a), Some(b)) if image(a) != image(b) => Change::Update("new code".into()),
+        _ => Change::Update("new settings".into()),
+    };
+    let places: BTreeSet<&String> = wanted.keys().chain(have.keys()).collect();
+    let mut steps: Vec<Step> = places.into_iter().map(|p| step("jobs", p, "a Kubernetes Job for each", change(p))).collect();
+    let patched = match *have == wanted {
+        true => Change::Keep,
+        false if have.is_empty() => Change::Create,
+        false => Change::Update("new or changed".into()),
+    };
+    for (_, fields) in t.options.patches.iter().filter(|(part, _)| part == objects::JOBS) {
+        steps.push(step("patch", objects::JOBS, &patch::paths(fields).join(", "), patched.clone()));
+    }
+    steps
 }
 
 /// What keeps an app awake that has nothing to do. `after`: how long its last pod stays, in seconds.
@@ -549,8 +649,13 @@ async fn old_addresses(c: &Clients, t: &TargetSpec, w: &objects::Objects) -> Res
 pub async fn apply(c: &Clients, t: &TargetSpec, m: &ManifestSpec, artifact: &Artifact, log: Log<'_>) -> Result<Outputs> {
     let n = Names::new(t);
     let live = Live::look(c, t).await?;
-    let image = ship::reference(t, &artifact.image.digest)?;
-    let mut w = wanted(c, t, m, &live, &image).await?;
+    let based = artifact.for_jobs(m).await?;
+    let images = Images::new(t, m, artifact, &based)?;
+    let called = Called::find(c, t, m).await?;
+    if let Some(a) = called.iter().find(|a| a.key.is_none()) {
+        return Err(a.missing());
+    }
+    let mut w = wanted(c, t, m, &live, &images, &called).await?;
     for claim in &w.address {
         let r = Ref::of(claim);
         if let Some(other) = c.api.get(&r).await?.as_ref().and_then(|o| o["spec"]["namespace"].as_str()).filter(|o| r.kind == "ClusterDomainClaim" && *o != n.base) {
@@ -559,7 +664,10 @@ pub async fn apply(c: &Clients, t: &TargetSpec, m: &ManifestSpec, artifact: &Art
     }
 
     // first, because it can fail and changes nothing for the app that runs
-    ship::ship(t, &artifact.image, log).await?;
+    ship::ship(t, &images.app, &artifact.image, log).await?;
+    for (base, image) in &based {
+        ship::ship(t, &ship::reference_on(t, base, &image.digest)?, image, log).await?;
+    }
     // whoever finds this later knows that there is something to finish
     let mut namespace = w.namespace.clone();
     namespace["metadata"]["annotations"][objects::UNFINISHED] = json!("1");
@@ -571,7 +679,7 @@ pub async fn apply(c: &Clients, t: &TargetSpec, m: &ManifestSpec, artifact: &Art
         postgres::install(&c.api, &w.postgres.iter().collect::<Vec<_>>(), &nodes, &p, print).await?;
         log("a PostgreSQL for this app alone".into());
         // only now there is its certificate
-        w = wanted(c, t, m, &Live::look(c, t).await?, &image).await?;
+        w = wanted(c, t, m, &Live::look(c, t).await?, &images, &called).await?;
     }
     data::database(c, &w.database, log).await?;
     data::buckets(c, t, m, &w, log).await?;
@@ -581,6 +689,11 @@ pub async fn apply(c: &Clients, t: &TargetSpec, m: &ManifestSpec, artifact: &Art
     if let Some(why) = rollout::bring_up(c, &n, &w, log).await? {
         c.api.apply(&w.namespace).await?;
         return Err(why);
+    }
+    if m.jobs.is_empty() {
+        for o in objects::right_to_jobs(t).iter().rev() {
+            c.api.delete(&Ref::of(o)).await?;
+        }
     }
     dispatcher::set_entry(&c.api, &n.base, w.entry.as_ref()).await?;
     for r in old_addresses(c, t, &w).await? {
@@ -650,12 +763,19 @@ pub async fn down(c: &Clients, t: &TargetSpec, delete_data: bool, log: Log<'_>) 
             log(format!("service {r}"));
         }
     }
+    let jobs: Vec<Ref> = c.api.list("batch/v1", "Job", Some(&n.base), &objects::selector(t)).await?.iter().map(Ref::of).collect();
+    for r in &jobs {
+        c.api.delete(r).await?;
+    }
+    if !jobs.is_empty() {
+        log(format!("{} jobs", jobs.len()));
+    }
     if !delete_data {
         return Ok(());
     }
     // requests and handlers that go on may still write
     c.api.wait("the end of its pods", 960, print, || async {
-        let pods = c.api.list("v1", "Pod", Some(&n.base), objects::POD_OF).await?;
+        let pods = c.api.list("v1", "Pod", Some(&n.base), &objects::selector(t)).await?;
         Ok((!pods.is_empty()).then(|| format!("{} still work", pods.len())))
     })
     .await?;
@@ -673,7 +793,7 @@ pub async fn down(c: &Clients, t: &TargetSpec, delete_data: bool, log: Log<'_>) 
 pub async fn secret_set(c: &Clients, t: &TargetSpec, name: &str, value: &str) -> Result<String> {
     let n = Names::new(t);
     if Live::look(c, t).await?.namespace.is_none() {
-        c.api.apply(&objects::namespace(t, &BTreeMap::new(), t.lock_data == Some(true))).await?;
+        c.api.apply(&objects::namespace(t, &BTreeMap::new(), t.lock_data == Some(true), false)).await?;
     }
     let r = Ref::new("v1", "Secret", Some(&n.base), objects::SECRETS);
     if c.api.get(&r).await?.is_none() {
@@ -698,25 +818,28 @@ pub async fn operate(c: &Clients, t: &TargetSpec, op: &rondine::operate::Operati
     rondine::operate::Answer::from_http(status, &answer).map_err(text)
 }
 
-/// The lines since `q.since` of the pods that are there, at most the newest [`MAX_STORED`]. Kubernetes deletes a pod's log with it.
+/// The lines since `q.since` of the pods that are there, also those of jobs, at most the newest [`MAX_STORED`]. Kubernetes deletes a
+/// pod's log with it.
 pub async fn logs(c: &Clients, t: &TargetSpec, q: &Query) -> Result<Vec<Stored>> {
     let n = Names::new(t);
     Live::look(c, t).await?;
-    let pods = c.api.list("v1", "Pod", Some(&n.base), objects::POD_OF).await?;
+    let pods = c.api.list("v1", "Pod", Some(&n.base), &objects::selector(t)).await?;
     let since = format!("&timestamps=true&sinceTime={}", q.since);
     let texts = each(&pods, |p| {
         let since = &since;
         let name = p["metadata"]["name"].as_str().unwrap_or_default();
-        let (base, started) = (&n.base, p["status"]["containerStatuses"].as_array().into_iter().flatten().find(|s| s["name"] == "user-container").cloned().unwrap_or_default());
+        let of = |name: &str| p["status"]["containerStatuses"].as_array().into_iter().flatten().find(|s| s["name"] == name).cloned();
+        let container = if of(objects::JOB).is_some() { objects::JOB } else { "user-container" };
+        let (base, started) = (&n.base, of(container).unwrap_or_default());
         async move {
             let mut out = String::new();
             if started["restartCount"].as_u64().unwrap_or(0) > 0 {
                 // the one that ended says why. Kubernetes may have deleted it already
-                out = c.api.log(base, name, &format!("{since}&previous=true")).await.unwrap_or_default();
+                out = c.api.log(base, name, container, &format!("{since}&previous=true")).await.unwrap_or_default();
             }
             // one that hasn't started has no log yet
-            if !started["state"]["waiting"].is_object() {
-                out += &c.api.log(base, name, since).await?;
+            if ["running", "terminated"].iter().any(|s| started["state"][s].is_object()) {
+                out += &c.api.log(base, name, container, since).await?;
             }
             Ok((name.to_owned(), out))
         }
@@ -791,17 +914,5 @@ mod tests {
         assert_eq!(l.time.as_millis() % 1000, 123);
         assert_eq!(stored("web-1", 3, "2027-01-05T18:00:00Z plain text").unwrap().message, "plain text");
         assert!(stored("web-1", 3, "no time here").is_none());
-    }
-
-    #[test]
-    fn what_doesnt_work_yet_is_refused() {
-        let m = |more: Value| {
-            let mut v = json!({ "app": "shop" });
-            v.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
-            ManifestSpec::from_json(&v).unwrap().check()
-        };
-        assert!(m(json!({})).is_ok());
-        assert!(m(json!({ "calls": ["billing"] })).unwrap_err().contains("calls to other apps"));
-        assert!(m(json!({ "jobs": [{ "size": "small" }] })).unwrap_err().contains("long jobs"));
     }
 }

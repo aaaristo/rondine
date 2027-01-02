@@ -762,7 +762,7 @@ pub mod k8s {
             self.options.storage = Some(storage);
             self
         }
-        /// Sets any other field of a Knative Service of the app, for what Rondine has no option for:
+        /// Sets any other field of a Knative Service or a Kubernetes Job of the app, for what Rondine has no option for:
         /// `.patch(k8s::Part::Web, json!({ "metadata": { "annotations": { "example.com/team": "shop" } } }))`. It wins over Rondine's own
         /// value, and `null` takes a field away. Names, labels and the image that Rondine relies on can't be changed.
         pub fn patch(mut self, part: Part, fields: Value) -> Self {

@@ -170,6 +170,10 @@ pub trait JobRunner: Send + Sync {
     async fn state(&self, handle: &str) -> Result<ContainerState>;
     /// Asks the container to stop, and stops it if it doesn't. Fine if it has already ended.
     async fn stop(&self, handle: &str) -> Result<()>;
+    /// The app's storage with links that work in a container, if those of [`Platform::blobs`](crate::Platform::blobs) don't.
+    fn blobs(&self) -> Option<Arc<dyn crate::blob::BlobStore>> {
+        None
+    }
 }
 
 /// The surroundings of a job inside its container.
