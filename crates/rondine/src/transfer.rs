@@ -628,7 +628,7 @@ impl Work<'_> {
         let prefix = files_prefix(name, from);
         while !state.done {
             // the page is listed again in each step, and may have changed: the position in it is a key
-            let page = self.blobs.list(from, "", state.cursor.clone(), 20).await?;
+            let page = self.listed(from, "", state.cursor.clone(), 20).await?;
             let files: Vec<FileItem> = page
                 .items
                 .iter()
@@ -701,8 +701,23 @@ impl Work<'_> {
         Ok(Listing { items, cursor: (next < files.len()).then(|| next.to_string()) })
     }
 
+    /// A page of a bucket's files, each with its content type. A listing of S3 doesn't name the types, so a file
+    /// without one is asked for by itself; without this, files from AWS would arrive without their type.
+    async fn listed(&self, bucket: &str, prefix: &str, cursor: Option<String>, limit: usize) -> Result<crate::blob::BlobList> {
+        let mut page = self.blobs.list(bucket, prefix, cursor, limit).await?;
+        let untyped: Vec<usize> = page.items.iter().enumerate().filter(|(_, f)| f.content_type.is_none()).map(|(i, _)| i).collect();
+        let heads = futures::future::join_all(untyped.iter().map(|i| self.blobs.head(bucket, &page.items[*i].key))).await;
+        for (i, head) in untyped.into_iter().zip(heads) {
+            // one that is gone by now is found gone when it is copied
+            if let Some(head) = head? {
+                page.items[i].content_type = head.content_type;
+            }
+        }
+        Ok(page)
+    }
+
     async fn list(&self, bucket: &str, prefix: &str, cursor: Option<String>, limit: usize, presign: bool) -> Result<Listing> {
-        let page = self.blobs.list(bucket, prefix, cursor, limit).await?;
+        let page = self.listed(bucket, prefix, cursor, limit).await?;
         let mut items = Vec::with_capacity(page.items.len());
         for f in page.items {
             let url = match presign {
@@ -1051,6 +1066,35 @@ pub async fn export(target: &dyn Target, o: &ExportOptions, say: &(dyn Fn(String
     }
 }
 
+/// Lets so many steps run at the same time.
+struct Gate {
+    free: futures::lock::Mutex<futures::channel::mpsc::UnboundedReceiver<()>>,
+    back: futures::channel::mpsc::UnboundedSender<()>,
+}
+
+struct Pass<'a>(&'a Gate);
+
+impl Gate {
+    fn new(at_once: usize) -> Gate {
+        let (back, free) = futures::channel::mpsc::unbounded();
+        for _ in 0..at_once.max(1) {
+            let _ = back.unbounded_send(());
+        }
+        Gate { free: futures::lock::Mutex::new(free), back }
+    }
+
+    async fn pass(&self) -> Pass<'_> {
+        self.free.lock().await.next().await;
+        Pass(self)
+    }
+}
+
+impl Drop for Pass<'_> {
+    fn drop(&mut self) {
+        let _ = self.0.back.unbounded_send(());
+    }
+}
+
 /// What an import has done, kept where the command runs. Without it an import starts over, which only takes longer.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct Progress {
@@ -1147,42 +1191,57 @@ pub async fn import(dest: &dyn Target, source: Option<&dyn Target>, o: &ImportOp
     update(&mut |_, _| {});
 
     let (state, update) = (&state, &update);
+    // the tables and buckets all begin, and the gate counts the steps that write
+    let at_once = o.parallel.max(1);
+    let gate = &Gate::new(at_once);
     let table_jobs = tables.iter().map(|table| {
         Box::pin(async move {
             let mut cursor = None;
             loop {
                 let list = Ask::Parts { bucket: o.bucket.clone(), name: o.name.clone(), table: table.clone(), cursor, presign: source.is_some() };
                 let page: Listing = ask(has, list).await?;
-                for part in page.items {
-                    if state.lock().unwrap_or_else(|p| p.into_inner()).0.parts.contains(&part.key) {
-                        continue;
-                    }
-                    let from = match (&part.url, source) {
-                        (Some(url), Some(_)) => Source::Url(url.clone()),
-                        _ => Source::Own { bucket: o.bucket.clone(), key: part.key.clone() },
-                    };
-                    let mut from_line = state.lock().unwrap_or_else(|p| p.into_inner()).0.lines.get(&part.key).copied().unwrap_or(0);
-                    loop {
-                        let step = Ask::ImportPart { table: table.clone(), source: from.clone(), from_line, begun, step: o.step };
-                        let done: PartDone = ask(dest, step).await.map_err(|e| Error::new(e.kind(), format!("{}: {}", part.key, e.message())))?;
-                        update(&mut |p, s| {
-                            s.applied += done.applied;
-                            s.unchanged += done.unchanged;
-                            match done.next_line {
-                                Some(next) => p.lines.insert(part.key.clone(), next),
-                                None => {
-                                    p.parts.insert(part.key.clone());
-                                    p.lines.remove(&part.key)
-                                }
-                            };
-                        });
-                        match done.next_line {
-                            Some(next) => from_line = next,
-                            None => break,
+                // The files of a table at the same time, as many as the gate lets through. One after the other,
+                // a table's documents arrive in the order of their partitions, and stores with one writer per
+                // partition, as Cloudflare's, get all writes of a while at the same place.
+                let parts = page.items.into_iter().map(|part| {
+                    Box::pin(async move {
+                        if state.lock().unwrap_or_else(|p| p.into_inner()).0.parts.contains(&part.key) {
+                            return Ok(());
                         }
-                    }
-                    say(format!("{table}: {} done", part.key.rsplit('/').next().unwrap_or_default()));
+                        let _pass = gate.pass().await;
+                        let from = match (&part.url, source) {
+                            (Some(url), Some(_)) => Source::Url(url.clone()),
+                            _ => Source::Own { bucket: o.bucket.clone(), key: part.key.clone() },
+                        };
+                        let mut from_line = state.lock().unwrap_or_else(|p| p.into_inner()).0.lines.get(&part.key).copied().unwrap_or(0);
+                        loop {
+                            let step = Ask::ImportPart { table: table.clone(), source: from.clone(), from_line, begun, step: o.step };
+                            let done: PartDone = ask(dest, step).await.map_err(|e| Error::new(e.kind(), format!("{}: {}", part.key, e.message())))?;
+                            update(&mut |p, s| {
+                                s.applied += done.applied;
+                                s.unchanged += done.unchanged;
+                                match done.next_line {
+                                    Some(next) => p.lines.insert(part.key.clone(), next),
+                                    None => {
+                                        p.parts.insert(part.key.clone());
+                                        p.lines.remove(&part.key)
+                                    }
+                                };
+                            });
+                            match done.next_line {
+                                Some(next) => from_line = next,
+                                None => break,
+                            }
+                        }
+                        say(format!("{table}: {} done", part.key.rsplit('/').next().unwrap_or_default()));
+                        Ok::<_, Error>(())
+                    }) as futures::future::BoxFuture<'_, Result<()>>
+                });
+                let mut parts = futures::stream::iter(parts).buffer_unordered(at_once);
+                while let Some(done) = parts.next().await {
+                    done?;
                 }
+                drop(parts);
                 cursor = page.cursor;
                 if cursor.is_none() {
                     return Ok::<_, Error>(());
@@ -1222,6 +1281,7 @@ pub async fn import(dest: &dyn Target, source: Option<&dyn Target>, o: &ImportOp
                     .collect();
                 // where this page was cut off, if it was: a key, because the source's bucket may have changed
                 let mut resume = state.lock().unwrap_or_else(|p| p.into_inner()).0.resume.get(bucket).cloned();
+                let _pass = gate.pass().await;
                 loop {
                     let going = resume.clone().filter(|r| !r.upload.is_empty());
                     let step = Ask::ImportFiles { bucket: bucket.clone(), files: files.clone(), all: o.all_files, resume, step: o.step };
@@ -1265,7 +1325,7 @@ pub async fn import(dest: &dyn Target, source: Option<&dyn Target>, o: &ImportOp
         }) as futures::future::BoxFuture<'_, Result<()>>
     });
     let jobs: Vec<_> = table_jobs.chain(file_jobs).collect();
-    let mut running = futures::stream::iter(jobs).buffer_unordered(o.parallel.max(1));
+    let mut running = futures::stream::iter(jobs).buffer_unordered(usize::MAX);
     while let Some(done) = running.next().await {
         done?;
     }

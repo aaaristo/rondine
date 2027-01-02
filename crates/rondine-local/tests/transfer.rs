@@ -245,7 +245,9 @@ async fn what_changed_since_and_what_was_deleted() {
     assert_eq!(m.tables["notes"].docs, NOTES as u64 + 1);
 }
 
-/// Fails every few asks: sometimes before the app did the step, and sometimes after, when only the answer is lost.
+/// Fails one ask in `every`, sometimes before the app did the step, and sometimes after, when only the answer is
+/// lost. Which ones is fixed but has no period: with a period, the asks that every run begins with (what is
+/// there, which files) can fall in step with the failures, and then no run gets as far as a step that writes.
 struct Flaky<'a> {
     inner: &'a LocalRuntime,
     asks: AtomicUsize,
@@ -255,12 +257,14 @@ struct Flaky<'a> {
 #[async_trait::async_trait]
 impl Target for Flaky<'_> {
     async fn ask(&self, ask: Ask) -> Result<Value> {
-        let n = self.asks.fetch_add(1, Ordering::SeqCst) + 1;
-        if n % self.every == 0 && (n / self.every) % 2 == 0 {
+        let n = self.asks.fetch_add(1, Ordering::SeqCst) as u64 + 1;
+        let mixed = (n ^ (self.every as u64) << 32).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 24;
+        let (fails, before) = (mixed % self.every as u64 == 0, (mixed >> 20) % 2 == 0);
+        if fails && before {
             return Err(Error::unavailable("the connection broke before the step"));
         }
         let answer = self.inner.ask(ask).await?;
-        if n % self.every == 0 {
+        if fails {
             return Err(Error::unavailable("the connection broke after the step"));
         }
         Ok(answer)

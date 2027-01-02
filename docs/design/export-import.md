@@ -174,6 +174,10 @@ so it can be read at the destination if the destination has **the same keys unde
 - **Versions:** a line whose `version` is more than ten minutes ahead of the destination's clock is refused,
   because the store's clock follows what it writes.
 - **`--since 2h`:** the time is the one of the first run; a run that goes on keeps it.
+- **Content types:** a listing of S3 doesn't name them, so a file without one in the listing is asked for by
+  itself: one more request per file from AWS.
+- **At once:** `--parallel 4` is the number of steps that write at the same time, over all tables and buckets.
+  The files of one table are imported side by side, so that the writes of a moment go to several partitions.
 - **Time:** one step is about 12 seconds, inside the 25 seconds of a request. `--parallel 4` runs so many tables and
   files at once. Within one table there is one reader; DynamoDB's parallel scan isn't used. How long a table of
   10 GB takes isn't measured.
