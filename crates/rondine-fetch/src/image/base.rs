@@ -196,7 +196,7 @@ impl BaseImage {
     }
 
     /// Copies the layers that are missing, without keeping them in memory or on disk.
-    pub(super) async fn copy_to(&self, to: &Target<'_>) -> Result<()> {
+    pub(super) async fn copy_to(&self, to: &Target<'_, '_>) -> Result<()> {
         for l in &self.layers {
             let (mut attempt, mut first) = (1, None);
             while !to.has(&l.digest).await? {
@@ -210,6 +210,8 @@ impl BaseImage {
                     Err(e) => {
                         first.get_or_insert_with(|| e.message().to_owned());
                         attempt += 1;
+                        // the sign-in may have expired during the upload
+                        to.sign_out().await;
                     }
                 }
             }
@@ -217,7 +219,7 @@ impl BaseImage {
         Ok(())
     }
 
-    async fn copy(&self, l: &Layer, to: &Target<'_>) -> Result<()> {
+    async fn copy(&self, l: &Layer, to: &Target<'_, '_>) -> Result<()> {
         // with a token of its own: the last one may have expired during the layer before
         let res = Source { auth: None, ..self.source.clone() }.get(&format!("blobs/{}", l.digest)).await?;
         let body = futures::stream::try_unfold(res, |mut res| async move { Ok::<_, reqwest::Error>(res.chunk().await?.map(|c| (c, res))) });
@@ -261,6 +263,10 @@ mod tests {
         limit: Option<usize>,
         /// An upload in pieces.
         pieces: Vec<u8>,
+        /// How many passwords have expired: `pw0` is valid until the first one has.
+        expired: usize,
+        /// The next uploads whose password expires before they end.
+        slow: usize,
     }
 
     fn id(b: &[u8]) -> String {
@@ -304,7 +310,12 @@ mod tests {
                     None => (404, String::new(), vec![], false),
                 },
                 "head" => (if r.blobs.contains_key(&format!("to {last}")) { 200 } else { 404 }, String::new(), vec![], false),
-                _ if auth != "basic pw" => (401, String::new(), vec![], false),
+                _ if auth != format!("basic pw{}", r.expired) => (401, String::new(), vec![], false),
+                "put" | "patch" if r.slow > 0 => {
+                    r.slow -= 1;
+                    r.expired += 1;
+                    (401, String::new(), vec![], false)
+                }
                 "post" if broken => (500, String::new(), vec![], false),
                 _ if r.limit.is_some_and(|l| body.len() > l) => (413, String::new(), vec![], false),
                 "post" => {
@@ -340,6 +351,15 @@ mod tests {
         s.write_all(head.as_bytes()).await.ok()?;
         s.write_all(&answer[..send]).await.ok()?;
         s.shutdown().await.ok()
+    }
+
+    /// Signs in with the password that is valid now.
+    fn access(r: &Arc<Mutex<Registry>>) -> Access<'static> {
+        let r = r.clone();
+        Access::new(move || {
+            let header = format!("Basic pw{}", r.lock().unwrap().expired);
+            async move { Ok(header) }
+        })
     }
 
     async fn registry() -> (String, Arc<Mutex<Registry>>) {
@@ -384,6 +404,32 @@ mod tests {
         (id(&index), one)
     }
 
+    /// On a slow line an upload takes longer than a sign-in is valid.
+    #[tokio::test]
+    async fn a_sign_in_expires_during_an_upload() {
+        let (host, r) = registry().await;
+        let big = vec![7u8; 3_000_000];
+        let (index, _) = publish(&r, [b"first", &big]);
+        let image = build_for_job(b"program", "arm64", Some(&format!("{host}/me/base@{index}"))).await.unwrap();
+        let to = format!("{host}/mine/app");
+        for in_pieces in [false, true] {
+            r.lock().unwrap().blobs.retain(|k, _| !k.starts_with("to "));
+            r.lock().unwrap().asked.clear();
+            r.lock().unwrap().slow = 2;
+            let access = if in_pieces { access(&r).in_pieces(1_000_000) } else { access(&r) };
+            push(&to, &access, &image, "v1").await.unwrap();
+            let r = r.lock().unwrap();
+            assert!(r.slow == 0 && r.blobs[&format!("to {}", id(&big))] == big);
+            let count = |m: &str| r.asked.iter().filter(|a| a.starts_with(m)).count();
+            match in_pieces {
+                // four blobs, and the first one twice more
+                false => assert_eq!((count("post"), count("patch")), (6, 0), "{:?}", r.asked),
+                // two small ones and the program in one request each, the first of them three times; then three pieces
+                true => assert_eq!((count("post"), count("patch")), (6, 3), "{:?}", r.asked),
+            }
+        }
+    }
+
     #[tokio::test]
     async fn a_program_on_a_base_image() {
         let (host, r) = registry().await;
@@ -397,7 +443,7 @@ mod tests {
 
         let image = build_for_job(b"program", "arm64", Some(&found.pinned)).await.unwrap();
         assert_eq!(image.base.as_ref().unwrap().bytes(), 3_000_005);
-        let pushed = push(&format!("{host}/mine/app"), "Basic pw", &image, "v1").await.unwrap();
+        let pushed = push(&format!("{host}/mine/app"), &access(&r), &image, "v1").await.unwrap();
         assert_eq!(pushed, format!("{host}/mine/app@{}", image.digest));
 
         let there = |k: &str| r.lock().unwrap().blobs.get(&format!("to {k}")).cloned().unwrap_or_default();
@@ -415,7 +461,7 @@ mod tests {
         // the second time only the program travels
         r.lock().unwrap().asked.clear();
         let next = build_for_job(b"program 2", "arm64", Some(&found.pinned)).await.unwrap();
-        push(&format!("{host}/mine/app"), "Basic pw", &next, "v2").await.unwrap();
+        push(&format!("{host}/mine/app"), &access(&r), &next, "v2").await.unwrap();
         let asked = r.lock().unwrap().asked.clone();
         assert_eq!(asked.iter().filter(|a| a.starts_with("post")).count(), 2, "{asked:?}");
         assert!(!asked.iter().any(|a| a.starts_with("get") && a.contains(&id(&big))), "{asked:?}");
@@ -425,7 +471,7 @@ mod tests {
         r.lock().unwrap().blobs.retain(|k, _| !k.starts_with("to "));
         r.lock().unwrap().broken = ["patch 1?state=x".into()].into();
         r.lock().unwrap().asked.clear();
-        push(&format!("{host}/mine/app"), "Basic pw", &next, "v3").await.unwrap();
+        push(&format!("{host}/mine/app"), &access(&r), &next, "v3").await.unwrap();
         assert_eq!(there(&id(&big)), big);
         let asked = r.lock().unwrap().asked.clone();
         assert_eq!(asked.iter().filter(|a| a.starts_with("patch")).count(), 4, "{asked:?}");

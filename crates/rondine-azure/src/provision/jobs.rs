@@ -178,6 +178,9 @@ async fn ensure_environment(c: &Clients, t: &TargetSpec, ids: &Ids, n: &Names, l
     }
 }
 
+/// Azure's registry takes uploads in pieces but doesn't say how large they may be. Microsoft's own libraries send 4 MB.
+const PIECE: usize = 4 * 1024 * 1024;
+
 /// Returns the references of the images, one for each base.
 #[allow(clippy::too_many_arguments)]
 async fn ensure_images<'a>(c: &Clients, t: &TargetSpec, m: &'a ManifestSpec, ids: &Ids, n: &Names, tenant: &str, artifact: &Artifact, log: &(dyn Fn(String) + Sync)) -> Result<Vec<(Option<&'a str>, String)>> {
@@ -198,8 +201,8 @@ async fn ensure_images<'a>(c: &Clients, t: &TargetSpec, m: &'a ManifestSpec, ids
             log(format!("image {} ({} MB, copied the first time)", b.reference, b.bytes().div_ceil(1_000_000)));
         }
         let tag = base.map_or_else(|| artifact.hash.clone(), |b| format!("{}-{}", artifact.hash, base_key(b)));
-        let token = patiently(Duration::from_secs(5), || registry_token(c, &host, tenant)).await?;
-        let made = rondine_fetch::image::push(&format!("{host}/{IMAGE}"), &format!("Bearer {token}"), &image, &tag).await?;
+        let access = rondine_fetch::image::Access::new(|| async { Ok(format!("Bearer {}", patiently(Duration::from_secs(5), || registry_token(c, &host, tenant)).await?)) }).in_pieces(PIECE);
+        let made = rondine_fetch::image::push(&format!("{host}/{IMAGE}"), &access, &image, &tag).await?;
         log(format!("image {made}"));
         all.push((base, made));
     }
