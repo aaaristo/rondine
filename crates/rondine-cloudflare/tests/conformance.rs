@@ -327,6 +327,12 @@ async fn conformance_in_local_workerd() {
     let tick = get_json(&http, &seen("", "tick", "yearly")).await;
     assert_eq!(tick["count"], 1, "the yearly schedule ran once");
 
+    // the alarm of a partition comes on time: nothing else takes the index row of an expired document away
+    let left = async || get_json(&http, &format!("{base}/__test/expiring?left")).await["left"].as_i64();
+    get_json(&http, &format!("{base}/__test/expiring")).await;
+    assert_eq!(left().await, Some(1));
+    wait_for("the alarm to delete an expired document", Duration::from_secs(30), async || left().await == Some(0)).await;
+
     // retries with the real clock: max_attempts = 3, then the dead-letter queue
     let ns = format!("retry{}-", std::process::id());
     get_json(&http, &format!("{base}/__test/send?ns={ns}&id=flaky&fail=1")).await;
