@@ -396,6 +396,30 @@ mod tests {
         }
     }
 
+    /// A release that gets an image from yet another registry is noticed here.
+    #[test]
+    fn no_image_is_left_out_of_the_mirror() {
+        fn images(v: &Value, out: &mut Vec<String>) {
+            match v {
+                Value::Object(o) => o.iter().for_each(|(k, v)| match v.as_str().filter(|_| ["image", "imageName", "queue-sidecar-image"].contains(&k.as_str())) {
+                    Some(i) => out.push(i.to_owned()),
+                    None => images(v, out),
+                }),
+                Value::Array(a) => a.iter().for_each(|v| images(v, out)),
+                _ => {}
+            }
+        }
+        let spec = ClusterSpec { certificate: Some("apps-tls".into()), ..Default::default() };
+        let mut all: Vec<Value> = [KNATIVE, KOURIER, OPERATOR, POSTGRES].iter().flat_map(|part| objects(part, &spec, &place(&["a"], false)).unwrap()).collect();
+        let moved = crate::provision::mirror::use_mirror(&mut all, Some("reg.acme.com"), Some("pull"));
+        let mut found = Vec::new();
+        all.iter().filter(|o| o["kind"] != "CustomResourceDefinition").for_each(|o| images(o, &mut found));
+        assert!(found.len() >= 10 && found.iter().all(|i| i.starts_with("reg.acme.com/")), "{found:#?}");
+        assert_eq!(moved.len(), 10);
+        let env = &of(&all, "Deployment", "net-kourier-controller")["spec"]["template"]["spec"]["containers"][0]["env"];
+        assert_eq!(env.as_array().unwrap().iter().filter(|e| e["value"] == "apps-tls" || e["value"] == NAMESPACE).count(), 2);
+    }
+
     #[test]
     fn two_copies_apart_from_each_other() {
         let spec = ClusterSpec { domain: Some("apps.example.com".into()), ..Default::default() };

@@ -731,6 +731,15 @@ mod tests {
         assert_eq!((&job["containers"][0]["resources"]["requests"], &job["nodeSelector"], &job["priorityClassName"]), (&json!({ "cpu": "4000m", "memory": "8192Mi" }), &json!({ "disk": "fast" }), &json!("low")));
         assert!(job["automountServiceAccountToken"] == false && job["volumes"].is_null());
 
+        // everything that runs trusts the cluster's authority, and a certificate changes the addresses
+        assert!(o.url.as_deref() == Some("http://shop-prod-ik.apps.example.com") && var(web, rondine_fetch::AUTHORITY_VAR).is_none());
+        let o = make_with(&t, &m, &BTreeMap::new(), &[("authority", "PEM"), ("https", "1")]).unwrap();
+        assert!(o.services.iter().all(|s| var(s, rondine_fetch::AUTHORITY_VAR).as_deref() == Some("PEM")));
+        let env = jobs_of(&o.services[0])["large"]["spec"]["template"]["spec"]["containers"][0]["env"].clone();
+        assert_eq!(env, json!([{ "name": rondine_fetch::AUTHORITY_VAR, "value": "PEM" }, { "name": "A", "value": "1" }]));
+        assert_eq!(o.url.as_deref(), Some("https://shop-prod-ik.apps.example.com"));
+        assert_eq!(o.address[1]["metadata"]["annotations"]["networking.knative.dev/http-protocol"], "redirected");
+
         for p in [json!({ "spec": { "backoffLimit": 3 } }), json!({ "spec": { "template": { "spec": { "automountServiceAccountToken": true } } } })] {
             t.options.patches = vec![(JOBS.into(), p)];
             assert!(make_with(&t, &m, &BTreeMap::new(), &[]).err().unwrap().contains("because Rondine relies on it"));
