@@ -597,8 +597,10 @@ async fn images_from_a_registry() {
 
     // and so does the image of a job with a base
     let tool = app.with("small jobs").built_with("NOTES_TOOL");
+    tool.rondine(&["secret", "set", "test", "PASSWORD"], "x").unwrap();
     tool.up().await.unwrap();
-    assert!(changes(&tool.preview()).is_empty());
+    let p = tool.preview();
+    assert!(changes(&p).is_empty(), "{p}");
     assert_eq!(tool.ask("POST", "/tools/one").await.unwrap().0, 200);
     let started = Instant::now();
     let done = loop {
