@@ -6,6 +6,7 @@ use super::dispatcher;
 use super::{ClusterSpec, Result, NAMESPACE};
 use rondine_fetch::image;
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 
 /// Where the releases have their images.
@@ -102,12 +103,21 @@ pub(super) async fn secrets(api: &Api, spec: &ClusterSpec, all: &[Value]) -> Res
     Ok(places.map(|n| json!({ "apiVersion": "v1", "kind": "Secret", "metadata": { "name": name, "namespace": n }, "type": found["type"], "data": found["data"] })).collect())
 }
 
-/// A certificate for the addresses of the apps, which the gateway reads by itself.
-pub(super) async fn certificate(api: &Api, name: &str) -> Result<()> {
+/// Checks that there is a certificate for the addresses of the apps. Returns what tells it from another one.
+pub(super) async fn certificate(api: &Api, name: &str) -> Result<String> {
     let found = api.get(&Ref::new("v1", "Secret", Some(NAMESPACE), name)).await?;
-    let is = found.is_some_and(|s| ["tls.crt", "tls.key"].iter().all(|k| s["data"][k].as_str().is_some_and(|v| !v.is_empty())));
+    let of = |k: &str| found.as_ref().and_then(|s| s["data"][k].as_str()).filter(|v| !v.is_empty());
     let missing = || format!("there is no secret `{name}` in the namespace `{NAMESPACE}` with a certificate. After `kubectl create namespace {NAMESPACE}`, if that is missing, make one with `kubectl create secret tls {name} -n {NAMESPACE} --cert=.. --key=..`, or let cert-manager make it");
-    if is { Ok(()) } else { Err(missing()) }
+    let (cert, _) = of("tls.crt").zip(of("tls.key")).ok_or_else(missing)?;
+    Ok(Sha256::digest(cert).iter().take(6).map(|b| format!("{b:02x}")).collect())
+}
+
+/// The gateway only reads the certificate when something changes in the cluster, or after ten hours. With this, `up` has it read a new one
+/// at once, because the part that reads it starts again. The one that answers requests goes on.
+pub(super) fn mark(all: &mut [Value], certificate: &str) {
+    for o in all.iter_mut().filter(|o| o["kind"] == "Deployment" && o["metadata"]["name"] == "net-kourier-controller") {
+        o["spec"]["template"]["metadata"]["annotations"]["rondine/certificate"] = json!(certificate);
+    }
 }
 
 #[cfg(test)]

@@ -271,8 +271,9 @@ impl Cluster {
         if placement.spread != Spread::None && placement.copies() == 1 {
             attention.push(("replicas", "1".into(), "one copy of what wakes and reaches apps: while it is replaced, none of them answers".into()));
         }
+        let mut certificate = None;
         match (&spec.domain, &spec.certificate) {
-            (Some(_), Some(name)) => mirror::certificate(api, name).await?,
+            (Some(_), Some(name)) => certificate = Some(mirror::certificate(api, name).await?),
             (Some(d), None) if !spec.local => attention.push(("domain", d.clone(), "without encryption, which `.certificate(..)` gives it".into())),
             _ => {}
         }
@@ -289,6 +290,7 @@ impl Cluster {
             // after the namespaces, before the pods
             let at = objects.iter().position(|o| !matches!(o["kind"].as_str(), Some("CustomResourceDefinition" | "Namespace"))).unwrap_or(objects.len());
             objects.splice(at..at, secrets);
+            certificate.iter().for_each(|c| mirror::mark(&mut objects, c));
             parts::patch_all(&mut objects, spec)?;
             wanted.extend(objects.iter().map(Ref::of));
             let states = each(&objects, |o| self.api.state(o)).await?;

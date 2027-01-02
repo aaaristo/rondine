@@ -1198,8 +1198,12 @@ async fn an_app_without_the_internet() {
         told = docker(&["logs", models.name]);
     }
 
-    // a new certificate is noticed without a restart, and nobody has to do anything
+    // a new certificate. The gateway would read it some time, and does with `up`
     let fresh = certificate();
+    let p = apart.rondine(&["cluster", "preview"], "").unwrap();
+    let change: Vec<&str> = p.lines().filter(|l| l.trim_start().starts_with(['+', '~', '-'])).collect();
+    assert!(matches!(change[..], [one] if one.contains("rondine/certificate")), "{p}");
+    apart.rondine(&["cluster", "up", "--yes"], "").unwrap();
     let fresh = reqwest::Certificate::from_pem(fresh.as_bytes()).map(|_| der_of(&fresh)).unwrap();
     let started = Instant::now();
     loop {

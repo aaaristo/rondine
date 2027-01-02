@@ -218,8 +218,8 @@ impl Cluster {
         self
     }
     /// HTTPS for the addresses of all apps: the name of a secret in the namespace `rondine-system` with a certificate for
-    /// `*.<domain>`, from whatever authority. Make it with `kubectl create secret tls`, or let cert-manager make and renew it. Requests by HTTP are
-    /// then sent to HTTPS.
+    /// `*.<domain>`, from whatever authority. Make it with `kubectl create secret tls`, or let cert-manager make and renew it. A new
+    /// one is in use after ten hours at the latest, or at once with `rondine cluster up`. Requests by HTTP are then sent to HTTPS.
     pub fn certificate(mut self, secret: &str) -> Self {
         self.certificate = Some(secret.to_owned());
         self

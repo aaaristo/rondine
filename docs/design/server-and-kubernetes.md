@@ -820,7 +820,9 @@ issued when an app is created.
 
 - Make the secret with `kubectl create secret tls`, or let cert-manager make it. A public authority asks for a proof in the DNS zone for a wildcard, and cert-manager can
   do that with many DNS providers. Rondine then needs no right to the DNS.
-- **The gateway notices a new certificate** in the same secret by itself, so renewing needs no `up`.
+- **A new certificate in the same secret** is in use as soon as an app or its pods change, and after ten hours at the latest: the gateway doesn't watch
+  the secret. That is enough for a renewal, which comes days before the old one ends. `rondine cluster up` has it read at once, and `preview`
+  shows when it would.
 - Requests by HTTP are redirected to HTTPS, also for links to files.
 - With a Knative that somebody else installed, the certificate belongs there, and `.certificate(..)` is refused.
 
