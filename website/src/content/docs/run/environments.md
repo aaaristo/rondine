@@ -62,7 +62,7 @@ aws::target("aws").memory_mb(1024).max_instances(20).always_on(1)
 | `requests_per_instance` | always 1 | yes | yes, default 80 | Cloudflare decides |
 | `always_on` | yes | yes | yes | not needed |
 
-- `always_on` instances answer without a start-up delay, and cost money also while nobody uses the app. On AWS they get
+- `always_on` instances answer without a [start-up delay](/look-up/cold-starts/), and cost money also while nobody uses the app. On AWS they get
   an address of their own, which `rondine up` prints; the first one keeps working without them.
 - Except on AWS, requests that run in the same instance share its memory. If one of them uses it up, the others fail too.
   A smaller `requests_per_instance` gives each request more room, and may need more instances.

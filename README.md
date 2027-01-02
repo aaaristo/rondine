@@ -217,6 +217,16 @@ aws::target("aws").memory_mb(1024).max_instances(20).always_on(1)
 
 `rondine preview` shows what changes. A setting you remove goes back to the default.
 
+Without `always_on`, the first request after a pause waits for a cold start. The extra time we measured with Rondine
+0.0.17, as the median of 19 to 28 cold starts:
+
+| | AWS | Azure | Google Cloud | Cloudflare |
+|---|---|---|---|---|
+| App with one endpoint | 0.33 s | 1.25 s | 0.33 s | 0.01 s |
+| With sign-in and a document read and written | 0.64 s | 1.67 s | 0.48 s | 0.20 s |
+
+[How we measured, and a script to repeat it](https://aaaristo.github.io/rondine/look-up/cold-starts/).
+
 ### Your own domain
 
 ```rust

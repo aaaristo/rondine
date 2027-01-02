@@ -38,7 +38,7 @@ export const sidebar = [
 	},
 	{
 		label: 'Look up',
-		items: ['look-up/commands', 'look-up/limits', 'look-up/clouds', 'look-up/how-it-works', 'look-up/changelog'],
+		items: ['look-up/commands', 'look-up/limits', 'look-up/cold-starts', 'look-up/clouds', 'look-up/how-it-works', 'look-up/changelog'],
 	},
 	{ label: 'For agents', items: ['agents', 'agents/agents-md'] },
 ];
