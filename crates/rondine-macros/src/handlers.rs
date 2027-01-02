@@ -441,6 +441,34 @@ pub fn on_upload(attr: TokenStream, item: TokenStream) -> Result<TokenStream> {
     })
 }
 
+pub fn on_email(attr: TokenStream, item: TokenStream) -> Result<TokenStream> {
+    let usage = |_| Error::new(Span::call_site(), "name the mailbox: `#[on_email(SUPPORT)]`");
+    let mailbox: syn::ExprPath = syn::parse2(attr).map_err(usage)?;
+    let func: ItemFn = syn::parse2(item)?;
+    let tys = handler_args(&func, "on_email")?;
+    two_args(&func, &tys, "on_email", "mail: Received")?;
+    let name = &func.sig.ident;
+    let name_str = name.to_string();
+    let def = struct_and_call(&func);
+    Ok(quote! {
+        #def
+
+        impl ::rondine_email::IntoEmailHandler for #name {
+            fn into_email_handler(self) -> ::rondine_email::EmailHandler {
+                ::rondine_email::EmailHandler::new(
+                    #name_str,
+                    #mailbox,
+                    |__ctx, __mail| -> ::rondine::BoxFuture<'static, ::rondine::Result<()>> {
+                        ::std::boxed::Box::pin(async move {
+                            ::rondine::app::HandlerResult::into_result(#name::call(__ctx, __mail).await)
+                        })
+                    },
+                )
+            }
+        }
+    })
+}
+
 pub fn schedule(attr: TokenStream, item: TokenStream) -> Result<TokenStream> {
     let metas = Punctuated::<Meta, Token![,]>::parse_terminated.parse2(attr)?;
     let func: ItemFn = syn::parse2(item)?;

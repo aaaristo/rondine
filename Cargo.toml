@@ -105,6 +105,7 @@ aws-sdk-sts = "1"
 aws-sdk-secretsmanager = "1"
 lambda_runtime = "1"
 base64 = "0.22"
+mailparse = "0.20"
 
 # CLI only
 clap = { version = "4", features = ["derive"] }

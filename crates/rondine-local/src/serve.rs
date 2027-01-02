@@ -5,6 +5,7 @@ use rondine::app::percent_decode;
 use rondine::blob::BlobStore;
 use rondine::http::{ApiError, IntoResponse, RawRequest, RawResponse, StatusCode};
 use rondine::limits::{MAX_BODY_BYTES, MAX_PART_BYTES};
+use rondine::mailbox::Checks;
 use rondine::{Error, Result, Timestamp};
 use rondine_fetch::server;
 use http_body_util::{BodyExt, Limited};
@@ -63,7 +64,13 @@ impl LocalRuntime {
         let (parts, body) = req.into_parts();
         let uri = parts.uri.path_and_query().map(|p| p.as_str().to_owned()).unwrap_or_else(|| "/".to_owned());
         let to_bucket = uri.starts_with(BLOB_PREFIX);
-        match Limited::new(body, if to_bucket { MAX_LINK_BYTES } else { MAX_BODY_BYTES }).collect().await {
+        let email = parts.method == rondine::http::Method::PUT && parts.uri.path() == crate::emails::PAGE;
+        let limit = match (to_bucket, email) {
+            (true, _) => MAX_LINK_BYTES,
+            (_, true) => rondine::mailbox::MAX_BYTES,
+            _ => MAX_BODY_BYTES,
+        };
+        match Limited::new(body, limit).collect().await {
             Ok(collected) => {
                 let mut raw = RawRequest::new(parts.method.clone(), &uri);
                 raw.headers = parts.headers;
@@ -87,6 +94,8 @@ impl LocalRuntime {
                         Some(res) => res,
                         None => cors.apply(self.hand_out_token(&raw)),
                     }
+                } else if email {
+                    self.take_email(raw).await
                 } else if raw.path == crate::emails::PAGE || raw.path.starts_with(&format!("{}/", crate::emails::PAGE)) {
                     self.platform().outbox.page(&raw)
                 } else {
@@ -94,7 +103,23 @@ impl LocalRuntime {
                 }
             }
             Err(_) if to_bucket => ApiError::new(StatusCode::PAYLOAD_TOO_LARGE, "one request uploads up to 100 MB; upload larger files in parts").into_response(),
+            Err(_) if email => ApiError::new(StatusCode::PAYLOAD_TOO_LARGE, "an email has at most 25 MiB, its files as Base64").into_response(),
             Err(_) => ApiError::new(StatusCode::PAYLOAD_TOO_LARGE, "request body is larger than the portable 6 MB").into_response(),
+        }
+    }
+
+    /// `curl -T mail.eml "localhost:8700/_rondine/emails?to=support@in.acme.com"`. A page of another site can't send this: a
+    /// browser would ask first, and nothing here allows it.
+    async fn take_email(&self, req: RawRequest) -> RawResponse {
+        let to = req.query.iter().flat_map(|q| q.split('&')).find_map(|p| p.strip_prefix("to=")).and_then(percent_decode);
+        let to = match (to, self.app().mailboxes()) {
+            (Some(to), _) => to,
+            (None, [one]) => self.address_of(one),
+            (None, _) => return ApiError::bad_request("say for whom it is: `?to=support@in.acme.com`").into_response(),
+        };
+        match self.receive_raw(&to, req.body, Checks::default()).await {
+            Ok(()) => RawResponse::text(StatusCode::ACCEPTED, "the email is in its mailbox\n"),
+            Err(e) => e.into_response(),
         }
     }
 

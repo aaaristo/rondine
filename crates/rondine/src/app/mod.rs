@@ -47,6 +47,7 @@ pub struct App {
     calls: Vec<&'static str>,
     models: Vec<crate::hosted::ModelInfo>,
     emails: Vec<crate::email::EmailInfo>,
+    mailboxes: Vec<crate::mailbox::MailboxInfo>,
     mcp: Vec<&'static str>,
     assets: crate::assets::Assets,
     sensitive: Vec<&'static str>,
@@ -75,6 +76,7 @@ impl App {
             calls: Vec::new(),
             models: Vec::new(),
             emails: Vec::new(),
+            mailboxes: Vec::new(),
             mcp: Vec::new(),
             assets: Default::default(),
             sensitive: Vec::new(),
@@ -266,6 +268,17 @@ impl App {
         self
     }
 
+    /// Registers a mailbox: the handler gets the message about each of its emails. `rondine-email` does this for apps.
+    #[doc(hidden)]
+    pub fn mailbox(mut self, mailbox: crate::mailbox::MailboxInfo, handler: MessageHandlerDef) -> Self {
+        self.mailboxes.push(mailbox);
+        self.on_message(handler)
+    }
+
+    pub fn mailboxes(&self) -> &[crate::mailbox::MailboxInfo] {
+        &self.mailboxes
+    }
+
     /// Notes the name of an MCP server that the app uses. `rondine-mcp` does this for apps.
     #[doc(hidden)]
     pub fn mcp_info(mut self, server: &'static str) -> Self {
@@ -320,6 +333,16 @@ impl App {
             if let Some(o) = self.upload_handlers[..i].iter().find(both) {
                 errs.push(format!("upload handlers `{}` and `{}` would both get the same files of bucket `{}`; give them prefixes that don't overlap", o.name, h.name, h.bucket));
             }
+        }
+        let of_mailbox = |q: &str| self.mailboxes.iter().any(|m| crate::mailbox::queue(&m.name) == q);
+        for q in self.queues.iter().filter(|q| crate::mailbox::is_queue(q.name) && !of_mailbox(q.name)) {
+            errs.push(format!("queue name `{}` is reserved for emails that arrive", q.name));
+        }
+        if self.mailboxes.is_empty() && self.buckets.iter().any(|b| b.name == crate::mailbox::BUCKET) {
+            errs.push(format!("bucket name `{}` is reserved for emails that arrive", crate::mailbox::BUCKET));
+        }
+        if self.mailboxes.len() > crate::mailbox::MAX_MAILBOXES {
+            errs.push(format!("the app has {} mailboxes, the portable limit is {}", self.mailboxes.len(), crate::mailbox::MAX_MAILBOXES));
         }
         for t in &self.tables {
             if let Err(e) = validate_resource_name("table", t.name) {

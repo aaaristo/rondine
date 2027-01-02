@@ -64,7 +64,7 @@ impl Address {
     }
 
     /// Never says what the address is, because errors are logged.
-    fn problem(&self) -> Option<&'static str> {
+    pub(crate) fn problem(&self) -> Option<&'static str> {
         if self.name.as_deref().is_some_and(|n| breaks_header(n) || n.len() > 200) {
             return Some("its name has a line break or another control character, or more than 200 bytes");
         }

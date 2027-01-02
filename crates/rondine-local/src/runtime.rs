@@ -10,7 +10,8 @@ use rondine::app::{Manifest, ScheduleDef};
 use rondine::change::RawChange;
 use rondine::entity::Meta;
 use rondine::http::{ApiError, IntoResponse, RawRequest, RawResponse, StatusCode};
-use rondine::queue::RawMessage;
+use rondine::mailbox::{self, Checks, MailboxInfo};
+use rondine::queue::{QueueStore, RawMessage};
 use rondine::schedule::{RunPolicy, Tick};
 use rondine::sign_in::SIGN_IN_VAR;
 use rondine::entity::Replicate;
@@ -489,6 +490,59 @@ impl LocalRuntime {
     /// `/_rondine/emails`. The newest 1000 are kept.
     pub fn emails(&self) -> Result<Vec<rondine::email::Kept>> {
         self.inner.platform.outbox.all()
+    }
+
+    /// Lets an email arrive (tests), for every address in `to`, `cc` and `bcc` that is one of the app's mailboxes. `checks` is what a
+    /// provider found out about it: `Checks::default()` if that doesn't matter. Then [`LocalRuntime::drain`] runs the handler.
+    ///
+    /// The address of a mailbox is what its variable says. Without one, everything before the `@` has to be the mailbox's name.
+    pub async fn receive(&self, email: &rondine::email::Email, checks: Checks) -> Result<()> {
+        let raw = crate::mime::write(email, self.now(), self.inner.ctx.ulid())?;
+        let mut found = false;
+        for to in email.to.iter().chain(&email.cc).chain(&email.bcc).filter(|a| self.mailbox_of(a.email()).is_some()) {
+            found = true;
+            self.receive_raw(to.email(), raw.clone(), checks).await?;
+        }
+        if !found {
+            return Err(self.no_mailbox());
+        }
+        Ok(())
+    }
+
+    /// Like [`LocalRuntime::receive`], with an email as it travels: the contents of an `.eml` file.
+    pub async fn receive_raw(&self, to: &str, raw: impl Into<Bytes>, checks: Checks) -> Result<()> {
+        let raw = raw.into();
+        let mailbox = self.mailbox_of(to).ok_or_else(|| self.no_mailbox())?;
+        if raw.len() > mailbox::MAX_BYTES {
+            return Err(Error::limit_exceeded(format!("the email has {} bytes, the portable limit is {}", raw.len(), mailbox::MAX_BYTES)));
+        }
+        let key = format!("{}.eml", self.inner.ctx.ulid());
+        let platform = &self.inner.platform;
+        platform.blobs.put(mailbox::BUCKET, &key, raw, Some("message/rfc822".to_owned())).await?;
+        let arrived = mailbox::Arrived { key, to: to.to_owned(), returns_to: None, checks, results_by: None };
+        platform.queues.send(&mailbox::queue(&mailbox.name), arrived.to_message(), Duration::ZERO).await
+    }
+
+    /// Where a mailbox is: what the environment says, or its name at `localhost`.
+    pub(crate) fn address_of(&self, m: &MailboxInfo) -> String {
+        let set = self.inner.ctx.var(&m.var).and_then(|s| mailbox::Setting::parse(&s).ok());
+        set.as_ref().and_then(|s| s.address()).map_or_else(|| format!("{}@localhost", m.name), |a| a.email().to_owned())
+    }
+
+    fn mailbox_of(&self, to: &str) -> Option<&MailboxInfo> {
+        let (wanted, _) = mailbox::without_tag(to);
+        self.inner.app.mailboxes().iter().find(|m| {
+            let address = self.address_of(m);
+            address == wanted || (address.ends_with("@localhost") && wanted.split_once('@').is_some_and(|(user, _)| user == m.name))
+        })
+    }
+
+    fn no_mailbox(&self) -> Error {
+        let all: Vec<String> = self.inner.app.mailboxes().iter().map(|m| self.address_of(m)).collect();
+        Error::not_found(match &all[..] {
+            [] => "the app has no mailbox: add one with `.on_email(..)`".to_owned(),
+            _ => format!("the email is for none of the app's mailboxes: {}", all.join(", ")),
+        })
     }
 
     /// Runs a schedule now, regardless of its cron expression.

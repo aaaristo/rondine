@@ -19,6 +19,7 @@ mod db;
 mod docs;
 mod emails;
 mod jobs;
+mod mime;
 mod pieces;
 mod platform;
 mod queue;
@@ -94,6 +95,9 @@ pub fn run(app: App) {
         }
         if sends_email {
             println!("rondine-local: emails are kept, not sent: http://{addr}{}", emails::PAGE);
+        }
+        if let Some(m) = runtime.app().mailboxes().first() {
+            println!("rondine-local: let an email arrive: curl -T mail.eml \"http://{addr}{}?to={}\"", emails::PAGE, runtime.address_of(m));
         }
         let limit = runtime.app().longest_deadline();
         let stop = rondine_fetch::server::sigterm("rondine-local", limit).map_err(|e| Error::internal(format!("cannot listen for SIGTERM: {e}")))?;
