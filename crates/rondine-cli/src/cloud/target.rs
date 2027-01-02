@@ -357,7 +357,7 @@ impl TargetCtx {
                 let plan = rondine_cloudflare::provision::plan(c, t, &m.cloudflare, hash).await.map_err(s)?;
                 PlanView { records: plan.records.clone(), ..cf_view::plan(&plan) }
             }
-            TargetCtx::K8s(t, c) => k8s_view::plan(&k8s::plan(c, t, &m.k8s, built.k8s.as_ref().map(|a| a.image.digest.as_str())).await?),
+            TargetCtx::K8s(t, c) => k8s_view::plan(&k8s::plan(c, t, &m.k8s, built.k8s.as_ref()).await?),
         })
     }
 

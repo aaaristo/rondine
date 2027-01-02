@@ -125,7 +125,7 @@ async fn last_words(c: &Clients, n: &Names, name: &str) -> String {
     for p in &pods {
         let pod = p["metadata"]["name"].as_str().unwrap_or_default();
         for more in ["&tailLines=5", "&tailLines=5&previous=true"] {
-            if let Some(log) = c.api.log(&n.base, pod, more).await.ok().filter(|l| !l.trim().is_empty()) {
+            if let Some(log) = c.api.log(&n.base, pod, "user-container", more).await.ok().filter(|l| !l.trim().is_empty()) {
                 return format!("\n{}", log.trim_end());
             }
         }

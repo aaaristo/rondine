@@ -169,12 +169,24 @@ Each app is deployed on its own, as on the clouds, and `ctx.call` reaches the ot
 | An app is | Its own namespace and Knative Services | Its own process and SQLite file |
 | Address | The Knative Service's name inside the cluster, which also wakes it | A local port |
 | Private app | Visible only inside the cluster (`cluster-local`) | No entry in Caddy |
-| Who is calling | A service account token, issued for the called app only | A secret per pair of apps, created by `rondine up` |
+| Who is calling | A key per pair of apps, which follows from the called app's own | A secret per pair of apps, created by `rondine up` |
 
 Being able to reach an app is not permission to call it: every pod in a cluster can normally reach every other one.
-On the clouds, the cloud checks the caller. Here Rondine's runtime in the called app has to do it: `rondine up` for the
-caller adds it to the called app's list, and the runtime compares the token with that list. A NetworkPolicy can come
+On the clouds, the cloud checks the caller. Here Rondine's runtime in the called app has to do it. A NetworkPolicy can come
 on top, but not every cluster enforces them.
+
+On `k8s`, every app has a key. `rondine up` for the caller derives another one from the called app's key and the caller's name, and puts it
+into the caller's Secret. Each call is signed with it, for two minutes: its method, path, query string and body, and who calls. The called app
+derives the same key from its own and the name, so it needs no list, and the right works at once, without a new version of the called app.
+A private app answers everything that isn't signed like this with 403. An app that isn't private takes calls from anybody, as on the clouds.
+
+- **Why no service account token,** as the first version of this design said: the called app would have to ask the cluster about every
+  call, or check the token with public keys, which not every provider publishes. Calls would then also fail whenever the cluster's API
+  does, which no request of an app otherwise needs. And `up` would have to change the called app for every new caller.
+- **What it can't do:** there is no list from which to strike a caller. One that no longer declares the call loses its key with the next `up`, but
+  whoever has copied the key can go on. Only a new key of the called app ends that, and its callers then have to be deployed again;
+  `preview` shows it for each of them.
+- **Order.** The called app has to be there first. `up` refuses otherwise, and a project with several apps deploys them in the right order.
 
 This covers apps on the same machine or in the same cluster.
 
@@ -199,10 +211,14 @@ Kubernetes CronJobs aren't used: each run would start a pod of its own, and coul
 reads and writes files through links, so it needs no access to the database.
 
 - **`k8s`**: a Kubernetes Job per attempt, with `backoffLimit: 0` and `restartPolicy: Never`, because Rondine decides
-  whether to try again. The app's service account may create and delete Jobs. Whoever can create a Job can also use the
-  other service accounts and Secrets of that namespace, so each app needs a namespace of its own.
-  Kubernetes keeps finished Jobs forever by default. Rondine deletes a Job once its end is recorded, and sets
-  `ttlSecondsAfterFinished` to a day in case that didn't happen.
+  whether to try again. The app's service account may create and delete Jobs, and only the pods of `work` have its token. Whoever can
+  create a Job can also use the other service accounts and Secrets of that namespace, so each app needs a namespace of its own. They could
+  also give its pod the disks of the node, and so all apps. So the namespace of an app with jobs only admits pods that fit
+  Kubernetes' [`baseline`](https://kubernetes.io/docs/concepts/security/pod-security-standards/). The job itself gets no token.
+  What a Job is like is part of a version of the app, so an attempt always runs the code that started it, and a deploy doesn't touch it.
+  Kubernetes keeps finished Jobs forever by default. Rondine sets `ttlSecondsAfterFinished` to a day. The first version of this design deleted
+  a Job once its end was recorded, but the log of a pod goes with it, and nobody could read why a job failed.
+  A job with a base image needs `.registry(..)`, also on a cluster made with kind: that is where Rondine puts the two together.
 - **`server`**: a job written in Rust runs as a process of its own in a systemd unit, with limits for memory and
   processors, so it can't take the app down. A custom image needs a container runtime such as Podman, installed only if
   an app has such a job. Jobs share the machine, so `preview` refuses a size that doesn't fit.
@@ -358,7 +374,8 @@ It applies resources with server-side apply and finds its own by label.
   fits all apps. Both services are private in Knative, and a `DomainMapping` leads from the public name to `web`. A private app just
   has none.
 - **Apps are kept apart.** An app's database user may not connect to another database, which CloudNativePG sees to. In the storage in
-  the cluster, each app has a key that only opens its own buckets. Its pods get no token for Kubernetes. A storage outside the cluster is
+  the cluster, each app has a key that only opens its own buckets. Its pods get no token for Kubernetes, except those of `work` if the app
+  has [long jobs](#long-jobs). A storage outside the cluster is
   different: Rondine has one key for it, and its protocol has no way to make others. All apps then share that key, and `preview` says so.
 - **The registry.** `.registry(..)` is where `up` pushes the image, as whom the developer signed in with `docker login`. If it isn't
   public, `.pull_secret("name")` names a secret in `rondine-system` that the cluster pulls with, and `up` copies it to the app. The
@@ -373,7 +390,7 @@ It applies resources with server-side apply and finds its own by label.
 - **`up` can be interrupted.** The namespace is marked as unfinished until one version has taken over everything. `preview` shows that, and the next `up` finishes it.
 
 Not offered yet, and refused by name: an app's own domain, extensions, existing resources and outside secrets on this target.
-Calls and jobs come with step 11, and backups with step 13; until then, a production environment has to say `.no_backups()`.
+Backups come with step 13; until then, a production environment has to say `.no_backups()`.
 
 ### What each feature becomes
 
@@ -422,8 +439,8 @@ For an app:
 | `work(..)` | as `web`, but 10 requests per instance and never `always_on` | The same options for `work` alone |
 | `storage` | the cluster's | [File storage](#file-storage) of this app, with a key of its own |
 | `postgres` | shared | `dedicated()`, or `existing(..)` with the name of a secret that has the address and the certificate authority |
-| `node_selector`, `toleration` | none | Which nodes the pods may use |
-| `patch(part, ..)` | none | Any other field of `web`, `work`, or the pods of jobs |
+| `node_selector`, `toleration` | none | Which nodes the pods may use, also those of jobs |
+| `patch(part, ..)` | none | Any other field of `web`, `work`, or the Jobs of the app (`k8s::Part::Jobs`) |
 | `accept_data_loss` | no | Needed in production if the PostgreSQL can lose confirmed writes, see below |
 
 For a cluster:
@@ -518,8 +535,7 @@ After a failure it waits 1 second, and up to a minute if it goes on.
 stored a file itself. After it has given out an upload link, it looks every 10 seconds, and less and less often, until the link has expired.
 Otherwise it looks once an hour, which wakes it. Files that somebody else puts into a bucket are therefore found within an hour.
 
-**How both know each other.** Each app has a key, and both sign with one that is derived from it. A service account token, as for
-[calls](#calls-between-apps), would have to be checked with the cluster for every message, and the app has the key already. Nobody
+**How both know each other.** Each app has a key, and both sign with one that is derived from it. [Calls](#calls-between-apps) work the same way. Nobody
 without the key can start work, and the gateway leads nothing from outside to `work`.
 
 **Where it knows the apps from.** The secret `dispatcher-apps` has an entry for each app, which `up` writes and `down` removes first. It is
@@ -819,7 +835,7 @@ files, first from `server` to `k8s`. Encrypted fields only stay readable if the 
 | 8. `k8s` target | Done, on kind: `up`, `preview`, `down` work on a real cluster, changes and schedules go on after a failed `up`, and two apps can't read each other's data |
 | 9. Settings | Every option appears in `preview`, can be removed again, and a patch can't take over what Rondine owns |
 | 10. Dispatcher and sleeping | Done, on kind: a sleeping app wakes for a request, a delayed message and a schedule. Killing the dispatcher loses nothing |
-| 11. Calls and long jobs | One app calls another private one, others are refused, and a job survives a deploy of its app |
+| 11. Calls and long jobs | Done, on kind: one app calls another private one, others are refused, and a job survives a deploy of its app |
 | 12. Without outside services: SMTP, own registry and certificates | An app with files, sign-in, a model and email works in a cluster that can't reach the internet |
 | 13. Restore of one app | Its data goes back, and the other apps notice nothing |
 | 14. Loss of an AZ | One AZ is cut off under load: no acknowledged write lost, no change out of order |
@@ -840,5 +856,3 @@ Step 2 is useful on its own. Step 4 carries the most risk, and needs only a plai
 - How long does a sleeping app take to answer, and is that good enough as the default? On kind, with the image on the node, a small app took
   0.9 s. With a provider's nodes, disks and load balancer it isn't measured yet.
 - Who issues certificates for `*.apps.example.com`? A wildcard certificate needs access to the DNS zone.
-- How are service account tokens checked: by asking the cluster each time, or with its public keys? The keys are faster, but
-  not every provider publishes them where pods can read them.

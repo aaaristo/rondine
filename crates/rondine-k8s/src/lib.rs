@@ -9,6 +9,7 @@
 //! | documents, queues | a database of the app's own, see `rondine-postgres` |
 //! | files | any storage that speaks the protocol of S3, see `rondine-s3` |
 //! | secrets | a Secret, as a volume |
+//! | long jobs | a Kubernetes Job for each attempt, from the same image, or one with a base of its own |
 //!
 //! Both stop when nobody needs them. [`dispatcher`] wakes `work`: one program for the whole cluster, from the feature `dispatcher`.
 //!
@@ -17,6 +18,7 @@
 
 #[cfg(feature = "dispatcher")]
 pub mod dispatcher;
+pub mod jobs;
 pub mod platform;
 #[cfg(feature = "provision")]
 pub mod provision;
@@ -37,6 +39,9 @@ const TRIES: u32 = 30;
 
 /// The entry point of the image that `rondine up` builds.
 pub fn run(app: App) {
+    if std::env::var_os(rondine::jobs::JOB_VAR).is_some() {
+        return rondine_fetch::job::run(app);
+    }
     finish(serve(app))
 }
 

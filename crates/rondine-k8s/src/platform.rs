@@ -1,11 +1,14 @@
 //! The app's side of a cluster: documents and queues in PostgreSQL, files in S3, secrets from a volume.
 
-use crate::sign::{sign, Purpose, HEADER};
+use crate::jobs::{KubernetesJobs, JOBS_VAR};
+use crate::sign::{sign, sign_call, Purpose, CALLER, HEADER};
+use async_trait::async_trait;
 use rondine::app::VarDescriptor;
 use rondine::blob::BlobStore;
 use rondine::fan_out::{Outcome, PieceCall};
 use rondine::fetch::{FetchRequest, FetchResponse, FetchStream};
 use rondine::http::{HeaderMap, HeaderValue};
+use rondine::jobs::{ContainerState, JobRunner, JobStart};
 use rondine::queue::QueueStore;
 use rondine::store::DocStore;
 use rondine::{App, BoxFuture, Error, Platform, Result, Timestamp};
@@ -26,6 +29,8 @@ pub mod own {
     pub const DATABASE_CA: &str = "database-ca";
     /// Signs requests, see [`crate::sign`].
     pub const KEY: &str = "key";
+    /// The keys for calls to other apps (JSON): the namespace of the other one → its key for this one.
+    pub const CALLS: &str = "calls";
     pub const FILES_ENDPOINT: &str = "files-endpoint";
     /// Where browsers reach the same storage.
     pub const FILES_LINKS: &str = "files-links";
@@ -44,6 +49,11 @@ pub const LEADER_VAR: &str = "RONDINE_LEADER";
 pub const BUCKETS_VAR: &str = "RONDINE_BUCKETS";
 /// The address of the app's own `web` in the cluster.
 pub const SERVICE_URL_VAR: &str = "RONDINE_SERVICE_URL";
+
+/// The namespace of the app.
+pub const NAMESPACE_VAR: &str = "RONDINE_NAMESPACE";
+/// How the address of another app in the cluster begins, before the name of its namespace.
+pub const CALL: &str = "k8s:";
 
 /// Where the app says that it has left work, see [`crate::dispatcher`].
 pub const TELL_VAR: &str = "RONDINE_TELL";
@@ -65,6 +75,12 @@ pub struct Settings {
     pub tell: Option<String>,
     /// Signs requests, see [`crate::sign`].
     pub key: Vec<u8>,
+    /// The apps that this one calls, by their namespaces, with the keys for it.
+    pub calls: HashMap<String, String>,
+    /// The name of this app for the ones it calls: that of its namespace.
+    pub name: String,
+    /// Starts the containers of jobs.
+    pub jobs: Option<Arc<dyn JobRunner>>,
     pub secrets: PathBuf,
 }
 
@@ -73,6 +89,12 @@ impl Settings {
     pub fn from_env() -> Result<Self> {
         let var = |name: &str| std::env::var(name).ok().filter(|v| !v.is_empty());
         let buckets = var(BUCKETS_VAR).map_or(Ok(HashMap::new()), |b| serde_json::from_str(&b)).map_err(|e| Error::internal(format!("{BUCKETS_VAR}: {e}")))?;
+        let calls = read_own(own::CALLS)?.map_or(Ok(HashMap::new()), |c| serde_json::from_str(&c)).map_err(|e| Error::internal(format!("{OWN_DIR}/{}: {e}", own::CALLS)))?;
+        let name = var(NAMESPACE_VAR).unwrap_or_default();
+        let jobs = match var(JOBS_VAR) {
+            Some(j) => Some(Arc::new(KubernetesJobs::new(&name, &j)?) as Arc<dyn JobRunner>),
+            None => None,
+        };
         let storage = match read_own(own::FILES_ENDPOINT)? {
             Some(endpoint) => {
                 let need = |name: &str| read_own(name)?.ok_or_else(|| Error::internal(format!("there is no `{name}` in {OWN_DIR}")));
@@ -89,6 +111,9 @@ impl Settings {
             service_url: var(SERVICE_URL_VAR),
             tell: var(TELL_VAR),
             key: read_own(own::KEY)?.unwrap_or_default().into_bytes(),
+            calls,
+            name,
+            jobs,
             secrets: SECRETS_DIR.into(),
         })
     }
@@ -116,6 +141,7 @@ pub struct K8sPlatform {
     docs: Arc<PgDocs>,
     queues: Arc<PgQueue>,
     blobs: Arc<dyn BlobStore>,
+    jobs: Option<Jobs>,
     var_defaults: HashMap<String, String>,
 }
 
@@ -123,12 +149,16 @@ impl K8sPlatform {
     pub fn new(settings: Settings, db: Db) -> Self {
         // without a storage, the app has no buckets, which every use of one then says
         let storage = settings.storage.clone().unwrap_or_else(|| Storage::new("http://localhost:1", "none", "none", "none"));
-        let mut blobs = S3BlobStore::new(storage.client(), Arc::new(settings.buckets.clone()));
+        let inside = || S3BlobStore::new(storage.client(), Arc::new(settings.buckets.clone()));
+        let (mut blobs, mut for_jobs) = (inside(), None);
         if let Some(links) = &settings.links {
             blobs = blobs.with_links_at(links);
+            // a pod may not reach the address that browsers use
+            for_jobs = Some(Arc::new(inside()) as Arc<dyn BlobStore>);
         }
+        let jobs = settings.jobs.clone().map(|runner| Jobs { runner, blobs: for_jobs });
         let docs = Arc::new(PgDocs::new(db.clone(), settings.region.clone()));
-        K8sPlatform { docs, queues: Arc::new(PgQueue::new(db.clone())), blobs: Arc::new(blobs), db, settings, var_defaults: HashMap::new() }
+        K8sPlatform { docs, queues: Arc::new(PgQueue::new(db.clone())), blobs: Arc::new(blobs), jobs, db, settings, var_defaults: HashMap::new() }
     }
 
     /// Defaults for variables the environment does not set.
@@ -139,7 +169,11 @@ impl K8sPlatform {
 
     /// Notes when the app stores files for which it has a handler, see [`Watched`].
     pub fn watching(mut self, app: &App) -> Self {
-        self.blobs = Arc::new(Watched::new(app, self.db.clone(), self.blobs.clone()));
+        let watched = |blobs: &Arc<dyn BlobStore>| Arc::new(Watched::new(app, self.db.clone(), blobs.clone())) as Arc<dyn BlobStore>;
+        self.blobs = watched(&self.blobs);
+        if let Some(blobs) = self.jobs.as_mut().and_then(|j| j.blobs.as_mut()) {
+            *blobs = watched(blobs);
+        }
         self
     }
 
@@ -158,6 +192,30 @@ impl K8sPlatform {
 
     pub(crate) fn postgres_docs(&self) -> &PgDocs {
         &self.docs
+    }
+}
+
+/// The runner of jobs, with the storage whose links they get.
+#[derive(Clone)]
+struct Jobs {
+    runner: Arc<dyn JobRunner>,
+    /// None: the app's own links work everywhere.
+    blobs: Option<Arc<dyn BlobStore>>,
+}
+
+#[async_trait]
+impl JobRunner for Jobs {
+    async fn start(&self, start: JobStart) -> Result<String> {
+        self.runner.start(start).await
+    }
+    async fn state(&self, handle: &str) -> Result<ContainerState> {
+        self.runner.state(handle).await
+    }
+    async fn stop(&self, handle: &str) -> Result<()> {
+        self.runner.stop(handle).await
+    }
+    fn blobs(&self) -> Option<Arc<dyn BlobStore>> {
+        self.blobs.clone()
     }
 }
 
@@ -212,6 +270,27 @@ impl Platform for K8sPlatform {
     }
     fn fetch_stream(&self, req: FetchRequest) -> BoxFuture<'static, Result<FetchStream>> {
         rondine_fetch::fetch_stream(req)
+    }
+    fn jobs(&self) -> Option<Arc<dyn JobRunner>> {
+        self.jobs.clone().map(|j| Arc::new(j) as Arc<dyn JobRunner>)
+    }
+    /// `k8s:<namespace>`: the Service of the other app, which wakes it. The signature says who calls.
+    fn call(&self, address: &str, mut req: FetchRequest) -> BoxFuture<'static, Result<FetchResponse>> {
+        let signed = || {
+            let to = address.strip_prefix(CALL).ok_or_else(|| Error::internal(format!("unknown address `{address}`")))?;
+            let key = self.settings.calls.get(to).ok_or_else(|| Error::internal(format!("there is no key for calls to `{to}`; run `rondine up` again")))?;
+            let bad = |_| Error::internal("a signature can't be a header");
+            let mut signature = HeaderValue::from_str(&sign_call(key.as_bytes(), &req.method, &req.url, &req.body, self.now())).map_err(bad)?;
+            signature.set_sensitive(true);
+            req.headers.insert(HEADER, signature);
+            req.headers.insert(CALLER, HeaderValue::from_str(&self.settings.name).map_err(bad)?);
+            req.url = format!("http://web.{to}.svc.cluster.local{}", req.url);
+            Ok(req)
+        };
+        match signed() {
+            Ok(req) => rondine_fetch::fetch(req),
+            Err(e) => Box::pin(async { Err(e) }),
+        }
     }
     /// A request of the app to its own address, so that Knative can start more pods.
     fn run_piece(&self, call: PieceCall) -> BoxFuture<'static, Outcome> {

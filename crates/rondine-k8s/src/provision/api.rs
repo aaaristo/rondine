@@ -178,8 +178,8 @@ impl Api {
     }
 
     /// The log of a pod's own container.
-    pub(super) async fn log(&self, namespace: &str, pod: &str, more: &str) -> Result<String> {
-        let path = format!("/api/v1/namespaces/{namespace}/pods/{pod}/log?container=user-container{more}");
+    pub(super) async fn log(&self, namespace: &str, pod: &str, container: &str, more: &str) -> Result<String> {
+        let path = format!("/api/v1/namespaces/{namespace}/pods/{pod}/log?container={container}{more}");
         let request = http::Request::get(path).body(Vec::new()).map_err(|e| e.to_string())?;
         self.client.request_text(request).await.map_err(|e| format!("the log of {namespace}/{pod}: {}", text(e)))
     }

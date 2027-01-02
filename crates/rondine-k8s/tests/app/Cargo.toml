@@ -10,5 +10,6 @@ publish = false
 
 [dependencies]
 rondine = { path = "../../../rondine" }
+rondine-jobs = { path = "../../../rondine-jobs" }
 serde = { version = "1", features = ["derive"] }
 tokio = { version = "1", features = ["time"] }

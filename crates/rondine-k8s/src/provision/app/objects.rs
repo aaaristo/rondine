@@ -1,7 +1,8 @@
 //! The objects of an app.
 
 use super::{AppPostgres, ManifestSpec, Pods, TargetSpec};
-use crate::platform::{own, BUCKETS_VAR, LEADER_VAR, OWN_DIR, REGION_VAR, ROLE_VAR, SECRETS_DIR, SERVICE_URL_VAR, TARGET_VAR, TELL_VAR};
+use crate::jobs::{ACCOUNT, JOBS_VAR};
+use crate::platform::{own, BUCKETS_VAR, CALL, LEADER_VAR, NAMESPACE_VAR, OWN_DIR, REGION_VAR, ROLE_VAR, SECRETS_DIR, SERVICE_URL_VAR, TARGET_VAR, TELL_VAR};
 use crate::provision::api::Ref;
 use crate::provision::files::random;
 use crate::provision::parts::{cpu, database, Postgres, CLUSTER, POOL, TIMEOUT_SECONDS};
@@ -10,14 +11,21 @@ use crate::provision::{dispatcher, patch, Result, APP, NAMESPACE};
 use crate::dispatcher::{Entry, ROLE};
 use crate::sign::waking;
 use base64::{engine::general_purpose::STANDARD, Engine};
+use rondine::jobs::JobSpec;
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 
 pub(super) const WEB: &str = "web";
 pub(super) const WORK: &str = "work";
+/// Jobs: what a patch calls them, and the name of the right to start them.
+pub(super) const JOBS: &str = "jobs";
+/// The volume with the token for starting jobs.
+const TOKEN: &str = "kubernetes";
+/// The container of a job.
+pub(super) const JOB: &str = "job";
 /// The Secrets in the app's namespace: what Rondine keeps, and what `rondine secret set` stores.
-const OWN: &str = "own";
+pub(super) const OWN: &str = "own";
 pub(super) const SECRETS: &str = "secrets";
 const PULL: &str = "registry";
 /// Annotations of the app's namespace.
@@ -54,6 +62,21 @@ const OWN_FIELDS: [&str; 6] = [
     "spec/template/spec/automountServiceAccountToken",
     "spec/template/spec/containers/0/image",
 ];
+
+/// The same of a job.
+const OWN_FIELDS_OF_JOBS: [&str; 9] = [
+    "spec/backoffLimit",
+    "spec/completions",
+    "spec/parallelism",
+    "spec/suspend",
+    "spec/template/spec/restartPolicy",
+    "spec/template/spec/serviceAccountName",
+    "spec/template/spec/automountServiceAccountToken",
+    "spec/template/spec/containers/0/name",
+    "spec/template/spec/containers/0/image",
+];
+/// How long Kubernetes keeps a job that has ended, in seconds. Its log goes with it.
+const KEEP_JOBS: u32 = 86_400;
 
 fn hash6(s: &str) -> String {
     Sha256::digest(s.as_bytes()).iter().take(3).map(|b| format!("{b:02x}")).collect()
@@ -138,7 +161,21 @@ pub(super) fn secret(t: &TargetSpec, namespace: &str, name: &str, data: &BTreeMa
     json!({ "apiVersion": "v1", "kind": "Secret", "metadata": meta(t, Some(namespace), name), "data": encoded(data) })
 }
 
-pub(super) fn namespace(t: &TargetSpec, buckets: &BTreeMap<String, String>, locked: bool) -> Value {
+/// The app's right to start jobs, and who has it: only the pods of `work` have a token.
+pub(super) fn right_to_jobs(t: &TargetSpec) -> [Value; 2] {
+    let (base, rbac) = (Names::new(t).base, "rbac.authorization.k8s.io/v1");
+    [
+        json!({ "apiVersion": rbac, "kind": "Role", "metadata": meta(t, Some(&base), JOBS), "rules": [
+            { "apiGroups": ["batch"], "resources": ["jobs"], "verbs": ["create", "get", "delete"] },
+            { "apiGroups": [""], "resources": ["pods"], "verbs": ["list"] },
+        ] }),
+        json!({ "apiVersion": rbac, "kind": "RoleBinding", "metadata": meta(t, Some(&base), JOBS),
+            "roleRef": { "apiGroup": "rbac.authorization.k8s.io", "kind": "Role", "name": JOBS }, "subjects": [{ "kind": "ServiceAccount", "name": "app", "namespace": base }] }),
+    ]
+}
+
+/// `jobs`: whether the app starts any.
+pub(super) fn namespace(t: &TargetSpec, buckets: &BTreeMap<String, String>, locked: bool, jobs: bool) -> Value {
     let mut o = json!({ "apiVersion": "v1", "kind": "Namespace", "metadata": meta(t, None, &Names::new(t).base) });
     let a = &mut o["metadata"]["annotations"];
     *a = json!({ OWNER: owner(t) });
@@ -149,6 +186,10 @@ pub(super) fn namespace(t: &TargetSpec, buckets: &BTreeMap<String, String>, lock
         a[LOCK] = json!("on");
     }
     a[POSTGRES] = json!(t.options.postgres.mark());
+    if jobs {
+        // whoever may create a Job chooses what its pod may do. So none in here gets hold of its node
+        o["metadata"]["labels"]["pod-security.kubernetes.io/enforce"] = json!("baseline");
+    }
     o
 }
 
@@ -169,6 +210,10 @@ pub(super) struct Inputs<'a> {
     /// The secret of the storage for files, if there is one.
     pub(super) files: Option<&'a BTreeMap<String, String>>,
     pub(super) image: &'a str,
+    /// Of the jobs, by their places.
+    pub(super) job_images: &'a BTreeMap<String, String>,
+    /// The namespaces of the apps that this one calls, with the keys for it.
+    pub(super) calls: &'a BTreeMap<String, String>,
     pub(super) pull: Option<&'a Value>,
 }
 
@@ -225,6 +270,9 @@ pub(super) fn wanted(i: &Inputs<'_>) -> Result<Objects> {
         (own::DATABASE_CA.to_owned(), i.ca.to_owned()),
         (own::KEY.to_owned(), made[own::KEY].clone()),
     ]);
+    if !i.calls.is_empty() {
+        given.insert(own::CALLS.to_owned(), json!(i.calls).to_string());
+    }
     let mut buckets = BTreeMap::new();
     if let Some(files) = i.files.filter(|_| !i.m.buckets.is_empty()) {
         let of = |k: &str| files.get(k).cloned().ok_or_else(|| format!("the secret of the storage for files has no `{k}`; run `rondine cluster up` again"));
@@ -274,13 +322,21 @@ pub(super) fn wanted(i: &Inputs<'_>) -> Result<Objects> {
         account["imagePullSecrets"] = json!([{ "name": PULL }]);
     }
     settings.push(account);
+    if !i.m.jobs.is_empty() {
+        settings.extend(right_to_jobs(t));
+    }
 
     let mark = hash6(&json!(given).to_string());
-    let env = env(i, &buckets, base);
+    let mut env = env(i, &buckets, base);
+    let jobs = jobs(i)?;
+    if !jobs.is_empty() {
+        // in a variable, so that each version goes on with its own
+        env.insert(JOBS_VAR.to_owned(), json!(jobs).to_string());
+    }
     let mut services = vec![service(i, base, WORK, &env, &mark), service(i, base, WEB, &env, &mark)];
-    for (part, patch) in &t.options.patches {
+    for (part, patch) in t.options.patches.iter().filter(|(part, _)| part != JOBS) {
         let service = services.iter_mut().find(|s| s["metadata"]["name"] == part.as_str()).ok_or_else(|| format!("an app has no part `{part}` to patch"))?;
-        patched(part, service, patch)?;
+        patched(part, service, patch, &OWN_FIELDS)?;
     }
     let host = i.shared.get("domain").filter(|_| !t.private).map(|d| format!("{base}.{d}"));
     let address = host.iter().flat_map(|h| {
@@ -293,7 +349,7 @@ pub(super) fn wanted(i: &Inputs<'_>) -> Result<Objects> {
     all_buckets.extend(buckets.clone());
     Ok(Objects {
         postgres,
-        namespace: namespace(t, &all_buckets, t.lock_data.unwrap_or(i.locked)),
+        namespace: namespace(t, &all_buckets, t.lock_data.unwrap_or(i.locked), !i.m.jobs.is_empty()),
         database,
         settings,
         services,
@@ -313,6 +369,7 @@ fn env(i: &Inputs<'_>, buckets: &BTreeMap<String, String>, base: &str) -> BTreeM
         (TARGET_VAR.to_owned(), t.target.clone()),
         (SERVICE_URL_VAR.to_owned(), format!("http://{WEB}.{base}.svc.cluster.local")),
         (TELL_VAR.to_owned(), dispatcher::tell(base)),
+        (NAMESPACE_VAR.to_owned(), base.to_owned()),
     ]);
     let mut set = |k: &str, v: String| drop(env.insert(k.to_owned(), v));
     if t.leader {
@@ -330,6 +387,9 @@ fn env(i: &Inputs<'_>, buckets: &BTreeMap<String, String>, base: &str) -> BTreeM
         if let Some(value) = t.vars.get(name) {
             set(name, value.clone());
         }
+    }
+    if let Some(all) = rondine::calls::addresses(&i.m.calls, &t.callees, |app, at| format!("{CALL}{}", Names::new(&callee(t, app, at)).base)) {
+        set(rondine::calls::CALLS_VAR, all);
     }
     if t.private {
         set(rondine::calls::PRIVATE_VAR, "1".into());
@@ -370,16 +430,84 @@ pub(super) fn placement(shared: &BTreeMap<String, String>, instances: Option<u32
     Placement { spread, zones, pinned: shared.contains_key("pinned"), replicas: None, postgres: instances }
 }
 
-/// Patches a service. The variables and volumes that Rondine gives to the program stay.
-fn patched(part: &str, service: &mut Value, fields: &Value) -> Result<()> {
+/// The target of an app that this one calls, for its names.
+pub(super) fn callee(t: &TargetSpec, app: &str, at: &rondine::calls::Callee) -> TargetSpec {
+    TargetSpec { app: app.to_owned(), env: at.env.clone().unwrap_or_else(|| t.env.clone()), target: at.target.clone().unwrap_or_else(|| t.target.clone()), ..Default::default() }
+}
+
+/// What a Kubernetes Job is like for every place, without its name and what it has to do.
+fn jobs(i: &Inputs<'_>) -> Result<BTreeMap<String, Value>> {
+    let (t, mut out) = (i.t, BTreeMap::new());
+    let patches: Vec<&Value> = t.options.patches.iter().filter(|(part, _)| part == JOBS).map(|(_, p)| p).collect();
+    if i.m.jobs.is_empty() && !patches.is_empty() {
+        return Err("the app has no jobs to patch".into());
+    }
+    for spec in JobSpec::places(&i.m.jobs) {
+        let place = spec.place();
+        let (cpu, memory) = (cpu(f64::from(spec.size.cpus())), format!("{}Mi", spec.size.memory_mb()));
+        let mut security = json!({ "allowPrivilegeEscalation": false, "seccompProfile": { "type": "RuntimeDefault" } });
+        if spec.base.is_none() {
+            // one with a base runs as the user that the base says
+            security["runAsNonRoot"] = json!(true);
+            security["capabilities"] = json!({ "drop": ["ALL"] });
+        }
+        let mut pod = json!({
+            "restartPolicy": "Never",
+            // for pulling the image. The job itself needs no rights, so it gets no token
+            "serviceAccountName": "app",
+            "automountServiceAccountToken": false,
+            "enableServiceLinks": false,
+            "containers": [{
+                "name": JOB,
+                "image": i.job_images.get(&place).cloned().unwrap_or_default(),
+                "resources": { "requests": { "cpu": cpu, "memory": memory }, "limits": { "memory": memory } },
+                "securityContext": security,
+            }],
+        });
+        let o = &t.options.pods;
+        if !o.node_selector.is_empty() {
+            pod["nodeSelector"] = json!(o.node_selector);
+        }
+        if !o.tolerations.is_empty() {
+            pod["tolerations"] = json!(o.tolerations);
+        }
+        // whoever removes nodes that have little to do leaves those with a job
+        let stays = json!({ "cluster-autoscaler.kubernetes.io/safe-to-evict": "false", "karpenter.sh/do-not-disrupt": "true" });
+        let mut job = json!({
+            "apiVersion": "batch/v1", "kind": "Job", "metadata": { "labels": { APP: t.app } },
+            // Rondine decides whether there is another attempt
+            "spec": { "backoffLimit": 0, "ttlSecondsAfterFinished": KEEP_JOBS, "template": { "metadata": { "labels": { APP: t.app }, "annotations": stays }, "spec": pod } },
+        });
+        for p in &patches {
+            patched(JOBS, &mut job, p, &OWN_FIELDS_OF_JOBS)?;
+        }
+        out.insert(place, job);
+    }
+    Ok(out)
+}
+
+/// The Jobs that a service of the app starts.
+pub(super) fn jobs_of(service: &Value) -> BTreeMap<String, Value> {
+    let env = service["spec"]["template"]["spec"]["containers"][0]["env"].as_array();
+    env.into_iter().flatten().find(|e| e["name"] == JOBS_VAR).and_then(|e| serde_json::from_str(e["value"].as_str()?).ok()).unwrap_or_default()
+}
+
+/// Where a preview would show them, which nobody could read.
+pub(super) fn jobs_at(service: &Value) -> Option<String> {
+    let env = service["spec"]["template"]["spec"]["containers"][0]["env"].as_array()?;
+    env.iter().position(|e| e["name"] == JOBS_VAR).map(|i| format!("spec.template.spec.containers[0].env[{i}].value:"))
+}
+
+/// Patches a part. The variables and volumes that Rondine gives to the program stay.
+fn patched(part: &str, service: &mut Value, fields: &Value, own: &[&str]) -> Result<()> {
     let owned = |s: &Value| {
         let (pod, container) = (&s["spec"]["template"]["spec"], &s["spec"]["template"]["spec"]["containers"][0]);
         let of = |list: &Value, ours: fn(&str) -> bool| list.as_array().into_iter().flatten().filter(|v| v["name"].as_str().is_some_and(ours)).cloned().collect::<Vec<_>>();
-        let volume = |n: &str| n == OWN || n == SECRETS;
+        let volume = |n: &str| [OWN, SECRETS, TOKEN].contains(&n);
         [("env that begins with `RONDINE_`", of(&container["env"], |n| n.starts_with("RONDINE_"))), ("volumes of Rondine", of(&pod["volumes"], volume)), ("volumeMounts of Rondine", of(&container["volumeMounts"], volume))]
     };
     let before = owned(service);
-    patch::apply(&format!("`{part}`"), service, fields, &OWN_FIELDS)?;
+    patch::apply(&format!("`{part}`"), service, fields, own)?;
     match before.iter().zip(owned(service)).find(|(a, b)| a.1 != b.1) {
         Some((a, _)) => Err(format!("the patch of `{part}` can't change {}, because Rondine relies on it", a.0)),
         None => Ok(()),
@@ -431,6 +559,13 @@ fn service(i: &Inputs<'_>, base: &str, name: &str, env: &BTreeMap<String, String
             { "name": SECRETS, "secret": { "secretName": SECRETS, "optional": true } },
         ],
     });
+    if work && !i.m.jobs.is_empty() {
+        // what Kubernetes would mount by itself, which Knative has no field for
+        let sources = json!([{ "serviceAccountToken": { "path": "token", "expirationSeconds": 3600 } }, { "configMap": { "name": "kube-root-ca.crt", "items": [{ "key": "ca.crt", "path": "ca.crt" }] } }]);
+        let mut add = |v: &str, x: Value| if let Some(a) = pod.pointer_mut(v).and_then(Value::as_array_mut) { a.push(x) };
+        add("/volumes", json!({ "name": TOKEN, "projected": { "sources": sources } }));
+        add("/containers/0/volumeMounts", json!({ "name": TOKEN, "mountPath": ACCOUNT, "readOnly": true }));
+    }
     if let Some(cores) = o.cpu_limit {
         pod["containers"][0]["resources"]["limits"]["cpu"] = json!(cpu(cores));
     }
@@ -476,11 +611,16 @@ mod tests {
     }
 
     fn make(t: &TargetSpec, own: &BTreeMap<String, String>, more: &[(&str, &str)]) -> Objects {
+        make_with(t, &manifest(), own, more).unwrap()
+    }
+
+    fn make_with(t: &TargetSpec, m: &ManifestSpec, own: &BTreeMap<String, String>, more: &[(&str, &str)]) -> Result<Objects> {
         let texts = |l: &[(&str, &str)]| l.iter().map(|(k, v)| ((*k).to_owned(), (*v).to_owned())).collect::<BTreeMap<_, _>>();
         let mut shared = texts(&[("domain", "apps.example.com"), ("spread", "zones")]);
         shared.extend(texts(more));
         let files = texts(&[("endpoint", "http://files"), ("region", "r"), ("access-key", "admin"), ("secret-key", "admin-secret"), ("jwt-write", "x")]);
-        wanted(&Inputs { t, m: &manifest(), shared: &shared, live_buckets: texts(&[("old", "shop-old")]), locked: true, own, ca: "CA", dispatcher: "ask", files: Some(&files), image: "x/app@sha256:1", pull: None, url: None }).unwrap()
+        let (job_images, calls) = (texts(&[("small", "x/app@sha256:1"), ("large", "x/app@sha256:1")]), if m.calls.is_empty() { BTreeMap::new() } else { texts(&[("bills-prod-ik", "a key")]) });
+        wanted(&Inputs { t, m, job_images: &job_images, calls: &calls, shared: &shared, live_buckets: texts(&[("old", "shop-old")]), locked: true, own, ca: "CA", dispatcher: "ask", files: Some(&files), image: "x/app@sha256:1", pull: None, url: None })
     }
 
     #[test]
@@ -548,5 +688,43 @@ mod tests {
         assert!(buckets["old"] == "shop-old" && buckets["photos"].starts_with("shop-prod-ik-photos-"));
         t.lock_data = Some(false);
         assert!(notes(&t)[LOCK].is_null());
+    }
+
+    #[test]
+    fn calls_and_jobs() {
+        let mut t = target("shop");
+        let m = ManifestSpec::from_json(&json!({ "app": "shop", "calls": ["bills", "mail", "far"], "jobs": [{ "name": "a", "size": "large" }, { "name": "b", "size": "small" }, { "name": "c", "size": "small" }] })).unwrap();
+        t.callees.insert("mail".into(), rondine::calls::Callee { env: Some("all".into()), ..Default::default() });
+        t.callees.insert("far".into(), rondine::calls::Callee { url: Some("https://far.example.com".into()), ..Default::default() });
+        t.options.patches = vec![(JOBS.into(), json!({ "spec": { "template": { "spec": { "priorityClassName": "low", "containers": [{ "env": [{ "name": "A", "value": "1" }] }] } } } }))];
+        t.options.pods.node_selector.insert("disk".into(), "fast".into());
+        let o = make_with(&t, &m, &BTreeMap::new(), &[]).unwrap();
+        let [work, web] = &o.services[..] else { panic!("two services") };
+        let pod = |s: &Value| s["spec"]["template"]["spec"].clone();
+        let var = |s: &Value, k: &str| pod(s)["containers"][0]["env"].as_array().unwrap().iter().find(|e| e["name"] == k).map(|e| e["value"].as_str().unwrap().to_owned());
+        let calls: BTreeMap<String, String> = serde_json::from_str(&var(web, rondine::calls::CALLS_VAR).unwrap()).unwrap();
+        assert_eq!(calls, [("bills", "k8s:bills-prod-ik"), ("far", "https://far.example.com"), ("mail", "k8s:mail-all-ik")].map(|(k, v)| (k.to_owned(), v.to_owned())).into());
+        assert_eq!(STANDARD.decode(o.settings[0]["data"][own::CALLS].as_str().unwrap()).unwrap(), br#"{"bills-prod-ik":"a key"}"#);
+
+        // only `work` may start jobs
+        let token = |s: &Value| pod(s)["volumes"].to_string().contains("serviceAccountToken");
+        assert!(token(work) && !token(web));
+        assert!(o.settings.iter().any(|s| s["kind"] == "RoleBinding"));
+        let of_ns = |o: &Objects| o.namespace["metadata"]["labels"]["pod-security.kubernetes.io/enforce"].clone();
+        assert_eq!(of_ns(&o), "baseline");
+        let jobs = jobs_of(work);
+        assert_eq!(jobs.keys().collect::<Vec<_>>(), ["large", "small"]);
+        let job = &jobs["large"]["spec"]["template"]["spec"];
+        assert_eq!((&job["containers"][0]["resources"]["requests"], &job["nodeSelector"], &job["priorityClassName"]), (&json!({ "cpu": "4000m", "memory": "8192Mi" }), &json!({ "disk": "fast" }), &json!("low")));
+        assert!(job["automountServiceAccountToken"] == false && job["volumes"].is_null());
+
+        for p in [json!({ "spec": { "backoffLimit": 3 } }), json!({ "spec": { "template": { "spec": { "automountServiceAccountToken": true } } } })] {
+            t.options.patches = vec![(JOBS.into(), p)];
+            assert!(make_with(&t, &m, &BTreeMap::new(), &[]).err().unwrap().contains("because Rondine relies on it"));
+        }
+        assert!(make_with(&t, &manifest(), &BTreeMap::new(), &[]).err().unwrap().contains("has no jobs"));
+        t.options.patches.clear();
+        let o = make_with(&t, &manifest(), &BTreeMap::new(), &[]).unwrap();
+        assert!(of_ns(&o).is_null() && o.settings.iter().all(|s| s["kind"] != "Role") && jobs_of(&o.services[0]).is_empty());
     }
 }

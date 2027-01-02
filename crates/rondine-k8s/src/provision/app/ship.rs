@@ -19,6 +19,13 @@ pub(super) fn reference(t: &TargetSpec, digest: &str) -> Result<String> {
     place(t.registry.as_deref(), &t.context, &Names::new(t).base, digest).ok_or_else(|| format!("target `{}` needs a registry that the cluster can pull images from: `.registry(\"ghcr.io/acme\")`", t.target))
 }
 
+/// The same for the image of jobs with this base.
+pub(super) fn reference_on(t: &TargetSpec, base: &str, digest: &str) -> Result<String> {
+    let registry = t.registry.as_deref().ok_or_else(|| format!("jobs of `{}` have the base image {base}, which only a registry can put below the program. Add `.registry(..)` to the target `{}`", t.app, t.target))?;
+    // under a name of its own, because people look there for the app
+    Ok(format!("{}/{}-{}@{digest}", registry.trim_end_matches('/'), Names::new(t).base, rondine::jobs::base_key(base)))
+}
+
 /// The same for any image. `None`: without a registry, it can only go to a cluster made with kind.
 pub(in crate::provision) fn place(registry: Option<&str>, context: &str, name: &str, digest: &str) -> Option<String> {
     match registry {
@@ -44,9 +51,8 @@ pub(super) async fn note(c: &Clients) -> Result<Option<Step>> {
     Ok(other.map(|a| step("image", "processor", "", Change::Attention(format!("the program is built for amd64, and a node has {a}; there it only runs if the node can emulate it")))))
 }
 
-pub(super) async fn ship(t: &TargetSpec, image: &ContainerImage, log: Log<'_>) -> Result<()> {
-    let to = reference(t, &image.digest)?;
-    deliver(t.registry.as_deref(), &t.context, &to, image).await?;
+pub(super) async fn ship(t: &TargetSpec, to: &str, image: &ContainerImage, log: Log<'_>) -> Result<()> {
+    deliver(t.registry.as_deref(), &t.context, to, image).await?;
     log(format!("image {to}"));
     Ok(())
 }
