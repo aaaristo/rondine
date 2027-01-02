@@ -10,14 +10,15 @@ started: a cold start. All requests after it are answered at once, until the app
 
 The extra time of a cold start, compared with the usual time of the same request:
 
-| | Small app, median | Small app, 95% | Typical app, median | Typical app, 95% | Cold starts |
-|---|---|---|---|---|---|
-| Cloudflare | **0.01 s** | 0.78 s | **0.20 s** | 0.46 s | 19 and 28 |
-| Google Cloud | **0.33 s** | 0.40 s | **0.48 s** | 1.00 s | 24 and 24 |
-| AWS | **0.33 s** | 0.53 s | **0.64 s** | 0.85 s | 24 and 24 |
-| Azure | **1.25 s** | 1.62 s | **1.67 s** | 2.24 s | 24 and 24 |
+| | Small app, median | Small app, 95% | Typical app, median | Typical app, 95% |
+|---|---|---|---|---|
+| Cloudflare | **0.01 s** | 0.78 s | **0.20 s** | 0.46 s |
+| Google Cloud | **0.33 s** | 0.40 s | **0.48 s** | 1.00 s |
+| AWS | **0.33 s** | 0.53 s | **0.64 s** | 0.85 s |
+| Azure | **1.25 s** | 1.62 s | **1.67 s** | 2.24 s |
 
-"95%" means that 95% of the cold starts were at least this fast.
+"95%" means that 95% of the cold starts were at least this fast. Each number comes from 24 cold starts; on Cloudflare
+from 19 of the small app and 28 of the typical one.
 
 - The **small app** has one endpoint that returns a number.
 - The **typical app** checks who is signed in, then reads and writes one document. Its first request also gets the keys
