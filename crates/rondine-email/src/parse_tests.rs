@@ -154,7 +154,7 @@ fn broken_emails_still_arrive() {
     assert_eq!(m.attachments()[1].bytes().unwrap(), "cut of");
     for raw in ["", "\r\n", "\n\n\n", "x", ":", "\0\0", "From:", "Content-Type: multipart/mixed; boundary=\"\"\n\n--\n--", "Content-Type: multipart/mixed\n\n--", "Date: 99999999999999\nFrom: <<>>,\n\n"] {
         let m = read(raw);
-        let _ = (m.date(), m.subject(), m.message_id(), m.is_automatic(), m.attachments().iter().map(|f| f.bytes().is_ok()).count());
+        let _ = (m.date(), m.subject(), m.message_id(), m.is_automatic(), m.attachments().iter().filter(|f| f.bytes().is_ok()).count());
     }
 }
 

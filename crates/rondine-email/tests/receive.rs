@@ -132,3 +132,49 @@ async fn a_file_can_be_sent_to_the_local_server() {
     assert!(put("", "x".into()).await.starts_with("HTTP/1.1 400"));
     assert!(put("?to=eve@in.acme.com", "x".into()).await.starts_with("HTTP/1.1 404"));
 }
+
+/// The two questions of the generated Worker that receives for Azure and Google Cloud.
+#[tokio::test]
+async fn the_worker_of_another_cloud_gives_emails_to_the_app() {
+    use rondine::http::{Method, RawRequest};
+    use rondine::mailbox::{BUCKET, HEADER, ROUTE, SECRET};
+    let rt = LocalRuntime::builder(app()).var("MAILBOX_SUPPORT", "support@in.acme.com").secret(SECRET, "right").build().unwrap();
+    let ask = async |secret: Option<&'static str>, question: serde_json::Value| {
+        let mut req = RawRequest::new(Method::POST, ROUTE);
+        if let Some(s) = secret {
+            req.headers.insert(HEADER, s.parse().unwrap());
+        }
+        req.body = question.to_string().into();
+        let res = rt.app().handle_email_http(rt.ctx(), &req).await;
+        let body = res.body.collect().await.unwrap();
+        (res.status.as_u16(), serde_json::from_slice::<serde_json::Value>(&body).unwrap())
+    };
+    let store = |to: &str| serde_json::json!({ "store": { "to": to } });
+    for wrong in [None, Some("wrong"), Some("")] {
+        assert_eq!(ask(wrong, store("support@in.acme.com")).await.0, 403);
+    }
+    assert_eq!(ask(Some("right"), store("other@in.acme.com")).await, (200, serde_json::json!({ "refuse": true })));
+    assert_eq!(ask(Some("right"), serde_json::json!({ "x": 1 })).await.0, 400);
+
+    let (status, place) = ask(Some("right"), store("support+7@in.acme.com")).await;
+    assert_eq!((status, place["upload"]["method"].as_str()), (200, Some("PUT")));
+    let key = place["key"].as_str().unwrap();
+    assert!(place["upload"]["url"].as_str().unwrap().contains(key));
+    let stored = |key: &str, to: &str| serde_json::json!({ "stored": { "key": key, "to": to, "returns_to": "ada@example.com" } });
+    assert_eq!(ask(Some("right"), stored(key, "support+7@in.acme.com")).await.0, 503, "it isn't there yet");
+    // the Worker uploads it
+    let raw = "Authentication-Results: mx.cloudflare.net; dmarc=pass header.from=example.com\r\nFrom: ada@example.com\r\nSubject: hi\r\n\r\nyes";
+    rt.ctx().platform().blobs().put(BUCKET, key, raw.into(), None).await.unwrap();
+    for key in ["../x", "a.eml", "orders/01JGAAAAAAAAAAAAAAAAAAAAAA.eml"] {
+        assert_eq!(ask(Some("right"), stored(key, "support+7@in.acme.com")).await.0, 400, "{key}");
+    }
+    assert_eq!(ask(Some("right"), stored(key, "support+7@in.acme.com")).await, (200, serde_json::json!({})));
+    rt.drain().await.unwrap();
+    assert_eq!(file(&rt, "7/mail").await.unwrap(), "Passed ada@example.com hi yes");
+
+    // without the secret nobody gets in
+    let open = LocalRuntime::in_memory(app()).unwrap();
+    let mut req = RawRequest::new(Method::POST, ROUTE);
+    req.headers.insert(HEADER, "".parse().unwrap());
+    assert_eq!(open.app().handle_email_http(open.ctx(), &req).await.status, 403);
+}

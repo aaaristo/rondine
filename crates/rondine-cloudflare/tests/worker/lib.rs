@@ -44,7 +44,25 @@ use worker::{Env, Request, Response};
 #[path = "../../../rondine-sandbox/tests/programs/mod.rs"]
 mod programs;
 
-rondine_cloudflare::entry!(rondine_conformance::app, fetch_hook = test_routes);
+rondine_cloudflare::entry!(app, fetch_hook = test_routes);
+
+/// The conformance app, and a mailbox.
+fn app() -> App {
+    use rondine_email::{EmailHandler, Mailbox, OnEmail};
+    // what arrived is at `received/<tag>` afterwards
+    let handler = EmailHandler::new("inbox", Mailbox::new("support"), |ctx, mail| {
+        Box::pin(async move {
+            let files: Vec<(String, usize)> = mail.attachments().iter().map(|f| Ok((f.name().to_owned(), f.bytes()?.len()))).collect::<Result<_>>()?;
+            let found = serde_json::json!({
+                "to": mail.to(), "from": mail.from().map(|a| a.email()), "subject": mail.subject(), "text": mail.text(), "files": files,
+                "sender": format!("{:?}", mail.sender_checked()), "automatic": mail.is_automatic(), "bytes": mail.raw().len(), "id": mail.id(),
+            });
+            let key = format!("received/{}", mail.tag().unwrap_or("none"));
+            ctx.platform().blobs().put("rn-files", &key, serde_json::to_vec(&found)?.into(), None).await.map(|_| ())
+        })
+    });
+    rondine_conformance::app().on_email(handler)
+}
 
 /// How long `drain` waits for deliveries before failing.
 const DRAIN_TIMEOUT_MS: i64 = 60_000;

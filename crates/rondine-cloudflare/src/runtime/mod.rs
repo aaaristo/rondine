@@ -249,6 +249,43 @@ impl Runtime {
         }
     }
 
+    /// The `email` event: an email for one recipient. An error makes Cloudflare ask the sending server to try again.
+    pub async fn email(&self, message: worker::ForwardableEmailMessage, env: Env) -> worker::Result<()> {
+        use rondine::mailbox::{new_key, Arrived, Checks, BUCKET, CLOUDFLARE, MAX_BYTES};
+        // never an address in the log, nor in what the sender gets
+        let later = |e: Error| {
+            worker::console_error!("rondine: an email could not be taken: {e}");
+            worker::Error::RustError("the app can't take emails at the moment".to_owned())
+        };
+        if rollback::key(&env).is_some() {
+            return Err(later(Error::unavailable("the app is paused for a rollback")));
+        }
+        let platform = self.platform(env).map_err(later)?;
+        let bucket = platform.bindings().buckets.get(BUCKET).cloned();
+        let Some(bucket) = bucket.filter(|_| !self.app.mailboxes().is_empty()) else {
+            message.set_reject("no such mailbox");
+            return Ok(());
+        };
+        let bucket = platform.env().bucket(&bucket)?;
+        let ctx = Ctx::new(Arc::new(platform));
+        let to = message.to();
+        if !self.app.has_mailbox(&ctx, &to) {
+            message.set_reject("no such mailbox");
+            return Ok(());
+        }
+        let size = message.raw_size() as u64;
+        if size > MAX_BYTES as u64 {
+            message.set_reject("the email is too large");
+            return Ok(());
+        }
+        let key = new_key(&ctx);
+        // R2 has to know the length of a stream; the email never is in the Worker's memory
+        let body = worker::FixedLengthStream::wrap(message.raw_byte_stream(), size);
+        bucket.put(&key, body).execute().await.map_err(|e| later(worker_err("R2 put")(e)))?;
+        let arrived = Arrived { key, to, returns_to: Some(message.from()), checks: Checks::default(), results_by: Some(CLOUDFLARE.to_owned()) };
+        self.app.email_stored(&ctx, &arrived).await.map_err(later)
+    }
+
     /// The `scheduled` event: runs every schedule of this target whose cron the trigger matches.
     pub async fn scheduled(&self, event: ScheduledEvent, env: Env) {
         if rollback::key(&env).is_some() {

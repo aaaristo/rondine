@@ -65,6 +65,7 @@ mod function;
 mod jobs;
 mod leftovers;
 mod logs;
+pub mod mail;
 mod metrics;
 mod queues;
 mod rollback;
@@ -73,6 +74,8 @@ mod secrets;
 mod spec;
 mod tables;
 mod target;
+#[cfg(test)]
+mod testing;
 mod uploads;
 
 pub use api::{Api, Part};

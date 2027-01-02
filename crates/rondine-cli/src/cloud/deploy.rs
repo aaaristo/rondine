@@ -230,18 +230,19 @@ async fn called(sol: &Solution, app: &AppCtx<'_>, t: &Value) -> Result<BTreeMap<
 /// Plans one app on one target, and prints it.
 async fn plan_one<'a>(sol: &Solution, r: &Rolling<'a>, t: &'a Value, data: Option<&str>, planned: &BTreeSet<usize>) -> Result<Planned<'a>, String> {
     let (app, env) = (&r.app.m.name, &r.app.env);
-    let manifests = Manifests::from_json(&front::with_secret(r.manifest.clone(), t))?;
+    let manifests = Manifests::from_json(&front::with_secrets(r.manifest.clone(), env, t))?;
     let mut ctx = target_ctx(app, env, t, r.built.assets.clone()).await?;
     if r.app.several {
         ctx.set_callees(called(sol, r.app, t).await?);
     }
     ctx.use_data(&manifests, data).await?;
-    let mut domain = Domain::read(&mut ctx, env, t).await?;
+    let mut domain = Domain::read(&mut ctx, &r.manifest, env, t).await?;
     let mut plan = ctx.plan(&manifests, &r.built).await?;
     let steps = ctx.extensions(&r.app.m.p, app, env, t, &manifests, Phase::Plan).await?;
     let extend = add_extension_steps(&mut plan, &steps);
     let missing = missing_keys(&mut plan, &r.keys);
     missing_secrets(&mut plan, &[rondine::front::SECRET.to_owned()], "proves that a request came through the front");
+    missing_secrets(&mut plan, &[rondine::mailbox::SECRET.to_owned()], "proves that an email came through Cloudflare");
     domain.plan(&ctx, &mut plan).await?;
     let one_more = rondine::encrypted::key_name(r.keys.len() as u32 + 1);
     if !r.keys.is_empty() && ctx.secret_is_set(&one_more).await? {
@@ -307,7 +308,7 @@ impl rollout::Cloud for Real<'_> {
         println!("\napplying {}{}:", if several { format!("{name} on ") } else { String::new() }, ctx.target());
         if again {
             println!("  now with its calls to apps that were just deployed");
-            *domain = Domain::read(ctx, env, t).await?;
+            *domain = Domain::read(ctx, &r.manifest, env, t).await?;
             return front::apply(ctx, manifests, &r.built, domain, true, &env.name).await;
         }
         // before the new version, if there is a place for them already
@@ -321,7 +322,7 @@ impl rollout::Cloud for Real<'_> {
             if let Some(calls) = first["calls"].as_array_mut() {
                 calls.retain(|c| !left_out.iter().any(|l| c == l));
             }
-            let first = Manifests::from_json(&front::with_secret(first, t))?;
+            let first = Manifests::from_json(&front::with_secrets(first, env, t))?;
             front::apply(ctx, &first, &r.built, domain, true, &env.name).await?;
         } else if *changes || domain.has_work() {
             front::apply(ctx, manifests, &r.built, domain, *changes, &env.name).await?;
@@ -342,7 +343,7 @@ pub(super) fn down(rt: &tokio::runtime::Runtime, sol: &Solution, all: &[AppCtx<'
     let calls = sol.calls(&env.name);
     let apps: Vec<&AppCtx<'_>> = order(&calls).into_iter().flatten().rev().filter_map(|i| all.iter().find(|a| a.index == i)).collect();
     rt.block_on(async {
-        let manifests = |a: &AppCtx<'_>, t: &Value| Manifests::from_json(&front::with_secret(a.manifest.clone(), t));
+        let manifests = |a: &AppCtx<'_>, t: &Value| Manifests::from_json(&front::with_secrets(a.manifest.clone(), &a.env, t));
         let what = if delete_data {
             "its triggers, its extensions AND ALL DATA (tables, buckets, queues, secrets)"
         } else {

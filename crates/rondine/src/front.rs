@@ -15,13 +15,15 @@ pub const SECRET: &str = "RONDINE_FRONT_SECRET";
 pub const REQUIRED_VAR: &str = "RONDINE_FRONT";
 /// The domain that `rondine up` set up, as [`Setup::to_text`]. The next `up` compares it with the code.
 pub const DOMAIN_VAR: &str = "RONDINE_DOMAIN";
+/// The Cloudflare account with the generated Worker that receives the app's emails (see [`crate::mailbox`]).
+pub const MAIL_VAR: &str = "RONDINE_MAIL";
 
 /// Answers 204 if the request has the right header, else 404. `rondine up` asks for it at the domain, so it only
 /// requires the header once all of the way works.
 pub const PROBE: &str = "/_rondine/front";
 
 /// Compares without telling by the time it takes how much was right.
-fn same(a: &[u8], b: &[u8]) -> bool {
+pub(crate) fn same(a: &[u8], b: &[u8]) -> bool {
     a.len() == b.len() && std::hint::black_box(a.iter().zip(b).fold(0u8, |d, (x, y)| d | (x ^ y))) == 0
 }
 
@@ -85,18 +87,20 @@ impl Setup {
     }
 }
 
-/// What a deployed app says about its domain.
+/// What a deployed app says about its domain, and about what else is in front of it.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Deployed {
     pub setup: Option<Setup>,
     /// Whether the app already requires the secret header.
     pub required: bool,
+    /// The Cloudflare account with the Worker for its emails.
+    pub mail: Option<String>,
 }
 
 impl Deployed {
     /// From the variables of the deployed app.
     pub fn from_vars(var: impl Fn(&str) -> Option<String>) -> Self {
-        Deployed { setup: var(DOMAIN_VAR).as_deref().and_then(Setup::parse), required: var(REQUIRED_VAR).as_deref() == Some("1") }
+        Deployed { setup: var(DOMAIN_VAR).as_deref().and_then(Setup::parse), required: var(REQUIRED_VAR).as_deref() == Some("1"), mail: var(MAIL_VAR).filter(|a| !a.is_empty()) }
     }
 }
 
@@ -106,6 +110,7 @@ pub fn vars(d: &Deployed) -> Vec<(&'static str, String)> {
     if d.required {
         out.push((REQUIRED_VAR, "1".to_owned()));
     }
+    out.extend(d.mail.iter().map(|account| (MAIL_VAR, account.clone())));
     out
 }
 
@@ -229,7 +234,7 @@ mod tests {
     fn what_is_deployed_survives_the_variables() {
         for setup in [None, Some(Setup { domain: "a.example.com".into(), cloudflare: None }), Some(Setup { domain: "a.example.com".into(), cloudflare: Some("0123".into()) })] {
             for required in [false, true] {
-                let d = Deployed { setup: setup.clone(), required };
+                let d = Deployed { setup: setup.clone(), required, mail: required.then(|| "acc".to_owned()) };
                 let vars = vars(&d);
                 assert_eq!(Deployed::from_vars(|k| vars.iter().find(|(n, _)| *n == k).map(|(_, v)| v.clone())), d);
             }

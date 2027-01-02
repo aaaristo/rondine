@@ -4,13 +4,14 @@
 
 use super::api::{Api, Part};
 use super::jobs;
+use super::mail;
 use super::buckets::{delete_buckets, ensure_buckets, plan_buckets};
 use super::build::Bundle;
 use super::domain::{attach, detach, plan_domain, zone_for};
 use super::function::{account_subdomain, public_url, reported_config, schedules, script, upload, workers_dev_enabled};
 use super::queues::{delete_consumers, ensure_consumers, plan_consumers, queue_id, queues};
 use super::script::{
-    check_owner, config_bindings, config_hash, crons, delete_migration, had_jobs, marker, metadata, migrations_for, queue_names,
+    check_owner, config_bindings, config_hash, crons, delete_migration, had_jobs, marker, marker_with_mail, metadata, migrations_for, queue_names,
     workers_dev_url, Deployment, ScriptBinding, EMPTY_SCRIPT, PARKED_SCRIPT,
 };
 use super::secrets::{check_refs, ensure_signing_key, plan_secrets, random_hex, secrets};
@@ -240,8 +241,10 @@ pub async fn plan(c: &Clients, t: &TargetSpec, m: &ManifestSpec, artifact_hash: 
             steps.push(step("route", "workers.dev", &workers_dev_url(&script_name, sub), if enabled { Change::Keep } else { Change::Create }));
         }
     }
-    let old = state.as_ref().and_then(|s| s.deployment.as_deref()).and_then(Deployment::parse).and_then(|d| d.domain);
+    let old = state.as_ref().and_then(|s| s.deployment.as_deref()).and_then(Deployment::parse);
+    let (old, old_mail) = old.map(|d| (d.domain, d.mail)).unwrap_or_default();
     let records = plan_domain(c, &account, &script_name, t.domain.as_deref(), old.as_deref(), &mut steps).await?;
+    steps.extend(mail::plan_rules(c, Some(&account), &script_name, &m.receives(&t.vars), &old_mail).await?);
     Ok(Plan { account, steps, records })
 }
 
@@ -270,6 +273,10 @@ pub async fn apply(c: &Clients, t: &TargetSpec, m: &ManifestSpec, artifact: &Art
         Some(d) => Some(zone_for(c, Some(&account), d).await?),
         None => None,
     };
+    let receives = m.receives(&t.vars);
+    mail::check_rules(c, Some(&account), &script_name, &receives).await?;
+    let old_mail = before.as_ref().map(|d| d.mail.clone()).unwrap_or_default();
+    let old_mail = mail::stale(c, Some(&account), &script_name, &receives, &old_mail).await?;
     let tag = state.as_ref().and_then(|s| s.migration_tag.as_deref());
     let has_jobs = !m.jobs.is_empty();
     let migrations = migrations_for(tag, has_jobs, !m.pieces.is_empty())?;
@@ -300,7 +307,9 @@ pub async fn apply(c: &Clients, t: &TargetSpec, m: &ManifestSpec, artifact: &Art
     let url = public_url(t, &script_name, subdomain.as_deref());
     let mut bindings = config_bindings(t, m, db.as_deref(), url.clone())?;
     let config = config_hash(&bindings);
-    bindings.push(marker(t, &artifact.hash, &config, t.lock_data.unwrap_or(was_locked)));
+    // also the addresses from before, until their rules are gone: an error in between must not lose them
+    let all: Vec<String> = receives.iter().map(|(_, a)| a).chain(&old_mail).cloned().collect();
+    bindings.push(marker_with_mail(t, &artifact.hash, &config, t.lock_data.unwrap_or(was_locked), all));
     let mut meta = metadata(&artifact.main_module, &bindings, migrations);
     if t.domain.is_some() {
         meta["cache_options"] = json!({ "enabled": true });
@@ -337,6 +346,8 @@ pub async fn apply(c: &Clients, t: &TargetSpec, m: &ManifestSpec, artifact: &Art
     if let (Some(d), Some(z)) = (&t.domain, &zone) {
         attach(c, z, &script_name, d, log).await?;
     }
+    // last: the Worker has to know its mailboxes before their emails come
+    mail::ensure_rules(c, Some(&account), &script_name, &receives, &old_mail, log).await?;
     Ok(Outputs { url })
 }
 
@@ -421,6 +432,7 @@ pub async fn down(c: &Clients, t: &TargetSpec, m: &ManifestSpec, delete_data: bo
         if let Some(d) = &deployed.domain {
             detach(c, &account, &script_name, d, log).await?;
         }
+        mail::remove_rules(c, Some(&account), &script_name, &deployed.mail, log).await?;
         delete_consumers(c, &account, &script_name, &have_queues, &all_queues, log).await?;
         c.api.put(&format!("/accounts/{account}/workers/scripts/{script_name}/schedules"), &json!([])).await?;
         if had_jobs(s.migration_tag.as_deref()) {

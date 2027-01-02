@@ -283,6 +283,9 @@ impl Handler {
                 }
             };
         }
+        if req.path == rondine::mailbox::ROUTE {
+            return self.app.handle_email_http(&self.ctx, &req).await;
+        }
         if let Some(res) = rondine::front::refuse(&self.ctx, &mut req).await {
             return res;
         }

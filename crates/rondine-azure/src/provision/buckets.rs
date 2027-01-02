@@ -116,6 +116,32 @@ pub(super) fn plan(m: &ManifestSpec, n: &Names, have_blobs: &BTreeSet<String>, s
     }
 }
 
+/// The account's rules about old files with one that deletes received emails, or `None` if it is there. A PUT replaces
+/// all of them, so those of others are sent back.
+fn with_expiry(have: &Value, container: &str) -> Option<Value> {
+    const RULE: &str = "rondine-emails";
+    let ours = json!({
+        "name": RULE,
+        "enabled": true,
+        "type": "Lifecycle",
+        "definition": {
+            "actions": { "baseBlob": { "delete": { "daysAfterModificationGreaterThan": rondine::mailbox::KEEP_DAYS } } },
+            "filters": { "blobTypes": ["blockBlob"], "prefixMatch": [format!("{container}/")] },
+        },
+    });
+    let mut rules = have["properties"]["policy"]["rules"].as_array().cloned().unwrap_or_default();
+    let same = |r: &Value| {
+        let days = |r: &Value| r["definition"]["actions"]["baseBlob"]["delete"]["daysAfterModificationGreaterThan"].as_f64();
+        r["name"] == RULE && r["enabled"] != false && days(r) == days(&ours) && r["definition"]["filters"]["prefixMatch"] == ours["definition"]["filters"]["prefixMatch"]
+    };
+    if rules.iter().any(same) {
+        return None;
+    }
+    rules.retain(|r| r["name"] != RULE);
+    rules.push(ours);
+    Some(json!({ "properties": { "policy": { "rules": rules } } }))
+}
+
 pub(super) async fn apply(c: &Clients, t: &TargetSpec, m: &ManifestSpec, ids: &Ids, n: &Names, log: &(dyn Fn(String) + Sync)) -> Result<()> {
     // blobs and queues
     let sa = ids.storage(n);
@@ -131,6 +157,13 @@ pub(super) async fn apply(c: &Clients, t: &TargetSpec, m: &ManifestSpec, ids: &I
     for (_, container) in desired_containers(m, n) {
         c.arm.put(&format!("{sa}/blobServices/default/containers/{container}"), API_STORAGE, &json!({ "properties": { "publicAccess": "None" } })).await?;
         log(format!("blob container {container}"));
+    }
+    if m.buckets.iter().any(|b| b.name == rondine::mailbox::BUCKET) {
+        let path = format!("{sa}/managementPolicies/default");
+        let have = c.arm.get(&path, API_STORAGE).await?.unwrap_or(Value::Null);
+        if let Some(rules) = with_expiry(&have, &n.blob_container(rondine::mailbox::BUCKET)) {
+            c.arm.put_plain(&path, API_STORAGE, &rules).await?;
+        }
     }
     Ok(())
 }
@@ -168,6 +201,19 @@ pub(super) async fn publish_assets(c: &Clients, t: &TargetSpec, ids: &Ids, n: &N
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stored_emails_expire() {
+        let theirs = json!({ "name": "theirs", "type": "Lifecycle" });
+        let new = with_expiry(&json!({ "properties": { "policy": { "rules": [theirs] } } }), "app-emails").unwrap();
+        let rules = new["properties"]["policy"]["rules"].as_array().unwrap();
+        assert_eq!((rules.len(), &rules[0], &rules[1]["definition"]["filters"]["prefixMatch"]), (2, &theirs, &json!(["app-emails/"])));
+        // Azure answers with a float
+        let mut again = new.clone();
+        again["properties"]["policy"]["rules"][1]["definition"]["actions"]["baseBlob"]["delete"]["daysAfterModificationGreaterThan"] = json!(14.0);
+        assert_eq!(with_expiry(&again, "app-emails"), None);
+        assert!(with_expiry(&Value::Null, "app-emails").is_some());
+    }
 
     #[test]
     fn browser_access_keeps_the_other_blob_settings() {

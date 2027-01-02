@@ -256,7 +256,7 @@ fn ses_records() -> Vec<(&'static str, u8, Vec<u8>)> {
 /// What `preview` prints for Cloudflare, without the lines about what nobody can see.
 async fn by_cloudflare(domain: &str, dns: &Dns) -> String {
     let all = BTreeMap::from([(domain.to_owned(), Sending { cloudflare: true, ..Default::default() })]);
-    let lines = report(&all, dns).await;
+    let lines = report(&all, &BTreeMap::new(), dns).await;
     let unseen = lines.iter().position(|l| l.contains("can't see whether")).unwrap();
     assert!(lines.len() == unseen + 2 && lines[unseen + 1].contains("Workers Paid"), "{lines:?}");
     lines[..unseen].join("\n")
@@ -265,7 +265,7 @@ async fn by_cloudflare(domain: &str, dns: &Dns) -> String {
 async fn by_ses(domain: &str, ses: &FakeSes, dns: &Dns) -> String {
     let one = Ses { at: ("1".into(), "eu-west-1".into()), clients: &ses.clients, addresses: BTreeSet::from([format!("orders@{domain}")]) };
     let all = BTreeMap::from([(domain.to_owned(), Sending { ses: vec![one], ..Default::default() })]);
-    report(&all, dns).await.join("\n")
+    report(&all, &BTreeMap::new(), dns).await.join("\n")
 }
 
 #[tokio::test]
@@ -550,7 +550,7 @@ async fn every_domain_and_provider_once() {
     assert_eq!(s.ses[0].addresses.len(), 2);
 
     let dns = FakeDns::new(&[]);
-    let lines = report(&found, &dns.client()).await;
+    let lines = report(&found, &BTreeMap::new(), &dns.client()).await;
     // the two accounts have the same keys here
     assert_eq!(lines.iter().filter(|l| l.contains("CNAME") && l.contains("aaa._domainkey")).count(), 1, "{lines:?}");
     assert!(lines.last().unwrap().contains("API token"), "{lines:?}");
@@ -560,7 +560,7 @@ async fn every_domain_and_provider_once() {
     // each of the two accounts: itself, the domain and two addresses
     assert_eq!(ses.asked.lock().unwrap().len(), 8);
     assert!(sendings(&[app(&json!({ "emails": [] })), app(&json!({}))]).is_empty());
-    assert!(report(&BTreeMap::new(), &dns.client()).await.is_empty());
+    assert!(report(&BTreeMap::new(), &BTreeMap::new(), &dns.client()).await.is_empty());
 }
 
 #[tokio::test]
@@ -585,7 +585,7 @@ async fn two_domains_share_what_amazon_ses_said() {
         let one = Ses { at: ("1".into(), "eu-west-1".into()), clients: &ses.clients, addresses: BTreeSet::from([format!("orders@{domain}")]) };
         (domain.to_owned(), Sending { ses: vec![one], ..Default::default() })
     };
-    let got = report(&BTreeMap::from([of("a.acme.com"), of("b.acme.com")]), &dns.client()).await.join("\n");
+    let got = report(&BTreeMap::from([of("a.acme.com"), of("b.acme.com")]), &BTreeMap::new(), &dns.client()).await.join("\n");
     assert!(got.matches("request production access").count() == 1 && !got.contains("emails from"), "{got}");
     let asked = ses.asked.lock().unwrap();
     for path in ["account", "identities/acme.com"] {
@@ -620,4 +620,39 @@ async fn says_if_an_address_may_not_be_signed() {
     assert!(got.contains("? could not check whether emails from the sender's address at acme.com are signed") && !got.contains("orders@"), "{got}");
     address["DkimAttributes"]["SigningEnabled"] = json!(true);
     assert_eq!(by_ses("acme.com", &ses(&address), &dns.client()).await, "");
+}
+
+/// What `preview` prints about a domain with a mailbox.
+async fn to_ses(domain: &str, region: &str, ses: &FakeSes, dns: &Dns) -> String {
+    let all = BTreeMap::from([(domain.to_owned(), Receiving { ses: vec![(("1".into(), region.into()), &ses.clients)], cloudflare: false })]);
+    report(&BTreeMap::new(), &all, dns).await.join("\n")
+}
+
+async fn to_cloudflare(domain: &str, dns: &Dns) -> String {
+    let all = BTreeMap::from([(domain.to_owned(), Receiving { ses: vec![], cloudflare: true })]);
+    report(&BTreeMap::new(), &all, dns).await.join("\n")
+}
+
+#[tokio::test]
+async fn emails_reach_the_right_servers() {
+    let routes: Vec<_> = (1..4).map(|n| ("in.acme.com", MX, mx(n * 10, &format!("route{n}.mx.cloudflare.net")))).collect();
+    assert_eq!(to_cloudflare("in.acme.com", &FakeDns::new(&routes).client()).await, "");
+    let got = to_cloudflare("in.acme.com", &FakeDns::new(&[]).client()).await;
+    assert!(got.starts_with("\nemails to in.acme.com:") && got.contains("turn on Email Routing") && got.matches("add it").count() == 3, "{got}");
+    // where people get their emails today
+    let theirs = FakeDns::new(&[("acme.com", MX, mx(1, "smtp.google.com"))]);
+    let got = to_cloudflare("acme.com", &theirs.client()).await;
+    assert!(got.contains("better use a domain of its own for the app, such as `in.acme.com`") && got.contains("the name has MX 1 smtp.google.com") && !got.contains("turn on"), "{got}");
+    // not known is not missing
+    let got = to_cloudflare("in.acme.com", &FakeDns::new(&routes).mode(Mode::Silent).client()).await;
+    assert!(got.contains("? could not check the MX records of in.acme.com") && !got.contains("add it"), "{got}");
+
+    let ses = fake_ses(&[("identities/acme.com", 200, identity(true, "SUCCESS"))]);
+    let dns = FakeDns::new(&[("in.acme.com", MX, mx(10, "inbound-smtp.eu-west-1.amazonaws.com"))]);
+    assert_eq!(to_ses("in.acme.com", "eu-west-1", &ses, &dns.client()).await, "");
+    assert!(!ses.asked.lock().unwrap().iter().any(|a| a.contains("account")), "receiving works in the sandbox too");
+    let got = to_ses("in.acme.com", "eu-west-1", &fake_ses(&[("identities/acme.com", 200, identity(false, "PENDING"))]), &FakeDns::new(&[]).client()).await;
+    assert!(got.contains("`acme.com` is not verified yet") && got.contains("10 inbound-smtp.eu-west-1.amazonaws.com") && got.contains("add it"), "{got}");
+    let got = to_ses("in.acme.com", "eu-west-9", &fake_ses(&[]), &dns.client()).await;
+    assert!(got.contains("isn't known to receive emails in eu-west-9") && got.contains("as an identity"), "{got}");
 }

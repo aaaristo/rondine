@@ -218,6 +218,7 @@ mod tests {
             pieces: vec![],
             models: vec![],
             emails: vec![],
+            mailboxes: vec![],
         };
         let mut t = spec("prod");
         assert_eq!(desired_schedules(&m, &t).len(), 2);

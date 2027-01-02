@@ -20,6 +20,8 @@ const OPTIONAL: [&str; 3] = ["Account Analytics Read", "Workers Observability Re
 
 /// For the whole zones of the account: only targets with a domain need these.
 const ON_ZONES: [&str; 1] = ["Zone Read"];
+/// Also for the zones, and only in the token of [`Temporary::for_emails`].
+const EMAIL_RULES: &str = "Email Routing Rules Write";
 
 const LIFETIME: Duration = Duration::from_secs(3600);
 /// A new token replaces one that is older than this, so that none expires in use.
@@ -42,6 +44,10 @@ pub(crate) struct Temporary {
     tools: Tools,
     account: String,
     now: Mutex<Created>,
+    /// May also change email rules.
+    with_rules: bool,
+    /// The one that may, once something needed it. It goes with this one.
+    emails: Mutex<Option<Arc<Temporary>>>,
 }
 
 impl Temporary {
@@ -54,16 +60,32 @@ impl Temporary {
         if let Some(t) = all.get(account).and_then(Weak::upgrade) {
             return Ok(t);
         }
-        let now = Mutex::new(create(tools, account)?);
-        let t = Arc::new(Temporary { tools: tools.clone(), account: account.to_owned(), now });
+        let t = Arc::new(Self::new(tools, account, false)?);
         all.insert(account.to_owned(), Arc::downgrade(&t));
+        Ok(t)
+    }
+
+    fn new(tools: &Tools, account: &str, with_rules: bool) -> Result<Self> {
+        let now = Mutex::new(create(tools, account, with_rules)?);
+        Ok(Temporary { tools: tools.clone(), account: account.to_owned(), now, with_rules, emails: Mutex::default() })
+    }
+
+    /// Another token, which may also change the email rules of the account's domains: most apps have no mailboxes, and theirs
+    /// shouldn't be able to.
+    pub fn for_emails(&self) -> Result<Arc<Self>> {
+        let mut emails = lock(&self.emails);
+        if let Some(t) = &*emails {
+            return Ok(t.clone());
+        }
+        let t = Arc::new(Self::new(&self.tools, &self.account, true)?);
+        *emails = Some(t.clone());
         Ok(t)
     }
 
     pub fn token(&self) -> Result<String> {
         let mut now = lock(&self.now);
         if now.at.elapsed() > REPLACE_AFTER {
-            let old = std::mem::replace(&mut *now, create(&self.tools, &self.account)?);
+            let old = std::mem::replace(&mut *now, create(&self.tools, &self.account, self.with_rules)?);
             delete(&self.tools, &self.account, &old.id);
         }
         Ok(now.value.clone())
@@ -82,9 +104,9 @@ impl Drop for Temporary {
     }
 }
 
-fn create(tools: &Tools, account: &str) -> Result<Created> {
+fn create(tools: &Tools, account: &str, with_rules: bool) -> Result<Created> {
     let groups = cf_json(tools.users_cf(account).args(["accounts", "tokens", "permission-groups", "list"]))?;
-    let policies = policies(account, &groups)?;
+    let policies = policies(account, &groups, with_rules)?;
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
     let expires = expiry((now + LIFETIME).as_secs());
     let made = cf_json(tools.users_cf(account).args([
@@ -110,7 +132,7 @@ fn delete(tools: &Tools, account: &str, id: &str) {
 }
 
 /// Everything the token may do, on one account.
-fn policies(account: &str, groups: &Value) -> Result<Value> {
+fn policies(account: &str, groups: &Value, with_rules: bool) -> Result<Value> {
     let find_on = |name: &str, scope: &str| {
         groups.as_array()?.iter().find(|g| {
             let fits = g["scopes"].as_array().is_some_and(|s| s.iter().any(|s| s == scope));
@@ -126,7 +148,7 @@ fn policies(account: &str, groups: &Value) -> Result<Value> {
     let ids: Vec<Value> = REQUIRED.into_iter().chain(OPTIONAL).filter_map(find).map(|id| json!({ "id": id })).collect();
     let resource = format!("com.cloudflare.api.account.{account}");
     let mut policies = vec![json!({ "effect": "allow", "permission_groups": ids, "resources": { (resource.as_str()): "*" } })];
-    let zones: Vec<Value> = ON_ZONES.into_iter().filter_map(|n| find_on(n, "com.cloudflare.api.account.zone")).map(|id| json!({ "id": id })).collect();
+    let zones: Vec<Value> = ON_ZONES.into_iter().chain(with_rules.then_some(EMAIL_RULES)).filter_map(|n| find_on(n, "com.cloudflare.api.account.zone")).map(|id| json!({ "id": id })).collect();
     if !zones.is_empty() {
         policies.push(json!({ "effect": "allow", "permission_groups": zones, "resources": { (resource): { "com.cloudflare.api.account.zone.*": "*" } } }));
     }
@@ -182,7 +204,7 @@ mod tests {
         let mut all: Vec<Value> = REQUIRED.into_iter().map(|n| group(n, true)).collect();
         all.push(group("Billing Write", true));
         all.push(group("Account Analytics Read", false));
-        let p = policies("acc", &json!(all)).unwrap();
+        let p = policies("acc", &json!(all), false).unwrap();
         assert_eq!(p[0]["resources"], json!({ "com.cloudflare.api.account.acc": "*" }));
         assert_eq!(p[0]["permission_groups"].as_array().unwrap().len(), REQUIRED.len());
         assert!(!p.to_string().contains("Billing"));
@@ -191,11 +213,15 @@ mod tests {
         // zones need a policy of their own
         let zone = |name: &str| json!({ "id": format!("id of {name}"), "name": name, "scopes": ["com.cloudflare.api.account.zone"] });
         all.extend([zone("Zone Read"), zone("DNS Write")]);
-        let p = policies("acc", &json!(all)).unwrap();
+        let p = policies("acc", &json!(all), false).unwrap();
         assert_eq!(p[1], json!({ "effect": "allow", "permission_groups": [{ "id": "id of Zone Read" }], "resources": { "com.cloudflare.api.account.acc": { "com.cloudflare.api.account.zone.*": "*" } } }));
 
+        all.push(zone(EMAIL_RULES));
+        let zones = |with_rules| policies("acc", &json!(all), with_rules).unwrap()[1]["permission_groups"].as_array().unwrap().len();
+        assert_eq!((zones(false), zones(true)), (1, 2), "only for apps with mailboxes");
+
         all[2] = group("D1 Write", false);
-        assert!(policies("acc", &json!(all)).unwrap_err().message().contains("D1 Write"));
+        assert!(policies("acc", &json!(all), false).unwrap_err().message().contains("D1 Write"));
     }
 
     #[test]
@@ -242,8 +268,12 @@ mod tests {
         drop(a);
         let log = || std::fs::read_to_string(root.join("log")).unwrap();
         assert_eq!(log(), "acc permission-groups list\nacc create --name\n");
+        // one more for emails, however many rules there are, and it goes too
+        b.for_emails().unwrap();
+        b.for_emails().unwrap();
+        assert_eq!(log().matches("create").count(), 2);
         drop(b);
-        assert!(log().ends_with("acc delete t1\n"));
+        assert_eq!(log().matches("acc delete t1\n").count(), 2);
         std::fs::remove_dir_all(&root).unwrap();
     }
 }

@@ -57,6 +57,17 @@ fn lifecycle_for_uploads(bucket: &Value) -> Option<Value> {
     Some(json!({ "rule": rules }))
 }
 
+/// The bucket's lifecycle with a rule that deletes every file after some days, unless it has one.
+fn lifecycle_for_emails(bucket: &Value) -> Option<Value> {
+    let ours = json!({ "action": { "type": "Delete" }, "condition": { "age": rondine::mailbox::KEEP_DAYS } });
+    let mut rules = bucket["lifecycle"]["rule"].as_array().cloned().unwrap_or_default();
+    if rules.contains(&ours) {
+        return None;
+    }
+    rules.push(ours);
+    Some(json!({ "rule": rules }))
+}
+
 fn cors_of(bucket: &Value) -> Value {
     bucket.get("cors").cloned().unwrap_or_else(|| json!([]))
 }
@@ -94,13 +105,21 @@ pub(super) async fn apply_buckets(c: &Clients, x: &Target<'_>, m: &ManifestSpec,
         }
         ensure_bucket(&c.rest, &c.apis.storage, &x.project, &physical, &b.name, &t.region, &labels).await?;
         let url = format!("{}/storage/v1/b/{physical}", c.apis.storage);
-        let bucket = get_opt(c, &url, "get bucket").await?.unwrap_or(Value::Null);
-        if let Some(seconds) = longer_soft_delete(t, &bucket) {
+        let mut bucket = get_opt(c, &url, "get bucket").await?.unwrap_or(Value::Null);
+        let emails = b.name == rondine::mailbox::BUCKET;
+        if let Some(seconds) = longer_soft_delete(t, &bucket).filter(|_| !emails) {
             let body = json!({ "softDeletePolicy": { "retentionDurationSeconds": seconds.to_string() } });
             c.rest.json(Method::PATCH, &url, Some(&body)).await.map_err(api_err("keep deleted files"))?;
         }
+        let before = bucket["lifecycle"].clone();
         if let Some(lifecycle) = lifecycle_for_uploads(&bucket) {
-            c.rest.json(Method::PATCH, &url, Some(&json!({ "lifecycle": lifecycle }))).await.map_err(api_err("set bucket lifecycle"))?;
+            bucket["lifecycle"] = lifecycle;
+        }
+        if let Some(lifecycle) = emails.then(|| lifecycle_for_emails(&bucket)).flatten() {
+            bucket["lifecycle"] = lifecycle;
+        }
+        if bucket["lifecycle"] != before {
+            c.rest.json(Method::PATCH, &url, Some(&json!({ "lifecycle": bucket["lifecycle"] }))).await.map_err(api_err("set bucket lifecycle"))?;
         }
         let have = cors_of(&bucket);
         let want = wanted_cors(t);
@@ -168,5 +187,12 @@ mod tests {
         assert_eq!(first["rule"], json!([theirs, { "action": { "type": "AbortIncompleteMultipartUpload" }, "condition": { "age": 7 } }]));
         assert_eq!(lifecycle_for_uploads(&json!({ "lifecycle": first })), None);
         assert!(lifecycle_for_uploads(&json!({})).is_some());
+    }
+
+    #[test]
+    fn stored_emails_expire() {
+        let first = lifecycle_for_emails(&json!({ "lifecycle": lifecycle_for_uploads(&json!({})).unwrap() })).unwrap();
+        assert_eq!((first["rule"].as_array().unwrap().len(), &first["rule"][1]), (2, &json!({ "action": { "type": "Delete" }, "condition": { "age": 14 } })));
+        assert_eq!(lifecycle_for_emails(&json!({ "lifecycle": first })), None);
     }
 }

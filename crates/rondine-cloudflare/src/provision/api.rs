@@ -115,13 +115,7 @@ impl Api {
         let mut refused = None;
         if tools.cf().exists() {
             match Temporary::shared(tools, account) {
-                Ok(t) => {
-                    let mut api = Self::new(t.token()?);
-                    let source = t.clone();
-                    api = api.renewed_by(move || source.token());
-                    api.temporary = Some(t);
-                    return Ok(api);
-                }
+                Ok(t) => return Self::temporary(t),
                 Err(e) if tools.cf_signed_in(account) => refused = Some(e),
                 Err(_) => {} // not signed in
             }
@@ -142,6 +136,21 @@ impl Api {
         };
         let tools = tools.clone();
         Ok(Self::new(token).renewed_by(move || tools.wrangler_token()))
+    }
+
+    fn temporary(t: Arc<Temporary>) -> Result<Self> {
+        let source = t.clone();
+        let mut api = Self::new(t.token()?).renewed_by(move || source.token());
+        api.temporary = Some(t);
+        Ok(api)
+    }
+
+    /// For the rules that lead emails to a Worker, which need one more permission than the rest.
+    pub(super) fn for_emails(&self) -> Result<Self> {
+        match &self.temporary {
+            Some(t) => Self::temporary(t.for_emails()?),
+            None => Ok(self.clone()),
+        }
     }
 
     fn renewed_by(mut self, renew: impl Fn() -> Result<String> + Send + Sync + 'static) -> Self {

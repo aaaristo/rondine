@@ -1,7 +1,7 @@
 //! Looks up whether a domain is ready to send: its DNS records, and what Amazon SES says about it. Something that
 //! couldn't be looked up is never reported as missing or as fine.
 
-use super::emails::{Readers, Sending, Ses};
+use super::emails::{Readers, Receiving, Sending, Ses};
 use futures::future::{join, join3, join_all};
 use rondine::email::{to_do, Sender, ToDo};
 use rondine::front::{zones, Record, RecordState};
@@ -19,6 +19,7 @@ const SES_SPF: &str = "amazonses.com";
 const FIRST_DMARC: &str = "v=DMARC1; p=none;";
 
 const BOUNCES: &str = "takes returned emails";
+const ARRIVING: &str = "takes the emails to the app";
 const SPF: &str = "says who may send";
 const DKIM: &str = "proves who sent an email";
 const DMARC: &str = "what to do with forged emails";
@@ -381,6 +382,57 @@ async fn mail_from(name: &str, status: &str, region: &str, dns: &Dns) -> Finding
         f.steps.push(format!("in Amazon SES in {region}, set the MAIL FROM domain `{name}` again once its DNS records are right: SES no longer looks for them, and doesn't use it"));
     } else if matches!(status, "PENDING" | "TEMPORARY_FAILURE") && f.records.is_empty() && f.unknown.is_empty() {
         f.steps.push(format!("in Amazon SES in {region}, the MAIL FROM domain `{name}` isn't in use yet. Its DNS records are right; SES can take up to 72 hours to see them"));
+    }
+    f
+}
+
+// --------------------------------------------------------------- receiving
+
+/// Checks that the emails to a domain reach the service that gives them to the app.
+pub(super) async fn check_receiving(domain: &str, r: &Receiving<'_>, readers: &Readers<'_>, dns: &Dns) -> Findings {
+    let verified = join_all(r.ses.iter().filter_map(|(at, _)| Some(verified_for(domain, &at.1, readers.get(at)?))));
+    let (found, verified) = join(dns.records(domain, Kind::Mx), verified).await;
+    let mut f = Findings::default();
+    for more in verified {
+        f.add(more);
+    }
+    let mut want: Vec<(String, String)> = r.ses.iter().map(|((_, region), _)| format!("inbound-smtp.{region}.amazonaws.com")).map(|h| (format!("10 {h}"), h)).collect();
+    if r.cloudflare {
+        want.extend(CLOUDFLARE_MX.iter().map(|h| ((*h).to_owned(), (*h).to_owned())));
+    }
+    let have = match &found {
+        Ok(found) => servers(found),
+        Err(why) => {
+            f.unknown.push(Unknown { what: format!("the MX records of {domain}"), why: why.clone(), steps: Vec::new() });
+            return f;
+        }
+    };
+    let missing: Vec<_> = want.iter().filter(|(_, h)| !have.iter().any(|(_, x)| x == h)).collect();
+    let others: Vec<_> = have.iter().copied().filter(|(_, x)| !want.iter().any(|(_, h)| h == x)).collect();
+    if let Some((_, host)) = others.first() {
+        // senders choose one server, so a mixture loses emails; and the others may be where people get theirs
+        f.steps.push(format!(
+            "other servers receive the emails to {domain} today, such as {}. Records for all of {domain} would take every address from them: better use a domain of its own for the app, such as `in.{domain}`",
+            short(host)
+        ));
+    } else if !missing.is_empty() && r.cloudflare {
+        f.steps.push(format!("in Cloudflare, turn on Email Routing for {domain} (also for a subdomain, under its settings). It has to use Cloudflare's DNS. It then adds the records below itself"));
+    }
+    f.records.extend(missing.into_iter().map(|(value, _)| Record::new("MX", domain, Some(value.clone()), ARRIVING, other_mx(&others))));
+    f
+}
+
+/// SES only receives emails for a domain that somebody has verified, in a Region that has this.
+async fn verified_for(domain: &str, region: &str, ses: &Reader<'_>) -> Findings {
+    let mut f = Findings::default();
+    if !rondine_aws::provision::receives_in(region) {
+        f.steps.push(format!("Amazon SES isn't known to receive emails in {region}: choose another Region for the target that receives them"));
+    }
+    match closest(domain, ses).await {
+        Domain::Known(_, id) if id.verified => {}
+        Domain::Known(name, _) => f.steps.push(format!("in Amazon SES in {region}, the domain `{name}` is not verified yet, and until then no email arrives")),
+        Domain::Nothing => f.steps.push(format!("in Amazon SES in {region}, add the domain `{domain}` or its parent as an identity, and create the CNAME records that it shows: without that no email arrives")),
+        Domain::Unknown(name, why) => f.unknown.push(Unknown { what: format!("the domain {name} in Amazon SES in {region}"), why, steps: Vec::new() }),
     }
     f
 }

@@ -99,13 +99,14 @@ fn ask_aws_sign_in(target: &str, profile: &str) -> Result<AwsSignIn, String> {
     parse_aws_sign_in(&line).ok_or_else(|| "cancelled".to_owned())
 }
 
-/// The Cloudflare account that `t` needs a login for: its own, or the one of the Worker in front of it.
+/// The Cloudflare account that `t` needs a login for: its own, or the one of a Worker in front of it, also one that only receives
+/// emails (`mail`).
 /// The inner `None` is an account that the code doesn't name.
-fn cloudflare_account(t: &Value) -> Option<Option<&str>> {
+fn cloudflare_account(t: &Value, mail: bool) -> Option<Option<&str>> {
     if t["provider"] == "cloudflare" {
         Some(t["account"].as_str())
     } else {
-        (t["behind_cloudflare"] == true).then(|| t["cloudflare_account"].as_str())
+        (t["behind_cloudflare"] == true || mail).then(|| t["cloudflare_account"].as_str())
     }
 }
 
@@ -136,9 +137,10 @@ pub(super) async fn login_all(apps: &[AppCtx<'_>]) -> Result<(), String> {
     let mut done: Vec<(&str, Option<Option<&str>>)> = Vec::new();
     for a in apps {
         for t in &a.env.targets {
-            let place = (t["name"].as_str().unwrap_or_default(), cloudflare_account(t));
+            let account = cloudflare_account(t, !super::mail::through_cloudflare(&a.manifest, &a.env, t).is_empty());
+            let place = (t["name"].as_str().unwrap_or_default(), account);
             if !done.contains(&place) {
-                login(&a.m.name, &a.env, t).await?;
+                login(&a.m.name, &a.env, t, account).await?;
                 done.push(place);
             }
         }
@@ -148,11 +150,11 @@ pub(super) async fn login_all(apps: &[AppCtx<'_>]) -> Result<(), String> {
 
 /// Checks that the signed-in identity reaches the declared account (each provisioner's status
 /// performs that identity check), signing in with the provider's own tool when it does not.
-async fn login(app: &str, env: &Env<'_>, t: &Value) -> Result<(), String> {
+async fn login(app: &str, env: &Env<'_>, t: &Value, cloudflare: Option<Option<&str>>) -> Result<(), String> {
     let name = t["name"].as_str().unwrap_or("?").to_owned();
     let provider = Provider::of(t)?;
     let no_token = std::env::var("CLOUDFLARE_API_TOKEN").map_or(true, |t| t.is_empty());
-    if let Some(account) = cloudflare_account(t).filter(|_| no_token) {
+    if let Some(account) = cloudflare.filter(|_| no_token) {
         match account {
             Some(account) => cloudflare_login(&name, env, account)?,
             None if provider == Provider::Cloudflare => return Err(format!("{name}: declare the Cloudflare account id with `.account(..)`")),
@@ -228,10 +230,11 @@ mod tests {
 
     #[test]
     fn a_target_behind_cloudflare_needs_that_login_too() {
-        let t = |v: Value| cloudflare_account(&v).map(|a| a.map(str::to_owned));
+        let t = |v: Value| cloudflare_account(&v, v["mail"] == true).map(|a| a.map(str::to_owned));
         assert_eq!(t(serde_json::json!({ "provider": "cloudflare", "account": "a" })), Some(Some("a".into())));
         assert_eq!(t(serde_json::json!({ "provider": "gcp", "behind_cloudflare": true, "cloudflare_account": "b" })), Some(Some("b".into())));
         assert_eq!(t(serde_json::json!({ "provider": "azure", "behind_cloudflare": true })), Some(None), "the code doesn't say which");
+        assert_eq!(t(serde_json::json!({ "provider": "gcp", "mail": true, "cloudflare_account": "b" })), Some(Some("b".into())));
         assert_eq!(t(serde_json::json!({ "provider": "aws", "account": "1" })), None);
     }
 

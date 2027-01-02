@@ -3,12 +3,21 @@
 //! `rondine-email` is what apps use. On every target an email is stored in the app's bucket [`BUCKET`] first. Then
 //! a message about it, [`Arrived`], goes into the [`queue`] of its mailbox. So a handler gets the retries and the
 //! dead-letter queue that messages have, and no message has to carry a whole email.
+//!
+//! Azure and Google Cloud have no service that receives emails. There a small generated Worker at Cloudflare gets them, and
+//! gives them to the app in two requests to [`ROUTE`]: it asks where to store an email ([`Ask`]), uploads it straight to the
+//! bucket, and then says that it is there.
 
+use crate::blob::PresignMethod;
+use crate::ctx::Ctx;
 use crate::email::Address;
-use crate::error::{Error, Result};
+use crate::error::{Error, ErrorKind, Result};
+use crate::http::{ApiError, IntoResponse, Method, RawRequest, RawResponse, StatusCode};
+use crate::App;
 use bytes::Bytes;
 use serde::{Deserialize, Serialize};
 use std::fmt;
+use std::time::Duration;
 
 /// Where emails are until they are handled. The app's own code can't declare a bucket with this name.
 pub const BUCKET: &str = "app-emails";
@@ -19,6 +28,14 @@ pub const MAX_BYTES: usize = 25 * 1024 * 1024;
 /// How often an email is tried before its message moves to the dead-letter queue.
 pub const MAX_ATTEMPTS: u32 = 5;
 pub const MAX_MAILBOXES: usize = 50;
+/// Where the generated Worker talks to the app.
+pub const ROUTE: &str = "/_rondine/email";
+/// The header with which the Worker proves that it is the app's.
+pub const HEADER: &str = "x-rondine-mail";
+/// The secret with the header's value. `rondine up` creates it.
+pub const SECRET: &str = "RONDINE_MAIL_SECRET";
+/// What Cloudflare calls itself in `Authentication-Results`, in the first one of an email.
+pub const CLOUDFLARE: &str = "mx.cloudflare.net";
 const QUEUE_PREFIX: &str = "app-email-";
 
 /// The queue of a mailbox.
@@ -93,6 +110,12 @@ pub fn find<'a>(mailboxes: &'a [MailboxInfo], setting: impl Fn(&str) -> Option<S
     })
 }
 
+/// The mailboxes that have an address, with it.
+pub fn addresses(mailboxes: &[MailboxInfo], setting: impl Fn(&str) -> Option<String>) -> Vec<(String, String)> {
+    let at = |m: &MailboxInfo| Some((m.name.clone(), Setting::parse(&setting(&m.var)?).ok()?.address()?.email().to_owned()));
+    mailboxes.iter().filter_map(at).collect()
+}
+
 /// What a provider found out about the sender in the email's `From`, by DMARC.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -159,6 +182,80 @@ impl fmt::Debug for Arrived {
     }
 }
 
+/// What the generated Worker asks. Its `Debug` output would have an address, so there is none.
+#[derive(Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Ask {
+    /// Where to store an email to this address.
+    Store { to: String },
+    /// The email is stored.
+    Stored { key: String, to: String, returns_to: Option<String> },
+}
+
+/// The key of a new email.
+pub fn new_key(ctx: &Ctx) -> String {
+    format!("{}.eml", ctx.ulid())
+}
+
+impl App {
+    /// Whether an email to `recipient` is for one of the app's mailboxes.
+    pub fn has_mailbox(&self, ctx: &Ctx, recipient: &str) -> bool {
+        find(self.mailboxes(), |v| ctx.var(v), recipient).is_some()
+    }
+
+    /// Tells the handler of its mailbox about an email that is in [`BUCKET`]. `NotFound` if it is for none of them, and
+    /// `LimitExceeded` if it is too large, which doesn't change with another attempt. No error has an address.
+    pub async fn email_stored(&self, ctx: &Ctx, arrived: &Arrived) -> Result<()> {
+        let mailbox = find(self.mailboxes(), |v| ctx.var(v), &arrived.to).ok_or_else(|| Error::not_found("an email is for none of the app's mailboxes"))?;
+        let stored = ctx.platform().blobs().head(BUCKET, &arrived.key).await?.ok_or_else(|| Error::unavailable("an email is not in its bucket"))?;
+        if stored.size > MAX_BYTES as u64 {
+            return Err(Error::limit_exceeded(format!("an email has {} bytes, the portable limit is {MAX_BYTES}", stored.size)));
+        }
+        ctx.platform().queues().send(&queue(&mailbox.name), arrived.to_message(), Duration::ZERO).await
+    }
+
+    /// Answers the generated Worker. Adapters whose cloud can't receive emails call this for [`ROUTE`]. Without such a mailbox the
+    /// answer is `{"refuse": true}`. Everything but success means that the email has to come again later, also 404: a cloud can say
+    /// that too, while the app isn't there.
+    pub async fn handle_email_http(&self, ctx: &Ctx, req: &RawRequest) -> RawResponse {
+        let nothing = || ApiError::not_found(format!("no route for {ROUTE}")).into_response();
+        if self.mailboxes().is_empty() || req.method != Method::POST {
+            return nothing();
+        }
+        let want = ctx.secret(SECRET).await.unwrap_or_default();
+        if want.is_empty() || !req.headers.get(HEADER).is_some_and(|h| crate::front::same(h.as_bytes(), want.as_bytes())) {
+            return ApiError::forbidden("only the app's own Worker may use this").into_response();
+        }
+        let done = async {
+            match serde_json::from_slice(&req.body).map_err(|_| Error::invalid("not a question about an email"))? {
+                Ask::Store { to } => {
+                    if !self.has_mailbox(ctx, &to) {
+                        return Err(Error::not_found("no such mailbox"));
+                    }
+                    let key = new_key(ctx);
+                    let upload = ctx.platform().blobs().presign(BUCKET, &key, PresignMethod::Put, Duration::from_secs(600)).await?;
+                    Ok(serde_json::json!({ "key": key, "upload": upload }))
+                }
+                Ask::Stored { key, to, returns_to } => {
+                    if !key.strip_suffix(".eml").is_some_and(|k| k.len() == 26 && k.bytes().all(|b| b.is_ascii_alphanumeric())) {
+                        return Err(Error::invalid("not the key of an email"));
+                    }
+                    let arrived = Arrived { key, to, returns_to, checks: Checks::default(), results_by: Some(CLOUDFLARE.to_owned()) };
+                    self.email_stored(ctx, &arrived).await.map(|()| serde_json::json!({}))
+                }
+            }
+        };
+        match done.await {
+            Ok(v) => crate::front::no_store(RawResponse::text(StatusCode::OK, v.to_string())),
+            Err(e) if e.kind() == ErrorKind::NotFound => crate::front::no_store(RawResponse::text(StatusCode::OK, r#"{"refuse":true}"#)),
+            Err(e) => {
+                crate::warn!(ctx, "an email could not be taken", error = e.message());
+                crate::front::no_store(e.into_response())
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -167,7 +264,7 @@ mod tests {
     fn a_mailbox_has_one_exact_address() {
         assert!(Setting::parse("local") == Ok(Setting::Unset) && Setting::parse("none") == Ok(Setting::Nowhere));
         assert_eq!(Setting::parse("Support@In.Acme.com").ok().unwrap().address().unwrap().email(), "support@in.acme.com");
-        for bad in ["", "support", "@acme.com", "*@acme.com ", "support+x@acme.com", "Support <support@acme.com>", "a@b.com,c@d.com", "a@b.com\n"] {
+        for bad in ["", "helpdesk", "@acme.com", "*@acme.com ", "support+x@acme.com", "Support <support@acme.com>", "a@b.com,c@d.com", "a@b.com\n"] {
             let Err(e) = Setting::parse(bad) else { panic!("{bad:?}") };
             assert!(bad.is_empty() || !e.contains(bad), "{e}");
         }

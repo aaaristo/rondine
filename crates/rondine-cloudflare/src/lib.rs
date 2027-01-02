@@ -136,6 +136,14 @@ macro_rules! entry {
                 }
             }
 
+            #[::worker::event(email)]
+            async fn email(message: ::worker::ForwardableEmailMessage, env: ::worker::Env, ctx: ::worker::Context) -> ::worker::Result<()> {
+                let rt = $crate::Runtime::get($app)?;
+                let done = rt.email(message, env.clone()).await;
+                ctx.wait_until(rt.flush(env));
+                done
+            }
+
             /// The partition Durable Object (SQLite storage).
             #[::worker::durable_object(alarm)]
             pub struct RondinePartition {
