@@ -8,23 +8,36 @@ All notable changes to this project are documented in this file. All crates shar
 
 ### Added
 
-- lists of models that an environment sets ([#77](https://github.com/aaaristo/rondine/pull/77))
-- test helpers for apps with models and MCP servers, and other wishes of the first agent app ([#76](https://github.com/aaaristo/rondine/pull/76))
-- *(cli)* build for AWS, Azure and Google Cloud without Docker ([#74](https://github.com/aaaristo/rondine/pull/74))
-- *(cli)* apps from crates.io and git as dependencies of the deploy crate ([#73](https://github.com/aaaristo/rondine/pull/73))
-- keep logs for 7 days by default on AWS, Azure and Google Cloud ([#71](https://github.com/aaaristo/rondine/pull/71))
-- *(cli)* better help for coding agents in new projects ([#72](https://github.com/aaaristo/rondine/pull/72))
-- *(cli)* ready-made programs for macOS, Linux and Windows ([#67](https://github.com/aaaristo/rondine/pull/67))
+- ready-made programs of the `rondine` command for macOS, Linux and Windows, with an install script: `curl -fsSL https://github.com/aaaristo/rondine/releases/latest/download/install.sh | sh`. `cargo binstall rondine-cli` works too ([#67](https://github.com/aaaristo/rondine/pull/67))
+- *(cli)* building for AWS, Azure and Google Cloud works without Docker. `rondine` compiles with `rustup`, and downloads Zig once for C and C++ in dependencies. Docker is still used without `rustup`, with `RONDINE_BUILD=docker`, and with an image of your own in `RONDINE_BUILD_IMAGE`. Tested on real accounts on all three clouds ([#74](https://github.com/aaaristo/rondine/pull/74))
+- *(cli)* an app that somebody published on crates.io or in a git repository can be deployed as a normal dependency of the deploy crate: `cargo add gheppio`, then `.app(gheppio::app().private())` ([#73](https://github.com/aaaristo/rondine/pull/73))
+- *(gcp)* `.keep_logs(..)` ([#71](https://github.com/aaaristo/rondine/pull/71))
+- *(models)* lists of models that an environment sets: `ModelList`, `.model_list(TEAM)` and `ctx.models(TEAM)`, for apps in which somebody picks a model for each purpose ([#77](https://github.com/aaaristo/rondine/pull/77))
+- *(models)* `testing::model(|question| ..)` answers in tests and sees the question, whichever provider the app uses; `Say::usage` sets the tokens. The setting `fake:any` answers without a model and a key on local targets ([#76](https://github.com/aaaristo/rondine/pull/76))
+- *(mcp)* `rondine_mcp::testing::server(..)` plays an MCP server in tests ([#76](https://github.com/aaaristo/rondine/pull/76))
+- *(local)* `.fetch_handler_at(address, ..)` plays several services in one test ([#76](https://github.com/aaaristo/rondine/pull/76))
+- *(mcp)* `local::target().allow_local_servers()`: with `rondine start`, users of the app can add an MCP server on your own computer ([#76](https://github.com/aaaristo/rondine/pull/76))
+- *(mcp)* `Client::call_exactly(&tool, input)` refuses to run a tool that changed since you got it ([#75](https://github.com/aaaristo/rondine/pull/75))
+- *(cli)* `rondine start` and `rondine describe` name the secrets that have no value on your computer ([#76](https://github.com/aaaristo/rondine/pull/76))
+- `AGENTS.md` has sections on language models and on common mistakes in workflows, and a new app gets a better guide for coding agents ([#72](https://github.com/aaaristo/rondine/pull/72))
+- a documentation website: https://aaaristo.github.io/rondine/. It can also be read by coding agents, as Markdown and with `llms.txt` ([#69](https://github.com/aaaristo/rondine/pull/69))
+- cold starts, measured on all four clouds: a median of 0.01 to 1.25 s more for a small app, and 0.2 to 1.7 s with sign-in and a document. [Figures, method and script](https://aaaristo.github.io/rondine/look-up/cold-starts/) ([#69](https://github.com/aaaristo/rondine/pull/69))
+
+### Changed
+
+- **logs are kept for 7 days by default on every cloud.** Until now AWS kept them forever, Azure for 90 days and Google Cloud for 30. **The next `rondine up` of an existing app deletes older logs**; `.keep_logs(..)` sets another period, and `rondine preview` shows the change. Google Cloud has one period for all logs of a project, so it also applies to other programs there ([#71](https://github.com/aaaristo/rondine/pull/71))
+- the first `rondine preview` after the update shows new code for every app, because programs are no longer built in Docker ([#74](https://github.com/aaaristo/rondine/pull/74))
+- *(cli)* features of the app that the deploy crate's dependency switches on or off now count in the cloud too; until now they were ignored there ([#73](https://github.com/aaaristo/rondine/pull/73))
+- in tests with a manual clock, `rondine-models` and `rondine-mcp` try again without waiting ([#76](https://github.com/aaaristo/rondine/pull/76))
+- **breaking:** `LocalTarget`, `GcpTarget` and `ModelInfo` have new fields, the traits `AppModels` and `ModelCtx` have new methods, and `ctx.model(..)` and `ctx.embed(..)` take `impl Into<AnyModel>`. Code that passes a `Model` doesn't notice
+- the deploy protocol is now 11: update the `rondine` command together with `rondine-deploy`
 
 ### Fixed
 
-- *(mcp)* don't run a tool that changed after it was accepted ([#75](https://github.com/aaaristo/rondine/pull/75))
-- delete data that the app no longer declares with down --delete-data ([#70](https://github.com/aaaristo/rondine/pull/70))
-- *(local)* replace a file as a whole ([#66](https://github.com/aaaristo/rondine/pull/66))
-
-### Other
-
-- a website with Starlight ([#69](https://github.com/aaaristo/rondine/pull/69))
+- *(mcp)* a toolbox no longer runs a tool that the server changed after a filter or a person had accepted it. It is a `Conflict` now ([#75](https://github.com/aaaristo/rondine/pull/75))
+- *(aws, gcp)* `rondine down --delete-data` also finds tables, buckets, queues and secrets that the code no longer declares. It names them before you confirm. On Cloudflare, and for collections in a shared Firestore database, it only lists them, because a name doesn't prove whose data it is. Tested on real accounts ([#70](https://github.com/aaaristo/rondine/pull/70))
+- *(mcp)* if the server that a user added can't be reached and the system has a proxy, the error says that the proxy is ignored, and why ([#76](https://github.com/aaaristo/rondine/pull/76))
+- *(local)* a file is replaced as a whole, so that a request that reads it at the same time never sees a half-written one ([#66](https://github.com/aaaristo/rondine/pull/66))
 
 ## [0.0.17](https://github.com/aaaristo/rondine/compare/v0.0.16...v0.0.17) - 2027-01-01
 
