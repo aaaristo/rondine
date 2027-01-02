@@ -56,7 +56,7 @@ pub struct NewNote {
     pub text: String,
 }
 
-#[endpoint(POST "/notes/{owner}")]
+#[endpoint(POST "/users/{owner}/notes")]
 pub async fn add_note(ctx: Ctx, Path(owner): Path<String>, Json(req): Json<NewNote>) -> ApiResult<Created<Note>> {
     let note = Note { owner, id: ctx.ulid(), text: req.text };
     ctx.table::<Note>().insert(&note).await?;

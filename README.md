@@ -33,7 +33,7 @@ pub struct NewNote {
     pub text: String,
 }
 
-#[endpoint(POST "/notes/{owner}")]
+#[endpoint(POST "/users/{owner}/notes")]
 pub async fn add_note(ctx: Ctx, Path(owner): Path<String>, Json(req): Json<NewNote>) -> ApiResult<Created<Note>> {
     let note = Note { owner, id: ctx.ulid(), text: req.text };
     ctx.table::<Note>().insert(&note).await?;
@@ -85,8 +85,8 @@ rondine test           # runs in-process, no network
 ```
 
 ```sh
-curl -X POST localhost:8700/notes/ada -H 'content-type: application/json' -d '{"text":"hello"}'
-curl localhost:8700/notes/ada
+curl -X POST localhost:8700/users/ada/notes -H 'content-type: application/json' -d '{"text":"hello"}'
+curl localhost:8700/users/ada/notes
 ```
 
 `rondine init` creates two crates:
