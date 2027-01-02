@@ -42,7 +42,7 @@ async fn before(c: &Clients, n: &Names, name: &str) -> Result<Option<Value>> {
     let labels = live["metadata"]["labels"].clone();
     Ok(Some(json!({
         "apiVersion": SERVING, "kind": "Service",
-        "metadata": { "name": name, "namespace": n.base, "labels": labels },
+        "metadata": { "name": name, "namespace": n.base, "labels": labels, "annotations": ours(&live["metadata"]["annotations"]) },
         "spec": { "template": { "metadata": { "labels": ours(&m["labels"]), "annotations": ours(&m["annotations"]) }, "spec": r["spec"] } },
     })))
 }

@@ -322,6 +322,8 @@ fn service(i: &Inputs<'_>, base: &str, name: &str, env: &BTreeMap<String, String
     let mut meta = meta(t, Some(base), name);
     // `web` too: what makes it public is its name below the domain
     meta["labels"]["networking.knative.dev/visibility"] = json!("cluster-local");
+    // never without one: Kubernetes deletes a list that nobody sets any more, and with it what Knative has written there, which it refuses
+    meta["annotations"] = json!({ OWNER: owner(t) });
     json!({
         "apiVersion": SERVING, "kind": "Service", "metadata": meta,
         "spec": { "template": { "metadata": { "labels": { APP: t.app }, "annotations": annotations }, "spec": pod } },

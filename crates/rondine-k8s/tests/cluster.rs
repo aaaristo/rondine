@@ -206,7 +206,7 @@ async fn clean() {
     k(&["-n", SYSTEM, "delete", "pod", "writer", "--ignore-not-found"]);
     k(&["-n", SYSTEM, "delete", "service", "files-test", "--ignore-not-found"]);
     if try_k(&["get", "crd", "services.serving.knative.dev"]).is_ok() {
-        k(&["delete", "ksvc", "--all", "--wait"]);
+        k(&["delete", "domainmapping,ksvc,clusterdomainclaim", "--all", "--wait"]);
     }
     if try_k(&["get", "crd", "databases.postgresql.cnpg.io"]).is_ok() {
         k(&["delete", "database", "-A", "-l", "!rondine/part"]);
@@ -297,7 +297,7 @@ async fn a_cluster_from_one_node_to_three_zones() {
     // ---- down: not while somebody uses it, and then nothing is left
     let cluster = Cluster::connect(moved).await.unwrap();
     assert!(cluster.plan_down(false).await.unwrap_err().contains("default/hello"));
-    k(&["delete", "ksvc", "hello"]);
+    k(&["delete", "domainmapping,ksvc,clusterdomainclaim", "--all", "--wait"]);
     k(&["create", "namespace", "shop"]);
     k(&["label", "namespace", "shop", "rondine/app=shop"]);
     assert!(cluster.plan_down(false).await.unwrap_err().contains("still has apps, in the namespaces shop"));
@@ -307,7 +307,7 @@ async fn a_cluster_from_one_node_to_three_zones() {
     k(&["-n", SYSTEM, "delete", "database", "shop"]);
     // a service deleted only now still has an ingress, which its controller has to end
     an_app_answers();
-    k(&["delete", "ksvc", "hello"]);
+    k(&["delete", "domainmapping,ksvc,clusterdomainclaim", "--all", "--wait"]);
     cluster.down(false, log).await.unwrap();
     nothing_left(&context);
 }
