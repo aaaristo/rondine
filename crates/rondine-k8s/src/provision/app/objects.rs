@@ -492,6 +492,12 @@ pub(super) fn jobs_of(service: &Value) -> BTreeMap<String, Value> {
     env.into_iter().flatten().find(|e| e["name"] == JOBS_VAR).and_then(|e| serde_json::from_str(e["value"].as_str()?).ok()).unwrap_or_default()
 }
 
+/// Where a preview would show them, which nobody could read.
+pub(super) fn jobs_at(service: &Value) -> Option<String> {
+    let env = service["spec"]["template"]["spec"]["containers"][0]["env"].as_array()?;
+    env.iter().position(|e| e["name"] == JOBS_VAR).map(|i| format!("spec.template.spec.containers[0].env[{i}].value:"))
+}
+
 /// Patches a part. The variables and volumes that Rondine gives to the program stay.
 fn patched(part: &str, service: &mut Value, fields: &Value, own: &[&str]) -> Result<()> {
     let owned = |s: &Value| {

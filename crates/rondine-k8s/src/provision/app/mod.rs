@@ -506,7 +506,14 @@ pub async fn plan(c: &Clients, t: &TargetSpec, m: &ManifestSpec, artifact: Optio
     steps.extend(jobs(t, &running.as_ref().map(objects::jobs_of).unwrap_or_default(), &w));
     for s in &w.services {
         let r = Ref::of(s);
-        let state = c.api.state(s).await.map_err(patch::hint)?;
+        let mut state = c.api.state(s).await.map_err(patch::hint)?;
+        // the lines of the jobs say it
+        if let (State::Differs(fields, _), Some(at)) = (&mut state, objects::jobs_at(s)) {
+            fields.retain(|f| !f.starts_with(&at));
+            if fields.is_empty() {
+                fields.push("new settings of jobs".into());
+            }
+        }
         steps.push(step("service", &r.name, &r.to_string(), change(&state)));
         let mut set = objects::pods(t, r.name == objects::WORK).describe();
         set.extend(t.compute.always_on.filter(|_| r.name == objects::WEB).map(|n| format!("always on {n}")));
@@ -554,7 +561,12 @@ fn jobs(t: &TargetSpec, have: &BTreeMap<String, Value>, w: &objects::Objects) ->
     };
     let places: BTreeSet<&String> = wanted.keys().chain(have.keys()).collect();
     let mut steps: Vec<Step> = places.into_iter().map(|p| step("jobs", p, "a Kubernetes Job for each", change(p))).collect();
-    let patched = match *have == wanted {
+    let settings = |all: &BTreeMap<String, Value>| {
+        let mut all = all.clone();
+        all.values_mut().for_each(|j| j["spec"]["template"]["spec"]["containers"][0]["image"] = Value::Null);
+        all
+    };
+    let patched = match settings(have) == settings(&wanted) {
         true => Change::Keep,
         false if have.is_empty() => Change::Create,
         false => Change::Update("new or changed".into()),

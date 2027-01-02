@@ -835,7 +835,7 @@ files, first from `server` to `k8s`. Encrypted fields only stay readable if the 
 | 8. `k8s` target | Done, on kind: `up`, `preview`, `down` work on a real cluster, changes and schedules go on after a failed `up`, and two apps can't read each other's data |
 | 9. Settings | Every option appears in `preview`, can be removed again, and a patch can't take over what Rondine owns |
 | 10. Dispatcher and sleeping | Done, on kind: a sleeping app wakes for a request, a delayed message and a schedule. Killing the dispatcher loses nothing |
-| 11. Calls and long jobs | One app calls another private one, others are refused, and a job survives a deploy of its app |
+| 11. Calls and long jobs | Done, on kind: one app calls another private one, others are refused, and a job survives a deploy of its app |
 | 12. Without outside services: SMTP, own registry and certificates | An app with files, sign-in, a model and email works in a cluster that can't reach the internet |
 | 13. Restore of one app | Its data goes back, and the other apps notice nothing |
 | 14. Loss of an AZ | One AZ is cut off under load: no acknowledged write lost, no change out of order |

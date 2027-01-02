@@ -277,7 +277,7 @@ async fn only_the_newest(namespace: &str) {
     let started = Instant::now();
     loop {
         let revisions = k(&["-n", namespace, "get", "revisions", "-o", "jsonpath={.items[*].metadata.name}"]).replace(' ', ",");
-        let old = k(&["-n", namespace, "get", "pods", "-l", &format!("serving.knative.dev/revision notin ({revisions})"), "-o", "name"]);
+        let old = k(&["-n", namespace, "get", "pods", "-l", &format!("serving.knative.dev/revision,serving.knative.dev/revision notin ({revisions})"), "-o", "name"]);
         if old.is_empty() {
             return;
         }
@@ -902,8 +902,8 @@ async fn a_job_survives_a_deploy() {
     }
     // once it has copied its file, the checkpoint is there
     let started = Instant::now();
-    while sql(&base, "select count(*) from docs where body like '%\"checkpoint\":1%' or body like '%\"checkpoint\": 1%'").parse::<usize>().unwrap() < 3 {
-        assert!(started.elapsed().as_secs() < 90, "no checkpoints: {}", sql(&base, "select body from docs where tbl = 'jobs'"));
+    while sql(&base, "select count(*) from docs where tbl = 'job-runs' and body::jsonb->>'part' = 'checkpoint'") != "3" {
+        assert!(started.elapsed().as_secs() < 90, "no checkpoints: {}", sql(&base, "select body from docs where tbl = 'job-runs'"));
         tokio::time::sleep(Duration::from_secs(1)).await;
     }
     let of = |pods: &[Value]| pods.iter().map(|p| (p["metadata"]["uid"].as_str().unwrap().to_owned(), p["status"]["phase"].as_str().unwrap().to_owned())).collect::<BTreeMap<_, _>>();
@@ -935,14 +935,15 @@ async fn a_job_survives_a_deploy() {
     app.happened("job", &BTreeSet::from(["long 1".to_owned()]), 60).await;
 
     // one dies, and its next attempt is of the new version
-    let name = |id: &str| {
-        let handle = sql(&base, &format!("select body::jsonb from docs where tbl = 'jobs' and body like '%\"id\":\"{id}\"%' and body like '%handle%'"));
-        let at = handle.find("scan-").unwrap_or_else(|| panic!("no handle: {handle}"));
-        handle[at..].split('"').next().unwrap().to_owned()
-    };
-    k(&["-n", &base, "delete", "pod", "-l", &format!("batch.kubernetes.io/job-name={}", name("killed")), "--grace-period=0", "--force"]);
+    let name = |id: &str| sql(&base, &format!("select body::jsonb->'body'->'run'->>'handle' from docs where tbl = 'job-runs' and body::jsonb->>'part' = 'run' and body::jsonb->>'run' = 'scan/{id}'"));
+    let pods = job_pods(&base);
+    let job = name("killed");
+    let p = pods.iter().find(|p| p["metadata"]["labels"]["batch.kubernetes.io/job-name"] == job.as_str()).unwrap();
+    let id = p["status"]["containerStatuses"][0]["containerID"].as_str().unwrap().trim_start_matches("containerd://").to_owned();
+    // at once: one that is only asked to stop could still complete
+    docker(&["exec", p["spec"]["nodeName"].as_str().unwrap(), "crictl", "stop", "--timeout", "0", &id]);
     let i = until("killed", "interrupted", 1, 180).await;
-    assert!(i["error"]["message"].as_str().unwrap().contains("the container is gone"), "{i}");
+    assert!(i["error"]["message"].as_str().unwrap().contains("it was killed"), "{i}");
     app.version("2").rondine(&["jobs", "again", "test", "scan", "killed"], "").unwrap();
     assert_eq!(finish("killed").await, "2");
     let i = until("killed", "completed", 2, 120).await;
