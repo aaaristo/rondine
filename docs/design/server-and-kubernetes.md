@@ -160,7 +160,8 @@ This covers apps on the same machine or in the same cluster.
 There is no scheduler from the provider here. On `server`, the app's process starts the runs. On `k8s` the app may be
 asleep, so the [dispatcher](#the-dispatcher) wakes it, and the app then starts the run. The rules are the same on both:
 
-- **One run per due time.** Whoever inserts the row `(schedule, time)` first runs the handler.
+- **One run per due time.** Whoever takes the row of the schedule first runs the handler. There is one row per schedule, not one per
+  `(schedule, time)`: runs of one schedule never overlap, a missed time needs no row, and old rows don't have to be removed.
 - **A run isn't lost when its process dies.** The row holds a state and a lease that expires. Another instance, or
   the same process after a restart, then takes the run over. So a handler can run twice for one due time, as everywhere
   in Rondine. A run that fails is tried again, up to a limit.
@@ -457,15 +458,37 @@ resources, and lets only the owner connect. What one app can take from the other
 - **Order of changes.** The contract asks for order per partition, but sequence numbers don't follow commit order. Each
   write takes `pg_advisory_xact_lock` on a hash of `(table, partition)` before it takes a number. Writes to one
   partition then run one after the other.
+- **Who delivers a partition.** A table has one row for each partition with changes waiting, with the lease on it. Finding work
+  doesn't depend on how many changes wait. Whoever removes the row takes the lock above first, so a change that is being written isn't
+  forgotten. A change that failed 5 times is set aside, and the later ones go on.
+- **Only changes that somebody wants** are kept: those of tables with an `#[on_change]` handler. The database knows which ones,
+  because every process names its handlers when it starts. So an old version also keeps changes that only the new one handles.
+- **Two versions work side by side** during a deploy. Each takes only messages and schedules it has a handler for. Several handlers can
+  want the same change or new file, so a version leaves those of a table, or all new files, alone if it lacks a handler that any
+  other version has for them. They wait for the other version or for the end of the deploy.
+- **Every deploy ends with `settle`,** also one that changed nothing, and one that failed: then the version that stays calls it.
+  It makes that version the only one that counts. Schedules get their new times, and changes that it has no handler for are deleted.
+  Without it, changes and new files can wait forever, and a schedule keeps its old time. Messages that no version
+  has taken for 7 days become dead letters.
+- **If both versions know a queue,** `max_attempts` of the one that takes the message counts.
+- **A change handler that hangs** keeps the later handlers of its table from getting that change, because they run one after the other.
+- **Partitions are hashes.** An index entry has at most 2704 bytes, and the keys of an index entry and its document up to 4092.
+  So indexes use a SHA-256 of the table and the partition key, and only sort keys as they are.
 - **Sort order.** Declare key columns `COLLATE "C"`. A language's collation would sort keys differently from the other targets.
 - **Documents as text, not `jsonb`.** Postgres [refuses `\u0000` in `jsonb`](https://www.postgresql.org/docs/current/datatype-json.html).
-  Queries only use keys and declared indexes, so nothing needs it. Patches read the row `FOR UPDATE`, then use
-  `WriteOp::resolve`.
+  Queries only use keys and declared indexes, so nothing needs it. Patches read the
+  document after taking the lock of its partition, then use `WriteOp::resolve`.
 - **No open transaction while a handler runs.** Take a lease with an expiry, run the handler, then delete the row, as
-  `rondine-gcp/src/outbox.rs` does. Renew leases for long handlers.
+  `rondine-gcp/src/outbox.rs` does. Renew leases for long handlers, in
+  a task of its own, because a handler that computes keeps its own task from running. A handler has as long as on the clouds: 9
+  minutes, and 14 for a schedule. Then it is ended, and that counts as a failed attempt. One that can't be ended, because it never waits for
+  anything, loses its lease. A failed renewal is tried again after 2 s, and a handler ends 5 s before its lease does.
 - **Count an attempt when the message is taken**, so one that crashes the pod still reaches the dead letters.
-- **Nothing that lasts longer than a transaction**, because of PgBouncer: no session-level locks and no `LISTEN`.
-  `pg_advisory_xact_lock` is fine.
+- **Nothing that lasts longer than a transaction**, because of PgBouncer: no session-level locks, no `LISTEN` and no prepared
+  statements. `pg_advisory_xact_lock` is fine.
+- **The database's clock decides** what is due and which lease has ended, so the nodes' clocks don't have to agree. Use
+  `statement_timestamp()`: with `clock_timestamp()`, Postgres reads all waiting work to find what is due.
+- **Connections aren't encrypted yet.** Step 5 adds that, with the certificates of CloudNativePG.
 
 ### Surviving the loss of an AZ
 
@@ -667,11 +690,11 @@ files, first from `server` to `k8s`. Encrypted fields only stay readable if the 
 | 1. Fix the local runtime: attempts, schedules, growth, purging, partitions | Done in 0.0.12 |
 | 2. Graceful shutdown | Done: a server stopped under load fails no request within the time limit |
 | 3. `rondine-s3` | The conformance checks for files pass on LocalStack, SeaweedFS and RustFS in CI (done), then once on AWS and two other providers (not done: needs accounts) |
-| 4. Postgres documents, changes, queues | Conformance passes, and concurrent writers see changes in order |
+| 4. Postgres documents, changes, queues | Done: conformance passes, and concurrent writers see changes in order |
 | 5. Shared parts: `rondine cluster up`, with Knative and Postgres, and `--local` | It works on a new cluster and on one that has Knative, and can be repeated. Each row of the table for `zones` gives the stated copies |
 | 6. Creating clusters with their storage: Infomaniak and DigitalOcean | Against fake APIs in CI, then once on real accounts: created, changed, found again without a state file, and deleted with nothing left that costs money |
 | 7. Files in the cluster | The conformance checks for files pass, and losing a node loses no file |
-| 8. `k8s` target | `up`, `preview`, `down` work on a real cluster, and two apps can't read each other's data |
+| 8. `k8s` target | `up`, `preview`, `down` work on a real cluster, changes and schedules go on after a failed `up`, and two apps can't read each other's data |
 | 9. Settings | Every option appears in `preview`, can be removed again, and a patch can't take over what Rondine owns |
 | 10. Dispatcher and sleeping | A sleeping app wakes for a request, a delayed message and a schedule. Killing the dispatcher loses nothing |
 | 11. Calls and long jobs | One app calls another private one, others are refused, and a job survives a deploy of its app |

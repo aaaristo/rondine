@@ -9,6 +9,7 @@ members = [
     "crates/rondine-conformance",
     "crates/rondine-deploy",
     "crates/rondine-cli",
+    "crates/rondine-postgres",
     "crates/rondine-s3",
     "crates/rondine-aws",
     "crates/rondine-azure",
