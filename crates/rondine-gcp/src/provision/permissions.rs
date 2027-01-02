@@ -267,6 +267,10 @@ async fn revoke_models(c: &Clients, x: &Target<'_>) -> Result<bool> {
     revoke(&c.rest, &project, &models_role(x), &Member::ServiceAccount(x.runtime_email()), "remove access to models").await
 }
 
+/// How many times, 3 seconds apart, a permission is tried on something that Google doesn't find yet. A new Pub/Sub
+/// subscription was seen to take between 90 seconds and more than 2 minutes.
+const NOT_YET: u32 = 100;
+
 pub(super) async fn grant_all(c: &Clients, grants: &[Grant], log: &(dyn Fn(String) + Sync)) -> Result<()> {
     for g in grants {
         let mut attempt = 0;
@@ -283,8 +287,11 @@ pub(super) async fn grant_all(c: &Clients, grants: &[Grant], log: &(dyn Fn(Strin
                     }
                     break;
                 }
-                Err(e) if attempt < 20 && (e.message().contains("does not exist") || e.message().contains("not found")) => {
+                Err(e) if attempt < NOT_YET && (e.message().contains("does not exist") || e.message().contains("not found")) => {
                     attempt += 1;
+                    if attempt == 10 {
+                        log(format!("waiting until Google finds what is new ({})", g.what));
+                    }
                     tokio::time::sleep(Duration::from_secs(3)).await;
                 }
                 Err(e) => return Err(e),

@@ -24,13 +24,15 @@ pub fn repository_path(region: &str, project: &str, repository: &str) -> String 
 /// reference `<path>@sha256:...` that Cloud Run deploys.
 pub async fn push(rest: &Rest, path: &str, image: &ContainerImage, tag: &str) -> Result<String> {
     // Artifact Registry takes an OAuth token as the password of user `oauth2accesstoken`
-    let bearer = rest
-        .bearer()
-        .await
-        .map_err(|e| e.into_error("Artifact Registry"))?
-        .ok_or_else(|| Error::unavailable("no access token for Artifact Registry"))?;
-    let basic = format!("Basic {}", base64::engine::general_purpose::STANDARD.encode(format!("oauth2accesstoken:{bearer}")));
-    rondine_fetch::image::push(path, &basic, image, tag).await
+    let access = rondine_fetch::image::Access::new(|| async {
+        let bearer = rest
+            .bearer()
+            .await
+            .map_err(|e| e.into_error("Artifact Registry"))?
+            .ok_or_else(|| Error::unavailable("no access token for Artifact Registry"))?;
+        Ok(format!("Basic {}", base64::engine::general_purpose::STANDARD.encode(format!("oauth2accesstoken:{bearer}"))))
+    });
+    rondine_fetch::image::push(path, &access, image, tag).await
 }
 
 /// The files of a generated wrapper crate: `Cargo.toml` and `src/main.rs`.

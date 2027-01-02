@@ -74,9 +74,8 @@ pub(super) async fn publish(c: &Clients, account: &str, n: &Names, m: &ManifestS
             log(format!("image {} ({} MB, copied the first time)", b.reference, b.bytes().div_ceil(1_000_000)));
         }
         let tag = tag(&artifact.hash, key.as_deref());
-        // copying a large image can take long on a slow line
-        let auth = registry_auth(c, account, if image.base.is_some() { 240 } else { 60 }).await?;
-        let reference = rondine_fetch::image::push(&format!("{REGISTRY}/{account}/{}", n.jobs()), &auth, &image, &tag).await?;
+        let access = rondine_fetch::image::Access::new(|| registry_auth(c, account, 60));
+        let reference = rondine_fetch::image::push(&format!("{REGISTRY}/{account}/{}", n.jobs()), &access, &image, &tag).await?;
         log(format!("container image {}:{tag}", n.jobs()));
         all.push((job_image(key.as_deref()), reference));
     }

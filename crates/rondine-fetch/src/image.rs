@@ -8,13 +8,15 @@ pub use base::{look_up, BaseImage, Found};
 
 use crate::client;
 use flate2::write::GzEncoder;
+use futures::future::BoxFuture;
 use futures::{Stream, StreamExt};
 use rondine::http::Bytes;
 use rondine::{Error, Result};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
+use std::future::Future;
 use std::io::Write;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 fn sha256_hex(b: &[u8]) -> String {
     Sha256::digest(b).iter().map(|b| format!("{b:02x}")).collect()
@@ -163,21 +165,64 @@ fn origin(host: &str) -> String {
     format!("{}://{host}", if local { "http" } else { "https" })
 }
 
+/// How to sign in to a registry that images are pushed to. Signing in can be repeated: a large base image takes
+/// longer on a slow line than one sign-in is valid.
+pub struct Access<'a> {
+    sign_in: Box<dyn Fn() -> BoxFuture<'a, Result<String>> + Send + Sync + 'a>,
+    piece: Option<usize>,
+}
+
+impl<'a> Access<'a> {
+    /// `sign_in` returns the `Authorization` header.
+    pub fn new<F: Future<Output = Result<String>> + Send + 'a>(sign_in: impl Fn() -> F + Send + Sync + 'a) -> Self {
+        Access { sign_in: Box::new(move || Box::pin(sign_in())), piece: None }
+    }
+
+    /// Uploads in pieces of so many bytes, also if the registry doesn't ask for it: a connection that breaks then
+    /// costs one piece. Only for registries that take pieces; Artifact Registry doesn't.
+    pub fn in_pieces(mut self, bytes: usize) -> Self {
+        self.piece = Some(bytes);
+        self
+    }
+}
+
+/// A sign-in is used for so long. The shortest that a registry gives out is valid for an hour.
+const SIGNED_IN: Duration = Duration::from_secs(600);
+
 /// A registry that images are pushed to.
-struct Target<'a> {
+struct Target<'a, 'b> {
     host: &'a str,
     /// `https://<host>/v2/<name>`
     base: String,
-    auth: &'a str,
+    access: &'a Access<'b>,
+    signed_in: tokio::sync::Mutex<Option<(String, Instant)>>,
 }
 
-impl Target<'_> {
+impl Target<'_, '_> {
     fn fail(&self, what: &str, e: impl std::fmt::Display) -> Error {
         Error::unavailable(format!("container registry {}: {what}: {e}", self.host))
     }
 
+    /// The `Authorization` header, from a new sign-in if the last one isn't fresh.
+    async fn auth(&self) -> Result<String> {
+        let mut signed_in = self.signed_in.lock().await;
+        if let Some((auth, at)) = signed_in.as_ref() {
+            if at.elapsed() < SIGNED_IN {
+                return Ok(auth.clone());
+            }
+        }
+        let auth = (self.access.sign_in)().await?;
+        *signed_in = Some((auth.clone(), Instant::now()));
+        Ok(auth)
+    }
+
+    /// After a failure: the next request signs in again.
+    async fn sign_out(&self) {
+        *self.signed_in.lock().await = None;
+    }
+
     async fn has(&self, digest: &str) -> Result<bool> {
-        let head = client(true).head(format!("{}/blobs/{digest}", self.base)).header("authorization", self.auth).send().await.map_err(|e| self.fail("HEAD blob", e))?;
+        let head = client(true).head(format!("{}/blobs/{digest}", self.base)).header("authorization", self.auth().await?).send().await.map_err(|e| self.fail("HEAD blob", e))?;
         Ok(head.status().is_success())
     }
 
@@ -185,7 +230,7 @@ impl Target<'_> {
     async fn send(&self, what: &str, req: reqwest::RequestBuilder, to: &str) -> Result<reqwest::Response> {
         // some registries store elsewhere, with a signed link
         let ours = to.starts_with(&format!("{}/", origin(self.host)));
-        let req = if ours { req.header("authorization", self.auth) } else { req };
+        let req = if ours { req.header("authorization", self.auth().await?) } else { req };
         let res = req.send().await.map_err(|e| self.fail(what, e))?;
         if !res.status().is_success() {
             return Err(self.fail(what, format!("{} {}", res.status(), res.text().await.unwrap_or_default())));
@@ -198,14 +243,15 @@ impl Target<'_> {
         Some(if to.starts_with("http") { to.to_owned() } else { format!("{}{to}", origin(self.host)) })
     }
 
-    /// Uploads a blob: in one request, or in pieces if the registry says how large they may be.
+    /// Uploads a blob: in one request, or in pieces if the registry says how large they may be, or is known to
+    /// take them.
     async fn put(&self, digest: &str, size: u64, body: impl Stream<Item = reqwest::Result<Bytes>> + Send + 'static, limit: Duration) -> Result<()> {
         let http = client(true);
         let begin = format!("{}/blobs/uploads/", self.base);
         let start = self.send("start upload", http.post(&begin).header("content-length", "0"), &begin).await?;
         let mut to = self.location(&start).ok_or_else(|| self.fail("start upload", "no Location header"))?;
         let says = |name: &str| start.headers().get(name).and_then(|v| v.to_str().ok()?.parse::<usize>().ok()).filter(|n| *n > 0);
-        let piece = says("oci-chunk-max-length").map(|max| PIECE.max(says("oci-chunk-min-length").unwrap_or(0)).min(max));
+        let piece = says("oci-chunk-max-length").map(|max| PIECE.max(says("oci-chunk-min-length").unwrap_or(0)).min(max)).or(self.access.piece);
 
         let (mut rest, mut length) = (reqwest::Body::from(Bytes::new()), 0);
         match piece.filter(|p| (*p as u64) < size) {
@@ -251,10 +297,11 @@ impl Target<'_> {
                 .timeout(SMALL);
             match self.send("upload a piece", req, to).await {
                 Ok(res) => return self.location(&res).ok_or_else(|| self.fail("upload a piece", "no Location header")),
-                Err(e) if attempt >= 3 => return Err(e),
-                Err(_) => attempt += 1,
+                Err(e) if attempt >= 5 => return Err(e),
+                Err(_) => self.sign_out().await,
             }
-            tokio::time::sleep(Duration::from_secs(attempt)).await;
+            tokio::time::sleep(Duration::from_secs(1 << attempt)).await;
+            attempt += 1;
         }
     }
 }
@@ -264,12 +311,11 @@ const PIECE: usize = 16 * 1024 * 1024;
 /// For several megabytes, maybe on a slow line.
 const SMALL: Duration = Duration::from_secs(900);
 
-/// Pushes the image (blobs, then the manifest under `tag`) to `path`, which is `<registry>/<name>`. `auth` is
-/// the `Authorization` header. Returns the pinned reference `<path>@sha256:...`. Blobs already present are skipped;
+/// Pushes the image (blobs, then the manifest under `tag`) to `path`, which is `<registry>/<name>`. Returns the pinned reference `<path>@sha256:...`. Blobs already present are skipped;
 /// those of a base image go from registry to registry.
-pub async fn push(path: &str, auth: &str, image: &ContainerImage, tag: &str) -> Result<String> {
+pub async fn push(path: &str, access: &Access<'_>, image: &ContainerImage, tag: &str) -> Result<String> {
     let (host, name) = path.split_once('/').ok_or_else(|| Error::invalid(format!("bad image path {path}")))?;
-    let to = Target { host, base: format!("{}/v2/{name}", origin(host)), auth };
+    let to = Target { host, base: format!("{}/v2/{name}", origin(host)), access, signed_in: Default::default() };
     if let Some(base) = &image.base {
         base.copy_to(&to).await?;
     }
@@ -282,7 +328,7 @@ pub async fn push(path: &str, auth: &str, image: &ContainerImage, tag: &str) -> 
     }
     let res = client(true)
         .put(format!("{}/manifests/{tag}", to.base))
-        .header("authorization", auth)
+        .header("authorization", to.auth().await?)
         .header("content-type", MANIFEST_TYPE)
         .body(image.manifest.clone())
         .send()

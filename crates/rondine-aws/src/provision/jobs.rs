@@ -185,11 +185,14 @@ pub(super) async fn apply(c: &Clients, t: &TargetSpec, m: &ManifestSpec, n: &Nam
         if let Some(b) = &image.base {
             log(format!("image {} ({} MB, copied the first time)", b.reference, b.bytes().div_ceil(1_000_000)));
         }
-        let auth = do_ecr(c, "GetAuthorizationToken", json!({})).await?;
-        let token = auth["authorizationData"][0]["authorizationToken"].as_str().ok_or_else(|| Error::unavailable("ECR gave no token"))?;
+        let access = rondine_fetch::image::Access::new(|| async {
+            let auth = do_ecr(c, "GetAuthorizationToken", json!({})).await?;
+            let token = auth["authorizationData"][0]["authorizationToken"].as_str().ok_or_else(|| Error::unavailable("ECR gave no token"))?;
+            Ok(format!("Basic {token}"))
+        });
         let tag = crate::jobs::family(&artifact.hash[..32], base.map(rondine::jobs::base_key).as_deref());
         let path = format!("{account}.dkr.ecr.{region}.amazonaws.com/{name}");
-        let image = rondine_fetch::image::push(&path, &format!("Basic {token}"), &image, &tag).await?;
+        let image = rondine_fetch::image::push(&path, &access, &image, &tag).await?;
         let mut tags = pairs(false, "jobs");
         tags.push(json!({ "key": CODE, "value": artifact.hash }));
         let new = do_ecs(c, "RegisterTaskDefinition", json!({
