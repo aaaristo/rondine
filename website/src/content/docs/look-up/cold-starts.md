@@ -37,8 +37,8 @@ Durable Object, which has to be created first.
   handshake to the first byte of the answer. The extra time is the first one minus the median of the five.
 - The apps count their answers, so we know which requests really met a new instance. Others are left out: on Cloudflare
   the small app was often still running after 25 minutes, so there are only 19 cold starts of it.
-- During one of the rounds our own connection was slow. It is included, and explains most of the 95% values of
-  Cloudflare's small app and Google Cloud's typical app.
+- During one of the rounds our own connection was slow. It is included. Without it, the 95% values would be 0.36 s for
+  Cloudflare's small app and 0.61 s for Google Cloud's typical app; the others stay the same.
 
 These are a few hours on one day, and not a promise. Your app, its size and the region change the numbers.
 
