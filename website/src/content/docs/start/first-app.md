@@ -12,8 +12,8 @@ rondine start          # http://127.0.0.1:8700, rebuilds when files change
 In another terminal:
 
 ```sh
-curl -X POST localhost:8700/notes/ada -H 'content-type: application/json' -d '{"text":"hello"}'
-curl localhost:8700/notes/ada
+curl -X POST localhost:8700/users/ada/notes -H 'content-type: application/json' -d '{"text":"hello"}'
+curl localhost:8700/users/ada/notes
 ```
 
 ## What `init` made
@@ -48,14 +48,14 @@ pub struct NewNote {
     pub text: String,
 }
 
-#[endpoint(POST "/notes/{owner}")]
+#[endpoint(POST "/users/{owner}/notes")]
 pub async fn add_note(ctx: Ctx, Path(owner): Path<String>, Json(req): Json<NewNote>) -> ApiResult<Created<Note>> {
     let note = Note { owner, id: ctx.ulid(), text: req.text, created_at: ctx.now() };
     ctx.table::<Note>().insert(&note).await?;
     Ok(Created(note))
 }
 
-#[endpoint(GET "/notes/{owner}")]
+#[endpoint(GET "/users/{owner}/notes")]
 pub async fn list_notes(ctx: Ctx, Path(owner): Path<String>, Query(p): Query<PageParams>) -> ApiResult<Json<Page<Note>>> {
     let page = ctx.table::<Note>().query(Note::partition(&owner)).desc().page(p).await?;
     Ok(Json(page.map(Doc::into_inner)))

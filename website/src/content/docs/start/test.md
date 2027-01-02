@@ -21,9 +21,9 @@ use rondine_local::LocalRuntime;
 #[tokio::test]
 async fn add_and_list() {
     let rt = LocalRuntime::in_memory(my_app::app()).unwrap();
-    let res = rt.call(RawRequest::post("/notes/ada").json(&serde_json::json!({"text": "hello"}))).await;
+    let res = rt.call(RawRequest::post("/users/ada/notes").json(&serde_json::json!({"text": "hello"}))).await;
     assert_eq!(res.status, StatusCode::CREATED, "{}", res.body_text());
-    let res = rt.call(RawRequest::get("/notes/ada")).await;
+    let res = rt.call(RawRequest::get("/users/ada/notes")).await;
     let page: Page<my_app::Note> = res.body_json().unwrap();
     assert_eq!(page.items.len(), 1);
 }

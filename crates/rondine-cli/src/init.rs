@@ -162,14 +162,14 @@ pub struct NewNote {
     pub text: String,
 }
 
-#[endpoint(POST "/notes/{owner}")]
+#[endpoint(POST "/users/{owner}/notes")]
 pub async fn add_note(ctx: Ctx, Path(owner): Path<String>, Json(req): Json<NewNote>) -> ApiResult<Created<Note>> {
     let note = Note { owner, id: ctx.ulid(), text: req.text, created_at: ctx.now() };
     ctx.table::<Note>().insert(&note).await?;
     Ok(Created(note))
 }
 
-#[endpoint(GET "/notes/{owner}")]
+#[endpoint(GET "/users/{owner}/notes")]
 pub async fn list_notes(ctx: Ctx, Path(owner): Path<String>, Query(p): Query<PageParams>) -> ApiResult<Json<Page<Note>>> {
     let page = ctx.table::<Note>().query(Note::partition(&owner)).desc().page(p).await?;
     Ok(Json(page.map(Doc::into_inner)))
@@ -186,9 +186,9 @@ use rondine_local::LocalRuntime;
 #[tokio::test]
 async fn add_and_list() {
     let rt = LocalRuntime::in_memory({ident}::app()).unwrap();
-    let res = rt.call(RawRequest::post("/notes/ada").json(&serde_json::json!({"text": "hello"}))).await;
+    let res = rt.call(RawRequest::post("/users/ada/notes").json(&serde_json::json!({"text": "hello"}))).await;
     assert_eq!(res.status, StatusCode::CREATED, "{}", res.body_text());
-    let res = rt.call(RawRequest::get("/notes/ada")).await;
+    let res = rt.call(RawRequest::get("/users/ada/notes")).await;
     let page: Page<{ident}::Note> = res.body_json().unwrap();
     assert_eq!(page.items.len(), 1);
 }
