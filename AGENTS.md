@@ -468,6 +468,15 @@ A local target needs nothing and sends nothing: see `/_rondine/emails`, and `rt.
 - Send from a message handler or a workflow step, not from an endpoint: a provider can take 20 seconds.
 - Escape users' input in the HTML. Don't log addresses.
 
+**Receiving email:** `const SUPPORT: Mailbox = Mailbox::new("support");`, `#[on_email(SUPPORT)] async fn ticket(ctx: Ctx, mail: Received) -> Result<()>`, registered
+with `.on_email(ticket)`. `mail` has `from()` (an `Option`), `to()`, `tag()`, `subject()`, `text()`, `html()`, `attachments()` (each `name()`, `media_type()`,
+`bytes()?`), `id()` (the same when the handler runs again), `sender_checked()` and `is_automatic()`. The deploy crate sets
+`.var("MAILBOX_SUPPORT", "support@in.acme.com")`, or `"none"`; only one target of an environment can receive. In tests:
+`rt.receive(&email, Checks::default()).await?`, then `rt.drain().await?`.
+- Everything in an email is untrusted, also the sender unless `sender_checked()` is `SenderCheck::Passed`. Never use a file's name as a key or path.
+- Check `is_automatic()` before the app answers by itself.
+- Keep what the app needs: Rondine deletes the stored email after 14 days.
+
 **Browsers (CORS):** if a website on another address calls the API, list it per environment in the
 deploy crate: `Env::new().allow_origins(["https://app.acme.com"])` (scheme, host and port only, no
 trailing `/`; `"*"` allows every website). Preflights, error responses and presigned URLs are covered:
