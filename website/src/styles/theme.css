@@ -1,0 +1,68 @@
+/* Colours of the logo: deep blue, blue, sky and the swallow's orange. System fonts only. */
+:root {
+	--sl-color-accent-low: #dbe7ff;
+	--sl-color-accent: #2456c9;
+	--sl-color-accent-high: #0f2f8a;
+	--rondine-orange: #f0522b;
+	--sl-content-width: 47rem;
+}
+:root[data-theme='dark'] {
+	--sl-color-accent-low: #17264f;
+	--sl-color-accent: #3f6fe0;
+	--sl-color-accent-high: #b9d6ff;
+	--rondine-orange: #ff8a61;
+	--sl-color-black: #0b1022;
+	--sl-color-bg-nav: #0f1630;
+	--sl-color-bg-sidebar: #0f1630;
+}
+
+.site-title img {
+	height: 2rem;
+	width: auto;
+}
+
+.as-markdown {
+	margin: 0.25rem 0 0;
+	font-size: var(--sl-text-xs);
+}
+.as-markdown a {
+	color: var(--sl-color-gray-3);
+}
+
+/* the start page */
+.hero h1 {
+	text-wrap: balance;
+}
+.hero h1::after {
+	content: '';
+	display: block;
+	width: 4rem;
+	height: 0.25rem;
+	margin-top: 1rem;
+	border-radius: 1rem;
+	background: var(--rondine-orange);
+}
+@media (max-width: 49.9rem) {
+	.hero h1::after {
+		margin-inline: auto;
+	}
+	.hero > img {
+		max-width: 11rem;
+	}
+}
+
+/* tables scroll sideways on a phone instead of breaking words */
+.sl-markdown-content table :is(th, td) {
+	min-width: 7rem;
+}
+
+/* images with a version for each theme */
+:root[data-theme='dark'] .only-light,
+:root[data-theme='light'] .only-dark {
+	display: none;
+}
+.diagram {
+	display: block;
+	margin-inline: auto;
+	max-width: min(100%, 32rem);
+}

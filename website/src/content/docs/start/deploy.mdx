@@ -1,0 +1,120 @@
+---
+title: Deploy
+description: "Add a cloud environment, sign in, look at the changes and apply them."
+---
+
+import { Tabs, TabItem } from '@astrojs/starlight/components';
+
+Deploying creates real resources in your cloud account, and they can cost money.
+
+## 1. What you need
+
+<Tabs syncKey="cloud">
+	<TabItem label="AWS">
+		- An AWS account.
+		- The AWS CLI, to sign in (`aws login` or `aws sso login`).
+		- `rustup`: the app is compiled for Linux (arm64) on your computer.
+	</TabItem>
+	<TabItem label="Azure">
+		- An Azure subscription.
+		- The Azure CLI (`az`), to sign in.
+		- `rustup`: the app is compiled for Linux (amd64) on your computer.
+	</TabItem>
+	<TabItem label="Google Cloud">
+		- A Google Cloud project.
+		- The `gcloud` CLI, to sign in.
+		- `rustup`: the app is compiled for Linux (amd64) on your computer.
+	</TabItem>
+	<TabItem label="Cloudflare">
+		- A Cloudflare account.
+		- Node.js: `rondine` installs Cloudflare's tools under `.rondine/tools`. Its `cf` CLI needs Node.js 22.19 or newer.
+		- The app is compiled to WebAssembly on your computer.
+	</TabItem>
+</Tabs>
+
+## 2. Add an environment
+
+In `deploy/src/main.rs`, import the cloud's module and add an environment. Use your own IDs:
+
+<Tabs syncKey="cloud">
+	<TabItem label="AWS">
+		```rust
+		use rondine_deploy::{aws, local, prelude::*};
+
+		fn environments() -> Environments {
+		    Environments::new()
+		        .env("dev", Env::new().target(local::target()))
+		        .env("test", Env::new().target(aws::target("aws-test").account("123456789012").region("eu-west-1")))
+		        .default_env("dev")
+		}
+		```
+	</TabItem>
+	<TabItem label="Azure">
+		```rust
+		use rondine_deploy::{azure, local, prelude::*};
+
+		fn environments() -> Environments {
+		    Environments::new()
+		        .env("dev", Env::new().target(local::target()))
+		        .env("test", Env::new().target(
+		            azure::target("azure-test").subscription("00000000-0000-0000-0000-000000000000").region("westeurope"),
+		        ))
+		        .default_env("dev")
+		}
+		```
+	</TabItem>
+	<TabItem label="Google Cloud">
+		```rust
+		use rondine_deploy::{gcp, local, prelude::*};
+
+		fn environments() -> Environments {
+		    Environments::new()
+		        .env("dev", Env::new().target(local::target()))
+		        .env("test", Env::new().target(gcp::target("gcp-test").project("my-project").region("europe-west1")))
+		        .default_env("dev")
+		}
+		```
+	</TabItem>
+	<TabItem label="Cloudflare">
+		```rust
+		use rondine_deploy::{cloudflare, local, prelude::*};
+
+		fn environments() -> Environments {
+		    Environments::new()
+		        .env("dev", Env::new().target(local::target()))
+		        .env("test", Env::new().target(cloudflare::target("cf-test").account("0123456789abcdef0123456789abcdef")))
+		        .default_env("dev")
+		}
+		```
+	</TabItem>
+</Tabs>
+
+## 3. Sign in, look, apply
+
+```sh
+rondine login test      # signs in with the cloud's own tool and checks the account
+rondine preview test    # builds and shows what would change; changes nothing
+rondine up test         # shows the changes, asks, then applies them
+```
+
+`rondine status test` shows what is deployed. `rondine logs test` shows its log lines.
+
+There is no state file: deterministic names and `rondine:*` tags on every resource are the state. Deploying reads the
+target account and applies only the differences.
+
+## 4. Remove it
+
+```sh
+rondine down test       # removes the deployment; data is kept
+```
+
+With `--delete-data` it also deletes tables, buckets, queues and secrets, with everything in them, also those that only
+an earlier version of the app declared. It names these before it asks. On Cloudflare, and for collections in a Firestore
+database that apps share, it only lists them, because a name alone doesn't prove whose data it is.
+
+## Next
+
+- The page of your cloud: [AWS](/run/aws/), [Azure](/run/azure/), [Google Cloud](/run/google-cloud/),
+  [Cloudflare](/run/cloudflare/).
+- [Secrets](/run/secrets/), if the app declares any.
+- [Environments and releases](/run/environments/).
