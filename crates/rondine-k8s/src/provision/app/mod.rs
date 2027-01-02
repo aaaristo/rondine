@@ -13,8 +13,9 @@ pub use super::{Change, Step};
 pub use objects::Names;
 
 use super::api::{each, Api, Ref, State};
-use super::cluster::{summary, texts};
-use super::{Result, FILES_SECRET, NAMESPACE};
+use super::cluster::{has_room, same, summary, texts, try_storage, usable};
+use super::placement::{Node, Placement};
+use super::{files, parts, patch, postgres, Durability, PostgresSpec, Result, APP, FILES_SECRET, NAMESPACE};
 use rondine::log::{Query, Stored, MAX_STORED};
 use rondine::metrics::{Metrics, QueueMetrics};
 use rondine::Timestamp;
@@ -92,6 +93,86 @@ pub struct TargetSpec {
     pub compute: rondine::compute::Compute,
     pub private: bool,
     pub callees: BTreeMap<String, rondine::calls::Callee>,
+    pub production: bool,
+    pub options: Options,
+}
+
+/// What a target sets under the names of Kubernetes and Knative.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct Options {
+    /// Of `web` and `work`.
+    pub pods: Pods,
+    /// Of `work` alone, instead of those.
+    pub work: Pods,
+    /// `web` or `work`, and fields of its Knative Service.
+    pub patches: Vec<(String, Value)>,
+    pub postgres: AppPostgres,
+    /// A storage for this app alone.
+    pub storage: Option<AppStorage>,
+    pub accept_data_loss: bool,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct Pods {
+    pub memory_mb: Option<u32>,
+    pub max_instances: Option<u32>,
+    pub requests_per_instance: Option<u32>,
+    pub cpu: Option<f64>,
+    pub cpu_limit: Option<f64>,
+    /// In seconds.
+    pub scale_to_zero_after: Option<u32>,
+    pub scale_down_delay: Option<u32>,
+    pub node_selector: BTreeMap<String, String>,
+    pub tolerations: Vec<Value>,
+}
+
+/// Where the app's documents are.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AppPostgres {
+    /// In the PostgreSQL of the cluster.
+    #[default]
+    Shared,
+    /// In one that only this app has.
+    Dedicated(PostgresSpec),
+    /// In a database that somebody else looks after. This secret in [`NAMESPACE`] has its `url`, and its `ca.crt` if that one isn't public.
+    Existing(String),
+}
+
+impl AppPostgres {
+    /// How the app's namespace remembers it.
+    fn mark(&self) -> String {
+        match self {
+            AppPostgres::Shared => "shared".into(),
+            AppPostgres::Dedicated(_) => "dedicated".into(),
+            AppPostgres::Existing(secret) => format!("existing/{secret}"),
+        }
+    }
+}
+
+impl Pods {
+    /// What is set, for people.
+    fn describe(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        out.extend(self.memory_mb.map(|n| format!("memory {n} MB")));
+        out.extend(self.cpu.map(|n| format!("CPU {n}")));
+        out.extend(self.cpu_limit.map(|n| format!("CPU limit {n}")));
+        out.extend(self.max_instances.map(|n| format!("maximum instances {n}")));
+        out.extend(self.requests_per_instance.map(|n| format!("requests per instance {n}")));
+        out.extend(self.scale_to_zero_after.map(|n| format!("scale to zero after {n} s")));
+        out.extend(self.scale_down_delay.map(|n| format!("scale down delay {n} s")));
+        out.extend(self.node_selector.iter().map(|(k, v)| format!("nodes with {k}={v}")));
+        out.extend(self.tolerations.iter().map(|t| format!("tolerates {}", t["key"].as_str().unwrap_or("everything"))));
+        out
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct AppStorage {
+    pub endpoint: String,
+    pub region: String,
 }
 
 /// The cluster, and what `rondine cluster up` wrote down about it.
@@ -185,6 +266,16 @@ impl Live {
         self.namespace.as_ref()?["metadata"]["annotations"][name].as_str()
     }
 
+    /// Where the documents of an app are that has been deployed here. Without its secret, there are none yet.
+    fn postgres(&self) -> Option<&str> {
+        (!self.own.is_empty()).then(|| self.annotation(objects::POSTGRES).unwrap_or("shared"))
+    }
+
+    /// The storage of the app alone.
+    fn storage(&self) -> Option<BTreeMap<String, String>> {
+        data::own_storage(&self.own)
+    }
+
     fn locked(&self) -> bool {
         self.annotation(objects::LOCK).is_some()
     }
@@ -209,10 +300,34 @@ fn lock_change(want: Option<bool>, have: bool) -> Option<Change> {
 /// Everything that an app gets, from what is there and what the code says.
 async fn wanted(c: &Clients, t: &TargetSpec, m: &ManifestSpec, live: &Live, image: &str) -> Result<objects::Objects> {
     m.check()?;
-    let (ca, files) = tokio::try_join!(c.secret(NAMESPACE, "postgres-ca"), c.secret(NAMESPACE, FILES_SECRET))?;
-    let ca = ca.and_then(|s| s.get("ca.crt").cloned()).ok_or("the cluster has no PostgreSQL yet; run `rondine cluster up` first")?;
+    stays_where_it_is(t, live)?;
+    let ca;
+    let mut url = None;
+    match &t.options.postgres {
+        AppPostgres::Shared => {
+            let found = c.secret(NAMESPACE, "postgres-ca").await?;
+            ca = found.and_then(|s| s.get("ca.crt").cloned()).ok_or("the cluster has no PostgreSQL yet; run `rondine cluster up` first")?;
+        }
+        // none until it has been installed
+        AppPostgres::Dedicated(_) => ca = c.secret(NAMESPACE, &format!("{}-ca", Names::new(t).postgres().0)).await?.and_then(|s| s.get("ca.crt").cloned()).unwrap_or_default(),
+        AppPostgres::Existing(name) => {
+            let found = c.secret(NAMESPACE, name).await?.ok_or_else(|| format!("there is no secret `{name}` in the namespace `{NAMESPACE}` with the address of the database. Make one with `kubectl create secret generic {name} -n {NAMESPACE} --from-literal=url=postgres://.. --from-file=ca.crt=..`"))?;
+            let of = |k: &str, what: &str| found.get(k).filter(|v| !v.is_empty()).cloned().ok_or_else(|| format!("the secret `{name}` in the namespace `{NAMESPACE}` has no `{k}`, {what}"));
+            url = Some(of("url", "the address of the database with its user and password")?);
+            ca = of("ca.crt", "the certificate authority of the database")?;
+            let mine = Names::new(t).base;
+            let all = c.api.list("v1", "Namespace", None, APP).await?;
+            if let Some(other) = all.iter().find(|n| n["metadata"]["name"] != mine.as_str() && n["metadata"]["annotations"][objects::POSTGRES] == t.options.postgres.mark()) {
+                return Err(format!("`{}` has its documents in the database of the secret `{name}`; every app needs one of its own", other["metadata"]["annotations"][objects::OWNER].as_str().unwrap_or("another app")));
+            }
+        }
+    }
+    let files = match &t.options.storage {
+        Some(s) => Some(files::key_for(&s.endpoint, &s.region, &live.storage().unwrap_or_default())?),
+        None => c.secret(NAMESPACE, FILES_SECRET).await?,
+    };
     if files.is_none() && !m.buckets.is_empty() {
-        return Err("the app has files, but the cluster has no storage for them; add `.storage(..)` to the cluster".into());
+        return Err("the app has files, but the cluster has no storage for them; add `.storage(..)` to the cluster or to the app".into());
     }
     let pull = match &t.pull_secret {
         Some(name) => {
@@ -221,7 +336,48 @@ async fn wanted(c: &Clients, t: &TargetSpec, m: &ManifestSpec, live: &Live, imag
         }
         None => None,
     };
-    objects::wanted(&objects::Inputs { t, m, shared: &c.shared, live_buckets: live.buckets(), locked: live.locked(), own: &live.own, ca: &ca, files: files.as_ref(), image, pull: pull.as_ref() })
+    objects::wanted(&objects::Inputs { t, m, shared: &c.shared, live_buckets: live.buckets(), locked: live.locked(), own: &live.own, ca: &ca, url: url.as_deref(), files: files.as_ref(), image, pull: pull.as_ref() })
+}
+
+/// Options can't move data.
+fn stays_where_it_is(t: &TargetSpec, live: &Live) -> Result<()> {
+    let wanted = t.options.postgres.mark();
+    if let Some(have) = live.postgres().filter(|h| *h != wanted) {
+        return Err(format!("the documents of the app are in the PostgreSQL `{have}`, and `.postgres(..)` now says `{wanted}`. Rondine doesn't move them. To begin without them, run `rondine down {} --delete-data` with the old setting first", t.env));
+    }
+    let (have, wanted) = (live.storage().and_then(|s| s.get("endpoint").cloned()), t.options.storage.as_ref().map(|s| s.endpoint.clone()));
+    if !live.buckets().is_empty() && have != wanted {
+        let name = |s: Option<String>| s.unwrap_or_else(|| "the storage of the cluster".into());
+        return Err(format!("the files of the app are at {}, and `.storage(..)` now says {}. Rondine doesn't move them. To begin without them, run `rondine down {} --delete-data` with the old setting first", name(have), name(wanted), t.env));
+    }
+    Ok(())
+}
+
+/// Nodes and places for a PostgreSQL of the app alone.
+async fn places(c: &Clients, options: &PostgresSpec) -> Result<(Vec<Node>, Placement)> {
+    let nodes = usable(&c.api.list("v1", "Node", None, "").await?);
+    let p = objects::placement(&c.shared, options.instances);
+    has_room(&p, &nodes)?;
+    Ok((nodes, p))
+}
+
+/// What can be lost with the PostgreSQL that the app uses. Nothing is known about one that somebody else looks after.
+fn can_be_lost(c: &Clients, t: &TargetSpec) -> Option<&'static str> {
+    let (instances, preferred) = match &t.options.postgres {
+        AppPostgres::Existing(_) => return None,
+        AppPostgres::Dedicated(o) => (objects::placement(&c.shared, o.instances).instances(), o.durability == Durability::Preferred),
+        AppPostgres::Shared => {
+            let instances = c.shared.get("instances").and_then(|n| n.parse().ok());
+            (objects::placement(&c.shared, instances).instances(), c.shared.get("durability").is_some_and(|d| d == "preferred"))
+        }
+    };
+    if instances == 1 {
+        Some("PostgreSQL has one instance: if its disk is lost, so are the documents")
+    } else if preferred {
+        Some("PostgreSQL confirms writes that only one instance has: if that one is lost, so are they")
+    } else {
+        None
+    }
 }
 
 fn change(state: &State) -> Change {
@@ -248,6 +404,15 @@ pub async fn plan(c: &Clients, t: &TargetSpec, m: &ManifestSpec, digest: Option<
     };
     let w = wanted(c, t, m, &live, &image).await?;
     let mut steps = vec![step("namespace", &t.app, &n.base, if live.namespace.is_some() { Change::Keep } else { Change::Create })];
+    if let Some(what) = can_be_lost(c, t) {
+        if t.production && !t.options.accept_data_loss {
+            return Err(format!("{what}. `.accept_data_loss()` on the target `{}` confirms that this is fine in production", t.target));
+        }
+        steps.push(step("postgres", "safety", "", Change::Attention(what.into())));
+    }
+    if let AppPostgres::Dedicated(options) = &t.options.postgres {
+        steps.extend(own_postgres(c, t, options, &w.postgres).await?);
+    }
     for (kind, logical, objects) in [("database", t.app.as_str(), &w.database), ("settings", "app", &w.settings)] {
         steps.push(step(kind, logical, &n.base, together(c, objects).await?));
     }
@@ -259,7 +424,20 @@ pub async fn plan(c: &Clients, t: &TargetSpec, m: &ManifestSpec, digest: Option<
     }
     for s in &w.services {
         let r = Ref::of(s);
-        steps.push(step("service", &r.name, &r.to_string(), change(&c.api.state(s).await?)));
+        let state = c.api.state(s).await.map_err(patch::hint)?;
+        steps.push(step("service", &r.name, &r.to_string(), change(&state)));
+        let mut set = objects::pods(t, r.name == objects::WORK).describe();
+        set.extend(t.compute.always_on.filter(|_| r.name == objects::WEB).map(|n| format!("always on {n}")));
+        if !set.is_empty() {
+            steps.push(step("options", &r.name, &set.join(", "), same(&[&state])));
+        }
+        for (_, fields) in t.options.patches.iter().filter(|(part, _)| *part == r.name) {
+            steps.push(step("patch", &r.name, &patch::paths(fields).join(", "), patch::change(&state, fields)));
+        }
+    }
+    if let Some(s) = &t.options.storage {
+        steps.push(step("storage", "files", &s.endpoint, if live.storage().is_some() { Change::Keep } else { Change::Create }));
+        steps.extend(try_storage(&files::key_for(&s.endpoint, &s.region, &live.storage().unwrap_or_default())?, t.production).await?);
     }
     if live.annotation(objects::UNFINISHED).is_some() {
         steps.push(step("deploy", "before this", &n.base, Change::Update("wasn't finished; this finishes it".into())));
@@ -272,6 +450,25 @@ pub async fn plan(c: &Clients, t: &TargetSpec, m: &ManifestSpec, digest: Option<
         steps.push(step("lock", "data", &n.base, change));
     }
     Ok(Plan { account: c.api.address.clone(), steps })
+}
+
+/// The lines of a PostgreSQL that only this app has.
+async fn own_postgres(c: &Clients, t: &TargetSpec, options: &PostgresSpec, all: &[Value]) -> Result<Vec<Step>> {
+    let name = Names::new(t).postgres().0;
+    let (nodes, p) = places(c, options).await?;
+    if let Some(live) = c.api.get(&postgres::named(&name)).await? {
+        postgres::can_become(&live, options.disk_gb.unwrap_or(parts::DISK_GB), options.storage_class.as_deref(), p.instances())?;
+    }
+    let mut steps = vec![step("postgres", "dedicated", &format!("{NAMESPACE}/{name}"), together(c, all).await?)];
+    let set = options.describe();
+    if !set.is_empty() {
+        let states = each(all, |o| c.api.state(o)).await?;
+        steps.push(step("options", "postgres", &set.join(", "), same(&states.iter().collect::<Vec<_>>())));
+    }
+    for (i, why) in postgres::misplaced(&postgres::instances(&c.api, &postgres::named(&name)).await?, &nodes, &p) {
+        steps.push(step("postgres", "instance", &i.name, Change::Update(format!("moves, {why}; this takes time"))));
+    }
+    Ok(steps)
 }
 
 /// One line for objects that belong together.
@@ -318,7 +515,8 @@ async fn old_addresses(c: &Clients, t: &TargetSpec, w: &objects::Objects) -> Res
 pub async fn apply(c: &Clients, t: &TargetSpec, m: &ManifestSpec, artifact: &Artifact, log: Log<'_>) -> Result<Outputs> {
     let n = Names::new(t);
     let live = Live::look(c, t).await?;
-    let w = wanted(c, t, m, &live, &ship::reference(t, &artifact.image.digest)?).await?;
+    let image = ship::reference(t, &artifact.image.digest)?;
+    let mut w = wanted(c, t, m, &live, &image).await?;
     for claim in &w.address {
         let r = Ref::of(claim);
         if let Some(other) = c.api.get(&r).await?.as_ref().and_then(|o| o["spec"]["namespace"].as_str()).filter(|o| r.kind == "ClusterDomainClaim" && *o != n.base) {
@@ -332,6 +530,15 @@ pub async fn apply(c: &Clients, t: &TargetSpec, m: &ManifestSpec, artifact: &Art
     let mut namespace = w.namespace.clone();
     namespace["metadata"]["annotations"][objects::UNFINISHED] = json!("1");
     c.api.apply(&namespace).await?;
+    if let AppPostgres::Dedicated(options) = &t.options.postgres {
+        // the password first: it says from now on where the documents are
+        c.api.apply(&w.database[0]).await?;
+        let (nodes, p) = places(c, options).await?;
+        postgres::install(&c.api, &w.postgres.iter().collect::<Vec<_>>(), &nodes, &p, print).await?;
+        log("a PostgreSQL for this app alone".into());
+        // only now there is its certificate
+        w = wanted(c, t, m, &Live::look(c, t).await?, &image).await?;
+    }
     data::database(c, &w.database, log).await?;
     data::buckets(c, t, m, &w, log).await?;
     for o in &w.settings {
@@ -497,11 +704,15 @@ fn stored(pod: &str, n: usize, line: &str) -> Option<Stored> {
 /// The queues as they are now.
 pub async fn metrics(c: &Clients, t: &TargetSpec, m: &ManifestSpec, now: Timestamp) -> Result<Metrics> {
     let n = Names::new(t);
-    Live::look(c, t).await?;
+    let live = Live::look(c, t).await?;
     let mut out = Metrics { notes: vec!["how often pods ran: Kubernetes itself doesn't count it".into()], ..Default::default() };
     // `free_at` of a message that waits is when it was sent, or when it is due or is tried again
     let sql = "SELECT 'w', queue, count(*), min(free_at) FROM messages GROUP BY queue UNION ALL SELECT 'd', queue, count(*), 0 FROM dead_letters GROUP BY queue";
-    let rows = match data::sql(c, &n.base, sql).await {
+    let Some(cluster) = data::postgres_of(&n, &live) else {
+        out.notes.push("queues: they are in a database outside of Rondine's PostgreSQL".into());
+        return Ok(out);
+    };
+    let rows = match data::sql(c, &cluster, &n.base, sql).await {
         Ok(r) => r,
         Err(e) => {
             out.notes.push(format!("queues: {e}"));

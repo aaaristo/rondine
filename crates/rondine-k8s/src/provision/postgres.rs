@@ -1,7 +1,7 @@
 //! Changes of the shared PostgreSQL that take more than a new setting: more instances, and instances in other places.
 
 use super::api::{Api, Ref};
-use super::parts::CLUSTER;
+use super::parts::{placement, CLUSTER, PLACEMENT};
 use super::placement::{Node, Placement, Spread};
 use super::{Result, NAMESPACE};
 use serde_json::{json, Value};
@@ -11,8 +11,13 @@ use std::time::Duration;
 const API: &str = "postgresql.cnpg.io/v1";
 const HEALTHY: &str = "Cluster in healthy state";
 
+/// The one that the apps share.
 pub(super) fn cluster() -> Ref {
-    Ref::new(API, "Cluster", Some(NAMESPACE), CLUSTER)
+    named(CLUSTER)
+}
+
+pub(super) fn named(name: &str) -> Ref {
+    Ref::new(API, "Cluster", Some(NAMESPACE), name)
 }
 
 /// An instance, with the node that has its disk.
@@ -47,10 +52,10 @@ pub(super) fn misplaced(instances: &[Instance], nodes: &[Node], p: &Placement) -
     out
 }
 
-pub(super) async fn instances(api: &Api) -> Result<Vec<Instance>> {
-    let Some(cluster) = api.get(&cluster()).await? else { return Ok(Vec::new()) };
-    let primary = cluster["status"]["currentPrimary"].as_str().unwrap_or_default();
-    let of = format!("cnpg.io/cluster={CLUSTER}");
+pub(super) async fn instances(api: &Api, cluster: &Ref) -> Result<Vec<Instance>> {
+    let Some(live) = api.get(cluster).await? else { return Ok(Vec::new()) };
+    let primary = live["status"]["currentPrimary"].as_str().unwrap_or_default();
+    let of = format!("cnpg.io/cluster={}", cluster.name);
     let (pods, disks) = (api.list("v1", "Pod", Some(NAMESPACE), &format!("{of},cnpg.io/podRole=instance")).await?, api.list("v1", "PersistentVolumeClaim", Some(NAMESPACE), &of).await?);
     let text = |v: &Value| v.as_str().map(str::to_owned);
     Ok(disks
@@ -65,10 +70,10 @@ pub(super) async fn instances(api: &Api) -> Result<Vec<Instance>> {
         .collect())
 }
 
-async fn healthy(api: &Api, log: fn(String)) -> Result<()> {
+async fn healthy(api: &Api, cluster: &Ref, log: fn(String)) -> Result<()> {
     let asked = AtomicU32::new(0);
     api.wait("PostgreSQL", 900, log, || async {
-        let c = api.get(&cluster()).await?.unwrap_or_default();
+        let c = api.get(cluster).await?.unwrap_or_default();
         let (phase, ready) = (c["status"]["phase"].as_str().unwrap_or("starting"), c["status"]["readyInstances"].as_u64().unwrap_or(0));
         let wanted = c["spec"]["instances"].as_u64().unwrap_or(1);
         if let Some(primary) = c["status"]["currentPrimary"].as_str().filter(|_| ready > 0 && ready < wanted && asked.fetch_add(1, Relaxed) % 10 == 9) {
@@ -81,44 +86,84 @@ async fn healthy(api: &Api, log: fn(String)) -> Result<()> {
     .await
 }
 
+/// Whether the PostgreSQL that is there can get these disks and instances.
+pub(super) fn can_become(live: &Value, disk_gb: u32, class: Option<&str>, instances: u32) -> Result<()> {
+    let storage = &live["spec"]["storage"];
+    let have = storage["size"].as_str().and_then(|s| s.strip_suffix("Gi")).and_then(|s| s.parse::<u32>().ok()).unwrap_or(0);
+    if have > disk_gb {
+        return Err(format!("the disks of PostgreSQL have {have} GB, and can't get smaller; set `.disk_gb({have})` on it"));
+    }
+    if storage["storageClass"].as_str() != class {
+        return Err("the storage class of PostgreSQL can't be changed while it has data".into());
+    }
+    if live["spec"]["instances"].as_u64().unwrap_or(1) > 1 && instances == 1 {
+        return Err("going back to one instance of PostgreSQL isn't supported".into());
+    }
+    Ok(())
+}
+
+/// Applies the objects of a PostgreSQL with its PgBouncer, and waits until both run.
+pub(super) async fn install(api: &Api, all: &[&Value], nodes: &[Node], p: &Placement, log: fn(String)) -> Result<()> {
+    for o in all {
+        if o["kind"] == "Cluster" {
+            apply(api, o, nodes, p, log).await?;
+        } else {
+            api.apply(o).await?;
+        }
+    }
+    for pool in all.iter().filter(|o| o["kind"] == "Pooler") {
+        let pool = Ref::new("apps/v1", "Deployment", Some(NAMESPACE), &Ref::of(pool).name);
+        let copies = u64::from(p.copies());
+        api.wait(&pool.name, 120, log, || async {
+            let d = api.get(&pool).await?.unwrap_or_default();
+            let new = d["spec"]["template"]["metadata"]["annotations"][PLACEMENT] == placement(p) && d["spec"]["replicas"] == copies;
+            Ok((!new).then(|| "CloudNativePG hasn't changed it yet".to_owned()))
+        })
+        .await?;
+        api.rollout(&pool, copies, log).await?;
+    }
+    Ok(())
+}
+
 /// Applies `wanted`, and brings the instances to where they belong. Writes go on, apart from the moment in which another
 /// instance takes over.
-pub(super) async fn apply(api: &Api, wanted: &Value, nodes: &[Node], p: &Placement, log: fn(String)) -> Result<()> {
-    let live = api.get(&cluster()).await?;
-    let before = instances(api).await?;
+async fn apply(api: &Api, wanted: &Value, nodes: &[Node], p: &Placement, log: fn(String)) -> Result<()> {
+    let cluster = &Ref::of(wanted);
+    let live = api.get(cluster).await?;
+    let before = instances(api, cluster).await?;
     let moves = misplaced(&before, nodes, p);
     if let Some(live) = &live {
         // writes would wait for standbys that are still being made
         if live["spec"]["instances"].as_u64().unwrap_or(1) == 1 && wanted["spec"]["instances"] != 1 {
-            log("two more instances of PostgreSQL".into());
+            log("more instances of PostgreSQL".into());
             let mut first = wanted.clone();
             first["spec"]["postgresql"].as_object_mut().map(|o| o.remove("synchronous"));
             api.apply(&first).await?;
-            healthy(api, log).await?;
+            healthy(api, cluster, log).await?;
         }
         // the operator would restart the primary where it is, and there it may no longer be
         if moves.iter().any(|(i, _)| i.primary) {
             let Some(next) = before.iter().find(|i| !moves.iter().any(|(m, _)| m == *i)) else {
                 return Err("no instance of PostgreSQL is in a zone that stays; keep at least one of the zones".into());
             };
-            healthy(api, log).await?;
+            healthy(api, cluster, log).await?;
             log(format!("{} takes over", next.name));
             let now = api.now().await?;
             let status = json!({ "targetPrimary": next.name, "targetPrimaryTimestamp": now, "phase": "Switchover in progress", "phaseReason": format!("Switching over to {}", next.name) });
-            api.patch_status(&cluster(), &json!({ "status": status })).await?;
+            api.patch_status(cluster, &json!({ "status": status })).await?;
             api.wait(&next.name, 300, log, || async {
-                let c = api.get(&cluster()).await?.unwrap_or_default();
+                let c = api.get(cluster).await?.unwrap_or_default();
                 Ok((c["status"]["currentPrimary"] != next.name.as_str()).then(|| "isn't the primary yet".to_owned()))
             })
             .await?;
-            healthy(api, log).await?;
+            healthy(api, cluster, log).await?;
         }
     }
     api.apply(wanted).await?;
     for (i, why) in &moves {
         // one at a time: a commit needs one of the other two
         api.wait(&format!("the instances beside {}", i.name), 900, log, || async {
-            let c = api.get(&cluster()).await?.unwrap_or_default();
+            let c = api.get(cluster).await?.unwrap_or_default();
             let ready = c["status"]["instancesStatus"]["healthy"].as_array().cloned().unwrap_or_default();
             let others = ready.iter().filter(|r| **r != i.name.as_str()).count() as u64;
             let wanted = c["spec"]["instances"].as_u64().unwrap_or(1) - 1;
@@ -128,12 +173,12 @@ pub(super) async fn apply(api: &Api, wanted: &Value, nodes: &[Node], p: &Placeme
         log(format!("a new instance for {} ({why})", i.name));
         api.delete(&Ref::new("v1", "PersistentVolumeClaim", Some(NAMESPACE), &i.name)).await?;
         api.delete(&Ref::new("v1", "Pod", Some(NAMESPACE), &i.name)).await?;
-        api.wait(&i.name, 300, log, || async { Ok(instances(api).await?.iter().any(|x| x.disk == i.disk).then(|| "still there".to_owned())) }).await?;
-        healthy(api, log).await?;
+        api.wait(&i.name, 300, log, || async { Ok(instances(api, cluster).await?.iter().any(|x| x.disk == i.disk).then(|| "still there".to_owned())) }).await?;
+        healthy(api, cluster, log).await?;
     }
     // the operator needs a moment to notice a change
     tokio::time::sleep(Duration::from_secs(3)).await;
-    healthy(api, log).await
+    healthy(api, cluster, log).await
 }
 
 #[cfg(test)]

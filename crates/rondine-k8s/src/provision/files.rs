@@ -28,7 +28,7 @@ pub(super) fn sts() -> Ref {
 
 /// How often every file is there.
 fn pods(p: &Placement) -> u32 {
-    p.instances()
+    p.spread_over()
 }
 
 /// In the words of SeaweedFS: one more copy in another rack. Each pod says that it is a rack of its own.
@@ -187,6 +187,11 @@ fn repair(pods: u32) -> String {
 
 /// A storage somewhere else: only how to reach it. The keys come from the environment, and stay in the cluster.
 pub(super) fn outside(endpoint: &str, region: &str, saved: &BTreeMap<String, String>) -> Result<Vec<Value>> {
+    Ok(vec![secret(&key_for(endpoint, region, saved)?)])
+}
+
+/// The address of a storage with its key, from the environment or as it was saved.
+pub(super) fn key_for(endpoint: &str, region: &str, saved: &BTreeMap<String, String>) -> Result<BTreeMap<String, String>> {
     let var = |n: &str| std::env::var(n).ok().filter(|v| !v.is_empty());
     let key = match (var(ACCESS_KEY), var(SECRET_KEY)) {
         (Some(a), Some(s)) => (a, s),
@@ -197,7 +202,7 @@ pub(super) fn outside(endpoint: &str, region: &str, saved: &BTreeMap<String, Str
         _ => return Err(format!("{ACCESS_KEY} and {SECRET_KEY} belong together; only one of them is set")),
     };
     let data = [("endpoint", endpoint), ("region", region), ("access-key", &key.0), ("secret-key", &key.1)];
-    Ok(vec![secret(&data.into_iter().map(|(k, v)| (k.to_owned(), v.to_owned())).collect())])
+    Ok(data.into_iter().map(|(k, v)| (k.to_owned(), v.to_owned())).collect())
 }
 
 fn pod_host(n: u32) -> String {

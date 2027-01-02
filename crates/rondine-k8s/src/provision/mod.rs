@@ -11,6 +11,7 @@ mod files;
 mod hosted;
 pub mod local;
 mod parts;
+mod patch;
 mod placement;
 mod postgres;
 mod provider;
@@ -52,6 +53,11 @@ pub struct ClusterSpec {
     pub postgres: PostgresSpec,
     /// Where the files of apps go.
     pub storage: Option<StorageSpec>,
+    /// Copies of everything but PostgreSQL and the files.
+    pub replicas: Option<u32>,
+    pub connections_per_app: Option<u32>,
+    /// Kind, name, and the fields of it.
+    pub patches: Vec<(String, String, serde_json::Value)>,
     /// A cluster on this computer: a port of its node instead of a load balancer.
     #[serde(skip)]
     pub local: bool,
@@ -80,6 +86,40 @@ pub struct On {
 pub struct PostgresSpec {
     pub disk_gb: Option<u32>,
     pub storage_class: Option<String>,
+    pub instances: Option<u32>,
+    pub memory_mb: Option<u32>,
+    pub cpu: Option<f64>,
+    /// PostgreSQL's own.
+    pub parameters: std::collections::BTreeMap<String, String>,
+    pub durability: Durability,
+}
+
+impl PostgresSpec {
+    /// What is set, for people.
+    pub fn describe(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        out.extend(self.instances.map(|n| format!("instances {n}")));
+        out.extend(self.memory_mb.map(|n| format!("memory {n} MB")));
+        out.extend(self.cpu.map(|n| format!("CPU {n}")));
+        out.extend(self.disk_gb.map(|n| format!("disk {n} GB")));
+        out.extend(self.storage_class.as_ref().map(|c| format!("storage class {c}")));
+        if self.durability == Durability::Preferred {
+            out.push("durability preferred".into());
+        }
+        out.extend(self.parameters.iter().map(|(k, v)| format!("{k} = {v}")));
+        out
+    }
+}
+
+/// What a confirmed write has survived.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Durability {
+    /// Another instance has it. Without one, writes wait.
+    #[default]
+    Required,
+    /// Another instance has it, if there is one.
+    Preferred,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

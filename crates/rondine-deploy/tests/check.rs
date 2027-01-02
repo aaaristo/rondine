@@ -550,6 +550,23 @@ fn a_cluster_is_shared() {
     assert!(wrong(Environments::new().env("test", Env::new().target(k8s::target("k8s")))).contains(".context("));
     assert!(wrong(Environments::new().env("prod", Env::new().production().target(on()))).contains(".no_backups()"));
     assert!(wrong(Environments::new().env("test", Env::new().target(on().memory_mb(64)))).contains("memory"));
+    let all = on().cpu(0.25).cpu_limit(2.0).scale_to_zero_after(15.minutes()).scale_down_delay(30.seconds()).node_selector("disk", "ssd").toleration("for", "apps", "NoSchedule");
+    let all = all.work(|w| w.memory_mb(2048).requests_per_instance(4).cpu(1.0)).patch(k8s::Part::Web, serde_json::json!({ "spec": {} })).postgres(k8s::dedicated().disk_gb(50)).storage(k8s::s3("https://s3.example.com")).accept_data_loss();
+    let test = |t: k8s::K8sTarget| Environments::new().env("test", Env::new().target(t));
+    assert_eq!(wrong(test(all.clone())), "");
+    let t = serde_json::to_value(describe(&app(), &test(all))).unwrap()["environments"][0]["targets"][0]["options"].clone();
+    assert_eq!((&t["pods"]["scale_to_zero_after"], &t["work"]["cpu"], &t["patches"][0][0], &t["postgres"]["dedicated"]["disk_gb"]), (&900.into(), &1.0.into(), &"web".into(), &50.into()), "{t}");
+    for (t, why) in [
+        (on().cpu(2.0).cpu_limit(1.0), "is less than"),
+        (on().cpu_limit(1.0).work(|w| w.cpu(2.0)), "of `.work(..)` is less than"),
+        (on().scale_to_zero_after(2.hours()), "at most an hour"),
+        (on().work(|w| w.memory_mb(64)), "the memory is 64 MB"),
+        (on().patch(k8s::Part::Work, 1.into()), "not an object"),
+        (on().postgres(k8s::dedicated().instances(2)), "one or three"),
+        (on().storage(k8s::s3("s3.example.com")), "the address of the storage"),
+    ] {
+        assert!(wrong(test(t)).contains(why), "{why}");
+    }
     let t = describe(&app(), &Environments::new().env("test", Env::new().target(on().registry("ghcr.io/acme").pull_secret("pull"))));
     let t = &serde_json::to_value(t).unwrap()["environments"][0]["targets"][0];
     assert_eq!((&t["provider"], &t["context"], &t["registry"], &t["pull_secret"]), (&"k8s".into(), &"prod".into(), &"ghcr.io/acme".into(), &"pull".into()), "{t}");

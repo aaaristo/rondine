@@ -605,6 +605,103 @@ pub mod cloudflare {
 
 pub mod k8s {
     use super::*;
+    use crate::k8s::{Part, Postgres, S3};
+    use std::collections::BTreeMap;
+    use std::time::Duration;
+
+    /// Where the documents of an app are.
+    #[derive(Debug, Clone, Default, Serialize)]
+    #[serde(rename_all = "snake_case")]
+    pub enum AppPostgres {
+        #[default]
+        Shared,
+        Dedicated(Postgres),
+        Existing(String),
+    }
+
+    /// Settings of pods under the names of Kubernetes and Knative. `None` and empty are Rondine's defaults.
+    #[derive(Debug, Clone, Default, Serialize)]
+    pub struct Pods {
+        pub memory_mb: Option<u32>,
+        pub max_instances: Option<u32>,
+        pub requests_per_instance: Option<u32>,
+        pub cpu: Option<f64>,
+        pub cpu_limit: Option<f64>,
+        /// In seconds.
+        pub scale_to_zero_after: Option<u64>,
+        pub scale_down_delay: Option<u64>,
+        pub node_selector: BTreeMap<String, String>,
+        pub tolerations: Vec<Value>,
+    }
+
+    /// What only Kubernetes has.
+    #[derive(Debug, Clone, Default, Serialize)]
+    pub struct Options {
+        pub pods: Pods,
+        pub work: Pods,
+        pub patches: Vec<(Part, Value)>,
+        pub postgres: AppPostgres,
+        pub storage: Option<S3>,
+        pub accept_data_loss: bool,
+    }
+
+    macro_rules! pod_methods {
+        ($($pods:tt).+) => {
+            /// The CPUs that each pod is sure to get, and that it takes from the room of its node. 0.1 otherwise.
+            pub fn cpu(mut self, cpus: f64) -> Self {
+                self.$($pods).+.cpu = Some(cpus);
+                self
+            }
+            /// The most CPUs that a pod gets. Without this, it may use what is free on its node, also to start faster.
+            pub fn cpu_limit(mut self, cpus: f64) -> Self {
+                self.$($pods).+.cpu_limit = Some(cpus);
+                self
+            }
+            /// How long the last pod stays when there is nothing to do, up to an hour. 5 minutes otherwise.
+            pub fn scale_to_zero_after(mut self, time: Duration) -> Self {
+                self.$($pods).+.scale_to_zero_after = Some(time.as_secs());
+                self
+            }
+            /// How long the pods of a peak stay after it, up to an hour. Not at all otherwise.
+            pub fn scale_down_delay(mut self, time: Duration) -> Self {
+                self.$($pods).+.scale_down_delay = Some(time.as_secs());
+                self
+            }
+            /// Only nodes with this label run the pods. With several, a node needs all of them.
+            pub fn node_selector(mut self, label: &str, value: &str) -> Self {
+                self.$($pods).+.node_selector.insert(label.to_owned(), value.to_owned());
+                self
+            }
+            /// Also nodes with the taint `key=value` and this effect, such as `NoSchedule`, may run the pods.
+            pub fn toleration(mut self, key: &str, value: &str, effect: &str) -> Self {
+                self.$($pods).+.tolerations.push(json!({ "key": key, "operator": "Equal", "value": value, "effect": effect }));
+                self
+            }
+        };
+    }
+
+    /// The pods that work on queues, changes, schedules and files. What isn't set here is as for the pods that answer requests.
+    #[derive(Debug, Clone, Default)]
+    pub struct Work(Pods);
+
+    impl Work {
+        /// The memory of each pod.
+        pub fn memory_mb(mut self, mb: u32) -> Self {
+            self.0.memory_mb = Some(mb);
+            self
+        }
+        /// At most this many pods.
+        pub fn max_instances(mut self, n: u32) -> Self {
+            self.0.max_instances = Some(n);
+            self
+        }
+        /// How many handlers a pod runs at once. 10 otherwise, whatever the other pods have.
+        pub fn requests_per_instance(mut self, n: u32) -> Self {
+            self.0.requests_per_instance = Some(n);
+            self
+        }
+        pod_methods!(0);
+    }
 
     /// An app on a Kubernetes cluster, see [`crate::k8s::target`].
     #[derive(Debug, Clone, Serialize)]
@@ -615,13 +712,14 @@ pub mod k8s {
         pub pull_secret: Option<String>,
         /// Memory and scaling of the pods.
         pub compute: Compute,
+        pub options: Options,
         /// Variables that differ from the environment's.
         pub vars: std::collections::BTreeMap<String, String>,
     }
 
     impl K8sTarget {
         pub(crate) fn new(name: &str) -> K8sTarget {
-            K8sTarget { name: name.to_owned(), context: None, registry: None, pull_secret: None, compute: Compute::default(), vars: Default::default() }
+            K8sTarget { name: name.to_owned(), context: None, registry: None, pull_secret: None, compute: Compute::default(), options: Options::default(), vars: Default::default() }
         }
         /// The cluster, by its context in your kubeconfig (required). `kubectl config get-contexts` lists them.
         pub fn context(mut self, context: &str) -> Self {
@@ -646,6 +744,36 @@ pub mod k8s {
             "Without it, an app that gets no requests has no pods for them, and the next request waits until one has started."
         );
         concurrency_method!("How many requests a pod works on at once, 1 to 1000. 80 otherwise.");
+        pod_methods!(options.pods);
+        /// Changes the pods that work on queues, changes, schedules and files: `.work(|w| w.memory_mb(2048).max_instances(5))`.
+        pub fn work(mut self, change: impl FnOnce(Work) -> Work) -> Self {
+            self.options.work = change(Work(self.options.work)).0;
+            self
+        }
+        /// Keeps the documents in a PostgreSQL that only this app has, with [`dedicated`](crate::k8s::dedicated), or in one that somebody
+        /// else looks after, with [`existing`](crate::k8s::existing). Choose before the first `rondine up`: the data can't move later.
+        pub fn postgres(mut self, postgres: impl Into<AppPostgres>) -> Self {
+            self.options.postgres = postgres.into();
+            self
+        }
+        /// Keeps the files of this app in a storage of their own, instead of the cluster's. `rondine up` takes the key from
+        /// `RONDINE_STORAGE_ACCESS_KEY` and `RONDINE_STORAGE_SECRET_KEY`, and the cluster keeps it. Files that are there can't move.
+        pub fn storage(mut self, storage: S3) -> Self {
+            self.options.storage = Some(storage);
+            self
+        }
+        /// Sets any other field of a Knative Service of the app, for what Rondine has no option for:
+        /// `.patch(k8s::Part::Web, json!({ "metadata": { "annotations": { "example.com/team": "shop" } } }))`. It wins over Rondine's own
+        /// value, and `null` takes a field away. Names, labels and the image that Rondine relies on can't be changed.
+        pub fn patch(mut self, part: Part, fields: Value) -> Self {
+            self.options.patches.push((part, fields));
+            self
+        }
+        /// Confirms that production may run with one instance of PostgreSQL, or with [`Durability::Preferred`](crate::k8s::Durability).
+        pub fn accept_data_loss(mut self) -> Self {
+            self.options.accept_data_loss = true;
+            self
+        }
         /// Sets a variable for this target only. It wins over the environment's value.
         pub fn var(mut self, name: &str, value: &str) -> Self {
             self.vars.insert(name.to_owned(), value.to_owned());

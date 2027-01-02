@@ -3,7 +3,7 @@
 use super::api::{each, Api, Ref, State};
 use super::parts::{self, FEATURES, FILES, KNATIVE, KOURIER, OPERATOR, POSTGRES, TIMEOUT_SECONDS};
 use super::placement::{Node, Placement, Spread};
-use super::{files, postgres, Change, ClusterSpec, Plan, Result, Step, StorageSpec, APP, FILES_SECRET, NAMESPACE, PART};
+use super::{files, patch, postgres, Change, ClusterSpec, Plan, Result, Step, StorageSpec, APP, FILES_SECRET, NAMESPACE, PART};
 use base64::Engine;
 use rondine_s3::check::{check, IfMissing};
 use serde_json::{json, Value};
@@ -116,7 +116,7 @@ fn foreign_changes(configs: &[Value], activator: &Value) -> Result<Vec<Foreign>>
 }
 
 /// Nodes that take ordinary pods. One that is down for a moment still counts.
-fn usable(nodes: &[Value]) -> Vec<Node> {
+pub(super) fn usable(nodes: &[Value]) -> Vec<Node> {
     let kept_free = |n: &Value| {
         let taints = n["spec"]["taints"].as_array().into_iter().flatten();
         taints.filter(|t| t["effect"] != "PreferNoSchedule").any(|t| !t["key"].as_str().is_some_and(|k| k.starts_with("node.kubernetes.io/") || k.starts_with("node.cloudprovider.kubernetes.io/")))
@@ -143,6 +143,30 @@ fn keeps_what_it_had(p: &Placement, saved: &BTreeMap<String, String>) -> Result<
     Ok(())
 }
 
+/// The preview line of options that end up in these objects.
+pub(super) fn same(states: &[&State]) -> Change {
+    if states.iter().all(|s| matches!(s, State::New)) {
+        Change::Create
+    } else if states.iter().all(|s| matches!(s, State::Same)) {
+        Change::Keep
+    } else {
+        Change::Update("see above".into())
+    }
+}
+
+/// Whether each instance of PostgreSQL has a place of its own.
+pub(super) fn has_room(p: &Placement, nodes: &[Node]) -> Result<()> {
+    let (places, what) = match p.spread {
+        Spread::Zones => (p.zones.len(), "zones"),
+        _ => (nodes.len(), "nodes"),
+    };
+    match p.instances() as usize {
+        2 => Err("with two instances of PostgreSQL, neither could know whether the other is down; take one or three".into()),
+        n if n > places => Err(format!("{n} instances of PostgreSQL need as many {what}, and there are {places}")),
+        _ => Ok(()),
+    }
+}
+
 impl Cluster {
     pub async fn connect(spec: ClusterSpec) -> Result<Cluster> {
         let api = Api::connect(spec.context.as_deref().ok_or("the cluster has no context")?).await?;
@@ -151,6 +175,16 @@ impl Cluster {
 
     pub(super) fn new(spec: ClusterSpec, api: Api) -> Cluster {
         Cluster { spec, api }
+    }
+
+    /// What is set instead of Rondine's defaults, for people, and the parts that it is about.
+    fn options(&self) -> Vec<(&'static str, Vec<String>, &'static [&'static str])> {
+        let mut postgres = self.spec.postgres.describe();
+        postgres.extend(self.spec.connections_per_app.map(|n| format!("{n} connections for each app")));
+        let copies = self.spec.replicas.map(|n| format!("{n} of everything but PostgreSQL and the files")).into_iter().collect();
+        let mut all: Vec<(&'static str, Vec<String>, &'static [&'static str])> = vec![("postgres", postgres, &[POSTGRES]), ("replicas", copies, &[KNATIVE, KOURIER, OPERATOR, POSTGRES])];
+        all.retain(|(_, set, _)| !set.is_empty());
+        all
     }
 
     async fn saved(&self) -> Result<BTreeMap<String, String>> {
@@ -172,8 +206,10 @@ impl Cluster {
         let (serving, clusters) = (crd(SERVICES), crd(CLUSTERS));
         let (saved, nodes, knative, operator) = tokio::try_join!(self.saved(), api.list("v1", "Node", None, ""), api.get(&serving), api.get(&clusters))?;
         let nodes = usable(&nodes);
-        let placement = Placement::new(&nodes, spec.zones.as_deref())?;
+        let mut placement = Placement::new(&nodes, spec.zones.as_deref())?;
         keeps_what_it_had(&placement, &saved)?;
+        (placement.replicas, placement.postgres) = (spec.replicas, spec.postgres.instances);
+        has_room(&placement, &nodes)?;
         let mut attention = Vec::new();
         let mut foreign = Vec::new();
 
@@ -221,6 +257,9 @@ impl Cluster {
         ours.retain(|p| *p != FILES);
         ours.push(POSTGRES);
         self.check_storage(&placement, &mut attention).await?;
+        if placement.spread != Spread::None && placement.copies() == 1 {
+            attention.push(("replicas", "1".into(), "one copy of what wakes and reaches apps: while it is replaced, none of them answers".into()));
+        }
         if let Some(d) = spec.domain.as_ref().filter(|_| !spec.local) {
             attention.push(("domain", d.clone(), "without encryption: certificates aren't built yet".into()));
         }
@@ -261,6 +300,7 @@ impl Cluster {
         if !described.is_empty() {
             let mut described = described;
             parts::own(&mut described, FILES);
+            parts::patch_all(&mut described, spec)?;
             wanted.extend(described.iter().map(Ref::of));
             let states = each(&described, |o| self.api.state(o)).await?;
             all.push((FILES, described.into_iter().zip(states).collect::<Vec<_>>()));
@@ -298,14 +338,7 @@ impl Cluster {
             attention.push((POSTGRES, name(class), "this storage class creates disks before it is known where they are needed, so they may end up in the same zone; take one with `WaitForFirstConsumer`".into()));
         }
         if let Some(live) = live {
-            let storage = &live["spec"]["storage"];
-            let have = storage["size"].as_str().and_then(|s| s.strip_suffix("Gi")).and_then(|s| s.parse::<u32>().ok()).unwrap_or(0);
-            if have > parts::disk_gb(&self.spec) {
-                return Err(format!("the disks of PostgreSQL have {have} GB, and can't get smaller; set `.postgres(|p| p.disk_gb({have}))`"));
-            }
-            if storage["storageClass"].as_str() != wanted {
-                return Err("the storage class of PostgreSQL can't be changed while it has data".into());
-            }
+            postgres::can_become(&live, parts::disk_gb(&self.spec), wanted, p.instances())?;
         }
         Ok(())
     }
@@ -340,7 +373,7 @@ impl Cluster {
                 }
             }
         }
-        for (i, why) in postgres::misplaced(&postgres::instances(&self.api).await?, &v.nodes, &v.placement) {
+        for (i, why) in postgres::misplaced(&postgres::instances(&self.api, &postgres::cluster()).await?, &v.nodes, &v.placement) {
             steps.push(step(POSTGRES, "instance", i.name, Change::Update(format!("moves, {why}; this takes time"))));
         }
         if let Some(l) = &v.files {
@@ -352,10 +385,20 @@ impl Cluster {
             }
         }
         if let Some(StorageSpec::S3 { .. }) = &self.spec.storage {
-            steps.extend(self.try_storage(&v).await?);
+            let secret = v.parts.iter().find(|(part, _)| *part == FILES).and_then(|(_, all)| all.first()).map(|(o, _)| texts(&o["data"])).unwrap_or_default();
+            steps.extend(try_storage(&secret, false).await?);
         }
         for f in &v.foreign {
             steps.push(step(KNATIVE, "settings", f.object.to_string(), Change::Update(f.text.clone())));
+        }
+        for (logical, set, objects) in self.options() {
+            let states: Vec<&State> = v.parts.iter().filter(|(p, _)| objects.contains(p)).flat_map(|(_, all)| all).map(|(_, s)| s).collect();
+            steps.push(step("options", logical, set.join(", "), same(&states)));
+        }
+        for (kind, name, patch) in &self.spec.patches {
+            let found = v.parts.iter().flat_map(|(_, all)| all).find(|(o, _)| o["kind"] == kind.as_str() && o["metadata"]["name"] == name.as_str());
+            let (_, state) = found.ok_or_else(|| format!("`.patch(\"{kind}\", \"{name}\", ..)`: `cluster up` installs no such object here"))?;
+            steps.push(step("patch", name, patch::paths(patch).join(", "), patch::change(state, patch)));
         }
         for r in &v.extra {
             steps.push(step("unused", &r.kind, r.to_string(), Change::Delete));
@@ -373,34 +416,10 @@ impl Cluster {
         Ok(Plan {
             account: self.api.address.clone(),
             steps,
-            survives: format!("{} node{}, {zones}. {}", v.nodes.len(), if v.nodes.len() == 1 { "" } else { "s" }, v.placement.survives()),
+            survives: format!("{} node{}, {zones}. {}", v.nodes.len(), if v.nodes.len() == 1 { "" } else { "s" }, v.placement.survives(self.spec.postgres.durability == super::Durability::Preferred)),
             foreign: v.foreign.into_iter().map(|f| f.text).collect(),
             costs: String::new(),
         })
-    }
-
-    /// What the storage can't do that apps need.
-    async fn try_storage(&self, v: &View) -> Result<Vec<Step>> {
-        let secret = v.parts.iter().find(|(part, _)| *part == FILES).and_then(|(_, all)| all.first()).map(|(o, _)| texts(&o["data"])).unwrap_or_default();
-        let get = |k: &str| secret.get(k).cloned().unwrap_or_default();
-        let storage = rondine_s3::Storage::new(get("endpoint"), get("region"), get("access-key"), get("secret-key"));
-        let found = check(&storage.client(), "rondine-check").await.map_err(|e| format!("the storage at {}: {}", storage.endpoint, e.message()))?;
-        let mut out = Vec::new();
-        let mut say = |logical: &str, what: String| out.push(Step { kind: FILES, logical: logical.to_owned(), physical: String::new(), change: Change::Attention(what) });
-        for (need, tried) in found.needs {
-            let Err(why) = tried else { continue };
-            let what = need.what();
-            match need.if_missing() {
-                IfMissing::Refuse => return Err(format!("the storage at {} can't do {what}, which apps need: {why}", storage.endpoint)),
-                IfMissing::RefuseInProduction => say(what, format!("not possible, so apps in production can't use this storage: {why}")),
-                IfMissing::CleanUp => say(what, format!("the storage can't, so apps will do it: {why}")),
-                IfMissing::Warn => say(what, format!("not possible: {why}")),
-            }
-        }
-        if let Some((bucket, why)) = found.left {
-            say("left", format!("the bucket `{bucket}` was only for this check, and couldn't be deleted: {}", why.message()));
-        }
-        Ok(out)
     }
 
     /// Installs what is missing and changes what differs. `foreign`: also the settings of a Knative that somebody else installed.
@@ -439,28 +458,15 @@ impl Cluster {
         }
         let copies = u64::from(v.placement.copies());
         let deployments: Vec<Ref> = objects(false).filter(|o| o["kind"] == "Deployment").map(Ref::of).collect();
-        each(&deployments, |r| self.rollout(r, copies, log)).await?;
+        each(&deployments, |r| api.rollout(r, copies, log)).await?;
         for o in later {
             api.apply(o).await?;
         }
 
         if let Some((_, all)) = v.parts.iter().find(|(part, _)| *part == POSTGRES) {
             log("postgres".into());
-            for (o, _) in all {
-                if Ref::of(o) == postgres::cluster() {
-                    postgres::apply(api, o, &v.nodes, &v.placement, log).await?;
-                } else {
-                    api.apply(o).await?;
-                }
-            }
-            let pool = Ref::new("apps/v1", "Deployment", Some(NAMESPACE), parts::POOL);
-            api.wait(parts::POOL, 120, log, || async {
-                let d = api.get(&pool).await?.unwrap_or_default();
-                let new = d["spec"]["template"]["metadata"]["annotations"][parts::PLACEMENT] == parts::placement(&v.placement) && d["spec"]["replicas"] == copies;
-                Ok((!new).then(|| "CloudNativePG hasn't changed it yet".to_owned()))
-            })
-            .await?;
-            self.rollout(&pool, copies, log).await?;
+            let all: Vec<&Value> = all.iter().map(|(o, _)| o).collect();
+            postgres::install(api, &all, &v.nodes, &v.placement, log).await?;
         }
         if let Some((_, all)) = v.parts.iter().find(|(part, _)| *part == FILES) {
             log("files".into());
@@ -482,24 +488,6 @@ impl Cluster {
 
     async fn gone(&self, r: &Ref, log: fn(String)) -> Result<()> {
         self.api.wait(&format!("{} {}", r.kind, r.name), 600, log, || async { Ok(self.api.get(r).await?.map(|_| "still being deleted".to_owned())) }).await
-    }
-
-    /// Waits until all copies run what was applied.
-    async fn rollout(&self, r: &Ref, copies: u64, log: fn(String)) -> Result<()> {
-        self.api
-            .wait(&r.name, 600, log, || async {
-                let Some(d) = self.api.get(r).await? else { return Ok(Some("not there yet".to_owned())) };
-                let (s, n) = (&d["status"], |v: &Value| v.as_u64().unwrap_or(0));
-                let wanted = n(&d["spec"]["replicas"]).max(copies);
-                let seen = n(&s["observedGeneration"]) >= n(&d["metadata"]["generation"]);
-                if seen && [&s["replicas"], &s["updatedReplicas"], &s["availableReplicas"]].iter().all(|v| n(v) == wanted) {
-                    return Ok(None);
-                }
-                let labels: Vec<String> = d["spec"]["selector"]["matchLabels"].as_object().into_iter().flatten().map(|(k, v)| format!("{k}={}", v.as_str().unwrap_or_default())).collect();
-                let why = self.api.trouble(r.namespace.as_deref().unwrap_or_default(), &labels.join(",")).await?;
-                Ok(Some(format!("{} of {wanted} ready{why}", n(&s["availableReplicas"]).min(n(&s["updatedReplicas"])))))
-            })
-            .await
     }
 
     /// Where the gateway answers, if it is ours. A provider needs some minutes to create a load balancer.
@@ -677,6 +665,30 @@ fn is_our_disk(volume: &Value) -> bool {
 }
 
 /// The first of the fields that change.
+/// What a storage outside can't do that apps need. `production`: refuse also what only those need.
+pub(super) async fn try_storage(secret: &BTreeMap<String, String>, production: bool) -> Result<Vec<Step>> {
+    let get = |k: &str| secret.get(k).cloned().unwrap_or_default();
+    let storage = rondine_s3::Storage::new(get("endpoint"), get("region"), get("access-key"), get("secret-key"));
+    let found = check(&storage.client(), "rondine-check").await.map_err(|e| format!("the storage at {}: {}", storage.endpoint, e.message()))?;
+    let mut out = Vec::new();
+    let mut say = |logical: &str, what: String| out.push(Step { kind: FILES, logical: logical.to_owned(), physical: String::new(), change: Change::Attention(what) });
+    for (need, tried) in found.needs {
+        let Err(why) = tried else { continue };
+        let what = need.what();
+        match need.if_missing() {
+            IfMissing::Refuse => return Err(format!("the storage at {} can't do {what}, which apps need: {why}", storage.endpoint)),
+            IfMissing::RefuseInProduction if production => return Err(format!("the storage at {} can't do {what}, which apps in production need: {why}", storage.endpoint)),
+            IfMissing::RefuseInProduction => say(what, format!("not possible, so apps in production can't use this storage: {why}")),
+            IfMissing::CleanUp => say(what, format!("the storage can't, so apps will do it: {why}")),
+            IfMissing::Warn => say(what, format!("not possible: {why}")),
+        }
+    }
+    if let Some((bucket, why)) = found.left {
+        say("left", format!("the bucket `{bucket}` was only for this check, and couldn't be deleted: {}", why.message()));
+    }
+    Ok(out)
+}
+
 pub(super) fn summary(changes: &[String], conflict: Option<&str>) -> String {
     let more = if changes.len() > 3 { format!(", and {} more", changes.len() - 3) } else { String::new() };
     // `Apply failed with 1 conflict: conflict with "kubectl-edit" using v1: .spec.replicas`
@@ -685,6 +697,24 @@ pub(super) fn summary(changes: &[String], conflict: Option<&str>) -> String {
 }
 
 impl Api {
+    /// Waits until all copies run what was applied.
+    pub(super) async fn rollout(&self, r: &Ref, copies: u64, log: fn(String)) -> Result<()> {
+        self
+            .wait(&r.name, 600, log, || async {
+                let Some(d) = self.get(r).await? else { return Ok(Some("not there yet".to_owned())) };
+                let (s, n) = (&d["status"], |v: &Value| v.as_u64().unwrap_or(0));
+                let wanted = n(&d["spec"]["replicas"]).max(copies);
+                let seen = n(&s["observedGeneration"]) >= n(&d["metadata"]["generation"]);
+                if seen && [&s["replicas"], &s["updatedReplicas"], &s["availableReplicas"]].iter().all(|v| n(v) == wanted) {
+                    return Ok(None);
+                }
+                let labels: Vec<String> = d["spec"]["selector"]["matchLabels"].as_object().into_iter().flatten().map(|(k, v)| format!("{k}={}", v.as_str().unwrap_or_default())).collect();
+                let why = self.trouble(r.namespace.as_deref().unwrap_or_default(), &labels.join(",")).await?;
+                Ok(Some(format!("{} of {wanted} ready{why}", n(&s["availableReplicas"]).min(n(&s["updatedReplicas"])))))
+            })
+            .await
+    }
+
     /// Why pods don't start, if Kubernetes says so.
     pub(super) async fn trouble(&self, namespace: &str, selector: &str) -> Result<String> {
         for p in self.list("v1", "Pod", Some(namespace), selector).await? {

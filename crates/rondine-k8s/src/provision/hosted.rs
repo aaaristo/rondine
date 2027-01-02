@@ -302,7 +302,7 @@ impl Hosted {
                 let shared = step("shared parts", "", "Knative with its gateway, PostgreSQL", change);
                 let p = placement(&w.pools)?;
                 let place = format!("{title} {}", self.on.region);
-                (Plan { account: place, steps: vec![shared], survives: p.survives(), foreign: Vec::new(), costs: String::new() }, Default::default())
+                (Plan { account: place, steps: vec![shared], survives: p.survives(self.spec.postgres.durability == super::Durability::Preferred), foreign: Vec::new(), costs: String::new() }, Default::default())
             }
         };
         let change = match &holder {

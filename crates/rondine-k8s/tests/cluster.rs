@@ -3,7 +3,7 @@
 #![cfg(feature = "provision")]
 
 use rondine::blob::{BlobStore, PresignMethod};
-use rondine_k8s::provision::{Change, Cluster, ClusterSpec, Plan, StorageSpec};
+use rondine_k8s::provision::{Change, Cluster, ClusterSpec, Durability, Plan, StorageSpec};
 use rondine_postgres::Db;
 use rondine_s3::{buckets, S3BlobStore, Storage};
 use std::collections::{BTreeMap, BTreeSet};
@@ -375,6 +375,86 @@ async fn a_cluster_that_has_knative() {
 
 async fn up_foreign(spec: &ClusterSpec) {
     Cluster::connect(spec.clone()).await.unwrap().apply(true, log).await.unwrap();
+}
+
+// ---- settings
+
+/// Every option of the cluster is in the preview, gets into it, and goes away again. Patches can't take what Rondine relies on.
+#[tokio::test(flavor = "multi_thread")]
+async fn settings_of_a_cluster() {
+    if context().is_none() {
+        return;
+    }
+    clean().await;
+    let plain = spec(&["az-1", "az-2", "az-3"]);
+    up(&plain).await;
+    let now = || {
+        let of = |what: &[&str]| serde_json::from_str::<serde_json::Value>(&k(&[what, &["-o", "json"]].concat())).unwrap();
+        let mut all = vec![of(&["-n", SYSTEM, "get", "cluster", "postgres"])["spec"].clone(), of(&["-n", SYSTEM, "get", "pooler", "pool"])["spec"].clone()];
+        all.extend(["activator", "controller"].map(|d| of(&["-n", "knative-serving", "get", "deploy", d])["spec"].clone()));
+        // its autoscaler takes some minutes to have fewer
+        all[2].as_object_mut().unwrap().remove("replicas");
+        all.push(of(&["-n", "knative-serving", "get", "hpa", "activator"])["spec"].clone());
+        all.push(of(&["-n", "knative-serving", "get", "cm", "config-features"])["data"].clone());
+        all.push(of(&["-n", SYSTEM, "get", "cm", "cluster"])["data"].clone());
+        all
+    };
+    let before = now();
+
+    let mut set = plain.clone();
+    set.replicas = Some(3);
+    set.connections_per_app = Some(30);
+    set.postgres.memory_mb = Some(400);
+    set.postgres.cpu = Some(0.05);
+    set.postgres.durability = Durability::Preferred;
+    set.postgres.parameters.insert("work_mem".into(), "6MB".into());
+    set.patches = vec![
+        ("ConfigMap".into(), "config-features".into(), serde_json::json!({ "data": { "kubernetes.podspec-hostnetwork": "enabled" } })),
+        ("Deployment".into(), "activator".into(), serde_json::json!({ "spec": { "template": { "metadata": { "annotations": { "example.com/team": "platform" } } } } })),
+    ];
+    let p = plan(&set).await.unwrap();
+    let line = |kind: &str, logical: &str| p.steps.iter().find(|s| s.kind == kind && s.logical == logical).unwrap_or_else(|| panic!("no {kind} {logical}: {:#?}", p.steps));
+    for (kind, logical, words) in [
+        ("options", "postgres", "memory 400 MB, CPU 0.05, disk 1 GB, durability preferred, work_mem = 6MB, 30 connections for each app"),
+        ("options", "replicas", "3 of everything"),
+        ("patch", "config-features", "data.kubernetes.podspec-hostnetwork"),
+        ("patch", "activator", "spec.template.metadata.annotations.example.com/team"),
+    ] {
+        let s = line(kind, logical);
+        assert!(s.physical.contains(words) && matches!(s.change, Change::Update(_)), "{s:?}");
+    }
+    assert!(p.survives.contains("last confirmed writes"), "{}", p.survives);
+    up(&set).await;
+    nothing_to_do(&set).await;
+    assert_eq!(k(&["-n", SYSTEM, "get", "cluster", "postgres", "-o", "jsonpath={.spec.resources.limits.memory} {.spec.postgresql.synchronous.dataDurability} {.status.readyInstances}"]), "400Mi preferred 3");
+    assert_eq!(k(&["-n", SYSTEM, "get", "pooler", "pool", "-o", "jsonpath={.spec.instances} {.spec.pgbouncer.parameters.default_pool_size}"]), "3 10");
+    assert_eq!(sql("show work_mem"), "6MB");
+    assert_eq!(k(&["-n", "knative-serving", "get", "deploy", "activator", "-o", "jsonpath={.status.readyReplicas}"]), "3");
+    an_app_answers();
+
+    // what somebody else sets stays, and the same field is named
+    k(&["-n", "knative-serving", "annotate", "deploy", "activator", "example.com/other=1"]);
+    nothing_to_do(&set).await;
+    k(&["-n", SYSTEM, "patch", "pooler", "pool", "--type=merge", "--field-manager=somebody", "-p", r#"{"spec":{"instances":4}}"#]);
+    let p = plan(&set).await.unwrap();
+    assert!(p.steps.iter().any(|s| matches!(&s.change, Change::Update(u) if u.contains("spec.instances: 4 → 3") && u.contains("`somebody`"))), "{:#?}", p.steps);
+
+    for (kind, name, fields, why) in [
+        ("Cluster", "postgres", serde_json::json!({ "spec": { "instances": 1 } }), "can't change `spec.instances`"),
+        ("Deployment", "activator", serde_json::json!({ "metadata": { "labels": { "rondine/part": "x" } } }), "begin with `rondine/`"),
+        ("Deployment", "nothing", serde_json::json!({}), "installs no such object"),
+    ] {
+        let mut wrong = plain.clone();
+        wrong.patches = vec![(kind.into(), name.into(), fields)];
+        let e = plan(&wrong).await.err().unwrap();
+        assert!(e.contains(why), "{e}");
+    }
+
+    up(&plain).await;
+    nothing_to_do(&plain).await;
+    for (a, b) in now().iter().zip(&before) {
+        assert_eq!(a, b);
+    }
 }
 
 // ---- files in the cluster

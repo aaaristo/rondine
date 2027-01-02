@@ -17,9 +17,10 @@
 //! At some providers, Rondine creates the cluster too: `k8s::cluster("own").on(k8s::digitalocean("fra1"))`.
 
 use serde::Serialize;
-use serde_json::json;
+use serde_json::{json, Value};
+use std::collections::BTreeMap;
 
-pub use crate::providers::k8s::K8sTarget;
+pub use crate::providers::k8s::{AppPostgres, K8sTarget, Work};
 
 /// An app on a cluster that has been set up with `rondine cluster up`:
 /// `k8s::target("infomaniak").context("infomaniak-prod").registry("ghcr.io/acme")`.
@@ -29,7 +30,46 @@ pub fn target(name: &str) -> K8sTarget {
 
 /// A cluster: one that exists, with [`context`](Cluster::context), or one that Rondine creates, with [`on`](Cluster::on).
 pub fn cluster(name: &str) -> Cluster {
-    Cluster { name: name.to_owned(), context: None, on: None, region: None, zones: None, domain: None, postgres: Postgres::default(), storage: None }
+    Cluster { name: name.to_owned(), context: None, on: None, region: None, zones: None, domain: None, postgres: Postgres::default(), storage: None, replicas: None, connections_per_app: None, patches: Vec::new() }
+}
+
+/// A part of an app that [`K8sTarget::patch`] can change.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Part {
+    /// The Knative Service that answers requests.
+    Web,
+    /// The one that works on queues, changes, schedules and files.
+    Work,
+}
+
+/// A PostgreSQL for one app alone, which Rondine installs beside the shared one:
+/// `.postgres(k8s::dedicated().memory_mb(4096).disk_gb(100))`. It has as many instances as the shared one would have by default.
+pub fn dedicated() -> Postgres {
+    Postgres::default()
+}
+
+/// A database that somebody else looks after. `secret` is in the namespace `rondine-system`, with the `url` of an empty database, such as
+/// `postgres://user:password@host:5432/database`, and the `ca.crt` that signed the server's certificate. Every app needs one of its own.
+/// `rondine down --delete-data` leaves it as it is.
+pub fn existing(secret: &str) -> Existing {
+    Existing(secret.to_owned())
+}
+
+/// See [`existing`].
+#[derive(Debug, Clone)]
+pub struct Existing(String);
+
+impl From<Existing> for AppPostgres {
+    fn from(e: Existing) -> Self {
+        AppPostgres::Existing(e.0)
+    }
+}
+
+impl From<Postgres> for AppPostgres {
+    fn from(p: Postgres) -> Self {
+        AppPostgres::Dedicated(p)
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -42,6 +82,9 @@ pub struct Cluster {
     domain: Option<String>,
     postgres: Postgres,
     storage: Option<Storage>,
+    replicas: Option<u32>,
+    connections_per_app: Option<u32>,
+    patches: Vec<(String, String, Value)>,
 }
 
 /// A new cluster at [DigitalOcean](https://www.digitalocean.com/products/kubernetes), in a region such as `fra1`. Its nodes are
@@ -146,13 +189,76 @@ impl Cluster {
     }
 }
 
+impl Cluster {
+    /// Copies of Knative, its gateway, the operator of PostgreSQL and PgBouncer. Two with three nodes or more, otherwise one. With
+    /// one, no app answers while it is replaced.
+    pub fn replicas(mut self, n: u32) -> Self {
+        self.replicas = Some(n);
+        self
+    }
+    /// How many connections to PostgreSQL each app gets at once, 20 otherwise. The copies of PgBouncer share them evenly.
+    pub fn connections_per_app(mut self, n: u32) -> Self {
+        self.connections_per_app = Some(n);
+        self
+    }
+    /// Sets any other field of an object that `rondine cluster up` installs, by its kind and name:
+    /// `.patch("Deployment", "activator", json!({ "spec": { "template": { "spec": { "priorityClassName": "system-cluster-critical" } } } }))`.
+    /// It wins over Rondine's own value, and `null` takes a field away.
+    pub fn patch(mut self, kind: &str, name: &str, fields: Value) -> Self {
+        self.patches.push((kind.to_owned(), name.to_owned(), fields));
+        self
+    }
+}
+
+/// When PostgreSQL confirms a write, if it has more than one instance.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Durability {
+    /// When another instance has it too. While there is no other, writes wait. No confirmed write is lost with one instance.
+    #[default]
+    Required,
+    /// The same, but while there is no other instance, writes go on. If the last one is lost then, so are they.
+    Preferred,
+}
+
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct Postgres {
     disk_gb: Option<u32>,
     storage_class: Option<String>,
+    instances: Option<u32>,
+    memory_mb: Option<u32>,
+    cpu: Option<f64>,
+    parameters: BTreeMap<String, String>,
+    durability: Durability,
 }
 
 impl Postgres {
+    /// One, or three and more. Three with three nodes or more, otherwise one. Each needs a zone of its own, or a node if the nodes are in
+    /// fewer than three zones. Going back to one isn't possible.
+    pub fn instances(mut self, n: u32) -> Self {
+        self.instances = Some(n);
+        self
+    }
+    /// The memory of each instance, kept free for it and not more. Without this, 512 MB are kept free, and it takes what it needs.
+    pub fn memory_mb(mut self, mb: u32) -> Self {
+        self.memory_mb = Some(mb);
+        self
+    }
+    /// The CPUs that are kept free for each instance, 0.1 otherwise. It may use more if its node has it.
+    pub fn cpu(mut self, cpus: f64) -> Self {
+        self.cpu = Some(cpus);
+        self
+    }
+    /// A parameter of PostgreSQL, such as `shared_buffers`. Some need a restart, in which another instance takes over.
+    pub fn parameter(mut self, name: &str, value: &str) -> Self {
+        self.parameters.insert(name.to_owned(), value.to_owned());
+        self
+    }
+    /// Whether writes go on while there is only one instance left.
+    pub fn durability(mut self, durability: Durability) -> Self {
+        self.durability = durability;
+        self
+    }
     /// The disk of each instance, 20 GB otherwise. It can grow later if the storage class allows it, but not shrink.
     pub fn disk_gb(mut self, gb: u32) -> Self {
         self.disk_gb = Some(gb);
@@ -192,6 +298,10 @@ pub struct S3 {
 }
 
 impl S3 {
+    pub(crate) fn is_address(&self) -> bool {
+        let host = self.endpoint.strip_prefix("https://").or(self.endpoint.strip_prefix("http://")).unwrap_or_default();
+        !host.is_empty() && !host.contains(['/', '?', '@'])
+    }
     /// What the storage calls its region. Without this, `us-east-1`, which many accept.
     pub fn region(mut self, region: &str) -> Self {
         self.region = region.to_owned();
@@ -229,6 +339,30 @@ impl From<InCluster> for Storage {
     fn from(s: InCluster) -> Self {
         Storage::InCluster(s)
     }
+}
+
+/// What is wrong with the settings of a PostgreSQL.
+pub(crate) fn postgres_problems(p: &Postgres) -> Vec<String> {
+    let mut out = Vec::new();
+    if p.disk_gb == Some(0) {
+        out.push("`.disk_gb(0)` is no disk".to_owned());
+    }
+    match p.instances {
+        Some(0) => out.push("`.instances(0)` is no PostgreSQL".into()),
+        Some(2) => out.push("with two instances of PostgreSQL, neither could know whether the other is down; take one or three".into()),
+        _ => {}
+    }
+    if p.memory_mb.is_some_and(|m| m < 256) {
+        out.push("PostgreSQL needs 256 MB of memory or more".into());
+    }
+    if p.cpu.is_some_and(|c| !(0.01..=1000.0).contains(&c)) {
+        out.push("`.cpu(..)` is 0.01 to 1000".into());
+    }
+    // Rondine relies on these, or there is an option for them
+    if let Some(k) = p.parameters.keys().find(|k| ["max_connections", "synchronous_standby_names", "synchronous_commit", "fsync", "full_page_writes"].contains(&k.as_str())) {
+        out.push(format!("the parameter `{k}` can't be changed, because Rondine relies on it"));
+    }
+    out
 }
 
 /// Version of what `<deploy binary> __rondine clusters` prints.
@@ -284,16 +418,25 @@ fn errors(clusters: &[Cluster]) -> Vec<String> {
         let files = match &c.storage {
             Some(Storage::InCluster(s)) => s.disk_gb,
             Some(Storage::S3(s)) => {
-                let host = s.endpoint.strip_prefix("https://").or(s.endpoint.strip_prefix("http://")).unwrap_or_default();
-                if host.is_empty() || host.contains(['/', '?', '@']) {
+                if !s.is_address() {
                     error(c, "`s3(..)` is the address of the storage without a bucket, such as `https://s3.example.com`".into());
                 }
                 None
             }
             None => None,
         };
-        if c.postgres.disk_gb == Some(0) || files == Some(0) {
+        if files == Some(0) {
             error(c, "`.disk_gb(0)` is no disk".into());
+        }
+        postgres_problems(&c.postgres).into_iter().for_each(|e| error(c, e));
+        if c.replicas.is_some_and(|n| !(1..=10).contains(&n)) {
+            error(c, "`.replicas(..)` is 1 to 10".into());
+        }
+        if c.connections_per_app.is_some_and(|n| !(2..=200).contains(&n)) {
+            error(c, "`.connections_per_app(..)` is 2 to 200".into());
+        }
+        if let Some((kind, name, _)) = c.patches.iter().find(|(_, _, p)| !p.is_object()) {
+            error(c, format!("the patch of {kind} {name} is not an object of fields"));
         }
     }
     out
@@ -331,6 +474,17 @@ mod tests {
         let c = cluster("x").context("prod");
         assert_eq!(errors(&[c.clone(), c.clone()]), ["cluster `x`: there is another one of the same name"]);
         assert_eq!(errors(&[c.zones(Vec::<String>::new())]).len(), 1);
+    }
+
+    #[test]
+    fn settings_of_the_shared_parts() {
+        let c = || cluster("x").context("prod");
+        let ok = c().replicas(3).connections_per_app(40).patch("Deployment", "activator", json!({ "spec": {} })).postgres(|p| p.instances(5).memory_mb(4096).cpu(1.5).parameter("work_mem", "8MB").durability(Durability::Preferred));
+        assert!(errors(&[ok.clone()]).is_empty());
+        let j = serde_json::to_value(&ok).unwrap();
+        assert_eq!((&j["postgres"]["durability"], &j["patches"][0][1]), (&json!("preferred"), &json!("activator")));
+        let wrong = c().replicas(0).connections_per_app(1).patch("Deployment", "activator", json!("x")).postgres(|p| p.instances(2).memory_mb(64).cpu(0.0).parameter("fsync", "off"));
+        assert_eq!(errors(&[wrong]).len(), 7);
     }
 
     #[test]

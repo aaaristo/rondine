@@ -32,10 +32,25 @@ pub(super) async fn database(c: &Clients, all: &[Value], log: Log<'_>) -> Result
 }
 
 /// Asks the app's database, and returns a line for each row, with `|` between the values.
-pub(super) async fn sql(c: &Clients, database: &str, sql: &str) -> Result<String> {
-    let cluster = c.api.get(&postgres::cluster()).await?.unwrap_or_default();
+pub(super) async fn sql(c: &Clients, cluster: &Ref, database: &str, sql: &str) -> Result<String> {
+    let cluster = c.api.get(cluster).await?.unwrap_or_default();
     let primary = cluster["status"]["currentPrimary"].as_str().ok_or("PostgreSQL has no primary now")?;
     c.api.exec(NAMESPACE, primary, &format!("psql -U postgres -d '{database}' -At -F '|' -c \"{sql}\"")).await
+}
+
+/// The PostgreSQL in the cluster that has the app's documents, if it is one of Rondine's.
+pub(super) fn postgres_of(n: &Names, live: &Live) -> Option<Ref> {
+    match live.postgres() {
+        Some("dedicated") => Some(postgres::named(&n.postgres().0)),
+        Some("shared") => Some(postgres::cluster()),
+        _ => None,
+    }
+}
+
+/// What the app's secret says about a storage for it alone.
+pub(super) fn own_storage(own: &BTreeMap<String, String>) -> Option<BTreeMap<String, String>> {
+    let all: BTreeMap<String, String> = own.iter().filter_map(|(k, v)| Some((k.strip_prefix("storage-")?.to_owned(), v.clone()))).collect();
+    (!all.is_empty()).then_some(all)
 }
 
 /// The storage with Rondine's own key, from this computer.
@@ -44,8 +59,13 @@ struct Access {
     _way: Option<Forward>,
 }
 
-async fn access(c: &Clients) -> Result<Option<(Access, bool)>> {
-    let Some(secret) = c.secret(NAMESPACE, FILES_SECRET).await? else { return Ok(None) };
+/// `own`: the storage of the app alone.
+async fn access(c: &Clients, own: Option<BTreeMap<String, String>>) -> Result<Option<(Access, bool)>> {
+    let secret = match own {
+        Some(s) => Some(s),
+        None => c.secret(NAMESPACE, FILES_SECRET).await?,
+    };
+    let Some(secret) = secret else { return Ok(None) };
     let of = |k: &str| secret.get(k).cloned().unwrap_or_default();
     let inside = in_cluster(&secret);
     let (endpoint, way) = if inside {
@@ -66,7 +86,7 @@ pub(super) async fn plan(c: &Clients, t: &TargetSpec, m: &ManifestSpec, w: &Obje
     if w.buckets.is_empty() {
         return Ok(orphans);
     }
-    let (access, inside) = access(c).await?.ok_or("the cluster has no storage for files")?;
+    let (access, inside) = access(c, own_storage(&w.own)).await?.ok_or("the cluster has no storage for files")?;
     let client = access.storage.client();
     let origins = buckets::wanted_cors(&t.allowed_origins).map_err(text)?;
     for (logical, physical) in &w.buckets {
@@ -80,7 +100,7 @@ pub(super) async fn plan(c: &Clients, t: &TargetSpec, m: &ManifestSpec, w: &Obje
         steps.push(step("bucket", logical, physical, change));
     }
     steps.extend(orphans);
-    if !inside {
+    if !inside && t.options.storage.is_none() {
         steps.push(step("bucket", "access", "", Change::Attention("all apps of the cluster share one key to this storage, so the code of each can reach the files of the others".into())));
     }
     Ok(steps)
@@ -91,7 +111,7 @@ pub(super) async fn buckets(c: &Clients, t: &TargetSpec, m: &ManifestSpec, w: &O
     if w.buckets.is_empty() {
         return Ok(());
     }
-    let (access, inside) = access(c).await?.ok_or("the cluster has no storage for files")?;
+    let (access, inside) = access(c, own_storage(&w.own)).await?.ok_or("the cluster has no storage for files")?;
     let client = access.storage.client();
     for (logical, physical) in &w.buckets {
         if !buckets::claim(&client, physical).await.map_err(text)? {
@@ -132,7 +152,7 @@ async fn user_of(c: &Clients, user: &str, w: &Objects) -> Result<()> {
 pub(super) async fn delete(c: &Clients, n: &Names, live: &Live, log: Log<'_>) -> Result<()> {
     let all: BTreeMap<String, String> = live.buckets();
     if !all.is_empty() {
-        let (access, inside) = access(c).await?.ok_or("the app has files, but the cluster doesn't say where its storage is")?;
+        let (access, inside) = access(c, live.storage()).await?.ok_or("the app has files, but the cluster doesn't say where its storage is")?;
         let client = access.storage.client();
         for physical in all.values() {
             if buckets::exists(&client, physical).await.map_err(text)? {
@@ -144,6 +164,23 @@ pub(super) async fn delete(c: &Clients, n: &Names, live: &Live, log: Log<'_>) ->
             files::shell(&c.api, &format!("s3.policy.detach -policy {0} -user {0}\ns3.user.delete -name {0}\ns3.policy -delete -name={0}", n.base)).await?;
         }
     }
+    let cluster = postgres_of(n, live);
+    if live.postgres().is_some() && cluster.is_none() {
+        log("its documents stay in the database that Rondine didn't create".into());
+    }
+    if live.postgres() == Some("dedicated") {
+        let (name, pool) = n.postgres();
+        // first PgBouncer, whose connections would keep the database
+        let all = [("postgresql.cnpg.io/v1", "Pooler", &pool), ("postgresql.cnpg.io/v1", "Database", &n.base), ("postgresql.cnpg.io/v1", "DatabaseRole", &n.base), ("policy/v1", "PodDisruptionBudget", &format!("{pool}-pdb")), ("postgresql.cnpg.io/v1", "Cluster", &name)];
+        for (api, kind, name) in all {
+            let r = Ref::new(api, kind, Some(NAMESPACE), name);
+            c.api.delete(&r).await?;
+            c.api.wait(&format!("the end of {kind} {name}"), 300, print, || async { Ok(c.api.get(&r).await?.map(|_| "still there".to_owned())) }).await?;
+        }
+        let disks = format!("cnpg.io/cluster={name}");
+        c.api.wait("the end of its disks", 300, print, || async { Ok((!c.api.list("v1", "PersistentVolumeClaim", Some(NAMESPACE), &disks).await?.is_empty()).then(|| "still there".to_owned())) }).await?;
+        log(format!("PostgreSQL {name}"));
+    }
     // the database before its owner
     for kind in ["Database", "DatabaseRole"] {
         let r = Ref::new("postgresql.cnpg.io/v1", kind, Some(NAMESPACE), &n.base);
@@ -152,7 +189,7 @@ pub(super) async fn delete(c: &Clients, n: &Names, live: &Live, log: Log<'_>) ->
         }
         if kind == "Database" {
             // PgBouncer keeps some that nobody uses any more, and PostgreSQL deletes no database that has one
-            sql(c, "postgres", &format!("SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = '{}'", n.base)).await?;
+            sql(c, &postgres::cluster(), "postgres", &format!("SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = '{}'", n.base)).await?;
         }
         c.api.delete(&r).await?;
         c.api.wait(&format!("the end of {kind} {}", r.name), 300, print, || async {
