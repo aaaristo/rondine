@@ -76,6 +76,9 @@ struct K8s {
 
 #[async_trait]
 impl Harness for K8s {
+    fn cloud(&self) -> Option<rondine::app::Cloud> {
+        Some(rondine::app::Cloud::K8s)
+    }
     fn ctx(&self) -> Ctx {
         self.service.ctx().clone()
     }
