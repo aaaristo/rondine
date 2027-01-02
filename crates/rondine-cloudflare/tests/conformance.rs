@@ -14,7 +14,7 @@
 //! HTTP. The process group is killed when the test ends, even on failure.
 
 use rondine_cloudflare::provision::{build, script, EmailSpec, ManifestSpec, TargetSpec, Tools, VarSpec};
-use serde_json::Value;
+use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
@@ -120,14 +120,13 @@ fn target(telemetry: &str, outside: &str) -> TargetSpec {
     }
 }
 
-fn start(worker_dir: &Path, tools: &Tools, state: &Path, port: u16, log: &Path) -> Wrangler {
+async fn start(worker_dir: &Path, tools: &Tools, state: &Path, port: u16, log: &Path, ready: &str) -> Wrangler {
+    // one at a time until it listens: it picks more ports itself, and two that start at once can pick the same
+    static STARTING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let _starting = STARTING.lock().await;
     use std::os::unix::process::CommandExt;
     let log = std::fs::File::create(log).unwrap();
-    // installs it the first time, and the tests of this file run at once
-    static INSTALLING: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    let installing = INSTALLING.lock().unwrap_or_else(|p| p.into_inner());
     let mut cmd = tools.wrangler_command().expect("wrangler");
-    drop(installing);
     cmd.args(["dev", "--local", "--test-scheduled", "--ip", "127.0.0.1", "--port", &port.to_string(), "--persist-to"])
         .arg(state)
         .current_dir(worker_dir)
@@ -135,7 +134,10 @@ fn start(worker_dir: &Path, tools: &Tools, state: &Path, port: u16, log: &Path) 
         .stdout(log.try_clone().unwrap())
         .stderr(log)
         .process_group(0);
-    Wrangler { child: cmd.spawn().expect("start wrangler") }
+    let wrangler = Wrangler { child: cmd.spawn().expect("start wrangler") };
+    let (http, url) = (reqwest::Client::new(), format!("http://127.0.0.1:{port}{ready}"));
+    wait_for("wrangler dev to listen", Duration::from_secs(120), async || http.get(&url).send().await.is_ok()).await;
+    wrangler
 }
 
 async fn get_json(http: &reqwest::Client, url: &str) -> Value {
@@ -174,7 +176,18 @@ async fn conformance_in_local_workerd() {
     let (wd, t) = (worker_dir.clone(), tools.clone());
     let target_dir = root.join("target/rondine-cloudflare-worker");
     tokio::task::spawn_blocking(move || build::build_worker(&wd, &target_dir, &t)).await.unwrap().expect("build the test Worker");
-    let mut manifest = ManifestSpec::from_manifest(&rondine_conformance::app().manifest()).unwrap();
+    // with the mailbox that the test Worker adds
+    let mut manifest = serde_json::to_value(rondine_conformance::app().manifest()).unwrap();
+    for (list, item) in [
+        ("buckets", json!({ "name": "app-emails" })),
+        ("queues", json!({ "name": "app-email-support", "max_attempts": 5 })),
+        ("message_handlers", json!({ "name": "inbox", "queue": "app-email-support" })),
+        ("vars", json!({ "name": "MAILBOX_SUPPORT", "default": "support@in.acme.com" })),
+    ] {
+        manifest[list].as_array_mut().unwrap().push(item);
+    }
+    manifest["mailboxes"] = json!([{ "name": "support", "var": "MAILBOX_SUPPORT" }]);
+    let mut manifest = ManifestSpec::from_json(&manifest).unwrap();
     let (telemetry, exported) = telemetry_service();
     let mut target = target(&telemetry, &outside_server());
     // local workerd only keeps the emails; `EMAIL_OTHER` isn't one of the app's, so the binding doesn't allow its address
@@ -195,10 +208,9 @@ async fn conformance_in_local_workerd() {
     let _ = std::fs::remove_dir_all(&state);
     let port = free_port();
     let log = scratch.join("wrangler.log");
-    let _wrangler = start(&worker_dir, &tools, &state, port, &log);
+    let _wrangler = start(&worker_dir, &tools, &state, port, &log, "/__ready").await;
     let base = format!("http://127.0.0.1:{port}");
     let http = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()).build().unwrap();
-    wait_for("wrangler dev to listen", Duration::from_secs(120), async || http.get(format!("{base}/__ready")).send().await.is_ok()).await;
 
     // the suite, inside the Worker
     let report = get_json(&http, &format!("{base}/__test/conformance")).await;
@@ -235,6 +247,34 @@ async fn conformance_in_local_workerd() {
     assert!(email["message"].as_str().is_some_and(|m| m.contains("@acme.com")), "{email}");
     let refused = get_json(&http, &format!("{base}/__test/email?mailer=other")).await;
     assert!(refused["kind"] == "Unavailable" && !refused["error"].as_str().unwrap().contains("other@acme.com"), "{refused}");
+
+    // emails arrive, through the bucket and the queue
+    let arrive = |from: &'static str, to: &'static str, raw: String| {
+        http.post(format!("{base}/cdn-cgi/handler/email")).query(&[("from", from), ("to", to)]).body(raw).send()
+    };
+    let received = async |tag: &str| {
+        let url = format!("{base}/__test/blob?key=received/{tag}");
+        wait_for("an email", Duration::from_secs(60), async || http.get(&url).send().await.unwrap().status() == 200).await;
+        serde_json::from_str::<Value>(get_json(&http, &url).await["body"].as_str().unwrap()).unwrap()
+    };
+    assert!(arrive("ada@example.com", "Support+1@in.acme.com", email_with(b"PDF")).await.unwrap().status().is_success());
+    let small = received("1").await;
+    assert_eq!(
+        (&small["to"], &small["from"], &small["subject"], &small["text"], &small["files"], &small["sender"], &small["automatic"]),
+        (&json!("Support+1@in.acme.com"), &json!("ada@example.com"), &json!("Hilfe für Ada"), &json!("Hello"), &json!([["a.pdf", 3]]), &json!("Passed"), &json!(false))
+    );
+    // almost as large as an email can be
+    let large = email_with(&vec![7u8; 18_000_000]);
+    let size = large.len();
+    assert!(size > 24_000_000 && size < 25 * 1024 * 1024);
+    assert!(arrive("ada@example.com", "support+2@in.acme.com", large).await.unwrap().status().is_success());
+    let large = received("2").await;
+    assert_eq!((&large["files"], &large["bytes"]), (&json!([["a.pdf", 18_000_000]]), &json!(size)));
+    let refused = arrive("ada@example.com", "other@in.acme.com", email_with(b"PDF")).await.unwrap();
+    let why = refused.text().await.unwrap();
+    assert!(why.contains("no such mailbox"), "{why}");
+    let lines = std::fs::read_to_string(&log).unwrap();
+    assert!(!lines.contains("Hilfe"), "{lines}");
 
     // the app's router answers through the core
     let res = http.get(format!("{base}/nope")).send().await.unwrap();
@@ -346,6 +386,95 @@ async fn conformance_in_local_workerd() {
     assert_eq!(broken["count"], 3, "no attempt after max_attempts");
 }
 
+/// An email as it reaches a Worker, with one file.
+fn email_with(file: &[u8]) -> String {
+    use base64::Engine;
+    let text = base64::engine::general_purpose::STANDARD.encode(file);
+    let lines: Vec<&str> = (0..text.len()).step_by(76).map(|i| &text[i..text.len().min(i + 76)]).collect();
+    format!(
+        "Authentication-Results: mx.cloudflare.net; dkim=pass header.d=example.com; dmarc=pass header.from=example.com\r\n\
+         From: Ada <ada@example.com>\r\nTo: support@in.acme.com\r\nSubject: =?utf-8?Q?Hilfe_f=C3=BCr_Ada?=\r\nMessage-ID: <1@example.com>\r\n\
+         MIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=b\r\n\r\n--b\r\nContent-Type: text/plain\r\n\r\nHello\r\n\
+         --b\r\nContent-Type: application/pdf\r\nContent-Disposition: attachment; filename=a.pdf\r\nContent-Transfer-Encoding: base64\r\n\r\n{}\r\n--b--\r\n",
+        lines.join("\r\n")
+    )
+}
+
+/// The Worker that gives emails to an app on another cloud, which this stands for.
+#[tokio::test(flavor = "multi_thread")]
+async fn emails_for_another_cloud_in_local_workerd() {
+    use std::io::{BufRead, BufReader, Read, Write};
+    if std::env::var("RONDINE_TEST_CLOUDFLARE").as_deref() != Ok("1") {
+        eprintln!("skipped: set RONDINE_TEST_CLOUDFLARE=1 to run the conformance suite in local workerd");
+        return;
+    }
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    type Seen = std::sync::Arc<std::sync::Mutex<Vec<(String, Vec<u8>)>>>;
+    let seen = Seen::default();
+    let (to, own) = (seen.clone(), origin.clone());
+    std::thread::spawn(move || {
+        for s in listener.incoming() {
+            let (mut s, to, own) = (s.unwrap(), to.clone(), own.clone());
+            std::thread::spawn(move || {
+                let mut r = BufReader::new(s.try_clone().unwrap());
+                let head: Vec<String> = r.by_ref().lines().map_while(Result::ok).take_while(|l| !l.is_empty()).collect();
+                let head = head.join("\n").to_lowercase();
+                // a cloud's storage refuses a body without its length
+                let Some(length) = head.lines().find_map(|l| l.strip_prefix("content-length: ")) else { return };
+                let mut body = vec![0; length.parse().unwrap()];
+                r.read_exact(&mut body).unwrap();
+                let text = String::from_utf8_lossy(&body[..body.len().min(200)]).into_owned();
+                let (status, answer) = match &text {
+                    t if t.contains("other@") => (200, r#"{"refuse":true}"#.to_owned()),
+                    t if t.contains("gone@") => (404, String::new()),
+                    t if t.contains("later@") => (503, String::new()),
+                    t if t.starts_with("{\"store\"") => (200, json!({ "key": "k.eml", "upload": { "method": "PUT", "url": format!("{own}/bucket/k.eml?sig=a%2Fb"), "headers": { "x-ms-blob-type": "BlockBlob" } } }).to_string()),
+                    _ => (200, "{}".to_owned()),
+                };
+                to.lock().unwrap().push((head, body));
+                let _ = write!(s, "HTTP/1.1 {status} X\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{answer}", answer.len());
+            });
+        }
+    });
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..").canonicalize().unwrap();
+    let dir = root.join("target/rondine-cloudflare-mail");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("mail.js"), rondine_cloudflare::provision::mail::WORKER).unwrap();
+    let toml = format!("name = \"mail\"\nmain = \"mail.js\"\ncompatibility_date = \"{}\"\n[vars]\nORIGIN = \"{origin}\"\nSECRET = \"right\"\n", script::COMPATIBILITY_DATE);
+    std::fs::write(dir.join("wrangler.toml"), toml).unwrap();
+    let port = free_port();
+    let _wrangler = start(&dir, &Tools::for_project(&root), &dir.join("state"), port, &dir.join("wrangler.log"), "/ready").await;
+    let base = format!("http://127.0.0.1:{port}");
+    let http = reqwest::Client::new();
+    let arrive = async |to: &str, raw: String| {
+        let res = http.post(format!("{base}/cdn-cgi/handler/email")).query(&[("from", "ada@example.com"), ("to", to)]).body(raw).send().await.unwrap();
+        (res.status().as_u16(), res.text().await.unwrap())
+    };
+    for raw in [email_with(b"PDF"), email_with(&vec![7u8; 18_000_000])] {
+        let (status, text) = arrive("support+1@in.acme.com", raw.clone()).await;
+        assert_eq!(status, 200, "{text}");
+        let all = std::mem::take(&mut *seen.lock().unwrap());
+        let [(ask, asked), (put, stored), (tell, told)] = &all[..] else { panic!("{} requests", all.len()) };
+        assert!(ask.starts_with("post /_rondine/email ") && ask.contains("x-rondine-mail: right"), "{ask}");
+        assert_eq!(serde_json::from_slice::<Value>(asked).unwrap(), json!({ "store": { "to": "support+1@in.acme.com" } }));
+        // the storage doesn't get the secret
+        assert!(put.starts_with("put /bucket/k.eml?sig=a%2fb ") && put.contains("x-ms-blob-type: blockblob") && !put.contains("right"), "{put}");
+        assert!(stored == raw.as_bytes(), "the email arrives as it is");
+        assert!(tell.contains("x-rondine-mail: right"), "{tell}");
+        assert_eq!(serde_json::from_slice::<Value>(told).unwrap(), json!({ "stored": { "key": "k.eml", "to": "support+1@in.acme.com", "returns_to": "ada@example.com" } }));
+    }
+    let (_, text) = arrive("other@in.acme.com", email_with(b"PDF")).await;
+    assert!(text.contains("no such mailbox"), "{text}");
+    for to in ["later@in.acme.com", "gone@in.acme.com"] {
+        let (status, _) = arrive(to, email_with(b"PDF")).await;
+        assert_eq!(status, 500, "the sending server has to try again");
+    }
+    let lines = std::fs::read_to_string(dir.join("wrangler.log")).unwrap();
+    // wrangler itself writes the address
+    assert!(!lines.contains("Hilfe"), "{lines}");
+}
+
 /// The head and body of each request.
 type Requests = std::sync::Arc<std::sync::Mutex<Vec<(String, String)>>>;
 
@@ -412,10 +541,9 @@ async fn the_front_in_local_workerd() {
     );
     std::fs::write(dir.join("wrangler.toml"), toml).unwrap();
     let port = free_port();
-    let _wrangler = start(&dir, &Tools::for_project(&root), &dir.join("state"), port, &dir.join("wrangler.log"));
+    let _wrangler = start(&dir, &Tools::for_project(&root), &dir.join("state"), port, &dir.join("wrangler.log"), "/ready").await;
     let base = format!("http://127.0.0.1:{port}");
     let http = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()).build().unwrap();
-    wait_for("wrangler dev to listen", Duration::from_secs(120), async || http.get(format!("{base}/ready")).send().await.is_ok()).await;
     let last = || seen.lock().unwrap().last().cloned().unwrap();
     let cache = |r: &reqwest::Response| r.headers().get("cache-control").map(|v| v.to_str().unwrap().to_owned());
 

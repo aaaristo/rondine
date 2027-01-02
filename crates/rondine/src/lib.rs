@@ -35,6 +35,7 @@ pub mod jobs;
 pub mod key;
 pub mod limits;
 pub mod log;
+pub mod mailbox;
 pub mod metrics;
 pub mod names;
 pub mod operate;

@@ -348,6 +348,40 @@ fn models_of_a_cloud_only_work_there() {
     assert_eq!(errs(other().secret("KEY")), Vec::<String>::new());
 }
 
+/// The MX record of a domain leads to one provider.
+#[test]
+fn one_target_receives_the_emails_of_a_mailbox() {
+    use rondine::app::MessageHandlerDef;
+    use rondine::mailbox::{queue, MailboxInfo};
+    use rondine::queue::QueueDescriptor;
+    let with = |app: App, name: &str| {
+        let (var, queue): (String, &'static str) = (format!("MAILBOX_{}", name.to_uppercase()), queue(name).leak());
+        let handler = MessageHandlerDef::on_queue("h", QueueDescriptor { name: queue, max_attempts: 5 }, |_, _| Box::pin(async { Ok(()) }));
+        app.var_or(var.clone().leak(), "local").mailbox(MailboxInfo { name: name.to_owned(), var }, handler)
+    };
+    let app = with(App::new("shop"), "support");
+    let (aws, gcp) = (aws::target("aws-eu").account("111122223333").region("eu-central-1"), gcp::target("gcp-eu").project("p").region("europe-west1"));
+    let errs = |app: &App, env: Env| check(&app.manifest(), &Environments::new().env("prod", env));
+    let has = |e: &[String], text: &str| assert!(e.len() == 1 && e[0].contains(text), "{text}: {e:?}");
+    let none: Vec<String> = Vec::new();
+    let v = "MAILBOX_SUPPORT";
+    let at = "support@in.acme.com";
+
+    assert_eq!(errs(&app, Env::new().target(local::target())), none);
+    has(&errs(&app, Env::new().target(&aws)), "nobody receives emails for the mailbox `support`");
+    assert_eq!(errs(&app, Env::new().target(&aws).var(v, at)), none);
+    assert_eq!(errs(&app, Env::new().target(&aws).var(v, "none")), none);
+    let two = || Env::new().target(&aws).leader(targets![&aws]);
+    has(&errs(&app, two().target(&gcp).var(v, at)), "is on the targets `aws-eu` and `gcp-eu`");
+    assert_eq!(errs(&app, two().target(gcp.clone().var(v, at))), none);
+    assert_eq!(errs(&app, two().target(gcp.clone().var(v, "none")).var(v, at)), none);
+    let e = errs(&app, Env::new().target(&aws).var(v, "Support <secret@acme.com>"));
+    has(&e, "`MAILBOX_SUPPORT` on target `aws-eu`");
+    assert!(!e[0].contains("secret@"), "{e:?}");
+    has(&errs(&with(app.clone(), "orders"), Env::new().target(&aws).var(v, at).var("MAILBOX_ORDERS", "Support@in.acme.com")), "`support` and `orders` have the same address");
+    has(&errs(&app, Env::new().private().target(&gcp).var(v, at)), "can't reach a private app");
+}
+
 #[test]
 fn every_cloud_target_has_somebody_to_send_emails() {
     use rondine::email::EmailInfo;

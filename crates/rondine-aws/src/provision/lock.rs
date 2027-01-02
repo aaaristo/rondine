@@ -33,9 +33,9 @@ impl DataResource {
     fn locked(&self) -> bool {
         self.tags.get(LOCK_TAG).is_some_and(|v| v == "true")
     }
-    /// Static files come from the release, so they need no backups.
-    fn is_assets(&self, n: &Names, account: &str, t: &TargetSpec) -> bool {
-        self.physical == n.bucket(rondine::assets::BUCKET, account, &t.region)
+    /// Static files come from the release, and received emails must really be gone when they expire.
+    fn is_backed_up(&self, n: &Names, account: &str, t: &TargetSpec) -> bool {
+        [rondine::assets::BUCKET, rondine::mailbox::BUCKET].iter().all(|b| self.physical != n.bucket(b, account, &t.region))
     }
 }
 
@@ -176,7 +176,7 @@ pub(super) async fn plan(c: &Clients, t: &TargetSpec, m: &ManifestSpec, n: &Name
         for r in &data {
             differs |= match (&r.id, want.days) {
                 (DataId::Table(_), _) => backup::table(&c.ddb, &r.physical, want, true).await?,
-                (DataId::Bucket, Some(days)) if !r.is_assets(n, account, t) => backup::bucket(&c.s3, &r.physical, days, true).await?,
+                (DataId::Bucket, Some(days)) if r.is_backed_up(n, account, t) => backup::bucket(&c.s3, &r.physical, days, true).await?,
                 _ => false,
             };
         }

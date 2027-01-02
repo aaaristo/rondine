@@ -71,6 +71,7 @@ async fn route(app: &App, ctx: &Ctx, bindings: &Bindings, sqs: Option<&aws_sdk_s
     if let Some(records) = event["Records"].as_array() {
         return match records.first().and_then(|r| r["eventSource"].as_str()) {
             Some("aws:dynamodb") => Ok(stream(app, ctx, bindings, records).await),
+            Some("aws:ses") => Ok(emails(app, ctx, records).await?),
             Some("aws:sqs") => Ok(sqs_batch(app, ctx, bindings, sqs, records).await),
             None => Ok(json!({ "batchItemFailures": [] })),
             Some(other) => Err(format!("unsupported event source `{other}`").into()),
@@ -337,6 +338,47 @@ async fn stream(app: &App, ctx: &Ctx, bindings: &Bindings, records: &[Value]) ->
     json!({ "batchItemFailures": [] })
 }
 
+/// Where SES stores the emails in the bucket.
+pub(crate) const MAIL_PREFIX: &str = "ses/";
+
+/// Emails that SES has received and stored, each for one or more of the app's addresses. After an error Lambda tries again.
+async fn emails(app: &App, ctx: &Ctx, records: &[Value]) -> rondine::Result<Value> {
+    use rondine::mailbox::{Arrived, Checks, Scan, SenderCheck};
+    for r in records {
+        let (mail, receipt) = (&r["ses"]["mail"], &r["ses"]["receipt"]);
+        // it becomes a part of a key
+        let id = mail["messageId"].as_str().filter(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'));
+        let id = id.ok_or_else(|| rondine::Error::invalid("an email without an ID from Amazon SES"))?;
+        let status = |name: &str| receipt[name]["status"].as_str().unwrap_or_default();
+        let scan = |name: &str| match status(name) {
+            "PASS" => Scan::Clean,
+            "FAIL" => Scan::Found,
+            _ => Scan::Unknown,
+        };
+        let checks = Checks {
+            // SPF and DKIM alone may be about another domain than the one in `From`
+            sender: match status("dmarcVerdict") {
+                "PASS" => SenderCheck::Passed,
+                "FAIL" => SenderCheck::Failed,
+                _ => SenderCheck::Unknown,
+            },
+            spam: scan("spamVerdict"),
+            virus: scan("virusVerdict"),
+        };
+        for to in receipt["recipients"].as_array().into_iter().flatten().filter_map(Value::as_str) {
+            let arrived = Arrived { key: format!("{MAIL_PREFIX}{id}"), to: to.to_owned(), returns_to: mail["source"].as_str().map(str::to_owned), checks, results_by: None };
+            match app.email_stored(ctx, &arrived).await {
+                // the sender has its confirmation already, and another attempt would end the same
+                Err(e) if matches!(e.kind(), rondine::ErrorKind::NotFound | rondine::ErrorKind::LimitExceeded) => {
+                    rondine::warn!(ctx, "an email was dropped", error = e.message());
+                }
+                done => done?,
+            }
+        }
+    }
+    Ok(json!({ "ok": true }))
+}
+
 /// Handles up to 10 messages at the same time, as the other clouds do: a slow one must not hold up the
 /// others, or together they take longer than the function may run.
 async fn sqs_batch(app: &App, ctx: &Ctx, bindings: &Bindings, sqs: Option<&aws_sdk_sqs::Client>, records: &[Value]) -> Value {
@@ -550,6 +592,80 @@ mod tests {
             got.sort();
             assert_eq!(got, ["/v1/logs", "/v1/metrics", "/v1/traces"]);
         }
+    }
+
+    #[tokio::test]
+    async fn emails_reach_the_queue_of_their_mailbox() {
+        use rondine::mailbox::{Arrived, Scan, SenderCheck};
+        use std::io::{Read, Write};
+        // S3 and SQS
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let sent: std::sync::Arc<std::sync::Mutex<Vec<String>>> = Default::default();
+        let to = sent.clone();
+        std::thread::spawn(move || {
+            for s in listener.incoming() {
+                let mut s = s.unwrap();
+                let (mut got, mut buf) = (String::new(), [0u8; 4096]);
+                while !got.split_once("\r\n\r\n").is_some_and(|(h, b)| {
+                    b.len() >= h.to_lowercase().lines().find_map(|l| l.strip_prefix("content-length: ")?.parse().ok()).unwrap_or(0usize)
+                }) {
+                    match s.read(&mut buf).unwrap_or(0) {
+                        0 => break,
+                        n => got.push_str(&String::from_utf8_lossy(&buf[..n])),
+                    }
+                }
+                let (head, body) = match got.starts_with("HEAD ") {
+                    true if got.contains("/ses/large") => ("200 OK\r\ncontent-length: 30000000", ""),
+                    true if got.contains("/ses/gone") => ("404 Not Found\r\ncontent-length: 0", ""),
+                    true => ("200 OK\r\ncontent-length: 1000", ""),
+                    false => {
+                        to.lock().unwrap().push(got.split_once("\r\n\r\n").unwrap().1.to_owned());
+                        ("200 OK\r\ncontent-length: 17", r#"{"MessageId":"1"}"#)
+                    }
+                };
+                let _ = write!(s, "HTTP/1.1 {head}\r\nconnection: close\r\n\r\n{body}");
+            }
+        });
+        let sdk = aws_config::SdkConfig::builder()
+            .behavior_version(aws_config::BehaviorVersion::latest())
+            .region(aws_config::Region::new("eu-west-1"))
+            .credentials_provider(aws_credential_types::provider::SharedCredentialsProvider::new(aws_credential_types::Credentials::new("a", "b", None, None, "test")))
+            .endpoint_url(endpoint.clone())
+            .build();
+        let queue = rondine::queue::QueueDescriptor { name: "app-email-support", max_attempts: rondine::mailbox::MAX_ATTEMPTS };
+        let handler = rondine::app::MessageHandlerDef::on_queue("support", queue, |_, _| Box::pin(async { Ok(()) }));
+        let app = App::new("desk").mailbox(rondine::mailbox::MailboxInfo { name: "support".into(), var: "MAILBOX_SUPPORT".into() }, handler);
+        let app = app.var_or("MAILBOX_SUPPORT", "support@in.acme.com");
+        let bindings = Bindings {
+            buckets: [(crate::bindings::env_key("app-emails"), "desk-emails".to_owned())].into(),
+            queues: [(crate::bindings::env_key("app-email-support"), format!("{endpoint}/1/desk-support"))].into(),
+            ..Default::default()
+        };
+        let ctx = Ctx::new(std::sync::Arc::new(crate::platform::AwsPlatform::with_options(&sdk, bindings.clone(), true).with_var_defaults(&app)));
+        let event = |id: &str, dmarc: &str| {
+            let verdict = |s: &str| json!({ "status": s });
+            json!({ "Records": [{ "eventSource": "aws:ses", "eventVersion": "1.0", "ses": {
+                "mail": { "messageId": id, "source": "ada@example.com" },
+                "receipt": {
+                    "recipients": ["Support+1@in.acme.com", "support@in.acme.com", "other@in.acme.com"],
+                    "spamVerdict": verdict("PASS"), "virusVerdict": verdict("FAIL"), "dmarcVerdict": verdict(dmarc), "spfVerdict": verdict("PASS"),
+                }
+            } }] })
+        };
+        handle(&app, &ctx, &bindings, event("m1", "PASS")).await.unwrap();
+        let got: Vec<Arrived> = std::mem::take(&mut *sent.lock().unwrap()).iter().map(|b| {
+            let body: Value = serde_json::from_str(b).unwrap();
+            serde_json::from_str(body["MessageBody"].as_str().unwrap()).unwrap()
+        }).collect();
+        assert_eq!(got.iter().map(|a| (a.key.as_str(), a.to.as_str())).collect::<Vec<_>>(), [("ses/m1", "Support+1@in.acme.com"), ("ses/m1", "support@in.acme.com")]);
+        assert_eq!((got[0].checks.sender, got[0].checks.spam, got[0].checks.virus), (SenderCheck::Passed, Scan::Clean, Scan::Found));
+        assert_eq!(got[0].returns_to.as_deref(), Some("ada@example.com"));
+
+        handle(&app, &ctx, &bindings, event("large", "PASS")).await.unwrap();
+        assert!(sent.lock().unwrap().is_empty(), "another attempt would not make it smaller");
+        assert!(handle(&app, &ctx, &bindings, event("gone", "PASS")).await.is_err(), "Lambda tries again");
+        assert!(handle(&app, &ctx, &bindings, event("../x", "PASS")).await.is_err());
     }
 
     #[test]

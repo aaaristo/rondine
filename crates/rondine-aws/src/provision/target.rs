@@ -10,7 +10,7 @@ use super::permissions::{delete_role, ensure_role, function_policy, LAMBDA_TRUST
 use super::scaling::{compute_of, instances_fit};
 use super::schedules::apply_schedules;
 use super::spec::{ManifestSpec, Names, TargetSpec};
-use super::{buckets, function, jobs, lock, logs, permissions, queues, restore, schedules, secrets, tables, uploads, ensure_bucket, ensure_bucket_cors, ensure_queue, ensure_table, err, Tags};
+use super::{buckets, function, jobs, lock, logs, mail, permissions, queues, restore, schedules, secrets, tables, uploads, ensure_bucket, ensure_bucket_cors, ensure_queue, ensure_table, err, Tags};
 use aws_sdk_lambda::types::Environment;
 use rondine::{Error, Result};
 use std::collections::{BTreeMap, HashMap};
@@ -27,6 +27,8 @@ pub struct Clients {
     pub lambda: aws_sdk_lambda::Client,
     pub iam: aws_sdk_iam::Client,
     pub scheduler: aws_sdk_scheduler::Client,
+    /// The older API of SES: only it knows about receiving.
+    pub ses: aws_sdk_ses::Client,
     pub sts: aws_sdk_sts::Client,
     pub secrets: aws_sdk_secretsmanager::Client,
     pub logs: aws_sdk_cloudwatchlogs::Client,
@@ -53,6 +55,7 @@ impl Clients {
             lambda: aws_sdk_lambda::Client::new(sdk),
             iam: aws_sdk_iam::Client::new(sdk),
             scheduler: aws_sdk_scheduler::Client::new(sdk),
+            ses: aws_sdk_ses::Client::new(sdk),
             sts: aws_sdk_sts::Client::new(sdk),
             secrets: aws_sdk_secretsmanager::Client::new(sdk),
             logs: aws_sdk_cloudwatchlogs::Client::new(sdk),
@@ -234,6 +237,7 @@ pub async fn plan(c: &Clients, t: &TargetSpec, m: &ManifestSpec, artifact_hash: 
 
     // schedules
     schedules::plan(c, t, m, &n, &mut steps).await?;
+    mail::plan(c, t, m, &n, &account, &mut steps).await?;
 
     // orphans: ours by name prefix and tags, no longer declared
     tables::plan_orphans(c, m, &n, &mut steps).await?;
@@ -263,6 +267,9 @@ pub async fn apply(c: &Clients, t: &TargetSpec, m: &ManifestSpec, artifact: &Art
         ensure_bucket(&c.s3, &physical, &b.name, &t.region, &tags).await?;
         ensure_bucket_cors(&c.s3, &physical, &t.allowed_origins).await?;
         backup::uploads(&c.s3, &physical, false).await?;
+        if b.name == rondine::mailbox::BUCKET {
+            backup::expire(&c.s3, &physical, rondine::mailbox::KEEP_DAYS).await?;
+        }
         log(format!("bucket {physical}"));
     }
     buckets::publish_assets(c, t, &n, &account, log).await?;
@@ -281,7 +288,7 @@ pub async fn apply(c: &Clients, t: &TargetSpec, m: &ManifestSpec, artifact: &Art
     for tb in &m.tables {
         protected |= backup::table(&c.ddb, &n.table(&tb.name), Protection { days: t.backup_days, lock: t.lock_data }, false).await?;
     }
-    for b in m.buckets.iter().filter(|b| b.name != rondine::assets::BUCKET) {
+    for b in m.buckets.iter().filter(|b| ![rondine::assets::BUCKET, rondine::mailbox::BUCKET].contains(&b.name.as_str())) {
         if let Some(days) = t.backup_days {
             protected |= backup::bucket(&c.s3, &n.bucket(&b.name, &account, &t.region), days, false).await?;
         }
@@ -316,6 +323,8 @@ pub async fn apply(c: &Clients, t: &TargetSpec, m: &ManifestSpec, artifact: &Art
 
     // schedules
     apply_schedules(c, t, &n, m, &tags, &function_arn, log).await?;
+    // last: the function has to know its mailboxes before their emails come
+    mail::apply(c, t, m, &n, &account, &function_arn, log).await?;
     if m.jobs.is_empty() {
         // now that nothing starts them any more
         jobs::delete(c, t, &n, true, log).await?;
@@ -388,6 +397,7 @@ pub async fn down(c: &Clients, t: &TargetSpec, m: &ManifestSpec, delete_data: bo
     }
     let n = Names::new(t);
 
+    mail::delete(c, t, &n, &account, log).await?;
     schedules::delete(c, &n, log).await?;
     if delete_role(c, &n.scheduler_role(), t).await? {
         log(format!("role {}", n.scheduler_role()));

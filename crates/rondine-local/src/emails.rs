@@ -111,7 +111,7 @@ fn html(body: &str, policy: &str) -> RawResponse {
         .with_body(body.to_owned())
 }
 
-fn percent(text: &str) -> String {
+pub(crate) fn percent(text: &str) -> String {
     text.bytes().map(|b| if b.is_ascii_alphanumeric() || b"-_.".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") }).collect()
 }
 

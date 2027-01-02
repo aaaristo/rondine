@@ -5,6 +5,7 @@
 //! see [`bring_up`]. `docs/design/custom-domains.md` has the whole picture.
 
 use super::env::Env;
+use super::mail::{self, Mail};
 use super::plan::{aws_view, azure_view, cf_view, gcp_view, record_lines, PlanView, StepView};
 use super::release::{Built, Manifests};
 use super::secrets::random_secret;
@@ -28,10 +29,12 @@ fn has_header(t: &Value) -> bool {
     t["domain"].is_string() && (t["provider"] == "aws" || t["behind_cloudflare"] == true)
 }
 
-/// The manifest with the secret for the header, for a target that needs one.
-pub(super) fn with_secret(mut manifest: Value, t: &Value) -> Value {
-    if let Some(have) = manifest["secrets"].as_array_mut().filter(|_| has_header(t)) {
-        have.push(json!({ "name": SECRET }));
+/// The manifest with the secrets of what is in front of the app, for a target that needs them.
+pub(super) fn with_secrets(mut manifest: Value, env: &Env<'_>, t: &Value) -> Value {
+    let mail = !mail::through_cloudflare(&manifest, env, t).is_empty();
+    if let Some(have) = manifest["secrets"].as_array_mut() {
+        have.extend(has_header(t).then(|| json!({ "name": SECRET })));
+        have.extend(mail.then(|| json!({ "name": rondine::mailbox::SECRET })));
     }
     manifest
 }
@@ -75,6 +78,8 @@ pub(super) struct Domain {
     unfinished: bool,
     /// The domain of an app on Cloudflare, where its own Worker has it.
     own: Option<String>,
+    /// How it receives emails.
+    mail: Mail,
 }
 
 /// The settings of the app while `d` is in place.
@@ -97,7 +102,7 @@ pub(super) async fn deployed(ctx: &TargetCtx) -> Result<Deployed, String> {
 }
 
 /// The app's address without the domain.
-async fn origin(ctx: &TargetCtx) -> Result<String, String> {
+pub(super) async fn origin(ctx: &TargetCtx) -> Result<String, String> {
     match ctx {
         TargetCtx::Azure(t, c) => rondine_azure::provision::domain::origin(c, t).await.map_err(s),
         TargetCtx::Gcp(t, c) => rondine_gcp::provision::domain::origin(c, t).await.map_err(s),
@@ -114,7 +119,7 @@ fn worker_of(ctx: &TargetCtx, domain: &str, account: Option<String>) -> Option<w
     Some(worker::Front { app: app.clone(), env: env.clone(), target: target.clone(), suffix: suffix.clone(), domain: domain.to_owned(), account })
 }
 
-fn cloudflare(root: &std::path::Path, account: Option<&str>) -> Result<Cloudflare, String> {
+pub(super) fn cloudflare(root: &std::path::Path, account: Option<&str>) -> Result<Cloudflare, String> {
     let api = rondine_cloudflare::provision::Api::developer_for(&Tools::for_project(root), account).map_err(s)?;
     Ok(Cloudflare::new(api))
 }
@@ -135,7 +140,11 @@ async fn remove(ctx: &TargetCtx, root: &std::path::Path, old: &Setup) -> Result<
 
 /// For `down`: removes what the deployed app says it has.
 pub(super) async fn take_down(ctx: &TargetCtx, env: &Env<'_>) -> Result<(), String> {
-    match deployed(ctx).await?.setup {
+    let have = deployed(ctx).await?;
+    if let Some(account) = &have.mail {
+        mail::remove(ctx, &env.root, account).await?;
+    }
+    match have.setup {
         Some(old) => remove(ctx, &env.root, &old).await,
         None => Ok(()),
     }
@@ -143,8 +152,9 @@ pub(super) async fn take_down(ctx: &TargetCtx, env: &Env<'_>) -> Result<(), Stri
 
 impl Domain {
     /// Reads what is there, and tells the target's settings.
-    pub(super) async fn read(ctx: &mut TargetCtx, env: &Env<'_>, t: &Value) -> Result<Self, String> {
-        let mut d = Domain { header: has_header(t), want: None, deployed: deployed(ctx).await?, worker: None, root: env.root.clone(), unfinished: false, own: None };
+    pub(super) async fn read(ctx: &mut TargetCtx, manifest: &Value, env: &Env<'_>, t: &Value) -> Result<Self, String> {
+        let mail = Mail::read(ctx, manifest, env, t).await?;
+        let mut d = Domain { mail, header: has_header(t), want: None, deployed: deployed(ctx).await?, worker: None, root: env.root.clone(), unfinished: false, own: None };
         if matches!(ctx, TargetCtx::Cloudflare(..)) {
             d.own = t["domain"].as_str().map(str::to_owned);
         }
@@ -169,7 +179,11 @@ impl Domain {
 
     /// The app's settings at the end, as far as is known now.
     fn settled(&self) -> Deployed {
-        Deployed { setup: self.want.clone(), required: self.header && self.deployed.required && self.deployed.setup == self.want }
+        Deployed {
+            setup: self.want.clone(),
+            required: self.header && self.deployed.required && self.deployed.setup == self.want,
+            mail: self.mail.account(),
+        }
     }
 
     /// Adds the steps and DNS records to the preview.
@@ -205,6 +219,7 @@ impl Domain {
                 steps.push(StepView { kind: "front".into(), logical: "secret header".into(), physical: want.domain.clone(), marker, text: text.into() });
             }
         }
+        steps.extend(self.mail.plan(ctx, self.deployed.mail.as_deref()).await?);
         self.unfinished = steps.iter().any(unfinished);
         plan.steps.extend(steps);
         Ok(())
@@ -217,6 +232,7 @@ impl Domain {
 
     /// Errors that must stop `up` before it changes anything.
     pub(super) fn check(&self) -> Result<(), String> {
+        self.mail.check()?;
         match &self.worker {
             Some((_, f)) if f.account.is_none() => Err(format!("no active zone for {} in this Cloudflare sign-in; nothing was changed", f.domain)),
             _ => Ok(()),
@@ -248,7 +264,7 @@ enum End {
 async fn bring_up(clouds: &mut impl Clouds, d: &Domain, app_changes: bool) -> Result<End, String> {
     if let Some(old) = d.deployed.setup.as_ref().filter(|old| d.want.as_ref() != Some(old)) {
         if d.deployed.required {
-            clouds.deploy(&Deployed { setup: Some(old.clone()), required: false }).await?;
+            clouds.deploy(&Deployed { setup: Some(old.clone()), required: false, mail: d.settled().mail }).await?;
         }
         clouds.remove(old).await?;
     }
@@ -272,6 +288,19 @@ async fn bring_up(clouds: &mut impl Clouds, d: &Domain, app_changes: bool) -> Re
     Ok(End::Done)
 }
 
+/// The secret of a header, created the first time.
+pub(super) async fn secret(ctx: &TargetCtx, name: &str, of: &str) -> Result<String, String> {
+    if ctx.secret_is_set(name).await? {
+        if let Some(v) = ctx.key_value(name).await?.filter(|v| !v.is_empty()) {
+            return Ok(v);
+        }
+    }
+    let value = random_secret()?;
+    let id = ctx.secret_set(name, &value).await?;
+    println!("  secret of the {of} stored in {id}");
+    Ok(value)
+}
+
 struct Real<'a> {
     ctx: &'a mut TargetCtx,
     manifests: &'a Manifests,
@@ -280,17 +309,8 @@ struct Real<'a> {
 }
 
 impl Real<'_> {
-    /// The secret of the header, created the first time.
     async fn secret(&self) -> Result<String, String> {
-        if self.ctx.secret_is_set(SECRET).await? {
-            if let Some(v) = self.ctx.key_value(SECRET).await?.filter(|v| !v.is_empty()) {
-                return Ok(v);
-            }
-        }
-        let value = random_secret()?;
-        let id = self.ctx.secret_set(SECRET, &value).await?;
-        println!("  secret of the front stored in {id}");
-        Ok(value)
+        secret(self.ctx, SECRET, "front").await
     }
 }
 
@@ -377,7 +397,13 @@ async fn ask(base: &str) -> Option<u16> {
 /// Brings the app and its domain up.
 pub(super) async fn apply(ctx: &mut TargetCtx, manifests: &Manifests, built: &Built, domain: &Domain, app_changes: bool, env: &str) -> Result<(), String> {
     domain.check()?;
-    let end = bring_up(&mut Real { ctx, manifests, built, domain }, domain, app_changes).await?;
+    // while the app still says where it is
+    if let Some(old) = domain.deployed.mail.as_ref().filter(|old| domain.mail.account().as_ref() != Some(old)) {
+        mail::remove(ctx, &domain.root, old).await?;
+    }
+    let end = bring_up(&mut Real { ctx: &mut *ctx, manifests, built, domain }, domain, app_changes).await?;
+    // the app knows its mailboxes now
+    domain.mail.apply(ctx).await?;
     let Some(want) = &domain.want else { return Ok(()) };
     match end {
         End::Done => println!("  {} is live at https://{}", ctx.target(), want.domain),
@@ -449,7 +475,7 @@ mod tests {
     }
 
     fn domain(want: Option<&str>, header: bool, deployed: &Deployed) -> Domain {
-        Domain { header, want: want.map(setup), deployed: deployed.clone(), worker: None, root: Default::default(), unfinished: true, own: None }
+        Domain { header, want: want.map(setup), deployed: deployed.clone(), worker: None, root: Default::default(), unfinished: true, own: None, mail: Mail::default() }
     }
 
     async fn run(want: Option<&str>, header: bool, app: Deployed, works: (bool, bool), app_changes: bool) -> (Vec<String>, End, Deployed) {
@@ -485,7 +511,7 @@ mod tests {
 
     #[tokio::test]
     async fn another_domain_or_none() {
-        let closed = || Deployed { setup: Some(setup("a.com")), required: true };
+        let closed = || Deployed { setup: Some(setup("a.com")), required: true, mail: None };
         let (did, _, _) = run(Some("b.com"), true, closed(), (true, true), true).await;
         assert_eq!(did.join(", "), "app a.com, remove a.com, app b.com, front, app b.com closed");
         let (did, end, app) = run(None, false, closed(), (true, true), false).await;
@@ -498,20 +524,29 @@ mod tests {
     #[tokio::test]
     async fn after_an_error_the_next_up_goes_on() {
         for fail_at in 0..5 {
-            let app = Deployed { setup: Some(setup("a.com")), required: true };
+            let app = Deployed { setup: Some(setup("a.com")), required: true, mail: None };
             let mut r = Recorded { front: app.setup.clone(), app, ready: true, works: true, did: vec![], fail_at: Some(fail_at) };
             let d = domain(Some("b.com"), true, &r.app);
             assert!(bring_up(&mut r, &d, true).await.is_err());
             r.fail_at = None;
             let d = domain(Some("b.com"), true, &r.app);
             assert_eq!(bring_up(&mut r, &d, true).await.unwrap(), End::Done);
-            assert_eq!((r.front, r.app), (Some(setup("b.com")), Deployed { setup: Some(setup("b.com")), required: true }), "failed at {fail_at}");
+            assert_eq!((r.front, r.app), (Some(setup("b.com")), Deployed { setup: Some(setup("b.com")), required: true, mail: None }), "failed at {fail_at}");
         }
     }
 
     #[test]
     fn only_targets_with_a_front_have_the_secret() {
-        let secrets = |t: Value| with_secret(json!({ "secrets": [] }), &t)["secrets"].as_array().unwrap().len();
+        let (none, some) = (json!({ "vars": {} }), json!({ "vars": { "MAILBOX_SUPPORT": "support@in.acme.com" } }));
+        let count = |vars: &Value, t: Value| {
+            let env = Env { name: "prod".into(), production: false, targets: vec![], leader: None, json: vars, local: false, root: Default::default() };
+            let manifest = json!({ "secrets": [], "mailboxes": [{ "name": "support", "var": "MAILBOX_SUPPORT" }] });
+            with_secrets(manifest, &env, &t)["secrets"].as_array().unwrap().len()
+        };
+        let secrets = |t: Value| count(&none, t);
+        assert_eq!(count(&some, json!({ "name": "g", "provider": "gcp" })), 1, "for its emails");
+        assert_eq!(count(&some, json!({ "name": "a", "provider": "azure", "domain": "a.com", "behind_cloudflare": true })), 2);
+        assert_eq!(count(&some, json!({ "name": "a", "provider": "aws" })), 0);
         assert_eq!(secrets(json!({ "provider": "aws", "domain": "a.com" })), 1);
         assert_eq!(secrets(json!({ "provider": "aws", "domain": null })), 0);
         assert_eq!(secrets(json!({ "provider": "gcp", "domain": "a.com" })), 0);

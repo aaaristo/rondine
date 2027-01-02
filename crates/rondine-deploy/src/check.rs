@@ -268,6 +268,44 @@ pub fn check(manifest: &Manifest, envs: &Environments) -> Vec<String> {
                 chosen.push((rondine::hosted::parse(&setting).is_none(), m.key.map(str::to_owned)));
             }
         }
+        // one address leads to one target, and so to one handler
+        let mut taken: Vec<(String, &str)> = Vec::new();
+        for m in &manifest.mailboxes {
+            use rondine::mailbox::Setting;
+            let (mut at, mut nowhere) = (Vec::new(), false);
+            for t in env.targets.iter().filter(|t| !matches!(t, Target::Local(_))) {
+                match Setting::parse(&setting_of(t, &m.var)) {
+                    Err(e) => errs.push(p(format!("`{}` on target `{}`: {e}", m.var, t.name()))),
+                    Ok(Setting::Unset) => {}
+                    Ok(Setting::Nowhere) => nowhere = true,
+                    Ok(Setting::At(a)) => {
+                        at.push(t.name());
+                        if let Some((_, other)) = taken.iter().find(|(x, other)| x == a.email() && *other != m.name) {
+                            errs.push(p(format!("the mailboxes `{other}` and `{}` have the same address", m.name)));
+                        }
+                        taken.push((a.email().to_owned(), &m.name));
+                        if env.private && matches!(t.provider(), "azure" | "gcp") {
+                            errs.push(p(format!("target `{}` can't receive emails for `{}`: they come through Cloudflare, which can't reach a private app", t.name(), m.name)));
+                        }
+                    }
+                }
+            }
+            if at.len() > 1 {
+                errs.push(p(format!(
+                    "the mailbox `{}` is on the targets {}, but all emails of a domain go to one provider. Say its address on one target only, with `.var(\"{}\", ..)` there",
+                    m.name,
+                    at.iter().map(|t| format!("`{t}`")).collect::<Vec<_>>().join(" and "),
+                    m.var
+                )));
+            }
+            let bad = errs.iter().any(|e| e.contains(&format!("`{}` on target", m.var)));
+            if at.is_empty() && !nowhere && !bad && env.targets.iter().any(|t| !matches!(t, Target::Local(_))) {
+                errs.push(p(format!(
+                    "nobody receives emails for the mailbox `{}`. Say its address, such as `.var(\"{}\", \"{}@in.acme.com\")`, or `\"none\"`",
+                    m.name, m.var, m.name
+                )));
+            }
+        }
         for m in &manifest.emails {
             for t in &env.targets {
                 use rondine::email::{is_account, keyless, own_service, Sender, Setting, ACCOUNT_VAR};

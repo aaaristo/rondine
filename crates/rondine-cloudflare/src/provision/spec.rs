@@ -100,6 +100,9 @@ pub struct ManifestSpec {
     pub models: Vec<ModelSpec>,
     #[serde(default)]
     pub emails: Vec<EmailSpec>,
+    /// Where it receives emails.
+    #[serde(default)]
+    pub mailboxes: Vec<rondine::mailbox::MailboxInfo>,
     #[serde(default)]
     pub jobs: Vec<JobSpec>,
     /// The pieces of its fan-outs.
@@ -118,9 +121,15 @@ pub use rondine::jobs::JobSpec;
 impl ManifestSpec {
     /// The addresses that this target sends emails from by its cloud's own service.
     pub(crate) fn senders(&self, vars: &std::collections::BTreeMap<String, String>) -> Vec<String> {
-        let setting = |e: &EmailSpec| vars.get(&e.var).or(self.vars.iter().find(|v| v.name == e.var).and_then(|v| v.default.as_ref())).cloned();
-        let settings: Vec<String> = self.emails.iter().filter_map(setting).collect();
+        let settings: Vec<String> = self.emails.iter().filter_map(|e| self.setting(vars, &e.var)).collect();
         rondine::email::senders(settings.iter().map(String::as_str))
+    }
+    fn setting(&self, vars: &BTreeMap<String, String>, var: &str) -> Option<String> {
+        vars.get(var).or(self.vars.iter().find(|v| v.name == var).and_then(|v| v.default.as_ref())).cloned()
+    }
+    /// The mailboxes that this target receives emails for, each with its address.
+    pub(crate) fn receives(&self, vars: &BTreeMap<String, String>) -> Vec<(String, String)> {
+        rondine::mailbox::addresses(&self.mailboxes, |v| self.setting(vars, v))
     }
     pub fn from_json(v: &serde_json::Value) -> rondine::Result<Self> {
         serde_json::from_value(rondine::app::manifest_on(v, rondine::app::Cloud::Cloudflare)).map_err(|e| rondine::Error::invalid(format!("unexpected manifest: {e}")))

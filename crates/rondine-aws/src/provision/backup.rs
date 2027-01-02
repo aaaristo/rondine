@@ -98,6 +98,26 @@ pub async fn uploads(s3: &aws_sdk_s3::Client, name: &str, dry: bool) -> Result<b
     Ok(true)
 }
 
+/// Lets S3 delete every file of a bucket after `days`.
+pub(super) async fn expire(s3: &aws_sdk_s3::Client, name: &str, days: u32) -> Result<()> {
+    use aws_sdk_s3::types::{ExpirationStatus, LifecycleExpiration, LifecycleRule, LifecycleRuleFilter};
+    const RULE: &str = "rondine-expire";
+    let mut rules = lifecycle(s3, name).await?;
+    if rules.iter().any(|r| r.id() == Some(RULE) && r.status() == &ExpirationStatus::Enabled && r.expiration().and_then(|x| x.days()) == Some(days as i32)) {
+        return Ok(());
+    }
+    rules.retain(|r| r.id() != Some(RULE));
+    rules.push(build(
+        LifecycleRule::builder()
+            .id(RULE)
+            .status(ExpirationStatus::Enabled)
+            .filter(LifecycleRuleFilter::builder().prefix("").build())
+            .expiration(LifecycleExpiration::builder().days(days as i32).build())
+            .build(),
+    )?);
+    set_lifecycle(s3, name, rules).await
+}
+
 /// Keeps old versions of a bucket's files for `days`; the same for `dry`.
 pub(super) async fn bucket(s3: &aws_sdk_s3::Client, name: &str, days: u32, dry: bool) -> Result<bool> {
     use aws_sdk_s3::types::{

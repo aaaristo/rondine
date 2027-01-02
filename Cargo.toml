@@ -96,6 +96,7 @@ aws-sdk-cloudwatchlogs = "1"
 aws-sdk-dynamodb = "1"
 aws-sdk-dynamodbstreams = "1"
 aws-sdk-s3 = "1"
+aws-sdk-ses = "1"
 aws-sdk-sqs = "1"
 aws-sdk-lambda = "1"
 aws-sdk-iam = "1"
@@ -105,6 +106,7 @@ aws-sdk-sts = "1"
 aws-sdk-secretsmanager = "1"
 lambda_runtime = "1"
 base64 = "0.22"
+mailparse = "0.20"
 
 # CLI only
 clap = { version = "4", features = ["derive"] }

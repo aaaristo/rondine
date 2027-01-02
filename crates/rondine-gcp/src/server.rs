@@ -103,6 +103,9 @@ impl Service {
             res.body = Bytes::from(answer).into();
             return res;
         }
+        if req.path == rondine::mailbox::ROUTE {
+            return self.app.handle_email_http(&self.ctx, &req).await;
+        }
         if req.path.starts_with("/_rondine/") && req.path != rondine::front::PROBE {
             return ApiError::not_found(format!("no route for {}", req.path)).into_response();
         }

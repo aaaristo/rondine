@@ -87,6 +87,12 @@ pub fn workflow(attr: TokenStream, item: TokenStream) -> TokenStream {
     emit(handlers::workflow(attr.into(), item.into()))
 }
 
+/// Turns an async function into a handler for the emails of a mailbox (crate `rondine-email`): `#[on_email(SUPPORT)]`.
+#[proc_macro_attribute]
+pub fn on_email(attr: TokenStream, item: TokenStream) -> TokenStream {
+    emit(handlers::on_email(attr.into(), item.into()))
+}
+
 /// A job; see the crate `rondine-jobs`.
 #[proc_macro_attribute]
 pub fn job(attr: TokenStream, item: TokenStream) -> TokenStream {

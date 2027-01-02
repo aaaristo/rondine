@@ -85,6 +85,9 @@ pub struct Deployment {
     /// The Custom Domain, so that the next deployment can remove it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub domain: Option<String>,
+    /// The addresses whose emails lead here, so that the next deployment can remove their rules.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mail: Vec<String>,
 }
 
 impl Deployment {
@@ -247,8 +250,20 @@ pub fn config_hash(bindings: &[ScriptBinding]) -> String {
 /// The marker binding for a deployment.
 pub fn marker(t: &TargetSpec, code: &str, config: &str, locked: bool) -> ScriptBinding {
     let domain = t.domain.clone().filter(|_| !["parked", "deleted"].contains(&code));
-    let d = Deployment { app: t.app.clone(), env: t.env.clone(), target: t.target.clone(), code: code.to_owned(), config: config.to_owned(), locked, domain };
+    let d = Deployment { app: t.app.clone(), env: t.env.clone(), target: t.target.clone(), code: code.to_owned(), config: config.to_owned(), locked, domain, mail: Vec::new() };
     ScriptBinding::PlainText { name: DEPLOYMENT_VAR.into(), text: serde_json::to_string(&d).expect("marker serializes") }
+}
+
+/// The marker of an app that receives emails at these addresses.
+pub(super) fn marker_with_mail(t: &TargetSpec, code: &str, config: &str, locked: bool, mail: Vec<String>) -> ScriptBinding {
+    let mut m = marker(t, code, config, locked);
+    if let ScriptBinding::PlainText { text, .. } = &mut m {
+        if let Some(mut d) = Deployment::parse(text).filter(|_| !mail.is_empty()) {
+            d.mail = mail;
+            *text = serde_json::to_string(&d).expect("marker serializes");
+        }
+    }
+    m
 }
 
 /// The Durable Object classes a script has with a migration tag of Rondine's.

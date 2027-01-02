@@ -38,7 +38,8 @@ if something here matters to you, or is missing, please
   [design](docs/design/sign-in.md) has the details.
 - **Email:** an app sends email with Amazon SES on AWS, and with Cloudflare Email Sending everywhere else, in
   the separate crate `rondine-email`. A real email arrived from each of the four clouds. The
-  [design](docs/design/email.md) has the details.
+  [design](docs/design/email.md) has the details. Receiving emails with attachments is built too, but
+  [not tried with real accounts yet](docs/design/receiving-email.md#steps).
 
 ## 1. Prove it on every cloud (almost done)
 

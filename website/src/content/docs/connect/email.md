@@ -1,9 +1,9 @@
 ---
 title: Email
-description: "Send email from the cloud the app runs in."
+description: "Send and receive email with the cloud the app runs in."
 ---
 
-Add the crate `rondine-email` to send email:
+Add the crate `rondine-email` to send email, and to [receive](#receiving) it:
 
 ```rust
 use rondine_email::prelude::*;
@@ -56,4 +56,59 @@ must not arrive twice, send it in a [workflow step](/build/workflows/) with `.at
 - Logs never have a key, an address or contents of an email, even while `.log_payloads_until(..)` is on.
 - `Ok` means that the provider took the email, not that it arrived. Bounces are on the provider's page.
 
-Receiving emails, templates and newsletters are not part of it.
+## Receiving
+
+An app receives emails with their attachments in a handler. What happens with them is up to the app:
+
+```rust
+const SUPPORT: Mailbox = Mailbox::new("support");
+
+#[on_email(SUPPORT)]
+async fn ticket(ctx: Ctx, mail: Received) -> Result<()> {
+    for file in mail.attachments() {
+        ctx.bucket::<Files>().put(format!("{}/{}", mail.id(), file.index()), file.bytes()?).await?;
+    }
+    let from = mail.from().map_or("", |a| a.email());
+    ctx.table::<Ticket>().put(&Ticket { id: mail.id().into(), from: from.into(), text: mail.text().into() }).await?;
+    Ok(())
+}
+
+App::new("desk").on_email(ticket)
+```
+
+Locally, give it an email with `rt.receive(&email, checks)` in tests, or to `rondine start`:
+
+```sh
+curl -T mail.eml "localhost:8700/_rondine/emails?to=support@localhost"
+```
+
+Every other environment says at which address, or `"none"` if it receives none:
+
+```rust
+Env::new().var("MAILBOX_SUPPORT", "support@in.acme.com")
+```
+
+| Target | Who receives | What a person does once |
+|---|---|---|
+| AWS | Amazon SES, in [most Regions](https://docs.aws.amazon.com/general/latest/gr/ses.html) | Verify the domain in SES, and add its MX record |
+| Cloudflare | Cloudflare Email Routing | Turn on Email Routing for the domain, and subaddressing for addresses with a `+` |
+| Azure, Google Cloud | Cloudflare Email Routing, with a small Worker that `rondine up` creates | The same, and `.cloudflare_account("<account id>")` on the target |
+
+`rondine preview` checks the MX records and the domain, and never changes them. `rondine up` only adds and removes its own rules. An API token of
+your own for Cloudflare needs the permission "Email Routing Rules Write" for it.
+
+- **Use a domain of its own,** such as `in.acme.com`. The MX records of `acme.com` would take every address from the company's own mailboxes.
+- **Anybody can write anything into an email,** also as the sender. `mail.sender_checked()` says whether it really comes from the domain in
+  `from()`. Treat names and contents of files as untrusted.
+- An answer to `support+123@in.acme.com` reaches the same mailbox, and `mail.tag()` is `123`.
+- Before the app answers by itself, check `mail.is_automatic()`: two programs could write to each other forever.
+- The handler can run more than once for an email. `mail.id()` is the same each time.
+- An email has at most 25 MiB, its files as Base64, which is about 18 MiB of files. After 5 attempts it goes to the dead-letter queue.
+- Rondine deletes the stored emails after 14 days. Keep what the app needs yourself.
+- Only one target of an environment can receive for a mailbox. With several, name it with `.var(..)` on that target, and give the others `"none"`.
+- An app on Azure or Google Cloud with `.private()` can't receive emails.
+
+Receiving works in tests and in Cloudflare's local simulator, but hasn't been tried with real accounts yet. The
+[design](https://github.com/aaaristo/rondine/blob/main/docs/design/receiving-email.md) has the details.
+
+Templates and newsletters are not part of it.

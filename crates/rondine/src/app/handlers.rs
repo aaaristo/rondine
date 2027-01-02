@@ -167,6 +167,15 @@ impl MessageHandlerDef {
         });
         MessageHandlerDef { name, queue: M::descriptor(), handler }
     }
+
+    /// For a queue that is only known when the app is built, with the messages as they are.
+    #[doc(hidden)]
+    pub fn on_queue<F>(name: &'static str, queue: QueueDescriptor, f: F) -> Self
+    where
+        F: Fn(Ctx, RawMessage) -> BoxFuture<'static, Result<()>> + Send + Sync + 'static,
+    {
+        MessageHandlerDef { name, queue, handler: Arc::new(f) }
+    }
 }
 
 pub trait IntoMessageHandler {

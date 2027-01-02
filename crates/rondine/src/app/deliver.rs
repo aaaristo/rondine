@@ -56,7 +56,8 @@ impl App {
         let (trace, body) = crate::log::out_of_message(message.body);
         message.body = body;
         let ctx = &self.work(ctx, trace).await;
-        if let Some(w) = &ctx.watch {
+        // who wrote to whom is nobody's business, also while contents are logged
+        if let Some(w) = ctx.watch.as_ref().filter(|_| !crate::mailbox::is_queue(&message.queue)) {
             w.delivered("message", &message.queue, || serde_json::from_slice(&message.body).unwrap_or_else(|_| "(not valid JSON)".into()));
         }
         let h = self

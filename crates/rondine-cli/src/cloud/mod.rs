@@ -9,6 +9,7 @@ mod env;
 mod extensions;
 mod front;
 mod login;
+mod mail;
 mod observe;
 mod plan;
 mod release;

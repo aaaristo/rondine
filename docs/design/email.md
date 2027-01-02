@@ -225,4 +225,4 @@ the organisation. For completeness, it would need this:
 | The app | The role [Communication and Email Service Owner](https://learn.microsoft.com/en-us/azure/communication-services/quickstarts/email/send-email-smtp/smtp-authentication) on the communication resource. It allows far more than sending. A smaller own role has `Microsoft.Communication/CommunicationServices/Read`, `CommunicationServices/Write` and `EmailServices/write` | Sending. The page describes SMTP; to check for the HTTP API |
 | Whoever runs `preview` | [`Microsoft.Communication/EmailServices/Domains/read`](https://learn.microsoft.com/en-us/azure/role-based-access-control/permissions/integration) | Seeing whether the domain is verified |
 
-**Not in this version:** receiving emails, templates and newsletters.
+**Not in this version:** templates and newsletters. [Receiving emails](receiving-email.md) has a design of its own.

@@ -58,20 +58,58 @@
 //! **Logs** never have a key, an address or contents of an email, even while `.log_payloads_until(..)` is on. What the
 //! app logs itself, and the contents of its own messages and tables, are up to the app.
 //!
-//! **Not here:** receiving emails, templates and newsletters. `Ok` means that the provider took the email, not that it
+//! # Receiving
+//!
+//! The app says what it receives emails for, and decides what to do with them. An environment says at which address:
+//! `Env::new().var("MAILBOX_SUPPORT", "support@in.acme.com")`.
+//!
+//! ```ignore
+//! const SUPPORT: Mailbox = Mailbox::new("support");
+//!
+//! #[on_email(SUPPORT)]
+//! async fn ticket(ctx: Ctx, mail: Received) -> Result<()> {
+//!     for file in mail.attachments() {
+//!         ctx.bucket::<Files>().put(format!("{}/{}", mail.id(), file.index()), file.bytes()?).await?;
+//!     }
+//!     Ok(())
+//! }
+//!
+//! App::new("shop").bucket::<Files>().on_email(ticket)
+//! ```
+//!
+//! **Anybody can send anything.** The address in [`Received::from`] is what the email says; whether it is true is in
+//! [`Received::sender_checked`]. An email that failed a check arrives too. The name and the type of a file are what
+//! the sender wrote, and its HTML can have scripts.
+//!
+//! **More than once.** An email can arrive twice, and a handler that fails runs again, 5 times in all. Then the
+//! message about it is in the dead-letter queue of its mailbox. [`Received::id`] stays the same.
+//!
+//! **Don't answer every email.** If the other side answers automatically too, that never ends: see
+//! [`Received::is_automatic`].
+//!
+//! **Locally** nothing arrives by itself. In tests, `rt.receive(&email, checks)` delivers one; with `rondine start`,
+//! `curl -T mail.eml "localhost:8700/_rondine/emails?to=support@in.acme.com"`.
+//!
+//! **Not here:** templates and newsletters. `Ok` means that the provider took the email, not that it
 //! arrived; bounces are on the provider's page.
 
 mod draft;
+mod inbox;
+mod parse;
 mod provider;
 
 pub use draft::{Draft, Sent};
+pub use inbox::{EmailHandler, IntoEmailHandler, Mailbox, OnEmail};
+pub use parse::{File, Received};
+pub use rondine::mailbox::{Scan, SenderCheck};
+pub use rondine_macros::on_email;
 pub use rondine::email::{Address, Attachment, Email, MAX_EMAIL_BYTES, MAX_RECIPIENTS};
 
 use rondine::email::{EmailInfo, Setting, ACCOUNT_VAR};
 use rondine::{App, Ctx};
 
 pub mod prelude {
-    pub use crate::{Address, AppEmail, Attachment, EmailCtx, Mailer};
+    pub use crate::{on_email, Address, AppEmail, Attachment, EmailCtx, Mailbox, Mailer, OnEmail, Received, Scan, SenderCheck};
 }
 
 /// Something the app sends emails for. Make it a constant, and register it with [`AppEmail::mailers`].
