@@ -4,6 +4,28 @@ All notable changes to this project are documented in this file. All crates shar
 
 ## [Unreleased]
 
+## [0.0.18](https://github.com/aaaristo/rondine/compare/v0.0.17...v0.0.18) - 2027-01-02
+
+### Added
+
+- lists of models that an environment sets ([#77](https://github.com/aaaristo/rondine/pull/77))
+- test helpers for apps with models and MCP servers, and other wishes of the first agent app ([#76](https://github.com/aaaristo/rondine/pull/76))
+- *(cli)* build for AWS, Azure and Google Cloud without Docker ([#74](https://github.com/aaaristo/rondine/pull/74))
+- *(cli)* apps from crates.io and git as dependencies of the deploy crate ([#73](https://github.com/aaaristo/rondine/pull/73))
+- keep logs for 7 days by default on AWS, Azure and Google Cloud ([#71](https://github.com/aaaristo/rondine/pull/71))
+- *(cli)* better help for coding agents in new projects ([#72](https://github.com/aaaristo/rondine/pull/72))
+- *(cli)* ready-made programs for macOS, Linux and Windows ([#67](https://github.com/aaaristo/rondine/pull/67))
+
+### Fixed
+
+- *(mcp)* don't run a tool that changed after it was accepted ([#75](https://github.com/aaaristo/rondine/pull/75))
+- delete data that the app no longer declares with down --delete-data ([#70](https://github.com/aaaristo/rondine/pull/70))
+- *(local)* replace a file as a whole ([#66](https://github.com/aaaristo/rondine/pull/66))
+
+### Other
+
+- a website with Starlight ([#69](https://github.com/aaaristo/rondine/pull/69))
+
 ## [0.0.17](https://github.com/aaaristo/rondine/compare/v0.0.16...v0.0.17) - 2027-01-01
 
 ### Added
