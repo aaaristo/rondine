@@ -207,6 +207,11 @@ impl Worker {
         }
         let names: Vec<&str> = self.schedules().map(|s| s.0).collect();
         self.db.query("DELETE FROM schedules WHERE name <> ALL($1)", &[(&names, Type::TEXT_ARRAY)]).await?;
+        // nobody looks there any more, so a later handler starts anew
+        let buckets: Vec<&str> = self.app.upload_handlers().iter().map(|h| h.bucket).collect();
+        for table in ["watched", "files"] {
+            self.db.query(&format!("DELETE FROM {table} WHERE bucket <> ALL($1)"), &[(&buckets, Type::TEXT_ARRAY)]).await?;
+        }
         // one whose time has changed counts from now on too, unless it is at work
         self.store_schedules(
             "(name) DO UPDATE SET cron = excluded.cron, last_due = excluded.last_due, free_at = excluded.free_at

@@ -15,14 +15,14 @@ use std::collections::BTreeMap;
 
 pub(super) const IMAGE: &str = "docker.io/chrislusf/seaweedfs:4.60";
 const DISK_GB: u32 = 50;
-const PORT: u16 = 8333;
+pub(super) const PORT: u16 = 8333;
 const REGION: &str = "us-east-1";
 const SERVICE_OF_PODS: &str = "files-pods";
 const MASTER: u16 = 9333;
 const ACCESS_KEY: &str = "RONDINE_STORAGE_ACCESS_KEY";
 const SECRET_KEY: &str = "RONDINE_STORAGE_SECRET_KEY";
 
-fn sts() -> Ref {
+pub(super) fn sts() -> Ref {
     Ref::new("apps/v1", "StatefulSet", Some(NAMESPACE), FILES)
 }
 
@@ -85,7 +85,7 @@ fn gb(v: &Value) -> Option<u32> {
     v.as_str()?.strip_suffix("Gi")?.parse().ok()
 }
 
-fn random() -> Result<String> {
+pub(super) fn random() -> Result<String> {
     let mut b = [0u8; 20];
     getrandom::getrandom(&mut b).map_err(|e| e.to_string())?;
     Ok(b.iter().map(|x| format!("{x:02x}")).collect())
@@ -368,14 +368,21 @@ pub(super) fn objects(spec: &ClusterSpec, p: &Placement, live: &Live) -> Result<
 }
 
 /// Runs commands of SeaweedFS's own shell in one of the pods.
-async fn shell(api: &Api, commands: &str) -> Result<String> {
+pub(super) async fn shell(api: &Api, commands: &str) -> Result<String> {
+    shell_with(api, "", commands).await
+}
+
+/// The same with a file, whose name takes the place of `{file}`.
+pub(super) async fn shell_with(api: &Api, file: &str, commands: &str) -> Result<String> {
     let pods = api.list("v1", "Pod", Some(NAMESPACE), &format!("app={FILES}")).await?;
     let pod = pods.iter().find(|p| ready(p)).and_then(|p| p["metadata"]["name"].as_str()).ok_or("no pod of the storage for files is ready")?;
     let count = api.get(&sts()).await?.and_then(|s| s["spec"]["replicas"].as_u64()).unwrap_or(1) as u32;
-    api.exec(NAMESPACE, pod, &format!("printf '%s\\n' '{}' | /usr/bin/weed shell -master={}", commands.replace('\n', "' '"), masters(count))).await
+    let commands = commands.replace("{file}", "'\"$F\"'").replace('\n', "' '");
+    let script = format!("F=/tmp/$$; printf '%s' '{file}' > $F; printf '%s\\n' '{commands}' | /usr/bin/weed shell -master={}; E=$?; rm $F; exit $E", masters(count));
+    api.exec(NAMESPACE, pod, &script).await
 }
 
-fn ready(pod: &Value) -> bool {
+pub(super) fn ready(pod: &Value) -> bool {
     let on = |c: &Value| c["type"] == "Ready" && c["status"] == "True";
     pod["metadata"]["deletionTimestamp"].is_null() && pod["status"]["conditions"].as_array().into_iter().flatten().any(on)
 }

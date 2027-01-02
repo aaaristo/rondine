@@ -1,0 +1,213 @@
+//! The app's side of a cluster: documents and queues in PostgreSQL, files in S3, secrets from a volume.
+
+use crate::sign::{sign, Purpose, HEADER};
+use rondine::app::VarDescriptor;
+use rondine::blob::BlobStore;
+use rondine::fan_out::{Outcome, PieceCall};
+use rondine::fetch::{FetchRequest, FetchResponse, FetchStream};
+use rondine::http::{HeaderMap, HeaderValue};
+use rondine::queue::QueueStore;
+use rondine::store::DocStore;
+use rondine::{BoxFuture, Error, Platform, Result, Timestamp};
+use rondine_postgres::{Db, PgDocs, PgQueue};
+use rondine_s3::{S3BlobStore, Storage};
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+
+/// Where the Secrets of the app are in its containers: what Rondine keeps, and what `rondine secret set` stores.
+pub const OWN_DIR: &str = "/var/run/rondine/own";
+pub const SECRETS_DIR: &str = "/var/run/rondine/secrets";
+
+/// The keys of the Secret with what Rondine keeps.
+pub mod own {
+    pub const DATABASE: &str = "database";
+    pub const DATABASE_CA: &str = "database-ca";
+    /// Signs requests, see [`crate::sign`].
+    pub const KEY: &str = "key";
+    pub const FILES_ENDPOINT: &str = "files-endpoint";
+    /// Where browsers reach the same storage.
+    pub const FILES_LINKS: &str = "files-links";
+    pub const FILES_REGION: &str = "files-region";
+    pub const FILES_ACCESS_KEY: &str = "files-access-key";
+    pub const FILES_SECRET_KEY: &str = "files-secret-key";
+}
+
+pub const REGION_VAR: &str = "RONDINE_REGION";
+pub const TARGET_VAR: &str = "RONDINE_TARGET";
+/// `web` or `work`.
+pub const ROLE_VAR: &str = "RONDINE_ROLE";
+/// `1` where schedules that run once globally run.
+pub const LEADER_VAR: &str = "RONDINE_LEADER";
+/// Logical bucket → its name in the storage (JSON).
+pub const BUCKETS_VAR: &str = "RONDINE_BUCKETS";
+/// The address of the app's own `web` in the cluster.
+pub const SERVICE_URL_VAR: &str = "RONDINE_SERVICE_URL";
+
+/// How many connections to PgBouncer one process has. That one has fewer to PostgreSQL.
+const CONNECTIONS: usize = 10;
+
+/// How to reach what the app uses.
+#[derive(Default)]
+pub struct Settings {
+    pub region: String,
+    pub target: String,
+    pub buckets: HashMap<String, String>,
+    pub storage: Option<Storage>,
+    /// Instead of the storage's address, in links.
+    pub links: Option<String>,
+    pub service_url: Option<String>,
+    /// Signs requests, see [`crate::sign`].
+    pub key: Vec<u8>,
+    pub secrets: PathBuf,
+}
+
+impl Settings {
+    /// From the variables and volumes of a container.
+    pub fn from_env() -> Result<Self> {
+        let var = |name: &str| std::env::var(name).ok().filter(|v| !v.is_empty());
+        let buckets = var(BUCKETS_VAR).map_or(Ok(HashMap::new()), |b| serde_json::from_str(&b)).map_err(|e| Error::internal(format!("{BUCKETS_VAR}: {e}")))?;
+        let storage = match read_own(own::FILES_ENDPOINT)? {
+            Some(endpoint) => {
+                let need = |name: &str| read_own(name)?.ok_or_else(|| Error::internal(format!("there is no `{name}` in {OWN_DIR}")));
+                Some(Storage::new(endpoint, need(own::FILES_REGION)?, need(own::FILES_ACCESS_KEY)?, need(own::FILES_SECRET_KEY)?))
+            }
+            None => None,
+        };
+        Ok(Settings {
+            region: var(REGION_VAR).unwrap_or_else(|| "k8s".into()),
+            target: var(TARGET_VAR).unwrap_or_else(|| "k8s".into()),
+            buckets,
+            storage,
+            links: read_own(own::FILES_LINKS)?,
+            service_url: var(SERVICE_URL_VAR),
+            key: read_own(own::KEY)?.unwrap_or_default().into_bytes(),
+            secrets: SECRETS_DIR.into(),
+        })
+    }
+}
+
+/// The app's database, as the volume says.
+pub fn database() -> Result<Db> {
+    let url = read_own(own::DATABASE)?.ok_or_else(|| Error::internal(format!("there is no `{}` in {OWN_DIR}", own::DATABASE)))?;
+    let ca = read_own(own::DATABASE_CA)?.ok_or_else(|| Error::internal(format!("there is no `{}` in {OWN_DIR}", own::DATABASE_CA)))?;
+    Db::with_ca(&url, CONNECTIONS, &ca)
+}
+
+fn read_own(name: &str) -> Result<Option<String>> {
+    match std::fs::read_to_string(format!("{OWN_DIR}/{name}")) {
+        Ok(v) => Ok(Some(v)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(Error::internal(format!("cannot read {OWN_DIR}/{name}: {e}"))),
+    }
+}
+
+/// The Kubernetes implementation of [`rondine::Platform`].
+pub struct K8sPlatform {
+    settings: Settings,
+    db: Db,
+    docs: Arc<PgDocs>,
+    queues: Arc<PgQueue>,
+    blobs: Arc<dyn BlobStore>,
+    var_defaults: HashMap<String, String>,
+}
+
+impl K8sPlatform {
+    pub fn new(settings: Settings, db: Db) -> Self {
+        // without a storage, the app has no buckets, which every use of one then says
+        let storage = settings.storage.clone().unwrap_or_else(|| Storage::new("http://localhost:1", "none", "none", "none"));
+        let mut blobs = S3BlobStore::new(storage.client(), Arc::new(settings.buckets.clone()));
+        if let Some(links) = &settings.links {
+            blobs = blobs.with_links_at(links);
+        }
+        let docs = Arc::new(PgDocs::new(db.clone(), settings.region.clone()));
+        K8sPlatform { docs, queues: Arc::new(PgQueue::new(db.clone())), blobs: Arc::new(blobs), db, settings, var_defaults: HashMap::new() }
+    }
+
+    /// Defaults for variables the environment does not set.
+    pub fn with_var_defaults(mut self, vars: &[VarDescriptor]) -> Self {
+        self.var_defaults.extend(vars.iter().filter_map(|v| Some((v.name.to_owned(), v.default_on(Some(rondine::app::Cloud::K8s))?.to_owned()))));
+        self
+    }
+
+    pub fn db(&self) -> &Db {
+        &self.db
+    }
+
+    pub(crate) fn key(&self) -> &[u8] {
+        &self.settings.key
+    }
+
+    pub(crate) fn postgres_docs(&self) -> &PgDocs {
+        &self.docs
+    }
+}
+
+impl Platform for K8sPlatform {
+    fn docs(&self) -> Arc<dyn DocStore> {
+        self.docs.clone()
+    }
+    fn blobs(&self) -> Arc<dyn BlobStore> {
+        self.blobs.clone()
+    }
+    fn queues(&self) -> Arc<dyn QueueStore> {
+        self.queues.clone()
+    }
+    fn region(&self) -> &str {
+        &self.settings.region
+    }
+    fn target(&self) -> &str {
+        &self.settings.target
+    }
+    fn now(&self) -> Timestamp {
+        self.db.now()
+    }
+    fn random_u128(&self) -> u128 {
+        let mut b = [0u8; 16];
+        getrandom::getrandom(&mut b).expect("OS randomness");
+        u128::from_le_bytes(b)
+    }
+    fn sleep(&self, d: Duration) -> BoxFuture<'static, ()> {
+        Box::pin(tokio::time::sleep(d))
+    }
+    fn var(&self, name: &str) -> Option<String> {
+        std::env::var(name).ok().or_else(|| self.var_defaults.get(name).cloned())
+    }
+    /// Read anew each time: the files are in memory, and Kubernetes changes them about a minute after `rondine secret set`.
+    fn secret<'a>(&'a self, name: &'a str) -> BoxFuture<'a, Result<String>> {
+        Box::pin(async move {
+            let plain = !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b)) && !name.starts_with('.');
+            if !plain {
+                return Err(Error::internal(format!("`{name}` can't be the name of a secret")));
+            }
+            match tokio::fs::read_to_string(self.settings.secrets.join(name)).await {
+                Ok(v) => Ok(v),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    Err(Error::internal(format!("secret `{name}` has no value yet; run `rondine secret set <env> {name}`")))
+                }
+                Err(e) => Err(Error::internal(format!("cannot read the secret `{name}`: {e}"))),
+            }
+        })
+    }
+    fn fetch(&self, req: FetchRequest) -> BoxFuture<'static, Result<FetchResponse>> {
+        rondine_fetch::fetch(req)
+    }
+    fn fetch_stream(&self, req: FetchRequest) -> BoxFuture<'static, Result<FetchStream>> {
+        rondine_fetch::fetch_stream(req)
+    }
+    /// A request of the app to its own address, so that Knative can start more pods.
+    fn run_piece(&self, call: PieceCall) -> BoxFuture<'static, Outcome> {
+        let signature = sign(&self.settings.key, Purpose::Piece, &call.body, self.now());
+        let service = self.settings.service_url.clone();
+        Box::pin(async move {
+            let (Some(service), Ok(mut value)) = (service, HeaderValue::from_str(&signature)) else {
+                return Outcome::Failed(Error::internal(format!("fan-outs need {SERVICE_URL_VAR}")));
+            };
+            value.set_sensitive(true);
+            let mut headers = HeaderMap::new();
+            headers.insert(HEADER, value);
+            rondine_fetch::run_piece(&service, headers, call).await
+        })
+    }
+}

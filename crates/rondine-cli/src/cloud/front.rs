@@ -83,7 +83,7 @@ fn set(ctx: &mut TargetCtx, d: &Deployed) {
         TargetCtx::Aws(t, _) => t.domain = d.clone(),
         TargetCtx::Azure(t, _) => t.domain = d.clone(),
         TargetCtx::Gcp(t, _) => t.domain = d.clone(),
-        TargetCtx::Cloudflare(..) => {}
+        TargetCtx::Cloudflare(..) | TargetCtx::K8s(..) => {}
     }
 }
 
@@ -92,7 +92,7 @@ pub(super) async fn deployed(ctx: &TargetCtx) -> Result<Deployed, String> {
         TargetCtx::Aws(t, c) => rondine_aws::provision::domain::deployed(c, t).await.map_err(s),
         TargetCtx::Azure(t, c) => rondine_azure::provision::domain::deployed(c, t).await.map_err(s),
         TargetCtx::Gcp(t, c) => rondine_gcp::provision::domain::deployed(c, t).await.map_err(s),
-        TargetCtx::Cloudflare(..) => Ok(Deployed::default()),
+        TargetCtx::Cloudflare(..) | TargetCtx::K8s(..) => Ok(Deployed::default()),
     }
 }
 
@@ -129,7 +129,7 @@ async fn remove(ctx: &TargetCtx, root: &std::path::Path, old: &Setup) -> Result<
         TargetCtx::Aws(t, c) => rondine_aws::provision::domain::remove(c, t, &old.domain, Default::default(), &log).await.map_err(s),
         TargetCtx::Azure(t, c) => rondine_azure::provision::domain::remove(c, t, &old.domain, &log).await.map_err(s),
         TargetCtx::Gcp(t, c) => rondine_gcp::provision::domain::remove(c, t, &old.domain, &log).await.map_err(s),
-        TargetCtx::Cloudflare(..) => Ok(()),
+        TargetCtx::Cloudflare(..) | TargetCtx::K8s(..) => Ok(()),
     }
 }
 
@@ -196,7 +196,7 @@ impl Domain {
                     let p = rondine_gcp::provision::domain::plan(c, t, &want.domain).await.map_err(s)?;
                     (gcp_view::steps(&p.steps), p.records)
                 }
-                (None, TargetCtx::Cloudflare(..)) => Default::default(),
+                (None, TargetCtx::Cloudflare(..) | TargetCtx::K8s(..)) => Default::default(),
             };
             steps.extend(more);
             plan.records = records;
@@ -322,7 +322,7 @@ impl Clouds for Real<'_> {
             TargetCtx::Aws(t, c) => rondine_aws::provision::domain::apply(c, t, &want.domain, &self.secret().await?, Default::default(), &log).await.map_err(s),
             TargetCtx::Azure(t, c) => rondine_azure::provision::domain::apply(c, t, &want.domain, POLL, &log).await.map_err(s),
             TargetCtx::Gcp(t, c) => rondine_gcp::provision::domain::apply(c, t, &want.domain, POLL, &log).await.map_err(s),
-            TargetCtx::Cloudflare(..) => Ok(Progress::default()),
+            TargetCtx::Cloudflare(..) | TargetCtx::K8s(..) => Ok(Progress::default()),
         }
     }
 

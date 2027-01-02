@@ -9,7 +9,7 @@ use rondine::store::{Condition, DocStore, QueryRequest, WriteKind, WriteOp};
 use rondine::{BlobRef, ErrorKind, SortKey};
 use rondine_fetch::server::Stop;
 use rondine_local::LocalRuntime;
-use rondine_postgres::{Db, Kind, PgDocs, PgQueue, Worker};
+use rondine_postgres::{Db, Kind, PgDocs, PgQueue, Uploads, Worker};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 use std::sync::{Arc, Mutex};
@@ -907,4 +907,48 @@ async fn looking_for_work_is_cheap() {
         let read = after.get::<_, i64>(column) - before.get::<_, i64>(column);
         assert!(read < 100, "{read} rows were read to find nothing");
     }
+}
+
+/// For a storage that doesn't say when a file arrives.
+#[tokio::test(flavor = "multi_thread")]
+async fn new_files_are_found_once() {
+    let Some(database) = common::database().await else { return };
+    let app = || App::new("work").tables(tables![Counter]).on_upload(picture);
+    let p = Process::with(&database, app(), None).await;
+    let blobs = p.ctx.platform().blobs();
+    let uploads = Arc::new(Uploads::new(&app(), p.db.clone(), blobs.clone()));
+    let put = async |key: &str, text: &'static str| drop(blobs.put("pictures", key, text.into(), None).await.unwrap());
+    let times = |key: &str| seen(key).len();
+
+    // what was there before the first version with a handler isn't new
+    put("found-before", "a").await;
+    uploads.start().await.unwrap();
+    assert_eq!(uploads.look().await.unwrap(), 0);
+    // more than a page, with several who look at the same time
+    let many: Vec<String> = (0..1100).map(|n| format!("found-{n}/ü b%.txt")).collect();
+    futures::future::join_all(many.iter().map(|k| put(k, "a"))).await;
+    blobs.put("papers", "found-paper", "a".into(), None).await.unwrap();
+    let looks = futures::future::join_all((0..4).map(|_| uploads.look())).await;
+    assert_eq!(looks.into_iter().map(Result::unwrap).sum::<usize>(), 1100);
+    // a start of another process, such as after a crash
+    uploads.start().await.unwrap();
+    p.drain().await;
+    assert!(many.iter().all(|k| times(k) == 1));
+    assert_eq!((times("found-before"), times("found-paper")), (0, 0));
+
+    // replaced, deleted, and back again
+    put(&many[0], "b").await;
+    blobs.delete("pictures", &many[1]).await.unwrap();
+    blobs.delete("pictures", &many[1099]).await.unwrap();
+    assert_eq!(uploads.look().await.unwrap(), 1);
+    put(&many[1], "a").await;
+    assert_eq!(uploads.look().await.unwrap(), 1);
+    p.drain().await;
+    assert_eq!([0, 1, 2].map(|n| times(&many[n])), [2, 2, 1]);
+
+    // a version without the handler forgets them, and one that has it again starts anew
+    p.worker_with(App::new("work").tables(tables![Counter]), |w| w).settle().await.unwrap();
+    put("found-without", "a").await;
+    uploads.start().await.unwrap();
+    assert_eq!(uploads.look().await.unwrap(), 0);
 }

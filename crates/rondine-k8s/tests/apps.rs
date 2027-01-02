@@ -1,0 +1,423 @@
+//! Real apps on a real cluster, with the `rondine` command: the one in tests/app, under several names and in several versions.
+//! `RONDINE_TEST_CLUSTER` is the context of a cluster made with kind, see tests/cluster.rs.
+#![cfg(feature = "provision")]
+
+use rondine::blob::BlobStore;
+use rondine_k8s::provision::{Cluster, ClusterSpec, PostgresSpec, StorageSpec};
+use rondine_s3::{S3BlobStore, Storage};
+use serde_json::Value;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::path::PathBuf;
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+const SYSTEM: &str = "rondine-system";
+const DOMAIN: &str = "apps.example.com";
+/// With the password `rondine-secret`.
+const REGISTRY_USERS: &str = "rondine:$2b$05$eMli6B9QVs.X1hOogcYZT.JEV9XQD2NNhl8N2gTLIkrS5fcIuqxYG\n";
+
+fn context() -> Option<String> {
+    let c = std::env::var("RONDINE_TEST_CLUSTER").ok();
+    if c.is_none() {
+        eprintln!("skipped: set RONDINE_TEST_CLUSTER to run");
+    }
+    c
+}
+
+fn text(b: &[u8]) -> String {
+    String::from_utf8_lossy(b).trim().to_owned()
+}
+
+fn run(c: &mut Command, input: &str) -> Result<String, String> {
+    use std::io::Write;
+    let mut child = c.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+    child.stdin.take().unwrap().write_all(input.as_bytes()).unwrap();
+    let out = child.wait_with_output().unwrap();
+    let all = format!("{}\n{}", text(&out.stdout), text(&out.stderr));
+    if out.status.success() { Ok(text(&out.stdout)) } else { Err(all) }
+}
+
+fn try_k(args: &[&str]) -> Result<String, String> {
+    run(Command::new("kubectl").arg("--context").arg(std::env::var("RONDINE_TEST_CLUSTER").unwrap()).args(args), "")
+}
+
+fn k(args: &[&str]) -> String {
+    try_k(args).unwrap_or_else(|e| panic!("kubectl {args:?}: {e}"))
+}
+
+fn docker(args: &[&str]) -> String {
+    run(Command::new("docker").args(args), "").unwrap_or_else(|e| panic!("docker {args:?}: {e}"))
+}
+
+/// What the pods of an app can read.
+fn given(base: &str, key: &str) -> String {
+    k(&["-n", base, "get", "secret", "own", "-o", &format!(r#"go-template={{{{index .data "{key}" | base64decode}}}}"#)])
+}
+
+fn node() -> String {
+    k(&["get", "nodes", "-l", "node-role.kubernetes.io/control-plane", "-o", "jsonpath={.items[0].status.addresses[0].address}"])
+}
+
+async fn cluster() {
+    let spec = ClusterSpec {
+        name: "test".into(),
+        context: context(),
+        domain: Some(DOMAIN.into()),
+        postgres: PostgresSpec { disk_gb: Some(1), ..Default::default() },
+        storage: Some(StorageSpec::InCluster { disk_gb: Some(1), storage_class: None }),
+        local: true,
+        ..Default::default()
+    };
+    Cluster::connect(spec).await.unwrap().apply(false, |l| eprintln!("    {l}")).await.unwrap();
+}
+
+/// The `rondine` command on one version of the app.
+#[derive(Clone)]
+struct App {
+    name: &'static str,
+    version: &'static str,
+    more: Vec<(&'static str, String)>,
+}
+
+impl App {
+    fn new(name: &'static str) -> App {
+        App { name, version: "1", more: Vec::new() }
+    }
+    fn version(&self, version: &'static str) -> App {
+        App { version, ..self.clone() }
+    }
+    fn base(&self) -> String {
+        format!("{}-test-here", self.name)
+    }
+    fn command(&self, args: &[&str]) -> Command {
+        static BUILT: std::sync::Once = std::sync::Once::new();
+        let root = PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/../.."));
+        BUILT.call_once(|| {
+            // the versions that everything else is tested with
+            std::fs::copy(root.join("Cargo.lock"), concat!(env!("CARGO_MANIFEST_DIR"), "/tests/app/Cargo.lock")).unwrap();
+            assert!(Command::new(env!("CARGO")).args(["build", "-p", "rondine-cli", "--locked"]).current_dir(&root).status().unwrap().success())
+        });
+        let target = std::env::var_os("CARGO_TARGET_DIR").map_or(root.join("target"), PathBuf::from);
+        let mut c = Command::new(target.join("debug/rondine"));
+        c.args(args)
+            .current_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/app"))
+            .env("CARGO_TARGET_DIR", target.join("notes"))
+            .env("NOTES_APP", self.name)
+            .env("NOTES_VERSION", self.version)
+            .env("NOTES_CONTEXT", std::env::var("RONDINE_TEST_CLUSTER").unwrap())
+            .envs(self.more.iter().cloned());
+        c
+    }
+    fn rondine(&self, args: &[&str], input: &str) -> Result<String, String> {
+        let started = Instant::now();
+        let out = run(&mut self.command(args), input);
+        let (Ok(said) | Err(said)) = &out;
+        // without what cargo says
+        let said: String = said.lines().filter(|l| !l.trim_start().starts_with("Compiling")).map(|l| format!("    {l}\n")).collect();
+        eprintln!("{} {}: rondine {} ({} s)\n{said}", self.name, self.version, args.join(" "), started.elapsed().as_secs());
+        out
+    }
+    /// An `up` that is killed when it has begun to change the app.
+    async fn up_killed(&self) {
+        let mut up = self.command(&["up", "test", "--yes"]).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
+        let started = Instant::now();
+        while k(&["get", "namespace", &self.base(), "-o", r"jsonpath={.metadata.annotations.rondine/unfinished}"]).is_empty() {
+            assert!(up.try_wait().unwrap().is_none() && started.elapsed().as_secs() < 300);
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        up.kill().unwrap();
+        up.wait().unwrap();
+        eprintln!("{} {}: rondine up killed", self.name, self.version);
+    }
+    async fn up(&self) -> Result<String, String> {
+        // requests go on meanwhile
+        let own = self.clone();
+        tokio::task::spawn_blocking(move || own.rondine(&["up", "test", "--yes"], "")).await.unwrap()
+    }
+    fn preview(&self) -> String {
+        let all = self.rondine(&["preview", "test"], "").unwrap();
+        all.split_once("\nhere ").map_or(String::new(), |(_, plan)| plan.to_owned())
+    }
+    async fn ask(&self, method: &str, path: &str) -> Result<(u16, Value), String> {
+        let http = reqwest::Client::builder().no_proxy().timeout(Duration::from_secs(30)).build().unwrap();
+        static NODE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+        let url = format!("http://{}:31080{path}", NODE.get_or_init(node));
+        let res = http.request(method.parse().unwrap(), url).header("host", format!("{}.{DOMAIN}", self.base())).send().await.map_err(|e| e.to_string())?;
+        let status = res.status().as_u16();
+        let body = res.text().await.map_err(|e| e.to_string())?;
+        Ok((status, serde_json::from_str(&body).unwrap_or(Value::String(body))))
+    }
+    async fn about(&self) -> Value {
+        self.ask("GET", "/about").await.unwrap().1
+    }
+    /// What happened → the version that worked on it.
+    async fn events(&self, kind: &str) -> BTreeMap<String, String> {
+        let (status, all) = self.ask("GET", &format!("/events/{kind}")).await.unwrap();
+        assert_eq!(status, 200, "{all}");
+        let of = |e: &Value, k: &str| e[k].as_str().unwrap().to_owned();
+        all.as_array().unwrap().iter().map(|e| (of(e, "what"), of(e, "version"))).collect()
+    }
+    /// Waits until all of these have happened.
+    async fn happened(&self, kind: &str, wanted: &BTreeSet<String>, seconds: u64) {
+        let started = Instant::now();
+        loop {
+            let have = self.events(kind).await;
+            let missing: Vec<&String> = wanted.iter().filter(|w| !have.contains_key(*w)).collect();
+            if missing.is_empty() {
+                eprintln!("{kind}: {} after {} s", wanted.len(), started.elapsed().as_secs());
+                return;
+            }
+            assert!(started.elapsed().as_secs() < seconds, "{kind}: {} of {} are missing: {missing:?}", missing.len(), wanted.len());
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+    }
+}
+
+/// Somebody who writes notes all the time.
+struct Writer {
+    stop: Arc<AtomicBool>,
+    done: tokio::task::JoinHandle<(BTreeSet<String>, Vec<String>)>,
+}
+
+impl Writer {
+    fn start(app: &App, prefix: &'static str) -> Writer {
+        let (app, stop) = (app.clone(), Arc::new(AtomicBool::new(false)));
+        let ends = stop.clone();
+        let done = tokio::spawn(async move {
+            let (mut written, mut failed) = (BTreeSet::new(), Vec::new());
+            for n in 0.. {
+                if ends.load(SeqCst) {
+                    break;
+                }
+                let id = format!("{prefix}-{n:04}");
+                match app.ask("POST", &format!("/notes/{id}")).await {
+                    Ok((201, _)) => drop(written.insert(id)),
+                    e => failed.push(format!("{id}: {e:?}")),
+                }
+                tokio::time::sleep(Duration::from_millis(250)).await;
+            }
+            (written, failed)
+        });
+        Writer { stop, done }
+    }
+    /// All that were written. None may have failed.
+    async fn stop(self) -> BTreeSet<String> {
+        self.stop.store(true, SeqCst);
+        let (written, failed) = self.done.await.unwrap();
+        assert!(failed.is_empty(), "{} written, {} failed: {failed:#?}", written.len(), failed.len());
+        written
+    }
+}
+
+/// The schedule has run in every minute from the first to this one.
+async fn every_minute(app: &App) {
+    let wanted = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64 / 60;
+    let started = Instant::now();
+    loop {
+        let ran: BTreeSet<i64> = app.events("schedule").await.keys().map(|t| rondine::Timestamp::parse_rfc3339(t).unwrap().as_millis() / 60_000).collect();
+        if ran.last().is_some_and(|l| *l >= wanted) {
+            let (first, last) = (*ran.first().unwrap(), *ran.last().unwrap());
+            assert_eq!(ran, (first..=last).collect(), "a minute is missing");
+            eprintln!("schedule: {} minutes", ran.len());
+            return;
+        }
+        assert!(started.elapsed().as_secs() < 90, "no run at {wanted}: {ran:?}");
+        tokio::time::sleep(Duration::from_secs(2)).await;
+    }
+}
+
+fn sql(app: &str, text: &str) -> String {
+    let primary = k(&["-n", SYSTEM, "get", "cluster", "postgres", "-o", "jsonpath={.status.currentPrimary}"]);
+    k(&["-n", SYSTEM, "exec", &primary, "-c", "postgres", "--", "psql", "-U", "postgres", "-d", app, "-Atc", text])
+}
+
+/// Waits until the pods of earlier versions are gone.
+async fn only_the_newest(namespace: &str) {
+    let started = Instant::now();
+    loop {
+        let revisions = k(&["-n", namespace, "get", "revisions", "-o", "jsonpath={.items[*].metadata.name}"]).replace(' ', ",");
+        let old = k(&["-n", namespace, "get", "pods", "-l", &format!("serving.knative.dev/revision notin ({revisions})"), "-o", "name"]);
+        if old.is_empty() {
+            return;
+        }
+        assert!(started.elapsed().as_secs() < 120, "{old}");
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+}
+
+fn no_more_apps() {
+    for a in ["notes", "other", "pulled"] {
+        let _ = App::new(a).rondine(&["down", "test", "--delete-data", "--yes"], "");
+        k(&["delete", "namespace", &format!("{a}-test-here"), "--ignore-not-found"]);
+    }
+    k(&["-n", SYSTEM, "delete", "service", "files-test", "--ignore-not-found"]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn apps_come_and_go() {
+    if context().is_none() {
+        return;
+    }
+    cluster().await;
+    no_more_apps();
+    let notes = App::new("notes");
+    let p = notes.preview();
+    assert!(p.contains("+ service   web") && p.contains("rondine secret set test PASSWORD"), "{p}");
+    notes.rondine(&["secret", "set", "test", "PASSWORD"], "of notes").unwrap();
+    notes.up().await.unwrap();
+    assert_eq!(notes.about().await, serde_json::json!({ "app": "notes", "version": "1", "cloud": "k8s", "secret": "of notes" }));
+    let p = notes.preview();
+    assert!(!p.lines().any(|l| ["  + ", "  ~ ", "  - ", "  ! "].iter().any(|m| l.starts_with(m))), "{p}");
+
+    // all that can happen, while nothing else does
+    assert_eq!(notes.ask("POST", "/notes/first").await.unwrap().0, 201);
+    let first = BTreeSet::from(["first".to_owned()]);
+    notes.happened("change", &first, 20).await;
+    notes.happened("message", &first, 20).await;
+    notes.happened("file", &BTreeSet::from(["first.txt".to_owned()]), 60).await;
+    every_minute(&notes).await;
+
+    // a version whose `work` runs, and whose `web` doesn't: the one before goes on with everything
+    let writer = Writer::start(&notes, "broken");
+    let e = notes.version("broken").up().await.unwrap_err();
+    assert!(e.contains("this version is broken") && e.contains("The version before it runs again"), "{e}");
+    assert_eq!(notes.about().await["version"], "1");
+    let mut written = writer.stop().await;
+    notes.happened("change", &written, 30).await;
+    notes.happened("message", &written, 30).await;
+    every_minute(&notes).await;
+    // what only the broken one had a handler for waits for nobody
+    assert_eq!(sql("notes-test-here", "select count(*) from feeds where feeds::text like '%audited%'"), "0");
+    assert_eq!(sql("notes-test-here", "select count(*) from changes"), "0");
+    assert!(!notes.preview().contains("wasn't finished"));
+
+    // and a version that works
+    let writer = Writer::start(&notes, "second");
+    notes.version("2").up_killed().await;
+    assert!(notes.version("2").preview().contains("wasn't finished"));
+    notes.version("2").up().await.unwrap();
+    assert!(!notes.version("2").preview().contains("wasn't finished"));
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    written.extend(writer.stop().await);
+    notes.happened("change", &written, 30).await;
+    notes.happened("message", &written, 30).await;
+    assert_eq!(notes.about().await["version"], "2");
+    // Knative lets the old pods go on for half a minute, and they may still take work in that time
+    only_the_newest("notes-test-here").await;
+    assert_eq!(notes.ask("POST", "/notes/last").await.unwrap().0, 201);
+    notes.happened("change", &BTreeSet::from(["last".to_owned()]), 20).await;
+    assert_eq!(notes.events("change").await["last"], "2");
+    every_minute(&notes).await;
+
+    let other = App::new("other");
+    other.rondine(&["secret", "set", "test", "PASSWORD"], "of the other").unwrap();
+    other.up().await.unwrap();
+    assert_eq!((other.about().await["app"].clone(), other.about().await["secret"].clone()), ("other".into(), "of the other".into()));
+    assert!(other.events("change").await.is_empty());
+    apart("other-test-here", "notes-test-here").await;
+    apart("notes-test-here", "other-test-here").await;
+
+    // without the app, its data stays
+    notes.version("2").rondine(&["down", "test", "--yes"], "").unwrap();
+    k(&["-n", "notes-test-here", "wait", "--for=delete", "pod", "--all", "--timeout=120s"]);
+    assert_eq!(notes.ask("GET", "/about").await.unwrap().0, 404);
+    notes.version("2").up().await.unwrap();
+    assert!(notes.events("change").await.contains_key("last"));
+    assert_eq!(notes.about().await["secret"], "of notes");
+
+    // and now with it
+    notes.version("2").rondine(&["down", "test", "--delete-data", "--yes"], "").unwrap();
+    assert!(try_k(&["get", "namespace", "notes-test-here"]).is_err());
+    assert_eq!(k(&["get", "database,databaserole,secret,clusterdomainclaim", "-A", "-o", "name"]).lines().filter(|l| l.contains("notes-test-here")).count(), 0);
+    assert_eq!(sql("postgres", "select (select count(*) from pg_database where datname like 'notes%') + (select count(*) from pg_roles where rolname like 'notes%')"), "0");
+    let all = k(&["-n", SYSTEM, "exec", "files-0", "--", "sh", "-c", "printf 's3.user.list\\ns3.policy -list\\ns3.bucket.list\\n' | weed shell -master=localhost:9333"]);
+    assert!(!all.contains("notes-test") && all.contains("other-test"), "{all}");
+    assert_eq!(other.ask("POST", "/notes/alone").await.unwrap().0, 201);
+    other.happened("file", &BTreeSet::from(["alone.txt".to_owned()]), 60).await;
+    no_more_apps();
+}
+
+/// Nobody gets at the data of `b` with what `a` has.
+async fn apart(a: &str, b: &str) {
+    let of = |k: &str| given(a, k);
+    let database = of("database");
+    let own = database.rsplit_once('/').unwrap().0;
+    let primary = k(&["-n", SYSTEM, "get", "cluster", "postgres", "-o", "jsonpath={.status.currentPrimary}"]);
+    let ask = |database: &str| try_k(&["-n", SYSTEM, "exec", &primary, "-c", "postgres", "--", "psql", &format!("{own}/{database}?sslmode=require"), "-Atc", "select count(*) from docs"]);
+    ask(a).unwrap();
+    for database in [b, "postgres", "rondine"] {
+        let e = ask(database).unwrap_err();
+        assert!(e.contains("permission denied"), "{a} in {database}: {e}");
+    }
+
+    run(Command::new("kubectl").arg("--context").arg(context().unwrap()).args(["apply", "-f", "-"]), &format!("apiVersion: v1\nkind: Service\nmetadata: {{ name: files-test, namespace: {SYSTEM} }}\nspec: {{ type: NodePort, selector: {{ app: files }}, ports: [{{ port: 8333, nodePort: 31333 }}] }}\n")).unwrap();
+    while tokio::net::TcpStream::connect(format!("{}:31333", node())).await.is_err() {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+    let storage = Storage::new(format!("http://{}:31333", node()), of("files-region"), of("files-access-key"), of("files-secret-key"));
+    let bucket = |base: &str| -> String {
+        let all = k(&["get", "namespace", base, "-o", r"jsonpath={.metadata.annotations.rondine/buckets}"]);
+        serde_json::from_str::<HashMap<String, String>>(&all).unwrap()["papers"].clone()
+    };
+    let names = HashMap::from([("own".to_owned(), bucket(a)), ("theirs".to_owned(), bucket(b))]);
+    let store = S3BlobStore::new(storage.client(), Arc::new(names));
+    store.put("own", "mine", "x".into(), None).await.unwrap();
+    store.delete("own", "mine").await.unwrap();
+    for e in [store.put("theirs", "x", "x".into(), None).await.err(), store.get("theirs", "first.txt").await.err(), store.delete("theirs", "first.txt").await.err()] {
+        let e = e.unwrap_or_else(|| panic!("{a} reached the files of {b}")).to_string();
+        assert!(e.contains("AccessDenied") || e.contains("403"), "{e}");
+    }
+
+    let who = format!("--as=system:serviceaccount:{a}:app");
+    for what in [["get", "secrets", "-n", b], ["get", "secrets", "-n", SYSTEM], ["get", "secrets", "-n", a]] {
+        let can = try_k(&[&["auth", "can-i", &who], &what[..]].concat());
+        assert!(can.as_ref().is_err_and(|e| e.trim() == "no"), "{what:?}: {can:?}");
+    }
+    eprintln!("{a} can't reach the data of {b}");
+}
+
+/// A registry with a password, which the nodes know under the name that it has on this computer.
+#[tokio::test(flavor = "multi_thread")]
+async fn images_from_a_registry() {
+    let Some(context) = context() else { return };
+    cluster().await;
+    no_more_apps();
+    let _ = run(Command::new("docker").args(["rm", "-f", "rondine-registry"]), "");
+    docker(&[
+        "run", "-d", "--name", "rondine-registry", "--network", "kind", "-p", "127.0.0.1:5001:5000", "-e", "REGISTRY_AUTH=htpasswd", "-e", "REGISTRY_AUTH_HTPASSWD_REALM=rondine", "-e", "REGISTRY_AUTH_HTPASSWD_PATH=/users",
+        "-e", &format!("USERS={REGISTRY_USERS}"), "--entrypoint", "sh", "registry:2", "-c", "printf '%s' \"$USERS\" > /users && exec registry serve /etc/docker/registry/config.yml",
+    ]);
+    for node in docker(&["ps", "--filter", &format!("label=io.x-k8s.kind.cluster={}", context.trim_start_matches("kind-")), "--format", "{{.Names}}"]).lines() {
+        docker(&["exec", node, "sh", "-c", "mkdir -p '/etc/containerd/certs.d/localhost:5001' && printf '[host.\"http://rondine-registry:5000\"]\\n' > '/etc/containerd/certs.d/localhost:5001/hosts.toml'"]);
+    }
+    let config = std::env::temp_dir().join("rondine-docker-config");
+    std::fs::create_dir_all(&config).unwrap();
+    std::fs::write(config.join("config.json"), "{}").unwrap();
+    let app = App { more: vec![("NOTES_REGISTRY", "localhost:5001/acme".into()), ("DOCKER_CONFIG", config.display().to_string())], ..App::new("pulled") };
+    k(&["-n", SYSTEM, "delete", "secret", "pull", "--ignore-not-found"]);
+    let e = app.up().await.unwrap_err();
+    assert!(e.contains("there is no secret `pull`"), "{e}");
+
+    let secret = |password: &str| {
+        let made = k(&["-n", SYSTEM, "create", "secret", "docker-registry", "pull", "--docker-server=localhost:5001", "--docker-username=rondine", &format!("--docker-password={password}"), "--dry-run=client", "-o", "yaml"]);
+        run(Command::new("kubectl").arg("--context").arg(&context).args(["apply", "-f", "-"]), &made).unwrap();
+    };
+    secret("wrong");
+    let e = app.up().await.unwrap_err();
+    assert!(e.contains("docker login localhost:5001"), "{e}");
+    // as `docker login` writes it
+    std::fs::write(config.join("config.json"), r#"{"auths":{"localhost:5001":{"auth":"cm9uZGluZTpyb25kaW5lLXNlY3JldA=="}}}"#).unwrap();
+    let e = app.up().await.unwrap_err();
+    assert!(e.contains("doesn't start") && e.contains("401"), "{e}");
+    secret("rondine-secret");
+    app.up().await.unwrap();
+    assert_eq!(app.about().await["app"], "pulled");
+    let image = k(&["-n", "pulled-test-here", "get", "ksvc", "web", "-o", "jsonpath={.spec.template.spec.containers[0].image}"]);
+    assert!(image.starts_with("localhost:5001/acme/pulled-test-here@sha256:"), "{image}");
+    app.rondine(&["down", "test", "--delete-data", "--yes"], "").unwrap();
+    k(&["-n", SYSTEM, "delete", "secret", "pull"]);
+    docker(&["rm", "-f", "rondine-registry"]);
+}

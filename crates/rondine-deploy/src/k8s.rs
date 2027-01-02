@@ -19,6 +19,14 @@
 use serde::Serialize;
 use serde_json::json;
 
+pub use crate::providers::k8s::K8sTarget;
+
+/// An app on a cluster that has been set up with `rondine cluster up`:
+/// `k8s::target("infomaniak").context("infomaniak-prod").registry("ghcr.io/acme")`.
+pub fn target(name: &str) -> K8sTarget {
+    K8sTarget::new(name)
+}
+
 /// A cluster: one that exists, with [`context`](Cluster::context), or one that Rondine creates, with [`on`](Cluster::on).
 pub fn cluster(name: &str) -> Cluster {
     Cluster { name: name.to_owned(), context: None, on: None, region: None, zones: None, domain: None, postgres: Postgres::default(), storage: None }

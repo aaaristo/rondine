@@ -8,6 +8,7 @@
 //! | change feed | the table `changes`, written in the document's transaction |
 //! | queues, delays, dead letters | [`PgQueue`]: the tables `messages` and `dead_letters` |
 //! | schedules | the table `schedules` |
+//! | new files, if the storage doesn't report them | [`Uploads`]: the tables `files` and `watched` |
 //!
 //! [`Worker`] runs what is due. Any number of processes can do that at the same time.
 //!
@@ -17,9 +18,11 @@
 mod db;
 mod docs;
 mod queue;
+mod uploads;
 mod work;
 
 pub use db::Db;
 pub use docs::PgDocs;
 pub use queue::{DeadLetter, PgQueue};
+pub use uploads::Uploads;
 pub use work::{Kind, Worker};

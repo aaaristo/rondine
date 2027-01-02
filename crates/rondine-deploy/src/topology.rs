@@ -1,4 +1,4 @@
-use crate::providers::{aws::AwsTarget, azure::AzureTarget, cloudflare::CloudflareTarget, gcp::GcpTarget, local::LocalTarget};
+use crate::providers::{aws::AwsTarget, azure::AzureTarget, cloudflare::CloudflareTarget, gcp::GcpTarget, k8s::K8sTarget, local::LocalTarget};
 pub use rondine::calls::Callee;
 use rondine::{Resource, ResourceKind};
 use serde::Serialize;
@@ -24,6 +24,7 @@ pub enum Target {
     Azure(AzureTarget),
     Gcp(GcpTarget),
     Cloudflare(CloudflareTarget),
+    K8s(K8sTarget),
     Local(LocalTarget),
 }
 
@@ -34,6 +35,7 @@ impl Target {
             Target::Azure(t) => &t.name,
             Target::Gcp(t) => &t.name,
             Target::Cloudflare(t) => &t.name,
+            Target::K8s(t) => &t.name,
             Target::Local(t) => &t.name,
         }
     }
@@ -44,6 +46,7 @@ impl Target {
             Target::Azure(_) => "azure",
             Target::Gcp(_) => "gcp",
             Target::Cloudflare(_) => "cloudflare",
+            Target::K8s(_) => "k8s",
             Target::Local(_) => "local",
         }
     }
@@ -54,17 +57,19 @@ impl Target {
             Target::Aws(t) => Some(&t.compute),
             Target::Azure(t) => Some(&t.compute),
             Target::Gcp(t) => Some(&t.compute),
+            Target::K8s(t) => Some(&t.compute),
             Target::Cloudflare(_) | Target::Local(_) => None,
         }
     }
 
-    /// The AWS account, Azure subscription, GCP project or Cloudflare account it deploys into.
+    /// The AWS account, Azure subscription, GCP project, Cloudflare account or context of the kubeconfig it deploys into.
     pub fn account(&self) -> Option<&str> {
         match self {
             Target::Aws(t) => t.account.as_deref(),
             Target::Azure(t) => t.subscription.as_deref(),
             Target::Gcp(t) => t.project.as_deref(),
             Target::Cloudflare(t) => t.account.as_deref(),
+            Target::K8s(t) => t.context.as_deref(),
             Target::Local(_) => None,
         }
     }
@@ -76,7 +81,7 @@ impl Target {
             Target::Azure(t) => t.domain.as_deref(),
             Target::Gcp(t) => t.domain.as_deref(),
             Target::Cloudflare(t) => t.domain.as_deref(),
-            Target::Local(_) => None,
+            Target::K8s(_) | Target::Local(_) => None,
         }
     }
 
@@ -95,7 +100,7 @@ impl Target {
             Target::Azure(t) => &t.bindings,
             Target::Gcp(t) => &t.bindings,
             Target::Cloudflare(t) => &t.bindings,
-            Target::Local(_) => &[],
+            Target::K8s(_) | Target::Local(_) => &[],
         }
     }
 
@@ -107,6 +112,7 @@ impl Target {
             Target::Azure(t) => &t.vars,
             Target::Gcp(t) => &t.vars,
             Target::Cloudflare(t) => &t.vars,
+            Target::K8s(t) => &t.vars,
             Target::Local(_) => &EMPTY,
         }
     }
@@ -128,6 +134,7 @@ impl Target {
             Target::Azure(t) => Some(&mut t.vars),
             Target::Gcp(t) => Some(&mut t.vars),
             Target::Cloudflare(t) => Some(&mut t.vars),
+            Target::K8s(t) => Some(&mut t.vars),
             Target::Local(_) => None,
         }
     }
@@ -136,7 +143,7 @@ impl Target {
             Target::Aws(t) => Some(&mut t.secret_refs),
             Target::Azure(t) => Some(&mut t.secret_refs),
             Target::Gcp(t) => Some(&mut t.secret_refs),
-            Target::Cloudflare(_) | Target::Local(_) => None,
+            Target::Cloudflare(_) | Target::K8s(_) | Target::Local(_) => None,
         }
     }
     pub(crate) fn bindings_mut(&mut self) -> Option<&mut Vec<crate::providers::Binding>> {
@@ -145,7 +152,7 @@ impl Target {
             Target::Azure(t) => Some(&mut t.bindings),
             Target::Gcp(t) => Some(&mut t.bindings),
             Target::Cloudflare(t) => Some(&mut t.bindings),
-            Target::Local(_) => None,
+            Target::K8s(_) | Target::Local(_) => None,
         }
     }
     pub(crate) fn extensions_mut(&mut self) -> Option<&mut Vec<crate::extension::ExtensionRef>> {
@@ -154,7 +161,7 @@ impl Target {
             Target::Azure(t) => Some(&mut t.extensions),
             Target::Gcp(t) => Some(&mut t.extensions),
             Target::Cloudflare(t) => Some(&mut t.extensions),
-            Target::Local(_) => None,
+            Target::K8s(_) | Target::Local(_) => None,
         }
     }
     pub(crate) fn compute_mut(&mut self) -> Option<&mut rondine::compute::Compute> {
@@ -162,6 +169,7 @@ impl Target {
             Target::Aws(t) => Some(&mut t.compute),
             Target::Azure(t) => Some(&mut t.compute),
             Target::Gcp(t) => Some(&mut t.compute),
+            Target::K8s(t) => Some(&mut t.compute),
             Target::Cloudflare(_) | Target::Local(_) => None,
         }
     }
@@ -171,7 +179,7 @@ impl Target {
             Target::Azure(t) => Some(&mut t.domain),
             Target::Gcp(t) => Some(&mut t.domain),
             Target::Cloudflare(t) => Some(&mut t.domain),
-            Target::Local(_) => None,
+            Target::K8s(_) | Target::Local(_) => None,
         }
     }
     pub(crate) fn no_cloudflare_in_front(&mut self) {
@@ -188,7 +196,7 @@ impl Target {
             Target::Azure(t) => &t.extensions,
             Target::Gcp(t) => &t.extensions,
             Target::Cloudflare(t) => &t.extensions,
-            Target::Local(_) => &[],
+            Target::K8s(_) | Target::Local(_) => &[],
         }
     }
 
@@ -199,6 +207,7 @@ impl Target {
             Target::Azure(t) => t.region.clone(),
             Target::Gcp(t) => t.region.clone(),
             Target::Cloudflare(_) => Some("global".to_owned()),
+            Target::K8s(t) => t.context.clone(),
             Target::Local(t) => Some(format!("{} region(s)", t.regions)),
         };
         match place {
@@ -221,7 +230,7 @@ macro_rules! target_from {
         }
     )*};
 }
-target_from!(AwsTarget => Aws, AzureTarget => Azure, GcpTarget => Gcp, CloudflareTarget => Cloudflare, LocalTarget => Local);
+target_from!(AwsTarget => Aws, AzureTarget => Azure, GcpTarget => Gcp, CloudflareTarget => Cloudflare, K8sTarget => K8s, LocalTarget => Local);
 
 impl From<&Target> for Target {
     fn from(t: &Target) -> Self {

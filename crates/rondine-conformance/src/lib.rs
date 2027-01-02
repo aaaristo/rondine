@@ -146,6 +146,7 @@ pub fn app() -> App {
         .var_on(Cloud::Azure, "RN_CLOUD", "azure")
         .var_on(Cloud::Gcp, "RN_CLOUD", "gcp")
         .var_on(Cloud::Cloudflare, "RN_CLOUD", "cloudflare")
+        .var_on(Cloud::K8s, "RN_CLOUD", "k8s")
         .secret(SECRET_NAME)
         .endpoints(endpoints![rn_events, rn_hello, rn_user, rn_visitor, rn_issuer, rn_on_behalf, rn_private_note, rn_note])
         .mcp_server(mcp::PATH)

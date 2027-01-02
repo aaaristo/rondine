@@ -70,6 +70,10 @@ CREATE TABLE schedules (
     name TEXT PRIMARY KEY, cron TEXT NOT NULL, last_due BIGINT NOT NULL, due BIGINT,
     attempts INT NOT NULL DEFAULT 0, free_at BIGINT NOT NULL, holder TEXT
 );
+"#, r#"
+-- The files of each bucket as they were when somebody looked last, and the buckets where somebody did.
+CREATE TABLE files (bucket TEXT NOT NULL, key TEXT COLLATE "C" NOT NULL, etag TEXT NOT NULL, PRIMARY KEY (bucket, key));
+CREATE TABLE watched (bucket TEXT PRIMARY KEY);
 "#];
 
 /// The lock of whoever changes the tables. Those of partitions are hashes, so they could only be equal by accident.
@@ -159,6 +163,12 @@ impl Db {
     pub fn now(&self) -> Timestamp {
         let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64);
         Timestamp::from_millis(now + self.offset.load(Ordering::Relaxed))
+    }
+
+    /// Creates another database on the same server (tests).
+    #[doc(hidden)]
+    pub async fn create_database(&self, name: &str) -> Result<()> {
+        self.conn().await?.batch_execute(&format!("CREATE DATABASE {name} TEMPLATE template0")).await.map_err(err)
     }
 
     /// Moves time forward for everything that uses this `Db` (tests).

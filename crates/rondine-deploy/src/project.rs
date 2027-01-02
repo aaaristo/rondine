@@ -263,7 +263,7 @@ impl Settings {
 
     /// Everything but the variables.
     fn apply_to(&self, t: &mut Target) {
-        let concurrency = matches!(t, Target::Azure(_) | Target::Gcp(_));
+        let concurrency = matches!(t, Target::Azure(_) | Target::Gcp(_) | Target::K8s(_));
         if let Some(c) = t.compute_mut() {
             c.memory_mb = self.memory_mb.or(c.memory_mb);
             c.max_instances = self.max_instances.or(c.max_instances);
@@ -290,6 +290,7 @@ impl Settings {
     /// What `t` has no such setting for.
     fn without_effect(&self, t: &Target) -> Vec<&'static str> {
         let local = matches!(t, Target::Local(_));
+        let on_k8s = matches!(t, Target::K8s(_));
         let no_size = t.compute().is_none();
         [
             (self.private.is_some(), "`.private()` or `.public()` (use it on an environment)"),
@@ -299,11 +300,11 @@ impl Settings {
             (no_size && self.memory_mb.is_some(), "`.memory_mb(..)`"),
             (no_size && self.max_instances.is_some(), "`.max_instances(..)`"),
             (no_size && self.always_on.is_some(), "`.always_on(..)`"),
-            (!matches!(t, Target::Azure(_) | Target::Gcp(_)) && self.requests_per_instance.is_some(), "`.requests_per_instance(..)`"),
+            (!matches!(t, Target::Azure(_) | Target::Gcp(_) | Target::K8s(_)) && self.requests_per_instance.is_some(), "`.requests_per_instance(..)`"),
             (!matches!(t, Target::Azure(_)) && self.app_registration.is_some(), "`.app_registration(..)`"),
             (!matches!(t, Target::Gcp(_)) && self.shared_database, "`.shared_database()`"),
-            (local && self.domain.is_some(), "`.domain(..)`"),
-            (local && !self.extensions.is_empty(), "`.extension(..)`"),
+            ((local || on_k8s) && self.domain.is_some(), "`.domain(..)`"),
+            ((local || on_k8s) && !self.extensions.is_empty(), "`.extension(..)`"),
         ]
         .into_iter()
         .filter_map(|(wrong, what)| wrong.then_some(what))

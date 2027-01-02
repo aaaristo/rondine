@@ -1,0 +1,549 @@
+//! One app in one environment, on a cluster that has what the apps share: `rondine preview`, `up`, `down` and the commands about
+//! an app that runs.
+//!
+//! There is no state file. The app has a namespace, which says whose it is, and everything else has names that follow from it.
+
+mod ask;
+mod data;
+mod objects;
+mod rollout;
+mod ship;
+
+pub use super::{Change, Step};
+pub use objects::Names;
+
+use super::api::{each, Api, Ref, State};
+use super::cluster::{summary, texts};
+use super::{Result, FILES_SECRET, NAMESPACE};
+use rondine::log::{Query, Stored, MAX_STORED};
+use rondine::metrics::{Metrics, QueueMetrics};
+use rondine::Timestamp;
+use rondine_fetch::image::ContainerImage;
+use serde::Deserialize;
+use serde_json::{json, Value};
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+type Log<'a> = &'a (dyn Fn(String) + Sync);
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct Named {
+    pub name: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct Var {
+    pub name: String,
+    pub default: Option<String>,
+}
+
+/// What of the app's manifest matters here.
+#[derive(Debug, Clone, Deserialize)]
+pub struct ManifestSpec {
+    pub app: String,
+    #[serde(default)]
+    pub buckets: Vec<Named>,
+    #[serde(default)]
+    pub queues: Vec<Named>,
+    #[serde(default)]
+    pub vars: Vec<Var>,
+    #[serde(default)]
+    pub secrets: Vec<Named>,
+    #[serde(default)]
+    pub calls: Vec<String>,
+    #[serde(default)]
+    pub jobs: Vec<Value>,
+}
+
+impl ManifestSpec {
+    pub fn from_json(v: &Value) -> Result<Self> {
+        serde_json::from_value(rondine::app::manifest_on(v, rondine::app::Cloud::K8s)).map_err(|e| format!("unexpected manifest: {e}"))
+    }
+
+    fn check(&self) -> Result<()> {
+        // these come with the next steps of docs/design/server-and-kubernetes.md
+        let missing = [(!self.jobs.is_empty(), "long jobs"), (!self.calls.is_empty(), "calls to other apps")];
+        match missing.iter().find(|(used, _)| *used) {
+            Some((_, what)) => Err(format!("`{}` has {what}, which don't work on Kubernetes yet", self.app)),
+            None => Ok(()),
+        }
+    }
+}
+
+/// An app's target on a cluster.
+#[derive(Debug, Clone, Default)]
+pub struct TargetSpec {
+    pub app: String,
+    pub env: String,
+    pub target: String,
+    /// The context of the kubeconfig.
+    pub context: String,
+    /// Where images go, such as `ghcr.io/acme`. `None`: straight into the nodes of a cluster made with kind.
+    pub registry: Option<String>,
+    /// A secret in [`NAMESPACE`] with which the cluster pulls them.
+    pub pull_secret: Option<String>,
+    /// Whether schedules that run once globally run here.
+    pub leader: bool,
+    pub vars: BTreeMap<String, String>,
+    pub allowed_origins: Vec<String>,
+    /// `Some(true)` puts the data lock on, `Some(false)` takes it off, `None` leaves it as it is.
+    pub lock_data: Option<bool>,
+    pub assets: Option<Arc<rondine::assets::AssetSet>>,
+    pub compute: rondine::compute::Compute,
+    pub private: bool,
+    pub callees: BTreeMap<String, rondine::calls::Callee>,
+}
+
+/// The cluster, and what `rondine cluster up` wrote down about it.
+pub struct Clients {
+    api: Api,
+    shared: BTreeMap<String, String>,
+}
+
+impl Clients {
+    pub async fn connect(context: &str) -> Result<Clients> {
+        let api = Api::connect(context).await?;
+        let found = api.get(&Ref::new("v1", "ConfigMap", Some(NAMESPACE), "cluster")).await?;
+        let shared = found.and_then(|v| serde_json::from_value(v["data"].clone()).ok());
+        Ok(Clients { api, shared: shared.ok_or_else(|| format!("the cluster of context `{context}` has nothing for apps yet; run `rondine cluster up` first"))? })
+    }
+
+    async fn secret(&self, namespace: &str, name: &str) -> Result<Option<BTreeMap<String, String>>> {
+        Ok(self.api.get(&Ref::new("v1", "Secret", Some(namespace), name)).await?.map(|v| texts(&v["data"])))
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct Plan {
+    pub account: String,
+    pub steps: Vec<Step>,
+}
+
+impl Plan {
+    pub fn has_changes(&self) -> bool {
+        self.steps.iter().any(|s| matches!(s.change, Change::Create | Change::Update(_) | Change::Delete))
+    }
+}
+
+pub struct Outputs {
+    pub url: Option<String>,
+}
+
+pub struct Status {
+    pub account: String,
+    pub deployed: bool,
+    pub code: Option<String>,
+    pub last_modified: Option<String>,
+    pub url: Option<String>,
+}
+
+/// The app's program in an image.
+pub struct Artifact {
+    pub image: ContainerImage,
+}
+
+impl Artifact {
+    pub fn from_binary(binary: &[u8]) -> Result<Self> {
+        Ok(Artifact { image: rondine_fetch::image::build(binary, "amd64").map_err(text)? })
+    }
+}
+
+fn text(e: rondine::Error) -> String {
+    e.message().to_owned()
+}
+
+fn step(kind: &'static str, logical: &str, physical: &str, change: Change) -> Step {
+    Step { kind, logical: logical.to_owned(), physical: physical.to_owned(), change }
+}
+
+/// The app as it is in the cluster.
+struct Live {
+    namespace: Option<Value>,
+    /// What Rondine made up for the app, such as its password.
+    own: BTreeMap<String, String>,
+}
+
+impl Live {
+    /// Refuses a namespace that isn't the app's.
+    async fn look(c: &Clients, t: &TargetSpec) -> Result<Live> {
+        let n = Names::new(t);
+        let r = objects::namespace_ref(&n);
+        let (namespace, own) = tokio::try_join!(c.api.get(&r), c.secret(NAMESPACE, &n.base))?;
+        if let Some(ns) = &namespace {
+            let whose = ns["metadata"]["annotations"][objects::OWNER].as_str().unwrap_or("something that isn't Rondine's");
+            if whose != objects::owner(t) {
+                return Err(format!("the namespace `{}` belongs to {whose}", n.base));
+            }
+            if ns["metadata"]["deletionTimestamp"].is_string() {
+                return Err(format!("the namespace `{}` is being deleted; try again in a moment", n.base));
+            }
+        }
+        Ok(Live { namespace, own: own.unwrap_or_default() })
+    }
+
+    fn annotation(&self, name: &str) -> Option<&str> {
+        self.namespace.as_ref()?["metadata"]["annotations"][name].as_str()
+    }
+
+    fn locked(&self) -> bool {
+        self.annotation(objects::LOCK).is_some()
+    }
+
+    /// Every bucket that the app ever had here: the name in the code, and the one in the storage.
+    fn buckets(&self) -> BTreeMap<String, String> {
+        self.annotation(objects::BUCKETS).and_then(|b| serde_json::from_str(b).ok()).unwrap_or_default()
+    }
+}
+
+/// The preview line of the data lock, if it matters.
+fn lock_change(want: Option<bool>, have: bool) -> Option<Change> {
+    match (want, have) {
+        (Some(true), true) => Some(Change::Keep),
+        (Some(true), false) => Some(Change::Create),
+        (Some(false), true) => Some(Change::Delete),
+        (None, true) => Some(Change::Attention("still on; `.allow_data_deletion()` on the environment takes it off".into())),
+        (_, false) => None,
+    }
+}
+
+/// Everything that an app gets, from what is there and what the code says.
+async fn wanted(c: &Clients, t: &TargetSpec, m: &ManifestSpec, live: &Live, image: &str) -> Result<objects::Objects> {
+    m.check()?;
+    let (ca, files) = tokio::try_join!(c.secret(NAMESPACE, "postgres-ca"), c.secret(NAMESPACE, FILES_SECRET))?;
+    let ca = ca.and_then(|s| s.get("ca.crt").cloned()).ok_or("the cluster has no PostgreSQL yet; run `rondine cluster up` first")?;
+    if files.is_none() && !m.buckets.is_empty() {
+        return Err("the app has files, but the cluster has no storage for them; add `.storage(..)` to the cluster".into());
+    }
+    let pull = match &t.pull_secret {
+        Some(name) => {
+            let found = c.api.get(&Ref::new("v1", "Secret", Some(NAMESPACE), name)).await?;
+            Some(found.ok_or_else(|| format!("there is no secret `{name}` in the namespace `{NAMESPACE}` to pull images with. Make one with `kubectl create secret docker-registry {name} -n {NAMESPACE} ..`"))?)
+        }
+        None => None,
+    };
+    objects::wanted(&objects::Inputs { t, m, shared: &c.shared, live_buckets: live.buckets(), locked: live.locked(), own: &live.own, ca: &ca, files: files.as_ref(), image, pull: pull.as_ref() })
+}
+
+fn change(state: &State) -> Change {
+    match state {
+        State::New => Change::Create,
+        State::Same => Change::Keep,
+        State::Differs(fields, other) => {
+            let (code, mut rest): (Vec<String>, Vec<String>) = fields.iter().cloned().partition(|f| f.contains(".containers[0].image:"));
+            if !code.is_empty() {
+                rest.insert(0, "new code".into());
+            }
+            Change::Update(summary(&rest, other.as_deref()))
+        }
+    }
+}
+
+/// `digest`: of the image that is to run. Without one, the image that runs.
+pub async fn plan(c: &Clients, t: &TargetSpec, m: &ManifestSpec, digest: Option<&str>) -> Result<Plan> {
+    let n = Names::new(t);
+    let live = Live::look(c, t).await?;
+    let image = match digest {
+        Some(d) => ship::reference(t, d)?,
+        None => c.api.get(&objects::service_ref(&n, objects::WEB)).await?.and_then(|s| objects::image(&s).map(str::to_owned)).unwrap_or_default(),
+    };
+    let w = wanted(c, t, m, &live, &image).await?;
+    let mut steps = vec![step("namespace", &t.app, &n.base, if live.namespace.is_some() { Change::Keep } else { Change::Create })];
+    for (kind, logical, objects) in [("database", t.app.as_str(), &w.database), ("settings", "app", &w.settings)] {
+        steps.push(step(kind, logical, &n.base, together(c, objects).await?));
+    }
+    steps.extend(data::plan(c, t, m, &w, &live).await?);
+    let secrets = c.secret(&n.base, objects::SECRETS).await?.unwrap_or_default();
+    for s in &m.secrets {
+        let change = if secrets.contains_key(&s.name) { Change::Keep } else { Change::Attention(format!("no value yet: rondine secret set {} {}", t.env, s.name)) };
+        steps.push(step("secret", &s.name, &format!("{}/{}", n.base, objects::SECRETS), change));
+    }
+    for s in &w.services {
+        let r = Ref::of(s);
+        steps.push(step("service", &r.name, &r.to_string(), change(&c.api.state(s).await?)));
+    }
+    if live.annotation(objects::UNFINISHED).is_some() {
+        steps.push(step("deploy", "before this", &n.base, Change::Update("wasn't finished; this finishes it".into())));
+    }
+    steps.extend(address(c, t, &w).await?);
+    if t.registry.is_none() {
+        steps.extend(ship::note(c).await?);
+    }
+    if let Some(change) = lock_change(t.lock_data, live.locked()) {
+        steps.push(step("lock", "data", &n.base, change));
+    }
+    Ok(Plan { account: c.api.address.clone(), steps })
+}
+
+/// One line for objects that belong together.
+async fn together(c: &Clients, all: &[Value]) -> Result<Change> {
+    let states = each(all, |o| c.api.state(o)).await?;
+    if states.iter().all(|s| matches!(s, State::New)) {
+        return Ok(Change::Create);
+    }
+    let changes: Vec<String> = all
+        .iter()
+        .zip(&states)
+        .filter_map(|(o, s)| {
+            let kind = o["kind"].as_str().unwrap_or_default();
+            match s {
+                State::Same => None,
+                State::New => Some(format!("a new {kind}")),
+                State::Differs(fields, _) => Some(format!("{kind}: {}", fields.first().cloned().unwrap_or_default())),
+            }
+        })
+        .collect();
+    Ok(if changes.is_empty() { Change::Keep } else { Change::Update(summary(&changes, None)) })
+}
+
+/// The public name of the app, and the ones that it had before.
+async fn address(c: &Clients, t: &TargetSpec, w: &objects::Objects) -> Result<Vec<Step>> {
+    let mut steps = Vec::new();
+    if let Some(url) = &w.url {
+        steps.push(step("address", "web", url, together(c, &w.address).await?));
+    } else if !t.private {
+        steps.push(step("address", "web", "", Change::Attention("only inside the cluster, which has no `.domain(..)`".into())));
+    }
+    steps.extend(old_addresses(c, t, w).await?.iter().filter(|r| r.kind == "DomainMapping").map(|r| step("address", "web", &r.name, Change::Delete)));
+    Ok(steps)
+}
+
+async fn old_addresses(c: &Clients, t: &TargetSpec, w: &objects::Objects) -> Result<Vec<Ref>> {
+    let n = Names::new(t);
+    let selector = objects::selector(t);
+    let (mappings, claims) = tokio::try_join!(c.api.list(objects::MAPPING, "DomainMapping", Some(&n.base), &selector), c.api.list(objects::CLAIM, "ClusterDomainClaim", None, &selector))?;
+    let claims = claims.into_iter().filter(|o| o["spec"]["namespace"] == n.base.as_str());
+    Ok(mappings.iter().cloned().chain(claims).map(|o| Ref::of(&o)).filter(|r| !w.address.iter().any(|a| Ref::of(a) == *r)).collect())
+}
+
+pub async fn apply(c: &Clients, t: &TargetSpec, m: &ManifestSpec, artifact: &Artifact, log: Log<'_>) -> Result<Outputs> {
+    let n = Names::new(t);
+    let live = Live::look(c, t).await?;
+    let w = wanted(c, t, m, &live, &ship::reference(t, &artifact.image.digest)?).await?;
+    for claim in &w.address {
+        let r = Ref::of(claim);
+        if let Some(other) = c.api.get(&r).await?.as_ref().and_then(|o| o["spec"]["namespace"].as_str()).filter(|o| r.kind == "ClusterDomainClaim" && *o != n.base) {
+            return Err(format!("the address {} belongs to the namespace `{other}`", r.name));
+        }
+    }
+
+    // first, because it can fail and changes nothing for the app that runs
+    ship::ship(c, t, &artifact.image, log).await?;
+    // whoever finds this later knows that there is something to finish
+    let mut namespace = w.namespace.clone();
+    namespace["metadata"]["annotations"][objects::UNFINISHED] = json!("1");
+    c.api.apply(&namespace).await?;
+    data::database(c, &w.database, log).await?;
+    data::buckets(c, t, m, &w, log).await?;
+    for o in &w.settings {
+        c.api.apply(o).await?;
+    }
+    if let Some(why) = rollout::bring_up(c, &n, &w, log).await? {
+        c.api.apply(&w.namespace).await?;
+        return Err(why);
+    }
+    for r in old_addresses(c, t, &w).await? {
+        c.api.delete(&r).await?;
+    }
+    for o in &w.address {
+        c.api.apply(o).await?;
+    }
+    if let (Some(url), Some(mapping)) = (&w.url, w.address.last().map(Ref::of)) {
+        c.api.wait(url, 120, print, || rollout::not_ready(&c.api, &mapping)).await?;
+    }
+    c.api.apply(&w.namespace).await?;
+    Ok(Outputs { url: w.url })
+}
+
+/// What [`Api::wait`] says while it waits.
+fn print(line: String) {
+    println!("  {line}");
+}
+
+pub async fn status(c: &Clients, t: &TargetSpec) -> Result<Status> {
+    let n = Names::new(t);
+    Live::look(c, t).await?;
+    let web = c.api.get(&objects::service_ref(&n, objects::WEB)).await?;
+    let revision = match web.as_ref().and_then(|w| w["status"]["latestReadyRevisionName"].as_str()) {
+        Some(r) => c.api.get(&objects::revision_ref(&n, r)).await?,
+        None => None,
+    };
+    let mappings = c.api.list(objects::MAPPING, "DomainMapping", Some(&n.base), &objects::selector(t)).await?;
+    let host = mappings.first().and_then(|o| o["metadata"]["name"].as_str());
+    Ok(Status {
+        account: c.api.address.clone(),
+        deployed: revision.is_some(),
+        code: revision.as_ref().and_then(|r| r["spec"]["containers"][0]["image"].as_str()).map(ship::code),
+        last_modified: revision.as_ref().and_then(|r| r["metadata"]["creationTimestamp"].as_str()).map(str::to_owned),
+        url: host.map(|h| objects::url(h, &c.shared)),
+    })
+}
+
+pub async fn data_locked(c: &Clients, t: &TargetSpec) -> Result<bool> {
+    Ok(Live::look(c, t).await?.locked())
+}
+
+/// Buckets that the app no longer declares, by their names in the storage.
+pub async fn leftovers(c: &Clients, t: &TargetSpec, m: &ManifestSpec) -> Result<Vec<String>> {
+    let buckets = Live::look(c, t).await?.buckets();
+    Ok(buckets.into_iter().filter(|(logical, _)| !m.buckets.iter().any(|b| b.name == *logical)).map(|(_, physical)| physical).collect())
+}
+
+/// Takes the app away. Its namespace stays with its secrets, and so do its database and its buckets, unless `delete_data`.
+pub async fn down(c: &Clients, t: &TargetSpec, delete_data: bool, log: Log<'_>) -> Result<()> {
+    let n = Names::new(t);
+    let live = Live::look(c, t).await?;
+    if delete_data && (live.locked() || t.lock_data == Some(true)) {
+        return Err(format!("the data of `{}` in env `{}` is locked; to delete it, add `.allow_data_deletion()` to the environment and run `rondine up {}` first", t.target, t.env, t.env));
+    }
+    let nothing = objects::Objects::default();
+    for r in old_addresses(c, t, &nothing).await? {
+        c.api.delete(&r).await?;
+        log(format!("{} {}", r.kind, r.name));
+    }
+    for name in [objects::WORK, objects::WEB] {
+        let r = objects::service_ref(&n, name);
+        if c.api.get(&r).await?.is_some() {
+            c.api.delete(&r).await?;
+            log(format!("service {r}"));
+        }
+    }
+    if !delete_data {
+        return Ok(());
+    }
+    // requests and handlers that go on may still write
+    c.api.wait("the end of its pods", 960, print, || async {
+        let pods = c.api.list("v1", "Pod", Some(&n.base), objects::POD_OF).await?;
+        Ok((!pods.is_empty()).then(|| format!("{} still work", pods.len())))
+    })
+    .await?;
+    data::delete(c, &n, &live, log).await?;
+    if live.namespace.is_some() {
+        let r = objects::namespace_ref(&n);
+        c.api.delete(&r).await?;
+        c.api.wait("the end of its namespace", 300, print, || async { Ok(c.api.get(&r).await?.map(|_| "still there".to_owned())) }).await?;
+        log(format!("namespace {}", n.base));
+    }
+    Ok(())
+}
+
+/// Stores a secret of the app. Its pods have the new value after about a minute.
+pub async fn secret_set(c: &Clients, t: &TargetSpec, name: &str, value: &str) -> Result<String> {
+    let n = Names::new(t);
+    if Live::look(c, t).await?.namespace.is_none() {
+        c.api.apply(&objects::namespace(t, &BTreeMap::new(), t.lock_data == Some(true))).await?;
+    }
+    let r = Ref::new("v1", "Secret", Some(&n.base), objects::SECRETS);
+    if c.api.get(&r).await?.is_none() {
+        c.api.apply(&objects::secret(t, &n.base, objects::SECRETS, &BTreeMap::new())).await?;
+    }
+    c.api.patch(&r, &json!({ "data": objects::encoded(&BTreeMap::from([(name.to_owned(), value.to_owned())])) })).await?;
+    Ok(format!("{r}, key {name}"))
+}
+
+pub async fn secret_value(c: &Clients, t: &TargetSpec, name: &str) -> Result<Option<String>> {
+    Live::look(c, t).await?;
+    Ok(c.secret(&Names::new(t).base, objects::SECRETS).await?.and_then(|mut s| s.remove(name)))
+}
+
+/// Asks the deployed app to do something (see [`rondine::operate`]).
+pub async fn operate(c: &Clients, t: &TargetSpec, op: &rondine::operate::Operation) -> Result<Value> {
+    let n = Names::new(t);
+    let live = Live::look(c, t).await?;
+    let key = live.own.get(crate::platform::own::KEY).ok_or("nothing is deployed here; run `rondine up` first")?;
+    let body = serde_json::to_vec(op).map_err(|e| e.to_string())?;
+    let (status, answer) = ask::ask(c, &n, objects::WEB, crate::sign::Purpose::Operate, rondine::operate::ROUTE, &body, key).await?;
+    rondine::operate::Answer::from_http(status, &answer).map_err(text)
+}
+
+/// The lines since `q.since` of the pods that are there, at most the newest [`MAX_STORED`]. Kubernetes deletes a pod's log with it.
+pub async fn logs(c: &Clients, t: &TargetSpec, q: &Query) -> Result<Vec<Stored>> {
+    let n = Names::new(t);
+    Live::look(c, t).await?;
+    let pods = c.api.list("v1", "Pod", Some(&n.base), objects::POD_OF).await?;
+    let since = format!("&timestamps=true&sinceTime={}", q.since);
+    let texts = each(&pods, |p| {
+        let since = &since;
+        let name = p["metadata"]["name"].as_str().unwrap_or_default();
+        let (base, started) = (&n.base, p["status"]["containerStatuses"].as_array().into_iter().flatten().find(|s| s["name"] == "user-container").cloned().unwrap_or_default());
+        async move {
+            let mut out = String::new();
+            if started["restartCount"].as_u64().unwrap_or(0) > 0 {
+                // the one that ended says why. Kubernetes may have deleted it already
+                out = c.api.log(base, name, &format!("{since}&previous=true")).await.unwrap_or_default();
+            }
+            // one that hasn't started has no log yet
+            if !started["state"]["waiting"].is_object() {
+                out += &c.api.log(base, name, since).await?;
+            }
+            Ok((name.to_owned(), out))
+        }
+    })
+    .await?;
+    let mut all: Vec<Stored> = texts.iter().flat_map(|(pod, log)| log.lines().enumerate().filter_map(move |(i, l)| stored(pod, i, l))).collect();
+    if let Some(trace) = &q.trace {
+        all.retain(|l| l.fields.get("trace").is_some_and(|t| t == trace.as_str()));
+    }
+    all.sort_by(|a, b| (a.time, &a.id).cmp(&(b.time, &b.id)));
+    Ok(all.split_off(all.len().saturating_sub(MAX_STORED)))
+}
+
+/// `2027-01-05T18:00:00.123456789Z the line`
+fn stored(pod: &str, n: usize, line: &str) -> Option<Stored> {
+    let (time, rest) = line.split_once(' ')?;
+    let raw = serde_json::from_str(rest).ok().filter(Value::is_object).unwrap_or_else(|| json!(rest));
+    Some(Stored::new(Timestamp::parse_rfc3339(time)?, &format!("{pod}/{n:08}"), raw))
+}
+
+/// The queues as they are now.
+pub async fn metrics(c: &Clients, t: &TargetSpec, m: &ManifestSpec, now: Timestamp) -> Result<Metrics> {
+    let n = Names::new(t);
+    Live::look(c, t).await?;
+    let mut out = Metrics { notes: vec!["how often pods ran: Kubernetes itself doesn't count it".into()], ..Default::default() };
+    // `free_at` of a message that waits is when it was sent, or when it is due or is tried again
+    let sql = "SELECT 'w', queue, count(*), min(free_at) FROM messages GROUP BY queue UNION ALL SELECT 'd', queue, count(*), 0 FROM dead_letters GROUP BY queue";
+    let rows = match data::sql(c, &n.base, sql).await {
+        Ok(r) => r,
+        Err(e) => {
+            out.notes.push(format!("queues: {e}"));
+            return Ok(out);
+        }
+    };
+    for q in &m.queues {
+        let row = |kind: &str| rows.lines().map(|l| l.split('|').collect::<Vec<_>>()).find(|r| r.len() == 4 && r[0] == kind && r[1] == q.name);
+        let number = |v: Option<&&str>| v.and_then(|v| v.parse::<i64>().ok()).unwrap_or(0);
+        let waiting = row("w");
+        out.queues.push(QueueMetrics {
+            name: q.name.clone(),
+            waiting: Some(number(waiting.as_ref().and_then(|r| r.get(2))) as u64),
+            oldest_secs: waiting.as_ref().map(|r| (now.as_millis() - number(r.get(3))).max(0) as u64 / 1000),
+            dead: Some(number(row("d").as_ref().and_then(|r| r.get(2))) as u64),
+        });
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_line_of_a_pods_log() {
+        let l = stored("web-1", 3, r#"2027-01-05T18:00:00.123456789Z {"level":"warn","message":"hm","trace":"t"}"#).unwrap();
+        assert_eq!((l.message.as_str(), l.fields["trace"].as_str()), ("hm", Some("t")));
+        assert_eq!(l.time.as_millis() % 1000, 123);
+        assert_eq!(stored("web-1", 3, "2027-01-05T18:00:00Z plain text").unwrap().message, "plain text");
+        assert!(stored("web-1", 3, "no time here").is_none());
+    }
+
+    #[test]
+    fn what_doesnt_work_yet_is_refused() {
+        let m = |more: Value| {
+            let mut v = json!({ "app": "shop" });
+            v.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+            ManifestSpec::from_json(&v).unwrap().check()
+        };
+        assert!(m(json!({})).is_ok());
+        assert!(m(json!({ "calls": ["billing"] })).unwrap_err().contains("calls to other apps"));
+        assert!(m(json!({ "jobs": [{ "size": "small" }] })).unwrap_err().contains("long jobs"));
+    }
+}

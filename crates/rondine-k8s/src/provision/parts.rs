@@ -2,7 +2,7 @@
 //! PostgreSQL that the apps share.
 
 use super::placement::{Placement, Spread};
-use super::{ClusterSpec, Result, NAMESPACE, PART, PUBLIC};
+use super::{ClusterSpec, Result, NAMESPACE, PART};
 use serde_json::{json, Map, Value};
 
 pub(super) const KNATIVE: &str = "knative";
@@ -113,11 +113,6 @@ fn adapt(all: &mut [Value], spec: &ClusterSpec, p: &Placement) {
             ("ConfigMap", "config-defaults") => o["data"]["max-revision-timeout-seconds"] = json!(TIMEOUT_SECONDS.to_string()),
             ("ConfigMap", "config-features") => FEATURES.iter().for_each(|f| o["data"][*f] = json!("enabled")),
             ("ConfigMap", "config-network") => o["data"]["ingress-class"] = json!(GATEWAY),
-            ("ConfigMap", "config-domain") => {
-                if let Some(d) = &spec.domain {
-                    o["data"][d] = json!(domain_selector());
-                }
-            }
             // the webhook of Knative writes its own rules
             ("ValidatingWebhookConfiguration" | "MutatingWebhookConfiguration", n) if n.ends_with("knative.dev") => {
                 for w in o["webhooks"].as_array_mut().into_iter().flatten() {
@@ -133,11 +128,6 @@ fn adapt(all: &mut [Value], spec: &ClusterSpec, p: &Placement) {
             _ => {}
         }
     }
-}
-
-/// Only what Rondine deploys gets an address below the domain.
-pub(super) fn domain_selector() -> String {
-    format!("selector:\n  {PUBLIC}: \"true\"\n")
 }
 
 /// Puts the copies into different zones or on different nodes, and replaces them soon when a node is gone.
@@ -280,6 +270,9 @@ pub(super) fn settings(spec: &ClusterSpec, p: &Placement, versions: &[(&str, &st
     if let Some(d) = &spec.domain {
         set("domain", d.clone());
     }
+    if spec.local {
+        set("port", super::local::PORT.to_string());
+    }
     versions.iter().for_each(|(part, v)| set(part, (*v).to_owned()));
     json!({ "apiVersion": "v1", "kind": "ConfigMap", "metadata": { "name": "cluster", "namespace": NAMESPACE, "labels": { PART: "cluster" } }, "data": data })
 }
@@ -345,7 +338,6 @@ mod tests {
             }
             assert!(all.iter().filter(|o| o["kind"] == "HorizontalPodAutoscaler").all(|o| o["spec"]["minReplicas"] == 2));
             assert!(budgets.iter().all(|b| b["spec"]["maxUnavailable"] == 1 && b["spec"]["minAvailable"].is_null()));
-            assert_eq!(of(&all, "ConfigMap", "config-domain")["data"]["apps.example.com"], "selector:\n  rondine/public: \"true\"\n");
             assert_eq!(of(&all, "ConfigMap", "config-defaults")["data"]["max-revision-timeout-seconds"], "900");
             assert_eq!(of(&all, "Deployment", "activator")["spec"]["template"]["spec"]["terminationGracePeriodSeconds"], 900);
         }

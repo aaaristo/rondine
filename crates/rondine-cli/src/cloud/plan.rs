@@ -32,10 +32,10 @@ pub(super) struct StatusView {
 
 /// The provisioners share the same plan and status shapes; this turns each into the CLI's view.
 macro_rules! views {
-    ($view:ident, $adapter:ident) => {
+    ($view:ident, $($provision:ident)::+) => {
         pub(super) mod $view {
             use super::{PlanView, StatusView, StepView};
-            use ::$adapter::provision::{Change, Plan, Status, Step};
+            use $($provision)::+::{Change, Plan, Status, Step};
             pub fn plan(p: &Plan) -> PlanView {
                 PlanView { account: p.account.clone(), changes: p.has_changes(), steps: steps(&p.steps), records: Vec::new() }
             }
@@ -64,10 +64,11 @@ macro_rules! views {
         }
     };
 }
-views!(aws_view, rondine_aws);
-views!(azure_view, rondine_azure);
-views!(gcp_view, rondine_gcp);
-views!(cf_view, rondine_cloudflare);
+views!(aws_view, rondine_aws::provision);
+views!(azure_view, rondine_azure::provision);
+views!(gcp_view, rondine_gcp::provision);
+views!(cf_view, rondine_cloudflare::provision);
+views!(k8s_view, rondine_k8s::provision::app);
 
 pub(super) fn print_plan(target: &str, plan: &PlanView) {
     println!("\n{target} (account {}):", plan.account);

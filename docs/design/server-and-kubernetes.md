@@ -63,7 +63,7 @@ Most providers offer S3-compatible storage, but not all. Azure Blob Storage has 
 your own hardware has nothing until you install it. So storage is a setting of the target:
 
 ```rust
-k8s::target("ik").storage(s3("https://…").region("…"))   // the default
+k8s::target("infomaniak").storage(s3("https://…").region("…"))   // the default
 k8s::target("aks").storage(azure_blob("account"))
 k8s::cluster("onprem").storage(k8s::in_cluster())         // for your own hardware, shared by its apps
 ```
@@ -312,7 +312,8 @@ anything of Knative's or CloudNativePG's types that Rondine didn't create: with 
   review. Rondine changes them for the number of copies, and removes what an upgrade no longer has.
 - **Upgrades.** Knative supports going up by one minor version at a time. Whoever skips versions of Rondine is told to install those in between.
 - **What was there before stays.** A Knative or CloudNativePG that somebody else installed isn't upgraded, and keeps its gateway.
-- **The domain is only for what Rondine deploys.** Other services of Knative in the cluster don't get a public address through it.
+- **The domain is only for what Rondine deploys.** Each app gets a name of its own below it, see [below](#cluster-and-apps). Knative's
+  setting for domains stays as it is, so other services of Knative in the cluster don't get a public address through it.
 
 **`zones` is the only setting for availability.** It says where the shared parts go, and Rondine derives the number of copies:
 
@@ -337,8 +338,8 @@ anything of Knative's or CloudNativePG's types that Rondine didn't create: with 
 An app then only says where it goes, and what differs from the defaults:
 
 ```rust
-k8s::target("ik").context("infomaniak-prod")                                    // sleeps when idle
-k8s::target("ik").context("infomaniak-prod").always_on(2).max_instances(30)     // always answers at once
+k8s::target("infomaniak").context("infomaniak-prod").registry("ghcr.io/acme")           // sleeps when idle
+    .always_on(2).max_instances(30)                                             // always answers at once
 ```
 
 `up` creates a namespace per app and environment, with a database, a database user, Secrets, a service account and two
@@ -348,8 +349,30 @@ Knative Services from the same image:
 - **`work`** gets messages, changes, new files and schedules from the dispatcher. It is never public. A backlog in a
   queue then doesn't slow down requests.
 
-It applies resources with server-side apply and finds its own by label. The image needs a registry that the cluster can
-pull from.
+It applies resources with server-side apply and finds its own by label.
+
+- **Names.** The namespace, the database, its user and the address all have the name `<app>-<environment>-<target>`. So apps and
+  environments can share a cluster, also production with others.
+- **The address** is `http://<app>-<environment>-<target>.<domain>`. It has one level below the domain, so that one wildcard certificate
+  fits all apps. Both services are private in Knative, and a `DomainMapping` leads from the public name to `web`. A private app just
+  has none.
+- **Apps are kept apart.** An app's database user may not connect to another database, which CloudNativePG sees to. In the storage in
+  the cluster, each app has a key that only opens its own buckets. Its pods get no token for Kubernetes. A storage outside the cluster is
+  different: Rondine has one key for it, and its protocol has no way to make others. All apps then share that key, and `preview` says so.
+- **The registry.** `.registry(..)` is where `up` pushes the image, as whom the developer signed in with `docker login`. If it isn't
+  public, `.pull_secret("name")` names a secret in `rondine-system` that the cluster pulls with, and `up` copies it to the app. The
+  developer's own password never goes to the cluster. A cluster made with kind needs no registry: `up` loads the image into its nodes.
+- **A new version starts next to the old one,** and both work on what arrives. Each says which handlers it has, so a change for a
+  handler that only the new one has waits for it. When the new one is ready, Rondine ends the old one's pods, and the new one
+  declares that it is the only one. Knative tells an old pod to stop only after about half a minute, so that requests on their way still
+  arrive. Until then it may also take new work, with the old code.
+- **A version that doesn't start** is given up after 20 seconds of failing, or 10 minutes of silence. Rondine puts the one before back and
+  lets that one declare the same, because otherwise changes would wait for ever for handlers that only the failed one had. Knative alone
+  would go on sending requests to the old version, but `work` may have been replaced already.
+- **`up` can be interrupted.** The namespace is marked as unfinished until one version has taken over everything. `preview` shows that, and the next `up` finishes it.
+
+Not offered yet, and refused by name: an app's own domain, extensions, existing resources and outside secrets on this target.
+Calls and jobs come with step 11, and backups with step 13; until then, a production environment has to say `.no_backups()`. Until the dispatcher of step 10, `work` always has a pod.
 
 ### What each feature becomes
 
@@ -376,7 +399,7 @@ Every default can be changed. There are three levels: the options that all cloud
 Kubernetes' or Knative's own names, and `patch` for everything else.
 
 ```rust
-k8s::target("ik").context("infomaniak-prod")
+k8s::target("infomaniak").context("infomaniak-prod")
     .memory_mb(1024).max_instances(30).requests_per_instance(40)       // as on the clouds
     .cpu(0.25).cpu_limit(2.0)
     .scale_to_zero_after(15.minutes())
@@ -759,7 +782,7 @@ files, first from `server` to `k8s`. Encrypted fields only stay readable if the 
 | 5. Shared parts: `rondine cluster up`, with Knative and Postgres, and `--local` | Done: it works on a new cluster and on one that has Knative, and can be repeated. Each row of the table for `zones` gives the stated copies. Only on kind; not yet with a provider's load balancer and disks |
 | 6. Creating clusters with their storage: Infomaniak and DigitalOcean | Against fake APIs in CI, then once on real accounts: created, changed, found again without a state file, and deleted with nothing left that costs money |
 | 7. Files in the cluster | Done: the conformance checks for files pass, and losing a node loses no file. Only on kind |
-| 8. `k8s` target | `up`, `preview`, `down` work on a real cluster, changes and schedules go on after a failed `up`, and two apps can't read each other's data |
+| 8. `k8s` target | Done, on kind: `up`, `preview`, `down` work on a real cluster, changes and schedules go on after a failed `up`, and two apps can't read each other's data |
 | 9. Settings | Every option appears in `preview`, can be removed again, and a patch can't take over what Rondine owns |
 | 10. Dispatcher and sleeping | A sleeping app wakes for a request, a delayed message and a schedule. Killing the dispatcher loses nothing |
 | 11. Calls and long jobs | One app calls another private one, others are refused, and a job survives a deploy of its app |
