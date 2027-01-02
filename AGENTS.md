@@ -18,7 +18,7 @@ the last section too.
 5. Where the app runs belongs in the deploy crate. Provider names never appear in the app crate (one exception: `.var_on(..)`, see
    Configuration).
 6. Never put a secret value in code. Declare its name with `.secret("NAME")`.
-7. Don't run `rondine up`, `rondine down` or `rondine secret set` unless the user asks: they change
+7. Don't run `rondine up`, `rondine down`, `rondine secret set` or `rondine import` unless the user asks: they change
    real cloud accounts. `rondine down --delete-data` destroys data.
    For production it refuses until `.allow_data_deletion()` is added and deployed: never add that
    unless the user asks for the data to be deleted.

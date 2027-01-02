@@ -27,7 +27,8 @@ use async_trait::async_trait;
 use rondine::entity::{Hlc, IndexKey, Meta};
 use rondine::limits::{MAX_DOC_BYTES, TOMBSTONE_TTL};
 use rondine::store::{
-    BatchSize, Condition, DocStore, FieldTest, Live, PatchOp, QueryPage, QueryRequest, ReplicatedWrite, StoredDoc, WriteKind, WriteOp,
+    BatchSize, Condition, DocStore, FieldTest, Live, PatchOp, QueryPage, QueryRequest, ReplicatedWrite, ScanPage, ScanRequest, StoredDoc, WriteKind,
+    WriteOp,
 };
 use rondine::{Error, Result, SortKey, Timestamp};
 use serde_json::{json, Map, Value};
@@ -672,6 +673,52 @@ impl DocStore for CosmosDocStore {
         let cursor = if more { found.last().map(|v| encode_cursor(&cursor_of(v))) } else { None };
         let items = found.iter().map(doc_from_item).collect::<Result<Vec<_>>>()?;
         Ok(QueryPage { items, cursor })
+    }
+
+    /// One partition key range after the other, each with Cosmos DB's own continuation. After a split the range of
+    /// a cursor is gone, and the scan has to start again.
+    async fn scan(&self, req: ScanRequest) -> Result<ScanPage> {
+        let coll = self.bindings.container(&req.table)?.to_owned();
+        let bad = || Error::invalid("malformed cursor");
+        let at: Option<(String, Option<String>)> = match &req.cursor {
+            None => None,
+            Some(c) => {
+                let v: Value = unhex(c).and_then(|b| serde_json::from_slice(&b).ok()).ok_or_else(bad)?;
+                let range = v["range"].as_str().ok_or_else(bad)?.to_owned();
+                Some((range, v["next"].as_str().map(str::to_owned)))
+            }
+        };
+        let mut ranges = self.cosmos.ranges(self.db(), &coll).await?;
+        ranges.sort_by_key(|r| (r.len(), r.clone()));
+        let (i, continuation) = match at {
+            None => (0, None),
+            Some((range, next)) => {
+                let i = ranges.iter().position(|r| *r == range).ok_or_else(|| {
+                    Error::invalid(format!("{}: the table was split into other partitions since this cursor; start again", req.table))
+                })?;
+                (i, next)
+            }
+        };
+        let Some(range) = ranges.get(i) else { return Ok(ScanPage { items: Vec::new(), cursor: None }) };
+        let limit = req.limit.clamp(1, rondine::limits::MAX_QUERY_LIMIT);
+        let (found, next) = self
+            .cosmos
+            .query_page_of(
+                self.db(),
+                &coll,
+                &Scope::Range(range),
+                "SELECT * FROM c WHERE NOT IS_DEFINED(c.exp) OR c.exp > @now",
+                &[("@now", json!(now().as_millis()))],
+                continuation.as_deref(),
+                limit,
+            )
+            .await?;
+        let cursor = match next.filter(|n| !n.is_empty()) {
+            Some(next) => Some(json!({ "range": range, "next": next })),
+            None => ranges.get(i + 1).map(|r| json!({ "range": r })),
+        };
+        let items = found.iter().map(doc_from_item).collect::<Result<Vec<_>>>()?;
+        Ok(ScanPage { items, cursor: cursor.map(|c| hex(c.to_string().as_bytes())) })
     }
 
     async fn apply_replicated(&self, w: ReplicatedWrite) -> Result<bool> {

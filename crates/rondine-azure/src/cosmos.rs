@@ -264,11 +264,26 @@ impl Cosmos {
         params: &[(&str, Value)],
         continuation: Option<&str>,
     ) -> Result<(Vec<Value>, Option<String>)> {
+        self.query_page_of(db, coll, scope, query, params, continuation, 1000).await
+    }
+
+    /// The same with at most `max_items` documents.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn query_page_of(
+        &self,
+        db: &str,
+        coll: &str,
+        scope: &Scope<'_>,
+        query: &str,
+        params: &[(&str, Value)],
+        continuation: Option<&str>,
+        max_items: usize,
+    ) -> Result<(Vec<Value>, Option<String>)> {
         let link = Self::coll(db, coll);
         let mut headers = vec![
             ("content-type", "application/query+json".to_owned()),
             ("x-ms-documentdb-isquery", "True".to_owned()),
-            ("x-ms-max-item-count", "1000".to_owned()),
+            ("x-ms-max-item-count", max_items.to_string()),
         ];
         match scope {
             Scope::Partition(pk) => headers.push(("x-ms-documentdb-partitionkey", partition_header(pk))),

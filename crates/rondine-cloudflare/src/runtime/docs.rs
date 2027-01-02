@@ -8,13 +8,13 @@ use super::worker_err;
 use crate::bindings::Bindings;
 use crate::rollback::PAUSED;
 use crate::wire::{
-    encode_cursor, index_query, unexpected, IndexQuery, PartitionId, PartitionRequest, PartitionResponse, WireChange, WireCondition, WireDoc, WireOp,
-    WirePatch, WireSort,
+    encode_cursor, index_query, unexpected, IndexQuery, PartitionId, PartitionRequest, PartitionResponse, ScanAnswer, ScanStep, WireChange, WireCondition,
+    WireDoc, WireOp, WirePatch, WireSort,
 };
 use async_trait::async_trait;
 use rondine::entity::Meta;
 use rondine::limits::{MAX_GET_MANY, MAX_QUERY_LIMIT};
-use rondine::store::{DocStore, PatchOp, QueryPage, QueryRequest, ReplicatedWrite, StoredDoc, WriteKind, WriteOp};
+use rondine::store::{DocStore, PatchOp, QueryPage, QueryRequest, ReplicatedWrite, ScanPage, ScanRequest, StoredDoc, WriteKind, WriteOp};
 use rondine::{Error, Result};
 use serde::Deserialize;
 use std::collections::{BTreeMap, HashSet};
@@ -119,6 +119,34 @@ impl PartitionDocs {
         }
     }
 
+    /// One question of a scan, to a registry (by name) or to a partition (by id).
+    async fn ask_scan(&self, object: ScanObject, step: ScanStep) -> Result<ScanAnswer> {
+        let (env, docs) = (self.env.clone(), self.bindings.docs.clone());
+        send(async move {
+            let ns = env.durable_object(&docs).map_err(worker_err("Durable Object namespace"))?;
+            let body = serde_json::to_string(&step)?;
+            // it only reads, so it can be asked again
+            let ask = || async {
+                let stub = match &object {
+                    ScanObject::Registry(n) => ns.get_by_name(&crate::rollback::registry_name(*n))?,
+                    ScanObject::Partition(id) => ns.id_from_string(id)?.get_stub()?,
+                };
+                let mut init = RequestInit::new();
+                init.with_method(Method::Post).with_body(Some(body.as_str().into()));
+                stub.fetch_with_request(Request::new_with_init("https://partition/scan", &init)?).await
+            };
+            let mut res = again(is_retryable, ask).await.map_err(worker_err("partition object"))?;
+            let text = res.text().await.map_err(worker_err("partition object"))?;
+            match serde_json::from_str::<ScanAnswer>(&text) {
+                Ok(ScanAnswer::Error(e)) => Err(Error::unavailable(e)),
+                Ok(a) => Ok(a),
+                // an object that still runs a version without scans
+                Err(_) => Err(Error::unavailable("a partition object can't be scanned yet; try again in a moment")),
+            }
+        })
+        .await
+    }
+
     async fn query_index(&self, q: &QueryRequest, index: &str, limit: usize) -> Result<QueryPage> {
         #[derive(Deserialize)]
         struct Row {
@@ -164,6 +192,14 @@ impl PartitionDocs {
     }
 }
 
+enum ScanObject {
+    Registry(usize),
+    Partition(String),
+}
+
+/// The most partition objects one page of a scan asks: each is a request of its own.
+const SCAN_OBJECTS: usize = 24;
+
 #[async_trait]
 impl DocStore for PartitionDocs {
     /// Runs in the partition object's SQLite transaction, with the outbox entry (see
@@ -178,6 +214,66 @@ impl DocStore for PartitionDocs {
             PartitionResponse::Doc(Some(d)) => Ok(StoredDoc::from(d)),
             _ => Err(unexpected("patch")),
         }
+    }
+
+    /// Every partition enters itself in one of the registries before its first write (see [`crate::rollback`]).
+    /// A scan goes through them, and asks each partition for its rows; those of other tables only say so. The
+    /// cursor: the registry, the last partition that is finished, and the one that isn't with its last sort key.
+    async fn scan(&self, req: ScanRequest) -> Result<ScanPage> {
+        let limit = req.limit.clamp(1, MAX_QUERY_LIMIT);
+        let (mut registry, mut done, mut at) = match &req.cursor {
+            None => (0, String::new(), None),
+            Some(c) => {
+                let mut parts = crate::wire::decode_cursor(c, 4)?;
+                let (sk, id) = (parts.pop().unwrap_or_default(), parts.pop().unwrap_or_default());
+                let registry: usize = parts[0].parse().ok().filter(|n| *n < crate::rollback::REGISTRIES).ok_or_else(|| Error::invalid("malformed cursor"))?;
+                (registry, parts.swap_remove(1), (!id.is_empty()).then_some((id, sk)))
+            }
+        };
+        let (ns, table) = (self.bindings.namespace.clone(), req.table.clone());
+        let mut items: Vec<StoredDoc> = Vec::new();
+        let (mut asked, mut bytes) = (0, 0);
+        let cursor = 'all: loop {
+            let mut ids: Vec<String> = at.iter().map(|(id, _)| id.clone()).collect();
+            if ids.is_empty() {
+                ids = match self.ask_scan(ScanObject::Registry(registry), ScanStep::Known { after: done.clone() }).await? {
+                    ScanAnswer::Known(ids) => ids,
+                    _ => return Err(unexpected("scan")),
+                };
+                if ids.is_empty() {
+                    registry += 1;
+                    done.clear();
+                    if registry == crate::rollback::REGISTRIES {
+                        break None;
+                    }
+                    continue;
+                }
+            }
+            for id in ids {
+                let here = |done: &str, at: Option<&str>| Some(encode_cursor(&[&registry.to_string(), done, at.map_or("", |_| id.as_str()), at.unwrap_or("")]));
+                let after = at.take().map(|(_, sk)| sk);
+                if items.len() >= limit || asked >= SCAN_OBJECTS || req.max_bytes.is_some_and(|max| bytes >= max) {
+                    break 'all here(&done, after.as_deref());
+                }
+                asked += 1;
+                let max_bytes = req.max_bytes.map(|max| max.saturating_sub(bytes).max(1));
+                let step = ScanStep::Rows { ns: ns.clone(), table: table.clone(), after, limit: limit - items.len(), max_bytes };
+                match self.ask_scan(ScanObject::Partition(id.clone()), step).await? {
+                    ScanAnswer::Rows { items: found, more, bytes: size } => {
+                        bytes += size;
+                        let last = found.last().map(|d| d.sk.clone());
+                        items.extend(found.into_iter().map(StoredDoc::from));
+                        if let (true, Some(last)) = (more, last) {
+                            break 'all here(&done, Some(&last));
+                        }
+                    }
+                    ScanAnswer::Other => {}
+                    _ => return Err(unexpected("scan")),
+                }
+                done = id;
+            }
+        };
+        Ok(ScanPage { items, cursor })
     }
 
     /// One partition-object call per distinct partition key, concurrently.

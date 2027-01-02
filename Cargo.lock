@@ -3764,6 +3764,7 @@ dependencies = [
 name = "rondine-cli"
 version = "0.0.18"
 dependencies = [
+ "async-trait",
  "aws-config",
  "aws-credential-types",
  "clap",

@@ -87,6 +87,11 @@ impl LocalRuntime {
                         Some(res) => res,
                         None => cors.apply(self.hand_out_token(&raw)),
                     }
+                } else if let Some(key) = rondine::operate::key(&raw) {
+                    match self.may_operate(key) {
+                        true => self.app().handle_operation_http(self.ctx(), &raw).await,
+                        false => rondine::operate::refused(),
+                    }
                 } else if raw.path == crate::emails::PAGE || raw.path.starts_with(&format!("{}/", crate::emails::PAGE)) {
                     self.platform().outbox.page(&raw)
                 } else {

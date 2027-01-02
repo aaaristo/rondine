@@ -16,6 +16,7 @@ mod restore;
 mod rollout;
 mod secrets;
 mod target;
+pub mod transfer;
 
 use crate::logs;
 use crate::project::Project;

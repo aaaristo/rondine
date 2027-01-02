@@ -11,7 +11,7 @@ use aws_sdk_dynamodb::Client;
 use rondine::entity::{Hlc, Meta};
 use rondine::limits::{MAX_DOC_BYTES, MAX_GET_MANY, TOMBSTONE_TTL};
 use rondine::store::{
-    BatchSize, Condition, DocStore, FieldCondition, FieldTest, Live, PatchOp, QueryPage, QueryRequest, ReplicatedWrite, StoredDoc, WriteKind,
+    BatchSize, Condition, DocStore, FieldCondition, FieldTest, Live, PatchOp, QueryPage, QueryRequest, ReplicatedWrite, ScanPage, ScanRequest, StoredDoc, WriteKind,
     WriteOp,
 };
 use serde_json::Value;
@@ -842,6 +842,33 @@ impl DocStore for DynamoDocStore {
         };
         let items = found.iter().map(attr::doc_from_item).collect::<Result<Vec<_>>>()?;
         Ok(QueryPage { items, cursor })
+    }
+
+    async fn scan(&self, req: ScanRequest) -> Result<ScanPage> {
+        let table = self.bindings.table(&req.table)?.to_owned();
+        let start = req.cursor.as_deref().map(decode_cursor).transpose()?;
+        if start.as_ref().is_some_and(|k| k.len() != 2 || !k.contains_key(PK) || !k.contains_key(SK)) {
+            return Err(Error::invalid("cursor belongs to a different query"));
+        }
+        // The limit counts items before the filter, so a page can come out short or empty. Not a consistent read:
+        // it costs half, and what was written during a scan may be missing anyway.
+        let out = self
+            .client
+            .scan()
+            .table_name(&table)
+            .filter_expression("attribute_not_exists(#expms) OR #expms > :now")
+            .expression_attribute_names("#expms", EXP_MS)
+            .expression_attribute_values(":now", Av::N(now().as_millis().to_string()))
+            .limit(req.limit.clamp(1, rondine::limits::MAX_QUERY_LIMIT) as i32)
+            .set_exclusive_start_key(start)
+            .send()
+            .await
+            .map_err(sdk_err)?;
+        let items = out.items.unwrap_or_default().iter().map(attr::doc_from_item).collect::<Result<Vec<_>>>()?;
+        let cursor = out.last_evaluated_key.map(|k| {
+            encode_cursor(&k.into_iter().filter_map(|(name, v)| v.as_s().ok().map(|v| (name, v.clone()))).collect())
+        });
+        Ok(ScanPage { items, cursor })
     }
 
     async fn apply_replicated(&self, w: ReplicatedWrite) -> Result<bool> {

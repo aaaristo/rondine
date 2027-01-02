@@ -23,6 +23,12 @@ pub const KEY_HEADER: &str = "rondine-operate-key";
 /// How long a ticket is valid.
 const VALID_MS: i64 = 120_000;
 
+/// A local target, in its data folder: the address that `rondine start` serves the app at.
+pub const LOCAL_ADDRESS_FILE: &str = "address";
+/// A local target, in its data folder: the folder with the [`Ticket`]s of commands, each in a file named by its hash.
+/// Who can write there may operate the app.
+pub const LOCAL_TICKETS_DIR: &str = "operate";
+
 /// One request: `name` says which part of the app it is for.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Operation {
@@ -113,6 +119,9 @@ impl App {
     /// Does what the `rondine` command asks. Adapters call this after they checked who asks.
     pub async fn handle_operation(&self, ctx: &Ctx, op: Operation) -> Answer {
         let ctx = self.work(ctx, None).await;
+        if op.name == crate::transfer::OPERATION {
+            return crate::transfer::handle(self, &ctx, op.input).await.into();
+        }
         match self.operations.iter().find(|(n, _)| *n == op.name) {
             Some((_, f)) => f(ctx, op.input).await.into(),
             None => Answer::from(Err(Error::not_found(format!("this app has no {}", op.name)))),

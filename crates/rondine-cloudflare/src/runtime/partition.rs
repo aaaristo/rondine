@@ -42,7 +42,7 @@ use super::worker_err;
 use crate::bindings::{Bindings, BINDINGS_VAR};
 use crate::wire::{
     index_statements, sort_sql, version_key, IndexUpdate, OutboxEntry, Param, PartitionId, PartitionRequest, PartitionResponse,
-    WireChange, WireCondition, WireDoc, WireOp, WirePatch, Stmt,
+    ScanAnswer, ScanStep, WireChange, WireCondition, WireDoc, WireOp, WirePatch, Stmt,
 };
 use crate::rollback::{Job, ObjectAnswer, ObjectStep, Plan, HISTORY_DAYS, PAUSED};
 use rondine::entity::{Hlc, IndexKey, Meta};
@@ -703,6 +703,53 @@ impl Partition {
         timer.call2(&JsValue::UNDEFINED, &call, &JsValue::from_f64(50.0)).map(|_| ()).map_err(failed)
     }
 
+    /// What a scan of a whole table wants from this object; it only reads.
+    fn scan(&self, step: ScanStep) -> Result<ScanAnswer> {
+        match step {
+            ScanStep::Known { after } => {
+                #[derive(Deserialize)]
+                struct K {
+                    k: String,
+                }
+                let sql = "SELECT k FROM kv WHERE k > ? AND k < 'partition;' ORDER BY k LIMIT 100";
+                let rows: Vec<K> = self.rows(sql, vec![format!("partition:{after}").into()])?;
+                Ok(ScanAnswer::Known(rows.into_iter().filter_map(|r| r.k.strip_prefix("partition:").map(str::to_owned)).collect()))
+            }
+            ScanStep::Rows { ns, table, after, limit, max_bytes } => {
+                let Some(id) = self.kv("id")?.map(|i| serde_json::from_str::<PartitionId>(&i)).transpose()? else { return Ok(ScanAnswer::Other) };
+                if id.ns != ns || id.table != table {
+                    return Ok(ScanAnswer::Other);
+                }
+                let mut params: Vec<Param> = vec![now().as_millis().into()];
+                let mut rows_sql = "FROM docs WHERE (exp IS NULL OR exp > ?)".to_owned();
+                if let Some(after) = after {
+                    rows_sql.push_str(" AND sk > ?");
+                    params.push(after.into());
+                }
+                rows_sql.push_str(" ORDER BY sk ASC LIMIT ?");
+                params.push((limit as i64 + 1).into());
+                // SQLite ends the rows at the bytes, so that they never are in memory all at once: a row is there if
+                // the ones before it have fewer bytes than the limit
+                let sql = match max_bytes {
+                    Some(max) => {
+                        params.push((max.min(i64::MAX as usize) as i64).into());
+                        let before = "COALESCE(SUM(LENGTH(body)) OVER (ORDER BY sk ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING), 0) AS before";
+                        format!("SELECT {DOC_COLUMNS} FROM (SELECT {DOC_COLUMNS}, {before} {rows_sql}) WHERE before < ? ORDER BY sk ASC")
+                    }
+                    None => format!("SELECT {DOC_COLUMNS} {rows_sql}"),
+                };
+                let mut rows: Vec<DocRow> = self.rows(&sql, params)?;
+                let mut more = rows.len() > limit;
+                rows.truncate(limit);
+                let bytes: usize = rows.iter().map(|r| r.body.as_ref().map_or(0, String::len)).sum();
+                // cut at the bytes: there may be more, and the next step finds out
+                more |= max_bytes.is_some_and(|max| bytes >= max);
+                let items = rows.iter().map(|r| r.to_wire(&id.pk)).collect::<Result<Vec<_>>>()?;
+                Ok(ScanAnswer::Rows { items, more, bytes })
+            }
+        }
+    }
+
     /// One step of a rollback; see [`crate::rollback`].
     async fn rollback(&self, step: ObjectStep) -> Result<ObjectAnswer> {
         if let ObjectStep::Register { id } = &step {
@@ -858,6 +905,13 @@ impl Partition {
             let res = match serde_json::from_str::<ObjectStep>(&text) {
                 Ok(s) => self.rollback(s).await.unwrap_or_else(|e| ObjectAnswer::Error(e.message().to_owned())),
                 Err(e) => ObjectAnswer::Error(format!("bad rollback step: {e}")),
+            };
+            return Response::from_json(&res);
+        }
+        if req.url()?.path() == "/scan" {
+            let res = match serde_json::from_str::<ScanStep>(&text) {
+                Ok(s) => self.scan(s).unwrap_or_else(|e| ScanAnswer::Error(e.message().to_owned())),
+                Err(e) => ScanAnswer::Error(format!("bad scan step: {e}")),
             };
             return Response::from_json(&res);
         }

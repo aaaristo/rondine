@@ -393,6 +393,16 @@ impl TargetCtx {
         .map_err(|e| e.message().to_owned())
     }
 
+    /// The same, with the kind of an error: an export or import repeats a step that was unavailable.
+    pub(super) async fn operate_kept(&self, op: &rondine::operate::Operation) -> rondine::Result<Value> {
+        match self {
+            TargetCtx::Aws(t, c) => rondine_aws::provision::operate(c, t, op).await,
+            TargetCtx::Azure(t, c) => rondine_azure::provision::operate(c, t, op).await,
+            TargetCtx::Gcp(t, c) => rondine_gcp::provision::operate(c, t, op).await,
+            TargetCtx::Cloudflare(t, c) => rondine_cloudflare::provision::operate(c, t, op).await,
+        }
+    }
+
     pub(super) async fn down(&self, m: &Manifests, delete_data: bool, log: &(dyn Fn(String) + Sync)) -> Result<(), String> {
         match self {
             TargetCtx::Aws(t, c) => rondine_aws::provision::down(c, t, &m.aws, delete_data, log).await.map_err(s),

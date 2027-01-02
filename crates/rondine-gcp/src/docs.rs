@@ -34,7 +34,8 @@ use base64::Engine;
 use rondine::entity::{Hlc, IndexKey, Meta};
 use rondine::limits::{MAX_DOC_BYTES, TOMBSTONE_TTL};
 use rondine::store::{
-    BatchSize, Condition, DocStore, Live, PatchOp, QueryPage, QueryRequest, ReplicatedWrite, StoredDoc, WriteKind, WriteOp,
+    BatchSize, Condition, DocStore, Live, PatchOp, QueryPage, QueryRequest, ReplicatedWrite, ScanPage, ScanRequest, StoredDoc, WriteKind,
+    WriteOp,
 };
 use rondine::{Error, Result, SortKey, Timestamp};
 use serde_json::{json, Value};
@@ -389,6 +390,9 @@ fn contention_error(e: Option<ApiError>) -> Error {
     ))
 }
 
+/// How many documents a scan with a limit of bytes asks Firestore for at once: 20 MB at the most.
+const SCAN_AT_ONCE: usize = 50;
+
 #[async_trait]
 impl DocStore for FirestoreDocs {
     /// Read, [`PatchOp::apply`], then commit the new version and its outbox entry with an
@@ -554,6 +558,53 @@ impl DocStore for FirestoreDocs {
         found.truncate(limit);
         let cursor = if more { found.last().map(|(_, sort, name)| encode_cursor(sort, name)) } else { None };
         Ok(QueryPage { items: found.into_iter().map(|(d, _, _)| d).collect(), cursor })
+    }
+
+    /// In the order of the document names. Expired documents are left out here, so a page can come out short.
+    async fn scan(&self, req: ScanRequest) -> Result<ScanPage> {
+        let collection = self.bindings.table(&req.table)?.to_owned();
+        let limit = req.limit.clamp(1, rondine::limits::MAX_QUERY_LIMIT);
+        let mut after = None;
+        if let Some(c) = &req.cursor {
+            let bad = || Error::invalid("malformed cursor");
+            let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(c).map_err(|_| bad())?;
+            let name = String::from_utf8(bytes).map_err(|_| bad())?;
+            if !name.starts_with(&self.fs.name(&collection, "")) {
+                return Err(Error::invalid("cursor belongs to a different query"));
+            }
+            after = Some(name);
+        }
+        // Firestore can't end a query at a number of bytes, so with such a limit it is asked for little at a time
+        let at_once = if req.max_bytes.is_some() { limit.min(SCAN_AT_ONCE) } else { limit };
+        let now = now();
+        let expired = |f: &Fields| get_int(f, EXP_MS).is_some_and(|e| e <= now.as_millis());
+        let (mut items, mut read, mut bytes) = (Vec::new(), 0, 0);
+        loop {
+            let asked = at_once.min(limit - read);
+            let mut sq = json!({ "from": [{ "collectionId": collection }], "orderBy": [order("__name__", false)], "limit": asked });
+            if let Some(name) = &after {
+                sq["startAt"] = json!({ "values": [reference(name)], "before": false });
+            }
+            let rows = self.fs.run_query(sq).await.map_err(fs_err)?;
+            read += rows.len();
+            for d in rows.iter().filter(|d| !expired(&d.fields)) {
+                let doc = doc_from_fields(&d.fields)?;
+                if req.max_bytes.is_some() {
+                    bytes += doc.body.as_ref().map_or(0, |b| b.to_string().len());
+                }
+                items.push(doc);
+            }
+            if rows.len() < asked {
+                after = None;
+                break;
+            }
+            after = rows.last().map(|d| d.name.clone());
+            if read >= limit || req.max_bytes.is_some_and(|max| bytes >= max) {
+                break;
+            }
+        }
+        let cursor = after.map(|name| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(name));
+        Ok(ScanPage { items, cursor })
     }
 
     async fn apply_replicated(&self, w: ReplicatedWrite) -> Result<bool> {

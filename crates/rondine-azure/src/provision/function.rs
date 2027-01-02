@@ -287,19 +287,60 @@ pub(super) async fn remove_compute(c: &Clients, t: &TargetSpec, m: &ManifestSpec
     Ok(())
 }
 
+/// How long one ticket serves the requests of this process. A ticket is valid for two minutes, so a request
+/// arrives with at least one of them left.
+const TICKET_SHARED_MS: i64 = 60_000;
+
+/// The key of a ticket in the app's vault. The vault has one secret for the ticket, so requests that run at the
+/// same time share a ticket: with one each, a later one would replace an earlier one that the app hasn't checked
+/// yet. `rondine export` and `rondine import` send several steps at once, for minutes or hours.
+async fn ticket_key(c: &Clients, t: &TargetSpec, n: &Names, ids: &Ids) -> Result<String> {
+    let vault = vault_uri(n);
+    // held while a ticket is stored, so that those who wait get the new one
+    let mut shared = SHARED_TICKETS.lock().await;
+    let now = rondine::Timestamp::from_millis(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis() as i64);
+    if let Some(key) = shared_key(&shared, &vault, now.as_millis()) {
+        return Ok(key);
+    }
+    if !shared.contains_key(&vault) {
+        let (oid, kind) = deployer(c).await?;
+        assign_role(c, ids, &ids.vault(n), roles::KEY_VAULT_SECRETS_OFFICER, &oid, kind).await?;
+    }
+    let key = crate::util::hex(&crate::util::random_bytes::<32>());
+    let ticket = serde_json::to_string(&rondine::operate::Ticket::new(crate::util::sha256_hex(key.as_bytes()), now))?;
+    let secret = crate::platform::OPERATE_SECRET;
+    store_secret(c, t, secret, &secret_url(&vault, secret), &ticket, false).await?;
+    shared.insert(vault, (key.clone(), now.as_millis()));
+    Ok(key)
+}
+
+/// By vault: the key of the ticket that this process stored last, and when. A time of 0: the app refused it.
+type SharedTickets = std::collections::HashMap<String, (String, i64)>;
+static SHARED_TICKETS: std::sync::LazyLock<tokio::sync::Mutex<SharedTickets>> = std::sync::LazyLock::new(Default::default);
+
+/// The key to share, if the ticket is young enough and wasn't refused.
+fn shared_key(shared: &SharedTickets, vault: &str, now_ms: i64) -> Option<String> {
+    shared.get(vault).filter(|(_, at)| now_ms - at < TICKET_SHARED_MS).map(|(key, _)| key.clone())
+}
+
+/// The app refused `key`: another command on the same app has replaced the ticket in the vault, which has room
+/// for one. The next request stores a new one. Requests that were refused with the same key make one between
+/// them: only the first finds its key still there, and a key that replaced it is left alone.
+fn forget_refused(shared: &mut SharedTickets, vault: &str, key: &str) {
+    if let Some((held, at)) = shared.get_mut(vault) {
+        if held == key {
+            *at = 0;
+        }
+    }
+}
+
 /// Asks the deployed app to do something (see [`rondine::operate`]); the ticket is in the Key Vault.
 pub async fn operate(c: &Clients, t: &TargetSpec, op: &rondine::operate::Operation) -> Result<Value> {
     let st = status(c, t).await?;
     let url = st.url.filter(|_| st.deployed).ok_or_else(|| Error::invalid("nothing is deployed here; run `rondine up` first"))?;
     let n = Names::new(t);
     let ids = Ids::new(&st.account, &n);
-    let key = crate::util::hex(&crate::util::random_bytes::<32>());
-    let (oid, kind) = deployer(c).await?;
-    assign_role(c, &ids, &ids.vault(&n), roles::KEY_VAULT_SECRETS_OFFICER, &oid, kind).await?;
-    let now = rondine::Timestamp::from_millis(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis() as i64);
-    let ticket = serde_json::to_string(&rondine::operate::Ticket::new(crate::util::sha256_hex(key.as_bytes()), now))?;
-    let secret = crate::platform::OPERATE_SECRET;
-    store_secret(c, t, secret, &secret_url(&vault_uri(&n), secret), &ticket, false).await?;
+    let key = ticket_key(c, t, &n, &ids).await?;
     let mut req = c.http.post(format!("{}{}", url.trim_end_matches('/'), rondine::operate::ROUTE)).header(rondine::operate::KEY_HEADER, &key).header("content-type", "application/json").body(serde_json::to_vec(op)?);
     if t.private && t.app_registration.is_none() {
         req = req.header("x-functions-key", access::default_key(c, &ids.site(&n)).await?);
@@ -307,6 +348,9 @@ pub async fn operate(c: &Clients, t: &TargetSpec, op: &rondine::operate::Operati
     let failed = |e: reqwest::Error| Error::unavailable(format!("the app: {}", e.without_url()));
     let res = req.timeout(Duration::from_secs(120)).send().await.map_err(failed)?;
     let status = res.status().as_u16();
+    if status == 404 {
+        forget_refused(&mut *SHARED_TICKETS.lock().await, &vault_uri(&n), &key);
+    }
     rondine::operate::Answer::from_http(status, &res.bytes().await.map_err(failed)?)
 }
 
@@ -314,6 +358,24 @@ pub async fn operate(c: &Clients, t: &TargetSpec, op: &rondine::operate::Operati
 mod tests {
     use super::super::target::tests::{manifest, spec};
     use super::*;
+
+    #[test]
+    fn a_refused_ticket_is_not_shared_again() {
+        let mut shared = SharedTickets::new();
+        let now = 1_800_000_000_000;
+        shared.insert("v".into(), ("k1".into(), now));
+        assert_eq!(shared_key(&shared, "v", now + 59_000).as_deref(), Some("k1"));
+        assert_eq!(shared_key(&shared, "v", now + 60_000), None, "a ticket is shared for a minute");
+        assert_eq!(shared_key(&shared, "other", now), None);
+        // the app refused it: the next request makes a new one, and the role is not assigned again
+        forget_refused(&mut shared, "v", "k1");
+        assert_eq!(shared_key(&shared, "v", now + 1), None);
+        assert!(shared.contains_key("v"));
+        // a step that was refused with the old key afterwards doesn't take the new one away
+        shared.insert("v".into(), ("k2".into(), now + 2));
+        forget_refused(&mut shared, "v", "k1");
+        assert_eq!(shared_key(&shared, "v", now + 3).as_deref(), Some("k2"));
+    }
 
     #[test]
     fn sizes() {
