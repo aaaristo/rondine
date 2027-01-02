@@ -1,0 +1,13 @@
+# The app that tests/apps.rs deploys with the `rondine` command. A workspace of its own, as somebody's app is.
+[workspace]
+members = ["deploy"]
+
+[package]
+name = "notes"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+rondine = { path = "../../../rondine" }
+serde = { version = "1", features = ["derive"] }

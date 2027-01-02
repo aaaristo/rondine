@@ -13,7 +13,7 @@ rust-version.workspace = true
 [features]
 default = []
 # Creates clusters, and installs and changes what their apps share.
-provision = ["dep:async-trait", "dep:base64", "dep:futures", "dep:http", "dep:k8s-openapi", "dep:kube", "dep:rcgen", "dep:reqwest", "dep:rustls", "dep:serde", "dep:serde-saphyr", "rondine-s3/provision", "tokio/io-util", "tokio/process"]
+provision = ["dep:async-trait", "dep:base64", "dep:futures", "dep:http", "dep:k8s-openapi", "dep:kube", "dep:rcgen", "dep:reqwest", "dep:rustls", "dep:serde", "dep:serde-saphyr", "rondine-fetch/images", "rondine-s3/provision", "tokio/io-util", "tokio/process"]
 
 [dependencies]
 bytes.workspace = true

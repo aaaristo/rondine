@@ -88,6 +88,7 @@ fn show(name: &str, plan: &Plan) {
             Change::Create => "+",
             Change::Update(_) => "~",
             Change::Delete => "-",
+            Change::Orphan => "?",
             Change::Keep => " ",
             Change::Attention(_) => "!",
         };

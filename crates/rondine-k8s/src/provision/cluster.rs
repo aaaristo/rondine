@@ -1,9 +1,9 @@
 //! `rondine cluster preview`, `up` and `down`.
 
-use super::api::{each, Api, Ref};
+use super::api::{each, Api, Ref, State};
 use super::parts::{self, FEATURES, FILES, KNATIVE, KOURIER, OPERATOR, POSTGRES, TIMEOUT_SECONDS};
 use super::placement::{Node, Placement, Spread};
-use super::{diff, files, postgres, Change, ClusterSpec, Plan, Result, Step, StorageSpec, APP, FILES_SECRET, NAMESPACE, PART};
+use super::{files, postgres, Change, ClusterSpec, Plan, Result, Step, StorageSpec, APP, FILES_SECRET, NAMESPACE, PART};
 use base64::Engine;
 use rondine_s3::check::{check, IfMissing};
 use serde_json::{json, Value};
@@ -26,14 +26,6 @@ pub struct Cluster {
 pub struct Outcome {
     /// Where the gateway answers: an IP address or a name.
     pub address: Option<String>,
-}
-
-/// What an object in the cluster is, compared with what it should be.
-enum State {
-    New,
-    Same,
-    /// The fields that change, and what the API server says if another tool has set some of them.
-    Differs(Vec<String>, Option<String>),
 }
 
 /// Everything that `up` needs to know before it changes anything.
@@ -89,7 +81,7 @@ fn step_from(part: &str, have: &str, next: &str) -> Result<()> {
 }
 
 /// What Rondine needs of a Knative that it didn't install, and that this one doesn't have yet.
-fn foreign_changes(configs: &[Value], activator: &Value, domain: Option<&str>, before: Option<&str>) -> Result<Vec<Foreign>> {
+fn foreign_changes(configs: &[Value], activator: &Value) -> Result<Vec<Foreign>> {
     let data = |name: &str| configs.iter().find(|c| c["metadata"]["name"] == name).map_or(&Value::Null, |c| &c["data"]);
     let mut wanted: Vec<(&str, String, Value)> = Vec::new();
     let seconds = |v: &Value| v.as_str().and_then(|s| s.parse::<u32>().ok());
@@ -101,12 +93,6 @@ fn foreign_changes(configs: &[Value], activator: &Value, domain: Option<&str>, b
         if !matches!(data("config-features")[f].as_str(), Some("enabled" | "allowed")) {
             wanted.push(("config-features", f.to_owned(), json!("enabled")));
         }
-    }
-    if let Some(d) = domain.filter(|d| data("config-domain")[*d].is_null()) {
-        wanted.push(("config-domain", d.to_owned(), json!(parts::domain_selector())));
-    }
-    if let Some(d) = before.filter(|d| domain != Some(*d) && data("config-domain")[*d] == parts::domain_selector()) {
-        wanted.push(("config-domain", d.to_owned(), Value::Null));
     }
     let text = |v: &Value| v.as_str().map_or("none".to_owned(), |s| s.trim().replace('\n', " "));
     let mut out: Vec<Foreign> = wanted
@@ -176,18 +162,6 @@ impl Cluster {
         }
     }
 
-    async fn state(&self, o: &Value) -> Result<State> {
-        let r = Ref::of(o);
-        let Some(live) = self.api.get(&r).await? else { return Ok(State::New) };
-        let Some(next) = self.api.try_out(o).await? else { return Ok(State::Differs(vec!["can't be compared now, because a webhook doesn't answer".into()], None)) };
-        let mut changes = diff::changes(&live, &next.object);
-        if r.kind == "Secret" {
-            // only which field it is
-            changes.iter_mut().for_each(|c| *c = c.split(": ").next().unwrap_or_default().to_owned());
-        }
-        Ok(if changes.is_empty() { State::Same } else { State::Differs(changes, next.conflict) })
-    }
-
     async fn look(&self) -> Result<View> {
         let (api, spec) = (&self.api, &self.spec);
         let v = api.raw("/version").await?;
@@ -208,13 +182,13 @@ impl Cluster {
         match knative.filter(|k| part_of(k).is_none()) {
             Some(k) => {
                 let have = k["metadata"]["labels"]["app.kubernetes.io/version"].as_str().unwrap_or("of an unknown version").to_owned();
-                let names = ["config-defaults", "config-features", "config-domain"];
+                let names = ["config-defaults", "config-features"];
                 let configs: Vec<Value> = each(names, |n| async move { api.get(&config(n)).await }).await?.into_iter().flatten().collect();
                 if configs.len() < names.len() {
                     return Err(format!("the cluster has the types of Knative, but its settings aren't in the namespace `{SERVING}`"));
                 }
                 let activator = api.get(&Ref::new("apps/v1", "Deployment", Some(SERVING), "activator")).await?.unwrap_or_default();
-                foreign = foreign_changes(&configs, &activator, spec.domain.as_deref(), saved.get("domain").map(String::as_str))?;
+                foreign = foreign_changes(&configs, &activator)?;
                 let note = format!("installed by somebody else, and stays as it is, with its gateway. Tested with {}", parts::version(KNATIVE));
                 attention.push((KNATIVE, have, note));
                 // without a setting, Knative takes this one
@@ -258,7 +232,7 @@ impl Cluster {
         for part in ours {
             let objects = parts::objects(part, spec, &placement)?;
             wanted.extend(objects.iter().map(Ref::of));
-            let states = each(&objects, |o| self.state(o)).await?;
+            let states = each(&objects, |o| self.api.state(o)).await?;
             all.push((part, objects.into_iter().zip(states).collect::<Vec<_>>()));
         }
         let secret = if spec.storage.is_some() { self.secret(FILES_SECRET).await? } else { BTreeMap::new() };
@@ -288,12 +262,12 @@ impl Cluster {
             let mut described = described;
             parts::own(&mut described, FILES);
             wanted.extend(described.iter().map(Ref::of));
-            let states = each(&described, |o| self.state(o)).await?;
+            let states = each(&described, |o| self.api.state(o)).await?;
             all.push((FILES, described.into_iter().zip(states).collect::<Vec<_>>()));
         }
         let extra = api.installed().await?.iter().map(Ref::of).filter(|r| !wanted.iter().any(|w| w.same(r))).collect();
         let settings = parts::settings(spec, &placement, &versions);
-        let state = self.state(&settings).await?;
+        let state = self.api.state(&settings).await?;
         Ok(View { nodes, placement, parts: all, settings: (settings, state), extra, saved, foreign, attention, files: live })
     }
 
@@ -693,7 +667,7 @@ impl Cluster {
 }
 
 /// The data of a secret, which is in base64.
-fn texts(data: &Value) -> BTreeMap<String, String> {
+pub(super) fn texts(data: &Value) -> BTreeMap<String, String> {
     let text = |v: &Value| v.as_str().and_then(|s| base64::engine::general_purpose::STANDARD.decode(s).ok()).and_then(|b| String::from_utf8(b).ok());
     data.as_object().into_iter().flatten().filter_map(|(k, v)| Some((k.clone(), text(v)?))).collect()
 }
@@ -703,7 +677,7 @@ fn is_our_disk(volume: &Value) -> bool {
 }
 
 /// The first of the fields that change.
-fn summary(changes: &[String], conflict: Option<&str>) -> String {
+pub(super) fn summary(changes: &[String], conflict: Option<&str>) -> String {
     let more = if changes.len() > 3 { format!(", and {} more", changes.len() - 3) } else { String::new() };
     // `Apply failed with 1 conflict: conflict with "kubectl-edit" using v1: .spec.replicas`
     let other = conflict.and_then(|c| c.split('"').nth(1)).map(|m| format!("; `{m}` has set it")).unwrap_or_default();
@@ -778,21 +752,16 @@ mod tests {
     #[test]
     fn a_foreign_knative_changes_only_where_it_must() {
         let activator = |s: u32| json!({ "spec": { "template": { "spec": { "terminationGracePeriodSeconds": s } } } });
-        let fresh = [map("config-defaults", json!({})), map("config-features", Value::Null), map("config-domain", json!({ "other.example.com": "" }))];
-        let all = foreign_changes(&fresh, &activator(600), Some("apps.example.com"), None).unwrap();
-        assert_eq!(all.len(), 6);
+        let fresh = [map("config-defaults", json!({})), map("config-features", Value::Null)];
+        let all = foreign_changes(&fresh, &activator(600)).unwrap();
+        assert_eq!(all.len(), 5);
         assert_eq!(all[0].text, "config-defaults: max-revision-timeout-seconds: none → 900");
-        assert_eq!(all[4].patch, json!({ "data": { "apps.example.com": "selector:\n  rondine/public: \"true\"\n" } }));
         let features: Map<String, Value> = FEATURES.iter().map(|f| ((*f).to_owned(), json!("allowed"))).collect();
-        let fits = [map("config-defaults", json!({ "max-revision-timeout-seconds": "1800" })), map("config-features", Value::Object(features)), map("config-domain", json!({ "old.example.com": parts::domain_selector(), "theirs.example.com": "" }))];
-        assert!(foreign_changes(&fits, &activator(1800), None, None).unwrap().is_empty());
-        // a domain of ours that is no longer wanted goes, one of somebody else stays
-        let gone = foreign_changes(&fits, &activator(1800), None, Some("old.example.com")).unwrap();
-        assert_eq!(gone[0].patch, json!({ "data": { "old.example.com": null } }));
-        assert!(foreign_changes(&fits, &activator(1800), None, Some("theirs.example.com")).unwrap().is_empty());
+        let fits = [map("config-defaults", json!({ "max-revision-timeout-seconds": "1800" })), map("config-features", Value::Object(features))];
+        assert!(foreign_changes(&fits, &activator(1800)).unwrap().is_empty());
         let mut operated = fresh.clone();
         operated[0]["metadata"]["ownerReferences"] = json!([{ "kind": "KnativeServing" }]);
-        assert!(foreign_changes(&operated, &activator(600), None, None).unwrap_err().contains("KnativeServing"));
+        assert!(foreign_changes(&operated, &activator(600)).unwrap_err().contains("KnativeServing"));
     }
 
     #[test]

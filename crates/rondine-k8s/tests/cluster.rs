@@ -162,12 +162,12 @@ fn stop_writer() -> (usize, usize) {
 
 /// An app answers through the gateway, under the domain.
 fn an_app_answers() {
-    apply(include_str!("hello.yaml"));
+    apply(&include_str!("hello.yaml").replace("localhost", "apps.example.com"));
     k(&["wait", "ksvc/hello", "--for=condition=Ready", "--timeout=120s"]);
-    assert_eq!(k(&["get", "ksvc", "hello", "-o", "jsonpath={.status.url}"]), "http://hello.default.apps.example.com");
+    k(&["wait", "domainmapping/hello.apps.example.com", "--for=condition=Ready", "--timeout=60s"]);
     let node = k(&["get", "nodes", "-l", "topology.kubernetes.io/zone", "-o", "jsonpath={.items[0].status.addresses[0].address}"]);
     let port = k(&["-n", "kourier-system", "get", "svc", "kourier", "-o", "jsonpath={.spec.ports[0].nodePort}"]);
-    let out = Command::new("curl").args(["-sS", "-m", "20", "--noproxy", "*", "-H", "host: hello.default.apps.example.com", &format!("http://{node}:{port}/")]).output().unwrap();
+    let out = Command::new("curl").args(["-sS", "-m", "20", "--noproxy", "*", "-H", "host: hello.apps.example.com", &format!("http://{node}:{port}/")]).output().unwrap();
     assert!(String::from_utf8_lossy(&out.stdout).contains("Directory listing"), "{}", String::from_utf8_lossy(&out.stderr));
 }
 
@@ -338,14 +338,13 @@ async fn a_cluster_that_has_knative() {
     k(&["wait", "--for=condition=Available", "deploy", "--all", "-n", "knative-serving", "--timeout=180s"]);
     k(&["wait", "--for=condition=Available", "deploy", "--all", "-n", "kourier-system", "--timeout=180s"]);
     k(&["-n", "knative-serving", "patch", "cm", "config-network", "--type=merge", "-p", r#"{"data":{"ingress-class":"kourier.ingress.networking.knative.dev"}}"#]);
-    k(&["-n", "knative-serving", "patch", "cm", "config-domain", "--type=merge", "-p", r#"{"data":{"theirs.example.com":""}}"#]);
     let generations = || k(&["get", "deploy", "-n", "knative-serving", "-o", r#"jsonpath={range .items[*]}{.metadata.name}={.metadata.generation}{"\n"}{end}"#]);
     let before = generations();
 
     let mut spec = spec(&["az-1", "az-2", "az-3"]);
     let cluster = Cluster::connect(spec.clone()).await.unwrap();
     let p = cluster.plan().await.unwrap();
-    assert_eq!(p.foreign.len(), 6, "{:#?}", p.foreign);
+    assert_eq!(p.foreign.len(), 5, "{:#?}", p.foreign);
     assert!(p.steps.iter().any(|s| matches!(&s.change, Change::Attention(a) if a.contains("one copy of"))), "{:#?}", p.steps);
     assert!(cluster.apply(false, log).await.err().unwrap().contains("settings of the Knative"));
     assert_eq!(generations(), before);
@@ -358,20 +357,15 @@ async fn a_cluster_that_has_knative() {
     assert_eq!(changed, ["activator=2"]);
     assert_eq!(nodes_of(SYSTEM, "cnpg.io/cluster=postgres,cnpg.io/podRole=instance").len(), 3);
     an_app_answers();
-    apply(&include_str!("hello.yaml").replace("name: hello", "name: theirs").replace(r#"rondine/public: "true""#, ""));
+    apply(&include_str!("hello.yaml").replace("hello", "theirs").replace("localhost", "example.com"));
     k(&["wait", "ksvc/theirs", "--for=condition=Ready", "--timeout=120s"]);
-    assert_eq!(k(&["get", "ksvc", "theirs", "-o", "jsonpath={.status.url}"]), "http://theirs.default.theirs.example.com");
-
-    // a domain that is no longer wanted goes, theirs stays
     spec.domain = None;
     up_foreign(&spec).await;
-    let domains = k(&["-n", "knative-serving", "get", "cm", "config-domain", "-o", "jsonpath={.data}"]);
-    assert!(domains.contains("theirs.example.com") && !domains.contains("apps.example.com"), "{domains}");
 
     Cluster::connect(spec).await.unwrap().down(true, log).await.unwrap();
     k(&["wait", "ksvc/theirs", "--for=condition=Ready", "--timeout=60s"]);
     assert!(try_k(&["get", "namespace", SYSTEM]).is_err() && try_k(&["get", "namespace", "cnpg-system"]).is_err());
-    k(&["delete", "ksvc", "--all", "--wait"]);
+    k(&["delete", "domainmapping,ksvc,clusterdomainclaim", "--all", "--wait"]);
     // the controllers have to end what belonged to them
     k(&["wait", "--for=delete", "ingresses.networking.internal.knative.dev", "--all", "--timeout=60s"]);
     for f in ["kourier", "knative", "knative-crds"] {

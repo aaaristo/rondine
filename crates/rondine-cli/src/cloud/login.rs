@@ -202,6 +202,8 @@ async fn login(app: &str, env: &Env<'_>, t: &Value) -> Result<(), String> {
             println!("{name}: signing in with gcloud…");
             run_tool("gcloud", &["auth", "login"])?;
         }
+        // the cluster's own people say how to get a kubeconfig
+        Provider::K8s => return Err(format!("{name}: {refused}\nKubernetes uses your kubeconfig; sign in the way your cluster's provider describes")),
         Provider::Cloudflare => {
             if std::env::var("CLOUDFLARE_API_TOKEN").is_ok_and(|t| !t.is_empty()) {
                 return Err(format!("{name}: CLOUDFLARE_API_TOKEN is set, but does not work here: {refused}"));

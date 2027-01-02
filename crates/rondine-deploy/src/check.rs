@@ -25,6 +25,7 @@ fn compute_problems(provider: &str, c: &rondine::compute::Compute) -> Vec<String
     match provider {
         "aws" => within("the memory", c.memory_mb, 128, 10_240, " MB"),
         "gcp" => within("the memory", c.memory_mb, 512, 32_768, " MB"),
+        "k8s" => within("the memory", c.memory_mb, 128, 1_048_576, " MB"),
         "azure" => {
             if let Some(m) = c.memory_mb.filter(|m| ![512, 2048, 4096].contains(m)) {
                 out.push(format!("the memory is {m} MB, but only 512, 2048 or 4096 MB are possible"));
@@ -82,6 +83,7 @@ pub fn check(manifest: &Manifest, envs: &Environments) -> Vec<String> {
                 Target::Azure(_) => Some("its Azure subscription with `.subscription(..)`"),
                 Target::Gcp(_) => Some("its GCP project with `.project(..)`"),
                 Target::Cloudflare(_) => Some("its Cloudflare account id with `.account(..)`"),
+                Target::K8s(_) => Some("its cluster with `.context(..)`, a context of your kubeconfig"),
                 _ => None,
             };
             if let (Some(hint), None) = (account_hint, t.account()) {
@@ -316,6 +318,7 @@ pub fn check(manifest: &Manifest, envs: &Environments) -> Vec<String> {
                     "azure" => (days == 7 || days == 30, "7 or 30 days"),
                     "gcp" => (days == 7, "7 days"),
                     "cloudflare" => (days <= 30, "up to 30 days"),
+                    "k8s" => (false, "none yet; `.no_backups()` confirms that"),
                     _ => (true, ""),
                 };
                 if !ok {
@@ -518,7 +521,7 @@ fn check_base_images(manifest: &Manifest) -> Vec<String> {
 }
 
 /// Production environments get their own accounts, subscriptions and projects.
-/// Non-production environments may share one; Cloudflare accounts may always be shared.
+/// Non-production environments may share one; Cloudflare accounts and Kubernetes clusters may always be shared.
 fn check_isolation(envs: &Environments) -> Vec<String> {
     let mut errs = Vec::new();
     let users = |provider: &str, account: &str| -> Vec<&str> {
@@ -532,7 +535,8 @@ fn check_isolation(envs: &Environments) -> Vec<String> {
         let mut reported = HashSet::new();
         for t in &env.targets {
             let (provider, Some(account)) = (t.provider(), t.account()) else { continue };
-            if provider == "cloudflare" || !reported.insert((provider, account)) {
+            // apps and environments share a cluster, each with a namespace and a database of its own
+            if matches!(provider, "cloudflare" | "k8s") || !reported.insert((provider, account)) {
                 continue;
             }
             let others: Vec<&str> = users(provider, account).into_iter().filter(|n| n != name).collect();

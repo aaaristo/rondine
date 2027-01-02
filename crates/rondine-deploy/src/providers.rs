@@ -603,6 +603,57 @@ pub mod cloudflare {
     }
 }
 
+pub mod k8s {
+    use super::*;
+
+    /// An app on a Kubernetes cluster, see [`crate::k8s::target`].
+    #[derive(Debug, Clone, Serialize)]
+    pub struct K8sTarget {
+        pub name: String,
+        pub context: Option<String>,
+        pub registry: Option<String>,
+        pub pull_secret: Option<String>,
+        /// Memory and scaling of the pods.
+        pub compute: Compute,
+        /// Variables that differ from the environment's.
+        pub vars: std::collections::BTreeMap<String, String>,
+    }
+
+    impl K8sTarget {
+        pub(crate) fn new(name: &str) -> K8sTarget {
+            K8sTarget { name: name.to_owned(), context: None, registry: None, pull_secret: None, compute: Compute::default(), vars: Default::default() }
+        }
+        /// The cluster, by its context in your kubeconfig (required). `kubectl config get-contexts` lists them.
+        pub fn context(mut self, context: &str) -> Self {
+            self.context = Some(context.to_owned());
+            self
+        }
+        /// Where the images of the app go, such as `ghcr.io/acme`. `rondine up` pushes them as whom you signed in with `docker login`,
+        /// and the cluster has to be able to pull them. Only a cluster on this computer, made with kind, needs none.
+        pub fn registry(mut self, registry: &str) -> Self {
+            self.registry = Some(registry.to_owned());
+            self
+        }
+        /// The secret with which the cluster pulls the images, if they aren't public: one of the type `kubernetes.io/dockerconfigjson`
+        /// in the namespace `rondine-system`. `rondine up` copies it to the app. Your own sign-in never goes to the cluster.
+        pub fn pull_secret(mut self, name: &str) -> Self {
+            self.pull_secret = Some(name.to_owned());
+            self
+        }
+        scale_methods!(
+            "The memory of each pod, which Kubernetes keeps free for it, from 128 MB. 512 otherwise.",
+            "At most this many pods. 100 otherwise.",
+            "Without it, an app that gets no requests has no pods for them, and the next request waits until one has started."
+        );
+        concurrency_method!("How many requests a pod works on at once, 1 to 1000. 80 otherwise.");
+        /// Sets a variable for this target only. It wins over the environment's value.
+        pub fn var(mut self, name: &str, value: &str) -> Self {
+            self.vars.insert(name.to_owned(), value.to_owned());
+            self
+        }
+    }
+}
+
 pub mod local {
     use super::*;
 

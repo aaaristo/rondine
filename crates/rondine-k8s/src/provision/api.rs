@@ -1,6 +1,6 @@
 //! Requests to the Kubernetes API. Objects are plain JSON: most kinds here belong to Knative or CloudNativePG.
 
-use super::{Result, PART};
+use super::{diff, Result, PART};
 use futures::stream::{self, StreamExt, TryStreamExt};
 use kube::config::{KubeConfigOptions, Kubeconfig};
 use kube::core::{ApiResource, GroupVersionKind};
@@ -79,10 +79,32 @@ pub(super) struct Applied {
     pub(super) conflict: Option<String>,
 }
 
+/// What an object in the cluster is, compared with what it should be.
+pub(super) enum State {
+    New,
+    Same,
+    /// The fields that change, and what the API server says if another tool has set some of them.
+    Differs(Vec<String>, Option<String>),
+}
+
 #[derive(Clone)]
 pub(super) struct Api {
     client: kube::Client,
+    /// For connections to pods, where nothing may come for a while.
+    patient: kube::Client,
     pub(super) address: String,
+}
+
+/// A port of this computer that leads to one of a pod, for as long as this exists.
+pub(super) struct Forward {
+    pub(super) address: std::net::SocketAddr,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for Forward {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
 }
 
 fn text(e: kube::Error) -> String {
@@ -133,8 +155,11 @@ impl Api {
         let address = config.cluster_url.to_string();
         // with the SDKs of the clouds, more than one is compiled in, and then there is no default. One that is set stays
         let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
-        let client = kube::Client::try_from(config).map_err(|e| format!("{what}: {}", text(e)))?;
-        let api = Api { client, address };
+        let client = |config| kube::Client::try_from(config).map_err(|e| format!("{what}: {}", text(e)));
+        let mut longer = config.clone();
+        longer.read_timeout = Some(Duration::from_secs(900));
+        let patient = client(longer)?;
+        let api = Api { client: client(config)?, patient, address };
         api.request("GET", "/version", None, "").await.map_err(|e| format!("cannot reach {what}: {}", text(e)))?;
         Ok(api)
     }
@@ -150,6 +175,49 @@ impl Api {
 
     pub(super) async fn raw(&self, path: &str) -> Result<Value> {
         self.request("GET", path, None, "").await.map_err(text)
+    }
+
+    /// The log of a pod's own container.
+    pub(super) async fn log(&self, namespace: &str, pod: &str, more: &str) -> Result<String> {
+        let path = format!("/api/v1/namespaces/{namespace}/pods/{pod}/log?container=user-container{more}");
+        let request = http::Request::get(path).body(Vec::new()).map_err(|e| e.to_string())?;
+        self.client.request_text(request).await.map_err(|e| format!("the log of {namespace}/{pod}: {}", text(e)))
+    }
+
+    /// What applying `o` would change.
+    pub(super) async fn state(&self, o: &Value) -> Result<State> {
+        let r = Ref::of(o);
+        let Some(live) = self.get(&r).await? else { return Ok(State::New) };
+        let Some(next) = self.try_out(o).await? else { return Ok(State::Differs(vec!["can't be compared now, because a webhook doesn't answer".into()], None)) };
+        let mut changes = diff::changes(&live, &next.object);
+        if r.kind == "Secret" {
+            // only which field it is
+            changes.iter_mut().for_each(|c| *c = c.split(": ").next().unwrap_or_default().to_owned());
+        }
+        Ok(if changes.is_empty() { State::Same } else { State::Differs(changes, next.conflict) })
+    }
+
+    /// Makes a port of a pod reachable from this computer only, through the API server.
+    pub(super) async fn forward(&self, namespace: &str, pod: &str, port: u16) -> Result<Forward> {
+        let pods: kube::Api<k8s_openapi::api::core::v1::Pod> = kube::Api::namespaced(self.patient.clone(), namespace);
+        let here = |e: std::io::Error| format!("cannot open a port on this computer: {e}");
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.map_err(here)?;
+        let address = listener.local_addr().map_err(here)?;
+        let pod = pod.to_owned();
+        let task = tokio::spawn(async move {
+            while let Ok((mut from, _)) = listener.accept().await {
+                let (pods, pod) = (pods.clone(), pod.clone());
+                tokio::spawn(async move {
+                    // whoever connected sees that it ends
+                    let Ok(mut to) = pods.portforward(&pod, &[port]).await else { return };
+                    if let Some(mut stream) = to.take_stream(port) {
+                        let _ = tokio::io::copy_bidirectional(&mut from, &mut stream).await;
+                    }
+                    to.abort();
+                });
+            }
+        });
+        Ok(Forward { address, task })
     }
 
     pub(super) async fn get(&self, r: &Ref) -> Result<Option<Value>> {

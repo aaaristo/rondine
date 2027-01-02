@@ -19,6 +19,7 @@ pub(super) struct Built {
     pub(super) azure_binary: Option<Vec<u8>>,
     pub(super) gcp: Option<rondine_gcp::provision::Artifact>,
     pub(super) cloudflare: Option<rondine_cloudflare::provision::Artifact>,
+    pub(super) k8s: Option<rondine_k8s::provision::app::Artifact>,
     pub(super) assets: Option<Arc<AssetSet>>,
 }
 
@@ -83,6 +84,7 @@ pub(super) fn load_built(release: &Release, dir: &std::path::Path, env: &Env<'_>
                 built.azure_binary = Some(program()?.clone());
             }
             Provider::Gcp => built.gcp = Some(rondine_gcp::provision::Artifact::from_binary(program()?).map_err(s)?),
+            Provider::K8s => built.k8s = Some(rondine_k8s::provision::app::Artifact::from_binary(program()?)?),
             Provider::Cloudflare => {
                 built.cloudflare = Some(rondine_cloudflare::provision::Bundle::from_dir(&dir.join(name)).map_err(s)?)
             }
@@ -146,6 +148,7 @@ pub(super) struct Manifests {
     pub(super) azure: rondine_azure::provision::ManifestSpec,
     pub(super) gcp: rondine_gcp::provision::ManifestSpec,
     pub(super) cloudflare: rondine_cloudflare::provision::ManifestSpec,
+    pub(super) k8s: rondine_k8s::provision::app::ManifestSpec,
 }
 
 impl Manifests {
@@ -155,6 +158,7 @@ impl Manifests {
             azure: rondine_azure::provision::ManifestSpec::from_json(v).map_err(s)?,
             gcp: rondine_gcp::provision::ManifestSpec::from_json(v).map_err(s)?,
             cloudflare: rondine_cloudflare::provision::ManifestSpec::from_json(v).map_err(s)?,
+            k8s: rondine_k8s::provision::app::ManifestSpec::from_json(v)?,
         })
     }
 }

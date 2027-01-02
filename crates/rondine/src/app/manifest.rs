@@ -62,18 +62,21 @@ pub enum Cloud {
     Azure,
     Gcp,
     Cloudflare,
+    /// A Kubernetes cluster, wherever it is.
+    K8s,
 }
 
 impl Cloud {
-    pub const ALL: [Cloud; 4] = [Cloud::Aws, Cloud::Azure, Cloud::Gcp, Cloud::Cloudflare];
+    pub const ALL: [Cloud; 5] = [Cloud::Aws, Cloud::Azure, Cloud::Gcp, Cloud::Cloudflare, Cloud::K8s];
 
-    /// As in a target's provider: `aws`, `azure`, `gcp` or `cloudflare`.
+    /// As in a target's provider: `aws`, `azure`, `gcp`, `cloudflare` or `k8s`.
     pub fn name(self) -> &'static str {
         match self {
             Cloud::Aws => "aws",
             Cloud::Azure => "azure",
             Cloud::Gcp => "gcp",
             Cloud::Cloudflare => "cloudflare",
+            Cloud::K8s => "k8s",
         }
     }
     /// The cloud of a target's provider; `None` for `local`.

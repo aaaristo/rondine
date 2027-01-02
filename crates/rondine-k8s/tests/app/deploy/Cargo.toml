@@ -1,0 +1,9 @@
+[package]
+name = "notes-deploy"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+notes = { path = ".." }
+rondine-deploy = { path = "../../../../rondine-deploy" }

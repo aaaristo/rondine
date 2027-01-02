@@ -55,6 +55,8 @@ impl TargetCtx {
                 m.cloudflare.queues.iter().for_each(|x| add(&format!("queue/{}", x.name), n.queue(&x.name)));
                 add("function", n.script());
             }
+            // it has no extensions yet
+            TargetCtx::K8s(..) => {}
         }
         out
     }

@@ -4,6 +4,7 @@
 //! ConfigMap `cluster` of the namespace [`NAMESPACE`].
 
 mod api;
+pub mod app;
 mod cluster;
 mod diff;
 mod files;
@@ -34,8 +35,6 @@ pub const FILES_SECRET: &str = "files";
 pub const PART: &str = "rondine/part";
 /// The label of an app's namespace. While there is one, the cluster can't be taken down.
 pub const APP: &str = "rondine/app";
-/// The label that gives a Knative Service an address below the domain of the cluster.
-pub const PUBLIC: &str = "rondine/public";
 
 /// A cluster, as its deploy crate describes it.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -100,6 +99,8 @@ pub enum Change {
     Update(String),
     Keep,
     Delete,
+    /// Data that the app no longer declares. It stays.
+    Orphan,
     /// Nothing to apply, but somebody should know.
     Attention(String),
 }
@@ -111,6 +112,7 @@ impl fmt::Display for Change {
             Change::Update(why) => write!(f, "update ({why})"),
             Change::Keep => write!(f, "no change"),
             Change::Delete => write!(f, "delete"),
+            Change::Orphan => write!(f, "orphaned (kept)"),
             Change::Attention(what) => write!(f, "attention: {what}"),
         }
     }

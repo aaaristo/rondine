@@ -10,6 +10,7 @@ pub(super) enum Provider {
     Azure,
     Gcp,
     Cloudflare,
+    K8s,
 }
 
 impl Provider {
@@ -19,6 +20,7 @@ impl Provider {
             Provider::Azure => "azure",
             Provider::Gcp => "gcp",
             Provider::Cloudflare => "cloudflare",
+            Provider::K8s => "k8s",
         }
     }
 
@@ -28,6 +30,7 @@ impl Provider {
             Some("azure") => Ok(Provider::Azure),
             Some("gcp") => Ok(Provider::Gcp),
             Some("cloudflare") => Ok(Provider::Cloudflare),
+            Some("k8s") => Ok(Provider::K8s),
             Some(other) => Err(format!(
                 "target `{}` uses {other}, which has no adapter yet",
                 t["name"].as_str().unwrap_or("?")

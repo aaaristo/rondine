@@ -1,13 +1,14 @@
 //! One target of an environment: its settings, its clients, and each request in terms of its provider.
 
 use super::env::{strings, Env, Provider};
-use super::plan::{aws_view, azure_view, cf_view, gcp_view, PlanView, StatusView};
+use super::plan::{aws_view, azure_view, cf_view, gcp_view, k8s_view, PlanView, StatusView};
 use super::release::{Built, Manifests};
 use super::s;
 use crate::solution::PROJECT_CALLS;
 use rondine::assets::AssetSet;
 use rondine::calls::Callee;
 use rondine_gcp::provision::Database;
+use rondine_k8s::provision::app as k8s;
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -21,6 +22,7 @@ pub(super) enum TargetCtx {
     Azure(rondine_azure::provision::TargetSpec, rondine_azure::provision::Clients),
     Gcp(rondine_gcp::provision::TargetSpec, rondine_gcp::provision::Clients),
     Cloudflare(rondine_cloudflare::provision::TargetSpec, rondine_cloudflare::provision::Clients),
+    K8s(k8s::TargetSpec, k8s::Clients),
 }
 
 /// A deploy crate built with an older version doesn't say.
@@ -226,9 +228,31 @@ pub(super) async fn target_ctx(app: &str, env: &Env<'_>, t: &Value, assets: Opti
             let clients = rondine_cloudflare::provision::Clients::developer(&rondine_cloudflare::provision::Tools::for_project(&env.root), &spec).map_err(s)?;
             TargetCtx::Cloudflare(spec, clients)
         }
+        Provider::K8s => {
+            let text = |k: &str| t[k].as_str().map(str::to_owned);
+            let spec = k8s::TargetSpec {
+                app: app.to_owned(),
+                env: env.name.clone(),
+                target: name,
+                context: text("context").unwrap_or_default(),
+                registry: text("registry"),
+                pull_secret: text("pull_secret"),
+                leader,
+                vars,
+                allowed_origins,
+                lock_data,
+                assets,
+                compute: compute.clone(),
+                private,
+                callees,
+            };
+            let clients = k8s::Clients::connect(&spec.context).await?;
+            TargetCtx::K8s(spec, clients)
+        }
     })
 }
 
+const NO_RESTORE: &str = "Rondine can't restore an app on Kubernetes yet";
 const NO_COPIES: &str = "Cloudflare can't restore tables into a copy; `rondine rollback` takes the live ones back in place";
 
 impl TargetCtx {
@@ -238,6 +262,7 @@ impl TargetCtx {
             TargetCtx::Azure(t, _) => &t.target,
             TargetCtx::Gcp(t, _) => &t.target,
             TargetCtx::Cloudflare(t, _) => &t.target,
+            TargetCtx::K8s(t, _) => &t.target,
         }
     }
 
@@ -248,6 +273,7 @@ impl TargetCtx {
             TargetCtx::Azure(t, _) => &mut t.callees,
             TargetCtx::Gcp(t, _) => &mut t.callees,
             TargetCtx::Cloudflare(t, _) => &mut t.callees,
+            TargetCtx::K8s(t, _) => &mut t.callees,
         };
         let new = *have != now;
         *have = now;
@@ -293,7 +319,8 @@ impl TargetCtx {
                 use_data!(t, c, rondine_gcp, &m.gcp)
             }
             TargetCtx::Cloudflare(..) if want.is_some() => return Err(NO_COPIES.to_owned()),
-            TargetCtx::Cloudflare(..) => {}
+            TargetCtx::K8s(..) if want.is_some() => return Err(NO_RESTORE.to_owned()),
+            TargetCtx::Cloudflare(..) | TargetCtx::K8s(..) => {}
         }
         Ok(())
     }
@@ -304,6 +331,7 @@ impl TargetCtx {
             TargetCtx::Azure(t, c) => rondine_azure::provision::restore(c, t, &m.azure, to, log).await.map_err(s),
             TargetCtx::Gcp(t, c) => rondine_gcp::provision::restore(c, t, &m.gcp, to, log).await.map_err(s),
             TargetCtx::Cloudflare(..) => Err(NO_COPIES.to_owned()),
+            TargetCtx::K8s(..) => Err(NO_RESTORE.to_owned()),
         }
     }
 
@@ -327,6 +355,7 @@ impl TargetCtx {
                 let plan = rondine_cloudflare::provision::plan(c, t, &m.cloudflare, hash).await.map_err(s)?;
                 PlanView { records: plan.records.clone(), ..cf_view::plan(&plan) }
             }
+            TargetCtx::K8s(t, c) => k8s_view::plan(&k8s::plan(c, t, &m.k8s, built.k8s.as_ref().map(|a| a.image.digest.as_str())).await?),
         })
     }
 
@@ -348,6 +377,7 @@ impl TargetCtx {
                 let a = built.cloudflare.as_ref().ok_or("no Cloudflare build")?;
                 rondine_cloudflare::provision::apply(c, t, &m.cloudflare, a, log).await.map_err(s)?.url
             }
+            TargetCtx::K8s(t, c) => k8s::apply(c, t, &m.k8s, built.k8s.as_ref().ok_or("no Kubernetes build")?, log).await?.url,
         })
     }
 
@@ -357,6 +387,7 @@ impl TargetCtx {
             TargetCtx::Azure(t, c) => azure_view::status(rondine_azure::provision::status(c, t).await.map_err(s)?),
             TargetCtx::Gcp(t, c) => gcp_view::status(rondine_gcp::provision::status(c, t).await.map_err(s)?),
             TargetCtx::Cloudflare(t, c) => cf_view::status(rondine_cloudflare::provision::status(c, t).await.map_err(s)?),
+            TargetCtx::K8s(t, c) => k8s_view::status(k8s::status(c, t).await?),
         })
     }
 
@@ -369,6 +400,7 @@ impl TargetCtx {
             TargetCtx::Aws(t, c) => rondine_aws::provision::logs(c, t, q).await.map_err(s),
             TargetCtx::Gcp(t, c) => rondine_gcp::provision::logs(c, t, q).await.map_err(s),
             TargetCtx::Cloudflare(t, c) => rondine_cloudflare::provision::logs(c, t, q, now).await.map_err(s),
+            TargetCtx::K8s(t, c) => k8s::logs(c, t, q).await,
             TargetCtx::Azure(t, c) => rondine_azure::provision::logs(c, t, q).await.map_err(s),
         }
     }
@@ -379,6 +411,7 @@ impl TargetCtx {
             TargetCtx::Azure(t, c) => rondine_azure::provision::metrics(c, t, &m.azure, w).await.map_err(s),
             TargetCtx::Gcp(t, c) => rondine_gcp::provision::metrics(c, t, &m.gcp, w).await.map_err(s),
             TargetCtx::Cloudflare(t, c) => rondine_cloudflare::provision::metrics(c, t, &m.cloudflare, w).await.map_err(s),
+            TargetCtx::K8s(t, c) => k8s::metrics(c, t, &m.k8s, w.until).await,
         }
     }
 
@@ -389,6 +422,7 @@ impl TargetCtx {
             TargetCtx::Azure(t, c) => rondine_azure::provision::operate(c, t, op).await,
             TargetCtx::Gcp(t, c) => rondine_gcp::provision::operate(c, t, op).await,
             TargetCtx::Cloudflare(t, c) => rondine_cloudflare::provision::operate(c, t, op).await,
+            TargetCtx::K8s(t, c) => return k8s::operate(c, t, op).await,
         }
         .map_err(|e| e.message().to_owned())
     }
@@ -399,6 +433,7 @@ impl TargetCtx {
             TargetCtx::Azure(t, c) => rondine_azure::provision::down(c, t, &m.azure, delete_data, log).await.map_err(s),
             TargetCtx::Gcp(t, c) => rondine_gcp::provision::down(c, t, &m.gcp, delete_data, log).await.map_err(s),
             TargetCtx::Cloudflare(t, c) => rondine_cloudflare::provision::down(c, t, &m.cloudflare, delete_data, log).await.map_err(s),
+            TargetCtx::K8s(t, c) => k8s::down(c, t, delete_data, log).await,
         }
     }
 
@@ -421,6 +456,7 @@ impl TargetCtx {
                 (names!(l.ours), names!(l.unsure))
             }
             TargetCtx::Cloudflare(t, c) => (Vec::new(), names!(rondine_cloudflare::provision::leftovers(c, t, &m.cloudflare).await.map_err(s)?)),
+            TargetCtx::K8s(t, c) => (k8s::leftovers(c, t, &m.k8s).await?.iter().map(|b| format!("bucket {b}")).collect(), Vec::new()),
         })
     }
 
@@ -430,6 +466,7 @@ impl TargetCtx {
             TargetCtx::Azure(t, c) => rondine_azure::provision::data_locked(c, t, &m.azure).await.map_err(s),
             TargetCtx::Gcp(t, c) => rondine_gcp::provision::data_locked(c, t, &m.gcp).await.map_err(s),
             TargetCtx::Cloudflare(t, c) => rondine_cloudflare::provision::data_locked(c, t, &m.cloudflare).await.map_err(s),
+            TargetCtx::K8s(t, c) => k8s::data_locked(c, t).await,
         }
     }
 
@@ -439,6 +476,7 @@ impl TargetCtx {
             TargetCtx::Azure(t, c) => rondine_azure::provision::secret_set(c, t, name, value).await.map_err(s),
             TargetCtx::Gcp(t, c) => rondine_gcp::provision::secret_set(c, t, name, value).await.map_err(s),
             TargetCtx::Cloudflare(t, c) => rondine_cloudflare::provision::secret_set(c, t, name, value).await.map_err(s),
+            TargetCtx::K8s(t, c) => k8s::secret_set(c, t, name, value).await,
         }
     }
 
@@ -449,6 +487,7 @@ impl TargetCtx {
             TargetCtx::Azure(t, c) => rondine_azure::provision::secret_value(c, t, name).await.map_err(s),
             TargetCtx::Gcp(t, c) => rondine_gcp::provision::secret_value(c, t, name).await.map_err(s),
             TargetCtx::Cloudflare(..) => Ok(None), // Workers secrets are write-only
+            TargetCtx::K8s(t, c) => k8s::secret_value(c, t, name).await,
         }
     }
 
@@ -465,6 +504,7 @@ impl TargetCtx {
             TargetCtx::Cloudflare(t, c) => {
                 matches!(rondine_cloudflare::provision::secret_status(c, t, name).await.map_err(s)?, CfS::Set)
             }
+            TargetCtx::K8s(t, c) => k8s::secret_value(c, t, name).await?.is_some(),
         })
     }
 }

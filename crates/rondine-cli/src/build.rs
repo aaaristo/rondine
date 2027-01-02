@@ -1,6 +1,6 @@
 //! Builds the deployable binary for a cloud provider: a generated wrapper crate (the app plus
 //! exactly one adapter), compiled for Linux, see [`crate::toolchain`], or in a container.
-//! AWS Lambda runs arm64; Azure Functions Flex Consumption and Cloud Run run amd64.
+//! AWS Lambda runs arm64; Azure Functions Flex Consumption, Cloud Run and the pods on Kubernetes run amd64.
 
 use crate::project::{Project, Source};
 use sha2::{Digest, Sha256};
@@ -126,7 +126,7 @@ fn in_container() -> bool {
     std::env::var_os("RONDINE_BUILD_IMAGE").is_some() || std::env::var("RONDINE_BUILD").is_ok_and(|b| b == "docker") || !crate::toolchain::available()
 }
 
-/// Compiles the app for `provider` (`aws`, `azure`, `gcp` or [`CONTAINER`]) and returns the static executable.
+/// Compiles the app for `provider` (`aws`, `azure`, `gcp`, `k8s` or [`CONTAINER`]) and returns the static executable.
 pub fn binary(p: &Project, provider: &str) -> Result<Vec<u8>, String> {
     let arm = provider == "aws";
     let dir = wrapper(p, provider)?;

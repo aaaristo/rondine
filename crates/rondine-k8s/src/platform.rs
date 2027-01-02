@@ -127,7 +127,7 @@ impl K8sPlatform {
 
     /// Defaults for variables the environment does not set.
     pub fn with_var_defaults(mut self, vars: &[VarDescriptor]) -> Self {
-        self.var_defaults.extend(vars.iter().filter_map(|v| Some((v.name.to_owned(), v.default_on(None)?.to_owned()))));
+        self.var_defaults.extend(vars.iter().filter_map(|v| Some((v.name.to_owned(), v.default_on(Some(rondine::app::Cloud::K8s))?.to_owned()))));
         self
     }
 

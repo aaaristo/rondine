@@ -1,5 +1,5 @@
 use rondine::prelude::*;
-use rondine_deploy::{gcp, aws, azure, check, cloudflare, describe, local, prelude::*};
+use rondine_deploy::{gcp, aws, azure, check, cloudflare, describe, k8s, local, prelude::*};
 
 #[derive(Debug, Clone, Serialize, Deserialize, Entity)]
 #[entity(table = "orders", partition_key = id)]
@@ -538,4 +538,19 @@ fn an_environment_lists_models() {
     assert!(wrong.contains("lists `a`, but target `gcp-eu` has no `bedrock`"), "{wrong}");
     assert_eq!(errs(Env::new().targets(targets![aws.clone().var("MODELS_TEAM", "a = bedrock:x.y"), gcp.clone().var("MODELS_TEAM", "a = vertex:z")])), none);
     assert!(errs(Env::new().target(&aws).var("MODELS_TEAM", "a = bedrock:x.*")).join("\n").contains("patterns aren't supported yet"));
+}
+
+#[test]
+fn a_cluster_is_shared() {
+    let app = || App::new("x").var_on(rondine::app::Cloud::K8s, "MB", "64");
+    let on = || k8s::target("k8s").context("prod");
+    let wrong = |e: Environments| check(&app().manifest(), &e).join("\n");
+    let good = Environments::new().env("prod", Env::new().production().no_backups().target(on().memory_mb(128).requests_per_instance(5))).env("test", Env::new().target(on()));
+    assert_eq!(wrong(good), "", "apps and environments may share one, also with production");
+    assert!(wrong(Environments::new().env("test", Env::new().target(k8s::target("k8s")))).contains(".context("));
+    assert!(wrong(Environments::new().env("prod", Env::new().production().target(on()))).contains(".no_backups()"));
+    assert!(wrong(Environments::new().env("test", Env::new().target(on().memory_mb(64)))).contains("memory"));
+    let t = describe(&app(), &Environments::new().env("test", Env::new().target(on().registry("ghcr.io/acme").pull_secret("pull"))));
+    let t = &serde_json::to_value(t).unwrap()["environments"][0]["targets"][0];
+    assert_eq!((&t["provider"], &t["context"], &t["registry"], &t["pull_secret"]), (&"k8s".into(), &"prod".into(), &"ghcr.io/acme".into(), &"pull".into()), "{t}");
 }
