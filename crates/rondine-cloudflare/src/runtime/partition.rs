@@ -51,9 +51,9 @@ use rondine::store::{BatchSize, ReplicatedWrite};
 use rondine::{Error, Result, Timestamp};
 use serde::de::DeserializeOwned;
 use serde::Deserialize;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use wasm_bindgen::{JsCast, JsValue};
-use worker::{Env, Request, Response, SqlStorage, SqlStorageValue, State};
+use worker::{Env, Request, Response, ScheduledTime, SqlStorage, SqlStorageValue, State};
 
 const SCHEMA: &[&str] = &[
     "CREATE TABLE IF NOT EXISTS docs (sk TEXT PRIMARY KEY, body TEXT, etag TEXT NOT NULL, hlc_ms INTEGER NOT NULL, \
@@ -73,6 +73,14 @@ const WAKE_RETRY_MS: i64 = 30_000;
 const WAKE_RETRY_MAX_MS: i64 = 10 * 60 * 1000;
 /// Wait before retrying index updates D1 refused.
 const INDEX_RETRY_MS: i64 = 10_000;
+
+/// No alarm is this far away, except one that Rondine set before 0.0.19, for the year 2080 or so.
+const NEVER_MS: i64 = 30 * 365 * 24 * 60 * 60 * 1000;
+
+/// A point in time for an alarm. `set_alarm` takes a plain number too, but as milliseconds from now.
+fn at(millis: i64) -> ScheduledTime {
+    ScheduledTime::new(js_sys::Date::new(&JsValue::from_f64(millis as f64)))
+}
 
 /// In Cloudflare's error for a moment before the object was made.
 const NOT_YET_THERE: &str = "before this database existed";
@@ -170,11 +178,13 @@ struct Version<'a> {
 pub struct Partition {
     state: State,
     env: Env,
+    /// Whether the alarm was looked at since the object started.
+    alarm_checked: Cell<bool>,
 }
 
 impl Partition {
     pub fn new(state: State, env: Env) -> Self {
-        let p = Partition { state, env };
+        let p = Partition { state, env, alarm_checked: Cell::new(false) };
         for s in SCHEMA {
             if let Err(e) = p.sql().exec(s, None) {
                 worker::console_error!("rondine: partition schema: {e}");
@@ -480,8 +490,25 @@ impl Partition {
         let current = storage.get_alarm().await.map_err(worker_err("get alarm"))?;
         match next {
             None if current.is_some() => storage.delete_alarm().await.map_err(worker_err("delete alarm")),
-            Some(t) if current != Some(t) => storage.set_alarm(t).await.map_err(worker_err("set alarm")),
+            Some(t) if current != Some(t) => storage.set_alarm(at(t)).await.map_err(worker_err("set alarm")),
             _ => Ok(()),
+        }
+    }
+
+    /// Once after each start: puts an alarm right that an earlier version of Rondine set for decades later, so
+    /// what was left undone is done even if nothing is written here any more.
+    async fn check_alarm(&self) {
+        if self.alarm_checked.replace(true) {
+            return;
+        }
+        match self.state.storage().get_alarm().await {
+            Ok(Some(t)) if t > now().as_millis() + NEVER_MS => {
+                if let Err(e) = self.reschedule().await {
+                    worker::console_error!("rondine: cannot set the partition alarm: {e}");
+                }
+            }
+            Ok(_) => {}
+            Err(e) => worker::console_warn!("rondine: cannot read the partition alarm: {e}"),
         }
     }
 
@@ -512,6 +539,7 @@ impl Partition {
     // ---------------------------------------------------------------- requests
 
     async fn handle(&self, req: PartitionRequest) -> Result<PartitionResponse> {
+        self.check_alarm().await;
         let id = req.id().clone();
         let now = now().as_millis();
         if self.kv("id")?.is_none() {
@@ -889,7 +917,7 @@ impl Partition {
     async fn run_alarm(&self) -> Result<()> {
         let now = now().as_millis();
         if super::rollback::key(&self.env).is_some() {
-            return self.state.storage().set_alarm(now + 60_000).await.map_err(worker_err("set alarm"));
+            return self.state.storage().set_alarm(at(now + 60_000)).await.map_err(worker_err("set alarm"));
         }
         let id: Option<PartitionId> = self.kv("id")?.map(|s| serde_json::from_str(&s)).transpose()?;
         let expired: Vec<DocRow> = self.rows(&format!("SELECT {DOC_COLUMNS} FROM docs WHERE exp IS NOT NULL AND exp <= ?"), vec![now.into()])?;

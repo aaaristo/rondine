@@ -16,6 +16,8 @@
 //! - `GET /__test/email?from=..`: sends an email with that setting through the binding, which local workerd only keeps.
 //! - `GET /__test/stats?ns=..`: this isolate's queue delivery counters for `ns`.
 //!
+//! - `GET /__test/expiring`: writes a document with an index entry that expires a second later; with `?left`, says how many
+//!   index rows it still has in D1.
 //! - `GET /__test/sandbox`: the names of the hostile programs of `rondine-sandbox`; with `?name=..`, runs one.
 //!
 //! `drain` waits for real deliveries: it polls the outboxes of the partitions the harness
@@ -260,7 +262,7 @@ async fn test_routes(rt: &Rc<Runtime>, req: Request, env: Env) -> worker::Result
         return Ok(Hooked::Pass(req));
     }
     let origin = url.origin().ascii_serialization();
-    let base = rt.platform(env).map_err(|e| worker::Error::RustError(e.to_string()))?.with_request_origin(&origin);
+    let base = rt.platform(env.clone()).map_err(|e| worker::Error::RustError(e.to_string()))?.with_request_origin(&origin);
     match url.path() {
         "/__test/conformance" => {
             let report = rondine_conformance::run(|app| {
@@ -330,6 +332,20 @@ async fn test_routes(rt: &Rc<Runtime>, req: Request, env: Env) -> worker::Result
             match email.send().await {
                 Ok(sent) => json(&serde_json::json!({ "message": sent.message })),
                 Err(e) => json(&serde_json::json!({ "kind": format!("{:?}", e.kind()), "error": e.message() })),
+            }
+        }
+        "/__test/expiring" => {
+            let index = base.bindings().index.clone().expect("a D1 binding");
+            if url.query_pairs().any(|(k, _)| k == "left") {
+                let rows = env.d1(&index)?.prepare("SELECT count(*) AS n FROM rn_index WHERE pk = 'expiring'").first::<i64>(Some("n")).await?;
+                return json(&serde_json::json!({ "left": rows }));
+            }
+            let ctx = Ctx::new(Arc::new(base));
+            let mut item = rondine_conformance::Item::new("expiring", "one", "red", 1);
+            item.expires_at = Some(Timestamp::from_millis(ctx.now().as_millis() + 1000));
+            match ctx.table::<rondine_conformance::Item>().put(&item).await {
+                Ok(_) => json(&serde_json::json!({ "written": true })),
+                Err(e) => Ok(Hooked::Response(Response::error(e.to_string(), 500)?)),
             }
         }
         "/__test/stats" => {
