@@ -4,7 +4,10 @@ use super::env::{strings, Env, Provider};
 use super::plan::{aws_view, azure_view, cf_view, gcp_view, PlanView, StatusView};
 use super::release::{Built, Manifests};
 use super::s;
+use crate::solution::PROJECT_CALLS;
 use rondine::assets::AssetSet;
+use rondine::calls::Callee;
+use rondine_gcp::provision::Database;
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -67,6 +70,23 @@ fn string_list(v: &Value) -> Vec<String> {
     v.as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_owned).collect()
 }
 
+/// Where the apps are that this one calls: as the code says, or for those of the same project, beside it.
+pub(super) fn callees(env: &Env<'_>, t: &Value) -> BTreeMap<String, Callee> {
+    let mut out: BTreeMap<String, Callee> = serde_json::from_value(env.json["callees"].clone()).unwrap_or_default();
+    for app in string_list(&env.json[PROJECT_CALLS]) {
+        out.entry(app).or_insert_with(|| Callee { suffix: t["suffix"].as_str().map(str::to_owned), ..Default::default() });
+    }
+    out
+}
+
+/// How long AWS and Azure keep the app's logs unless the target says something else with `.keep_logs(..)`.
+/// On Google Cloud the period is one for the whole project, see `rondine_gcp::provision`.
+const LOG_DAYS: u32 = 7;
+
+fn log_days(t: &Value) -> Option<u32> {
+    Some(t["log_days"].as_u64().map_or(LOG_DAYS, |d| d as u32))
+}
+
 pub(super) async fn target_ctx(app: &str, env: &Env<'_>, t: &Value, assets: Option<Arc<AssetSet>>) -> Result<TargetCtx, String> {
     let name = t["name"].as_str().unwrap_or_default().to_owned();
     let leader = env.leader.as_deref() == Some(name.as_str());
@@ -93,10 +113,10 @@ pub(super) async fn target_ctx(app: &str, env: &Env<'_>, t: &Value, assets: Opti
     let suffix = t["suffix"].as_str().map(str::to_owned);
     let lock_data = env.lock_data();
     let backup_days = env.json["backup_days"].as_u64().map(|d| d as u32);
-    let log_days = t["log_days"].as_u64().map(|d| d as u32);
+    let log_days = log_days(t);
     let private = env.json["private"] == true;
     let compute = compute_of(t);
-    let callees: BTreeMap<String, rondine::calls::Callee> = serde_json::from_value(env.json["callees"].clone()).unwrap_or_default();
+    let callees = callees(env, t);
     Ok(match Provider::of(t)? {
         Provider::Aws => {
             let spec = rondine_aws::provision::TargetSpec {
@@ -167,12 +187,18 @@ pub(super) async fn target_ctx(app: &str, env: &Env<'_>, t: &Value, assets: Opti
                 allowed_origins,
                 data: None,
                 lock_data,
+                log_days: t["log_days"].as_u64().map(|d| d as u32),
                 backup_days,
                 assets,
                 private,
                 compute: compute.clone(),
                 cpu_idle: t["cpu_idle"].as_bool().unwrap_or(true),
                 startup_cpu_boost: t["startup_cpu_boost"].as_bool().unwrap_or(true),
+                database: match (env.json[PROJECT_CALLS].is_array(), t["shared_database"] == true) {
+                    (false, _) => Database::Project,
+                    (true, true) => Database::Shared,
+                    (true, false) => Database::Own,
+                },
                 callees,
                 domain: Default::default(),
             };
@@ -215,6 +241,19 @@ impl TargetCtx {
         }
     }
 
+    /// Says where the called apps are. Returns whether that is new.
+    pub(super) fn set_callees(&mut self, now: BTreeMap<String, Callee>) -> bool {
+        let have = match self {
+            TargetCtx::Aws(t, _) => &mut t.callees,
+            TargetCtx::Azure(t, _) => &mut t.callees,
+            TargetCtx::Gcp(t, _) => &mut t.callees,
+            TargetCtx::Cloudflare(t, _) => &mut t.callees,
+        };
+        let new = *have != now;
+        *have = now;
+        new
+    }
+
     /// Azure packages differ per target (timer functions for `once_globally` schedules only on the leader).
     pub(super) fn azure_artifact(&self, m: &Manifests, built: &Built) -> Result<Option<rondine_azure::provision::Artifact>, String> {
         match (self, &built.azure_binary) {
@@ -249,7 +288,10 @@ impl TargetCtx {
                 use_data!(t, c, rondine_azure, &m.azure);
                 t.data_since = rondine_azure::provision::data_since(c, t).await.map_err(s)?;
             }
-            TargetCtx::Gcp(t, c) => use_data!(t, c, rondine_gcp, &m.gcp),
+            TargetCtx::Gcp(t, c) => {
+                rondine_gcp::provision::settle_database(c, t).await.map_err(s)?;
+                use_data!(t, c, rondine_gcp, &m.gcp)
+            }
             TargetCtx::Cloudflare(..) if want.is_some() => return Err(NO_COPIES.to_owned()),
             TargetCtx::Cloudflare(..) => {}
         }
@@ -370,6 +412,28 @@ impl TargetCtx {
         }
     }
 
+    /// Data that the app no longer declares: what `down --delete-data` deletes too, and what only looks like the app's.
+    pub(super) async fn leftovers(&self, m: &Manifests) -> Result<(Vec<String>, Vec<String>), String> {
+        macro_rules! names {
+            ($list:expr) => {
+                $list.iter().map(|l| format!("{} {}", l.kind, l.physical)).collect()
+            };
+        }
+        Ok(match self {
+            TargetCtx::Aws(t, c) => {
+                let l = rondine_aws::provision::leftovers(c, t, &m.aws).await.map_err(s)?;
+                (names!(l.ours), names!(l.unsure))
+            }
+            // the whole resource group goes
+            TargetCtx::Azure(..) => Default::default(),
+            TargetCtx::Gcp(t, c) => {
+                let l = rondine_gcp::provision::leftovers(c, t, &m.gcp).await.map_err(s)?;
+                (names!(l.ours), names!(l.unsure))
+            }
+            TargetCtx::Cloudflare(t, c) => (Vec::new(), names!(rondine_cloudflare::provision::leftovers(c, t, &m.cloudflare).await.map_err(s)?)),
+        })
+    }
+
     pub(super) async fn data_locked(&self, m: &Manifests) -> Result<bool, String> {
         match self {
             TargetCtx::Aws(t, c) => rondine_aws::provision::data_locked(c, t, &m.aws).await.map_err(s),
@@ -418,6 +482,33 @@ impl TargetCtx {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn logs_are_kept_for_7_days_unless_the_target_says_otherwise() {
+        assert_eq!(log_days(&serde_json::json!({ "name": "aws", "log_days": null })), Some(7));
+        assert_eq!(log_days(&serde_json::json!({ "name": "aws", "log_days": 365 })), Some(365));
+    }
+
+    #[tokio::test]
+    async fn apps_of_a_project_are_found_beside_each_other() {
+        let t = serde_json::json!({ "provider": "gcp", "name": "gcp", "project": "p", "region": "us-central1", "suffix": "b" });
+        let spec = |env: Value, t: Value| async move {
+            let env = Env { name: "test".into(), production: false, targets: vec![&t], leader: None, json: &env, local: false, root: Default::default() };
+            match target_ctx("shop", &env, &t, None).await.unwrap() {
+                TargetCtx::Gcp(spec, _) => (spec.callees, spec.database),
+                _ => panic!("not Google Cloud"),
+            }
+        };
+        let elsewhere = Callee { env: Some("prod".into()), ..Default::default() };
+        let (at, database) = spec(serde_json::json!({ "callees": { "mail": { "env": "prod" } }, "project_calls": ["billing"] }), t.clone()).await;
+        assert_eq!(at, BTreeMap::from([("billing".into(), Callee { suffix: Some("b".into()), ..Default::default() }), ("mail".into(), elsewhere)]));
+        assert_eq!(database, Database::Own);
+        let mut shared = t.clone();
+        shared["shared_database"] = true.into();
+        assert_eq!(spec(serde_json::json!({ "project_calls": [] }), shared).await.1, Database::Shared);
+        // an app alone
+        assert_eq!(spec(serde_json::json!({}), t).await, (BTreeMap::new(), Database::Project));
+    }
 
     #[tokio::test]
     async fn cpu_settings_of_google_cloud() {

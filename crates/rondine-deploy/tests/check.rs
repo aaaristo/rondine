@@ -239,6 +239,8 @@ fn logs_are_kept_as_long_as_the_cloud_can() {
     assert_eq!(errs(30, |t| t), "");
     let bad = errs(31, |t| t);
     assert!(bad.contains("keeps logs for 31 days, but target `aws-eu` (aws) offers [1, 3,") && !bad.contains("azure-eu"), "{bad}");
+    let gcp = Env::new().target(gcp::target("gcp-us").project("p").region("us-central1").keep_logs(std::time::Duration::from_secs(0)));
+    assert!(check(&app.manifest(), &Environments::new().env("prod", gcp)).join("\n").contains("offers 1 to 3650 days"));
     assert!(errs(3, |t| t).contains("target `azure-eu` (azure) offers 4 to 730 days"));
     assert!(errs(30, |t| t.no_logs()).contains("`keep_logs` only works with"));
 }
@@ -321,7 +323,7 @@ fn memory_and_scaling() {
 #[test]
 fn models_of_a_cloud_only_work_there() {
     use rondine::hosted::ModelInfo;
-    let app = App::new("shop").var_or("MODEL_ASSISTANT", "bedrock:some.model").secret("KEY").model_info(ModelInfo { var: "MODEL_ASSISTANT", key: Some("KEY") });
+    let app = App::new("shop").var_or("MODEL_ASSISTANT", "bedrock:some.model").secret("KEY").model_info(ModelInfo { var: "MODEL_ASSISTANT", key: Some("KEY"), list: false });
     let aws = aws::target("aws-eu").account("1").region("eu-west-1");
     let gcp = gcp::target("gcp-eu").project("acme").region("europe-west1");
     let errs = |env: Env| check(&app.manifest(), &Environments::new().env("test", env));
@@ -486,4 +488,54 @@ fn endpoints_as_tools() {
         let errs = errors(wrong, false);
         assert!(errs.len() == 1 && errs[0].contains(why), "{errs:?}");
     }
+}
+
+#[test]
+fn defaults_per_cloud() {
+    use rondine::app::Cloud;
+    let errors = |app: App, targets: Vec<Target>| check(&app.manifest(), &Environments::new().env("prod", Env::new().targets(targets)));
+    let on_aws = || aws::target("aws").account("1").region("eu-north-1");
+    let on_cf = || cloudflare::target("edge").account("1");
+    // no default for all: each target needs one for its cloud, or a value
+    let app = || App::new("search").var("MB").var_on(Cloud::Cloudflare, "MB", "32");
+    assert_eq!(errors(app(), targets![on_cf()]), Vec::<String>::new());
+    assert!(errors(app(), targets![on_cf(), on_aws()])[0].contains("required variable `MB`"));
+    assert_eq!(errors(app(), targets![on_cf(), on_aws().var("MB", "300")]), Vec::<String>::new());
+    assert!(errors(app(), targets![local::target()])[0].contains("required variable `MB`"));
+    // the manifest says it, and only for apps that have it
+    let json = |app: App| serde_json::to_value(app.manifest()).unwrap()["vars"].clone();
+    assert_eq!(json(app()), serde_json::json!([{ "name": "MB", "default": null, "on": { "cloudflare": "32" } }]));
+    assert_eq!(json(App::new("x").var_or("A", "1")), serde_json::json!([{ "name": "A", "default": "1" }]));
+    // mistakes
+    let wrong = |app: App| app.validate().unwrap_err().join("\n");
+    assert!(wrong(App::new("x").var_on(Cloud::Aws, "MB", "1")).contains("isn't declared before it"));
+    assert!(wrong(app().var_on(Cloud::Cloudflare, "MB", "64")).contains("two defaults on cloudflare"));
+}
+
+#[test]
+fn an_environment_lists_models() {
+    use rondine::hosted::ModelInfo;
+    let app = App::new("team").var_or("MODELS_TEAM", "").secret("KEY").model_info(ModelInfo { var: "MODELS_TEAM", key: Some("KEY"), list: true });
+    let aws = aws::target("aws-eu").account("1").region("eu-west-1");
+    let gcp = gcp::target("gcp-eu").project("acme").region("europe-west1");
+    let errs = |env: Env| check(&app.manifest(), &Environments::new().env("test", env));
+    let none = Vec::<String>::new();
+
+    // no model needs a key
+    assert_eq!(errs(Env::new().target(&aws)), none);
+    assert_eq!(errs(Env::new().target(&aws).var("MODELS_TEAM", "a = bedrock:x.y, bedrock:x.z")), none);
+    // one needs the app's key, another one its own, which the app doesn't know
+    let mixed = Env::new().target(&aws).var("MODELS_TEAM", "a = bedrock:x.y, b = anthropic:c, d = openai:e@https://r.example/v1 (ROUTER_KEY)");
+    let missing = errs(mixed.clone()).join("\n");
+    assert!(missing.contains("does not provide the secret `KEY`") && missing.contains("with the secret `ROUTER_KEY`"), "{missing}");
+    assert_eq!(errs(mixed.clone().secret("KEY").secret("ROUTER_KEY")), none);
+    assert!(errs(mixed.secret("KEY").secret("ROUTER_KEY").secret("MORE")).join("\n").contains("provides secret `MORE`"));
+    assert_eq!(errs(Env::new().target(&aws).var("MODELS_TEAM", "openai:e (ROUTER_KEY)").secret("ROUTER_KEY")), none);
+
+    // each target can have a list of its own
+    let two = Env::new().targets(targets![&aws, &gcp]).var("MODELS_TEAM", "a = bedrock:x.y");
+    let wrong = errs(two).join("\n");
+    assert!(wrong.contains("lists `a`, but target `gcp-eu` has no `bedrock`"), "{wrong}");
+    assert_eq!(errs(Env::new().targets(targets![aws.clone().var("MODELS_TEAM", "a = bedrock:x.y"), gcp.clone().var("MODELS_TEAM", "a = vertex:z")])), none);
+    assert!(errs(Env::new().target(&aws).var("MODELS_TEAM", "a = bedrock:x.*")).join("\n").contains("patterns aren't supported yet"));
 }

@@ -26,6 +26,9 @@ struct Aws {
 
 #[async_trait]
 impl Harness for Aws {
+    fn cloud(&self) -> Option<rondine::app::Cloud> {
+        Some(rondine::app::Cloud::Aws)
+    }
     fn ctx(&self) -> Ctx {
         self.ctx.clone()
     }

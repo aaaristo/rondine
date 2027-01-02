@@ -3,10 +3,10 @@
 mod anthropic;
 mod openai;
 
-use crate::ask::{setting, Answer, Answers, Ask, Piece, Stop, Usage};
+use crate::ask::{Answer, Answers, Ask, Piece, Stop, Usage};
 use crate::sse::Reader;
 use crate::turn::{Part, Role, Turn};
-use crate::Model;
+use crate::AnyModel;
 use futures::StreamExt;
 use rondine::fetch::FetchStream;
 use rondine::http::{Method, StatusCode};
@@ -25,6 +25,8 @@ const MAX_WAIT: Duration = Duration::from_secs(20);
 enum Kind {
     Anthropic,
     OpenAi,
+    /// Answers without a model: see [`crate::fake`].
+    Fake,
 }
 
 /// `provider:model@address`, or `service:model` for a model of the target's own cloud.
@@ -55,6 +57,7 @@ impl Setting {
                     }
                     _ => return Err(wrong("it has to be `foundry:<resource>/<deployment>`".into())),
                 },
+                rondine::hosted::FAKE => (Kind::Fake, h.model.to_owned(), String::new()),
                 "workers-ai" => (Kind::OpenAi, h.model.to_owned(), format!("/{}", h.model)),
                 _ if h.model.contains("anthropic.") => (Kind::Anthropic, h.model.to_owned(), "/anthropic/v1".to_owned()),
                 _ => (Kind::OpenAi, h.model.to_owned(), "/openai/v1".to_owned()),
@@ -81,6 +84,7 @@ impl Setting {
         match self.kind {
             Kind::Anthropic => "anthropic",
             Kind::OpenAi => "openai",
+            Kind::Fake => "fake",
         }
     }
 
@@ -94,7 +98,7 @@ impl Setting {
         rest.split(['/', ':']).next().unwrap_or_default()
     }
 
-    fn name(&self) -> String {
+    pub(crate) fn name(&self) -> String {
         format!("{}:{}", self.service.unwrap_or(self.provider()), self.model)
     }
 }
@@ -135,25 +139,28 @@ struct Progress {
 }
 
 pub(crate) async fn stream(ask: Ask) -> Result<Answers> {
-    let setting = setting(&ask.ctx, ask.model)?;
+    let setting = ask.model.setting(&ask.ctx)?;
     if !ask.turns.last().is_some_and(|t| t.role == Role::User) {
         return Err(Error::invalid("a question to a model has to end with something the user says"));
     }
     if ask.turns.iter().any(|t| t.role == Role::Assistant && t.parts.iter().any(|p| matches!(p, Part::File(_)))) {
         return Err(Error::invalid("only the user's turns can have files"));
     }
+    if setting.kind == Kind::Fake {
+        return crate::fake::stream(ask, setting.name()).await;
+    }
     let (path, mut body, assemble): (_, _, Box<dyn Assemble>) = match setting.kind {
         // the model's whole address
         Kind::Anthropic if setting.service == Some("vertex") => ("", anthropic::on_vertex(&ask, &setting)?, Box::<anthropic::Reply>::default()),
         Kind::Anthropic => ("/messages", anthropic::request(&ask, &setting)?, Box::<anthropic::Reply>::default()),
         Kind::OpenAi if setting.service == Some("workers-ai") => ("", openai::request(&ask, &setting)?, Box::new(openai::Reply::new(&setting))),
-        Kind::OpenAi => ("/chat/completions", openai::request(&ask, &setting)?, Box::new(openai::Reply::new(&setting))),
+        Kind::OpenAi | Kind::Fake => ("/chat/completions", openai::request(&ask, &setting)?, Box::new(openai::Reply::new(&setting))),
     };
     for (_, name, value) in ask.options.iter().filter(|(p, ..)| p == setting.provider()) {
         body[name] = value.clone();
     }
     let started = ask.ctx.now();
-    let res = send(&ask.ctx, ask.model, &setting, path, &body, ask.pause).await?;
+    let res = send(&ask.ctx, &ask.model, &setting, path, &body, ask.pause).await?;
     let state = State { ctx: ask.ctx, model: setting.name(), res, reader: Reader::default(), assemble, progress: Progress::default(), ready: VecDeque::new(), over: false, started };
     Ok(futures::stream::unfold(state, |mut s| async move { s.next().await.map(|p| (p, s)) }).boxed())
 }
@@ -249,8 +256,8 @@ fn reason(e: &Value) -> String {
 }
 
 /// Sends the request until its answer starts, and turns an error status into an error.
-async fn send(ctx: &Ctx, model: Model, setting: &Setting, path: &str, body: &Value, pause: Duration) -> Result<FetchStream> {
-    let key = match model.key.filter(|_| setting.service.is_none()) {
+async fn send(ctx: &Ctx, model: &AnyModel, setting: &Setting, path: &str, body: &Value, pause: Duration) -> Result<FetchStream> {
+    let key = match model.key().filter(|_| setting.service.is_none()) {
         Some(name) => Some(ctx.secret(name).await?),
         None => None,
     };
@@ -285,7 +292,7 @@ async fn send(ctx: &Ctx, model: Model, setting: &Setting, path: &str, body: &Val
         let after = ctx.now().as_millis() - sent.as_millis();
         rondine::warn!(ctx, "asking the model again", attempt = attempt, after_ms = after, wait_ms = wait.as_millis() as u64, error = e.to_string());
         attempt += 1;
-        ctx.platform().sleep(wait).await;
+        ctx.platform().pause(wait).await;
     }
 }
 
@@ -318,10 +325,13 @@ fn one_by_one(setting: &Setting) -> Option<(String, &'static str)> {
     }
 }
 
-pub(crate) async fn embed(ctx: &Ctx, model: Model, texts: Vec<String>) -> Result<Vec<Vec<f32>>> {
-    let setting = setting(ctx, model)?;
+pub(crate) async fn embed(ctx: &Ctx, model: AnyModel, texts: Vec<String>) -> Result<Vec<Vec<f32>>> {
+    let setting = model.setting(ctx)?;
     if texts.is_empty() {
         return Ok(Vec::new());
+    }
+    if setting.kind == Kind::Fake {
+        return Err(Error::internal(format!("{}: `fake` has no vectors; in tests, answer with a fetch handler", model.var())));
     }
     if setting.kind == Kind::Anthropic {
         return Err(Error::internal(format!("{}: Anthropic has no embedding models", model.var())));
@@ -331,7 +341,7 @@ pub(crate) async fn embed(ctx: &Ctx, model: Model, texts: Vec<String>) -> Result
         if !known {
             return Err(Error::internal(format!("{}: on Bedrock, Rondine can only use Amazon's Titan text embedding models, not `{}`", model.var(), setting.model)));
         }
-        let setting = &Setting { base: url, ..setting };
+        let (setting, model) = (&Setting { base: url, ..setting }, &model);
         let each = texts.into_iter().map(|text| async move {
             let body = if field == "content" { serde_json::json!({ "instances": [{ "content": text }] }) } else { serde_json::json!({ "inputText": text }) };
             let res = send(ctx, model, setting, "", &body, Duration::from_secs(60)).await?.collect().await?;
@@ -342,11 +352,11 @@ pub(crate) async fn embed(ctx: &Ctx, model: Model, texts: Vec<String>) -> Result
     }
     if setting.service == Some("workers-ai") {
         let body = serde_json::json!({ "text": texts });
-        let res = send(ctx, model, &setting, "", &body, Duration::from_secs(60)).await?.collect().await?;
+        let res = send(ctx, &model, &setting, "", &body, Duration::from_secs(60)).await?.collect().await?;
         return openai::plain_vectors(&res.body, texts.len()).map_err(|why| Error::unavailable(format!("{}: {why}", setting.name())));
     }
     let body = serde_json::json!({ "model": setting.model, "input": texts, "encoding_format": "float" });
-    let res = send(ctx, model, &setting, "/embeddings", &body, Duration::from_secs(60)).await?.collect().await?;
+    let res = send(ctx, &model, &setting, "/embeddings", &body, Duration::from_secs(60)).await?.collect().await?;
     openai::vectors(&res.body, texts.len()).map_err(|why| Error::unavailable(format!("{}: {why}", setting.name())))
 }
 

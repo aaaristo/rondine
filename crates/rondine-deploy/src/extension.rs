@@ -1,7 +1,7 @@
 //! Extensions: set up something Rondine doesn't know about, as part of `rondine preview`, `up`
 //! and `down`.
 //!
-//! An extension is attached to a target: `aws::target("aws").extension(LogRetention::days(30))`.
+//! An extension is attached to a target: `aws::target("aws").extension(ErrorAlarm::over(5))`.
 //! `up` deploys the app first and then applies the target's extensions in order, so tables,
 //! buckets and the function exist by then. `down` removes extensions first, in reverse order.
 //! Extensions run on the machine that runs `rondine`, inside the deploy crate, never in the app.
@@ -92,13 +92,19 @@ pub struct Place {
     base: String,
 }
 
+/// What the names of an app's resources on a target start with.
+pub(crate) fn base_name(app: &str, env_name: &str, t: &Target) -> String {
+    let base = format!("{app}-{env_name}-{}", t.name());
+    match serde_json::to_value(t).unwrap_or_default()["suffix"].as_str() {
+        Some(s) => format!("{base}-{s}"),
+        None => base,
+    }
+}
+
 impl Place {
     fn new(app: &str, env_name: &str, env: &Env, t: &Target) -> Self {
         let json = serde_json::to_value(t).unwrap_or_default();
-        let mut base = format!("{app}-{env_name}-{}", t.name());
-        if let Some(s) = json["suffix"].as_str() {
-            base = format!("{base}-{s}");
-        }
+        let base = base_name(app, env_name, t);
         Place {
             app: app.to_owned(),
             env: env_name.to_owned(),
@@ -130,6 +136,8 @@ pub struct ExtensionCtx {
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default)]
 pub(crate) struct Request {
+    /// The app of a project with several.
+    app: Option<String>,
     env: String,
     target: String,
     delete_data: bool,
@@ -297,9 +305,16 @@ pub(crate) fn vars_of(app: &str, env_name: &str, env: &Env, t: &Target) -> Vec<(
 
 /// Answers `__rondine extension <phase> <request file> <response file>`. The answer goes to a
 /// file because extensions may print.
-pub(crate) fn run(app: &str, envs: &Environments, phase: &str, request: &Path, response: &Path) -> Result<(), String> {
+///
+/// `apps`: every app with its environments.
+pub(crate) fn run(apps: &[(&str, Environments)], phase: &str, request: &Path, response: &Path) -> Result<(), String> {
     let text = std::fs::read(request).map_err(|e| format!("cannot read {}: {e}", request.display()))?;
     let request: Request = serde_json::from_slice(&text).map_err(|e| format!("unexpected extension request: {e}"))?;
+    let (app, envs) = match (&request.app, apps) {
+        (Some(name), _) => apps.iter().find(|(a, _)| a == name).ok_or_else(|| format!("no app named `{name}`"))?,
+        (None, [one]) => one,
+        (None, _) => return Err("the extension request doesn't say for which app; align the rondine-deploy and CLI versions".to_owned()),
+    };
     let steps = run_phase(app, envs, phase, request)?;
     let text = serde_json::json!({ "steps": steps }).to_string();
     std::fs::write(response, text).map_err(|e| format!("cannot write {}: {e}", response.display()))

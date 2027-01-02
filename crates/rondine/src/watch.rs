@@ -504,6 +504,12 @@ impl Platform for Watch {
     fn sleep(&self, d: Duration) -> BoxFuture<'static, ()> {
         self.platform.sleep(d)
     }
+    fn pause(&self, d: Duration) -> BoxFuture<'static, ()> {
+        self.platform.pause(d)
+    }
+    fn allows_localhost(&self) -> bool {
+        self.platform.allows_localhost()
+    }
     fn log(&self, line: &Line) {
         self.platform.log(line)
     }

@@ -4,9 +4,8 @@
 use super::env::{select, Env};
 use super::plan::confirm;
 use super::target::{target_ctx, TargetCtx};
-use super::secrets::with_telemetry;
 use super::{now, runtime, s, Selection};
-use crate::describe::describe;
+use crate::solution::{self, Member};
 use crate::project::Project;
 use rondine::transfer::{self, Ask, ExportOptions, ImportOptions, Keeps, Progress, Step};
 use rondine::{Error, ErrorKind};
@@ -118,7 +117,7 @@ async fn ask_local(dir: &Path, op: &rondine::operate::Operation) -> rondine::Res
 async fn app_of(p: &Project, app: &str, env: &Env<'_>, sel: &Selection) -> Result<App, String> {
     if env.local {
         // a local environment is one target with regions that replicate to each other: any of them has the data
-        let local = p.root.join(".rondine").join("local");
+        let local = p.folder("local");
         let region = match &sel.target {
             Some(region) => region.clone(),
             None => ["local", "local-a"].into_iter().find(|r| local.join(r).is_dir()).unwrap_or("local").to_owned(),
@@ -146,10 +145,18 @@ async fn app_of(p: &Project, app: &str, env: &Env<'_>, sel: &Selection) -> Resul
 fn env_of<'a>(root: &Path, d: &'a Value, sel: &Selection) -> Result<Env<'a>, String> {
     match select(root, d, sel) {
         Ok(env) => Ok(env),
-        Err(e) => match select(root, d, &Selection { env: sel.env.clone(), target: None }) {
+        Err(e) => match select(root, d, &Selection { app: sel.app.clone(), env: sel.env.clone(), target: None }) {
             Ok(env) if env.local => Ok(env),
             _ => Err(e),
         },
+    }
+}
+
+/// The one app that is copied.
+fn one_app(sol: &solution::Solution) -> Result<&Member, String> {
+    match &sol.chosen[..] {
+        [one] => Ok(&sol.members[*one]),
+        _ => Err("this project has several apps, and an export or import is of one; choose it with `--app`".to_owned()),
     }
 }
 
@@ -172,9 +179,10 @@ fn default_name() -> String {
 }
 
 pub fn export(p: &Project, sel: Selection, o: Export) -> Result<(), String> {
-    let d = describe(p)?;
-    let env = env_of(&p.root, &d, &sel)?;
-    let app = with_telemetry(d["manifest"].clone(), &env)["app"].as_str().unwrap_or_default().to_owned();
+    let sol = solution::read(p, sel.app.as_deref())?;
+    let m = one_app(&sol)?;
+    let (p, app, d) = (&m.p, m.name.clone(), &m.d);
+    let env = env_of(&p.root, d, &sel)?;
     let since = parse_since(o.since.as_deref())?;
     let name = o.name.unwrap_or_else(default_name);
     runtime()?.block_on(async {
@@ -225,11 +233,12 @@ impl Keeps for InFile {
 }
 
 pub fn import(p: &Project, sel: Selection, o: Import) -> Result<(), String> {
-    let d = describe(p)?;
-    let env = env_of(&p.root, &d, &sel)?;
-    let app = with_telemetry(d["manifest"].clone(), &env)["app"].as_str().unwrap_or_default().to_owned();
+    let sol = solution::read(p, sel.app.as_deref())?;
+    let m = one_app(&sol)?;
+    let (p, app, d) = (&m.p, m.name.clone(), &m.d);
+    let env = env_of(&p.root, d, &sel)?;
     let from_env = match &o.from {
-        Some(from) => Some(env_of(&p.root, &d, from)?),
+        Some(from) => Some(env_of(&p.root, d, from)?),
         None => None,
     };
     runtime()?.block_on(async {
@@ -259,7 +268,7 @@ pub fn import(p: &Project, sel: Selection, o: Import) -> Result<(), String> {
                 _ => return Err("`--copy-keys` needs `--from`: the keys are read from the source".to_owned()),
             }
         }
-        let keeps = InFile(p.root.join(".rondine").join("transfers").join(format!("{}-{}.json", dest.label.replace('/', "-"), o.name)));
+        let keeps = InFile(p.folder("transfers").join(format!("{}-{}.json", dest.label.replace('/', "-"), o.name)));
         let (bucket, name) = (o.bucket.clone(), o.name.clone());
         let options = ImportOptions { bucket: o.bucket, name: o.name, tables: o.tables, buckets: o.buckets, no_files: o.no_files, all_files: o.all_files, parallel: o.parallel, step: Step::default() };
         let source = source.as_ref().map(|s| s as &dyn transfer::Target);
@@ -293,7 +302,7 @@ async fn copy_keys(p: &Project, source: &App, from_env: &Env<'_>, dest: &App, en
     if !env.local && numbers.iter().any(|n| u64::from(*n) > declared) {
         return Err(format!("the export uses {} encryption keys and `{}` declares {declared}; declare as many as `{}` has, and deploy", numbers.len(), env.name, from_env.name));
     }
-    let local_path = p.root.join(".rondine").join("secrets.local.json");
+    let local_path = p.local_secrets();
     let local_secrets = || -> std::collections::BTreeMap<String, String> { std::fs::read_to_string(&local_path).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default() };
     for name in &names {
         let value = match &source.endpoint {

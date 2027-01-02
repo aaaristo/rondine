@@ -68,11 +68,16 @@ doesn't offer that for Rust, so Rondine deploys the finished program to Cloud Ru
 
 ## Get started
 
-You need Rust 1.94.1 or newer.
+You need [Rust](https://rustup.rs) 1.94.1 or newer. Install the `rondine` command on macOS or Linux:
 
 ```sh
-cargo install rondine-cli --locked
+curl -fsSL https://github.com/aaaristo/rondine/releases/latest/download/install.sh | sh
+```
 
+It goes to `~/.local/bin`. On Windows, download it from the [newest release](https://github.com/aaaristo/rondine/releases/latest), or use
+`cargo binstall rondine-cli`. `cargo install rondine-cli --locked` compiles it instead, on every system, which takes some minutes.
+
+```sh
 rondine init my-app
 cd my-app
 rondine start          # http://127.0.0.1:8700, rebuilds when files change
@@ -129,6 +134,8 @@ enforced locally, and tests need no cloud account.
 | `rondine rollback <env> --to "2026-12-28 14:00"` | Cloudflare: takes the live tables back in place; `--undo` reverses it |
 | `rondine down <env> [--delete-data]` | Removes the deployment; data is kept unless you ask |
 
+In a project with [several apps](#several-apps-in-one-project), each command is for all of them, or for one with `--app <name>`.
+
 ## Deploying
 
 Add an environment to `deploy/src/main.rs`:
@@ -150,9 +157,10 @@ Then run `rondine login test`, `rondine preview test` and `rondine up test`.
 
 Deploying reads the target account and applies only the differences. There is no state
 file: deterministic names and `rondine:*` tags on every resource are the state. The
-binaries are compiled for Linux in a container (arm64 for Lambda, amd64 for Azure
-Functions and Cloud Run), so Docker is needed for `preview` and `up`; Cloudflare Workers
-are built natively to WASM with tools installed under `.rondine/tools`, and need Docker only for long jobs. Sign-in uses
+binaries are compiled for Linux (arm64 for Lambda, amd64 for Azure Functions and Cloud Run) on your computer, without
+Docker. For this, `rondine` installs a Rust version of its own choice with `rustup`, and downloads Zig, which compiles
+and links C and C++, into your cache folder. Cloudflare Workers are built to WASM with tools installed under
+`.rondine/tools`. Sign-in uses
 each provider's own tool (`aws login` or `aws sso login`, `az login`, `gcloud auth login`, `cf auth login`).
 
 For Cloudflare, `rondine login` installs its CLI `cf` under `.rondine/tools`. Each command then has `cf` create an
@@ -160,6 +168,10 @@ API token for the target's account, with only the permissions Rondine needs, and
 after an hour in any case. When you sign in to `cf`, turn on the permission to create account API tokens; your role
 must be Super Administrator or have the API Token Provisioning capability. Without that, or with Node.js older than 22.19, Rondine uses a Wrangler login, which can't read stored
 logs for `rondine logs`. In CI, set `CLOUDFLARE_API_TOKEN`, which always comes first.
+
+Some variables for special cases: `RONDINE_BUILD_RUST=1.101.0` takes another Rust version, `RONDINE_CACHE_DIR` another
+folder for Zig. `RONDINE_BUILD=docker` builds in a container, for dependencies that need tools or libraries your computer
+doesn't have; `RONDINE_BUILD_IMAGE` names your own image for it. Docker is also used where Rust isn't from `rustup`.
 
 ### Build once, deploy the same release everywhere
 
@@ -207,6 +219,16 @@ aws::target("aws").memory_mb(1024).max_instances(20).always_on(1)
 
 `rondine preview` shows what changes. A setting you remove goes back to the default.
 
+Without `always_on`, the first request after a pause waits for a cold start. The extra time we measured with Rondine
+0.0.17, as the median of 19 to 28 cold starts:
+
+| | AWS | Azure | Google Cloud | Cloudflare |
+|---|---|---|---|---|
+| App with one endpoint | 0.33 s | 1.25 s | 0.33 s | 0.01 s |
+| With sign-in and a document read and written | 0.64 s | 1.67 s | 0.48 s | 0.20 s |
+
+[How we measured, and a script to repeat it](https://aaaristo.github.io/rondine/look-up/cold-starts/).
+
 ### Your own domain
 
 ```rust
@@ -238,6 +260,12 @@ and the prices.
 - **AWS login:** ACM refuses a certificate to credentials from `aws login`, even for an administrator. To set up a domain, use
   a profile with a role that you assume.
 - **Cloudflare login:** Rondine finds the account by the zone. If you use `cf`, add `.cloudflare_account("…")`.
+
+### Deleting the data
+
+`rondine down <env> --delete-data` also deletes tables, buckets, queues and secrets that an earlier version of the app
+declared, and names them before it asks. On Cloudflare, and for collections in a Firestore database that apps share, a
+name alone doesn't prove whose data it is: there it only lists them, and you delete them yourself.
 
 ### Production data
 
@@ -524,8 +552,11 @@ Env::new().sign_in(oidc("https://issuer").audience("shop-api"))
 Without `.sign_in(..)`, a local environment has test users, and `rondine start` hands out their tokens:
 
 ```sh
-curl -X POST localhost:8700/_rondine/test-token -d '{"sub":"ada","email":"ada@example.com"}'
+TOKEN=$(curl -X POST localhost:8700/_rondine/test-token -d '{"sub":"ada","email":"ada@example.com"}')
+curl localhost:8700/my/notes -H "Authorization: Bearer $TOKEN"
 ```
+
+The answer is the token and nothing else, as plain text.
 
 In tests, use `RawRequest::get("/my/notes").bearer(&rt.test_token("ada"))`. Test users don't exist in the cloud. The
 details are in [`sign-in.md`](https://github.com/aaaristo/rondine/blob/main/docs/design/sign-in.md).
@@ -557,7 +588,8 @@ Env::new().callee("billing", callee_url("http://localhost:8701"))   // for `rond
   After 5 failed attempts it goes to the dead-letter queue. It can have up to 64 KB.
 - An answer to a waiting call can have up to 6 MB, or about 4.5 MB on AWS if it isn't text. Put
   larger files in a bucket and return a presigned link.
-- Deploy the called app first. On Azure, Google Cloud and Cloudflare `rondine up` insists on it.
+- Deploy the called app first. On Azure, Google Cloud and Cloudflare `rondine up` insists on it. In
+  [one project](#several-apps-in-one-project) this happens by itself.
 
 **On Azure** a private app asks for a function key. Every caller gets its own, which `rondine up`
 creates and keeps in the caller's Key Vault. To replace one, delete it on the called function app
@@ -607,6 +639,68 @@ oidc("https://login.microsoftonline.com/<tenant>/v2.0").audience("<client ID of 
 - `PreconditionFailed` means that the user has to sign in again.
 - It doesn't work with `.send_later()` yet, because the token could expire in the queue.
 - Test users work too, in tests and between apps with `rondine start`.
+
+## Several apps in one project
+
+Apps that belong together can be one project. Each is a crate of its own; the deploy crate depends on all of them and lists them:
+
+```rust
+use rondine_deploy::{aws, local, prelude::*};
+
+fn main() {
+    rondine_deploy::run(
+        Project::new()
+            .app(shop::app())                 // App::new("shop").calls("billing")
+            .app(billing::app().private()),   // only shop can call it
+        environments(),                       // accounts and regions once, for all apps
+    )
+}
+```
+
+`rondine start` runs all of them on ports in a row, connected to each other, and `rondine up test` deploys all of them. Called
+apps go first, so there is no `.callee(..)` to write and no order to remember. Apps may call each other.
+
+- Each app keeps its own function, tables, secrets and rights. It can't read the tables of another one, and can call only
+  what it declares.
+- `up` stops at the first error and says how far each app got. The next `up` goes on from there. `down` removes callers first.
+- An app that is deployed already keeps all its resources when it becomes part of a project.
+
+An app can differ from the environments. The narrowest setting wins:
+
+```rust
+.app(billing::app()
+    .private()
+    .set_var("CURRENCY", "EUR")
+    .in_env("prod", |b| b.memory_mb(2048).on_target("aws-eu", |b| b.domain("billing.acme.com"))))
+```
+
+Variables and secrets of an environment go to the apps that declare them. Domains and `.assets(..)` belong to one app, so they are set on
+the app. `.always_on(1)` on a target counts for each app. If the crate isn't named like the app, add `.package("acme-billing")`.
+
+An app can also come from crates.io or git, as a normal dependency of the deploy crate: `cargo add gheppio` and
+`.app(gheppio::app().private())`. It has to use the same version of Rondine as your project. Read whether it checks who calls it:
+with `.private()` only your other apps can.
+
+An app that you publish for other projects can bring defaults for single clouds, so that nobody else has to know their limits:
+
+```rust
+use rondine::app::Cloud;
+
+App::new("search").var_or("GROUP_MB", "300").var_on(Cloud::Cloudflare, "GROUP_MB", "32")
+```
+
+What an environment, a target or `.set_var(..)` says wins. Local targets and tests use `var_or`. `rondine describe` shows the value on each
+target and where it comes from. In your own project, set such differences in the deploy crate: `cloudflare::target(..).var("GROUP_MB", "32")`.
+
+If shop calls billing [on behalf of a user](#on-behalf-of-a-user), each app needs its own audience: `shop::app().sign_in(oidc(..).audience("shop-api").exchange(..))`
+and `billing::app().private().sign_in(oidc(..).audience("billing-api"))`. Use `.in_env(..)` to leave out `dev`, which has test users.
+
+**On Google Cloud** each new app of a project with several gets a Firestore database of its own. Only the database `(default)` has a
+free quota; an app with `.shared_database()` stays there. Apps that share it can read each other's tables.
+
+[`examples/shop-deploy`](https://github.com/aaaristo/rondine/blob/main/examples/shop-deploy/src/main.rs) has two apps and a test that
+goes through both. The details are in
+[`several-apps.md`](https://github.com/aaaristo/rondine/blob/main/docs/design/several-apps.md).
 
 ## Many pieces at the same time
 
@@ -695,10 +789,14 @@ sends them to one you already have, and `.no_logs()` keeps none.
 
 | | Logs are kept | Change it with |
 |---|---|---|
-| AWS | forever | `aws::target("aws").keep_logs(30.days())` |
-| Azure | 90 days | `azure::target("azure-eu").keep_logs(30.days())` |
-| Google Cloud | 30 days | the `_Default` log bucket, for the whole project |
+| AWS | 7 days | `aws::target("aws").keep_logs(30.days())` |
+| Azure | 7 days | `azure::target("azure-eu").keep_logs(30.days())` |
+| Google Cloud | 7 days, all logs of the project | `gcp::target("gcp").keep_logs(30.days())` |
 | Cloudflare | up to 7 days | |
+
+Until 0.0.17, AWS kept logs forever, Azure for 90 days and Google Cloud for 30. The next `rondine up` shortens that, which deletes older
+logs; set `.keep_logs(..)` first if you need them. Google Cloud has one period for the whole project, so this also
+applies to the logs of other programs there. Without `.keep_logs(..)`, Rondine changes it only if it is Google's own 30 days.
 
 `rondine down` leaves the logs on AWS and Azure; `--delete-data` deletes them too.
 
@@ -1034,6 +1132,31 @@ Cloudflare's documentation, and with embedding models.
 These models only work on their own cloud, so give your local environment another one. In an environment with
 several clouds, a target can have its own: `aws::target("aws-eu").var("MODEL_ASSISTANT", "bedrock:<model>")`.
 
+If whoever deploys the app should decide how many models there are, declare a list instead. The environment fills it:
+
+```rust
+const TEAM: ModelList = ModelList::new("team", "strong = anthropic:claude-opus-5-6").key("MODEL_KEY");
+
+App::new("helper").model_list(TEAM)
+
+// the environment
+Env::new()
+    .var("MODELS_TEAM", "strong = bedrock:eu.anthropic.claude-opus-5-5, open = openai:<model>@https://openrouter.ai/api/v1 (OPENROUTER_KEY)")
+    .secret("OPENROUTER_KEY")
+
+// in a handler
+let all = ctx.models(TEAM).list().await?;                 // to choose from: `name()`, and `is()` for what it is now
+let chosen = ctx.models(TEAM).get(&role.model).await?;    // by a name that you stored
+let answer = ctx.model(chosen).user(&text).await?;
+```
+
+- There are commas or line breaks between the models. Each has the settings from above, with a name in front. Without a name, it is called like its
+  setting. A target can have a list of its own.
+- In parentheses is the secret with its key, if it isn't the one that the app declared. Only the environment provides it: the app's code doesn't change.
+- `rondine up` allows the app to use each listed model of the cloud, and no other.
+- If a later deployment takes a model out of the list, `get` is a `NotFound` for its name. Only you know what is right then: take another one,
+  or ask somebody to choose again. The same name can stand for another model after a deployment.
+
 - `.stream()` gives the answer while the model writes it; `examples/chat` sends it on to the browser. When the
   reader goes away, the request to the model ends too.
 - `.schema(json_schema)` and `answer.json::<T>()` for answers with a fixed structure.
@@ -1044,7 +1167,24 @@ several clouds, a target can have its own: `aws::target("aws-eu").var("MODEL_ASS
   neither. On Bedrock only Claude gets PDFs.
 - `ctx.embed(MODEL, &texts)` gives one vector for each text. Vectors of different models can't be compared,
   so a cloud's own embedding model isn't portable: on another cloud you would have to compute all vectors again.
-- In tests, `testing::answers([Say::text("Hello!")])` answers instead of a model.
+- Without a key, while you develop: `.var("MODEL_ASSISTANT", "fake:any")` on a local environment repeats the question, gives the
+  smallest JSON that fits a schema, and calls a tool for a line such as `/find_order {"id": 7}` in the question.
+
+In tests, `testing::model` answers instead of a model. It sees the question, so the order doesn't matter when several agents ask:
+
+```rust
+use rondine_models::testing::{self, Say};
+
+LocalRuntime::builder(app())
+    .secret("MODEL_KEY", "test")
+    .fetch_handler(testing::model(|q| match q.results().next() {
+        Some(found) => Say::text(format!("It is {found}.")).usage(900, 50),   // tokens, if your app has a limit
+        None => Say::tool("find_order", json!({ "id": 7 })),
+    }))
+```
+
+`q` has the model's name, the system prompt, the whole conversation, the tools and the schema. `testing::answers([..])` is shorter if the order is
+known. To play other services as well, add `.fetch_handler_at("https://api.acme.com/", |req| ..)` for each address.
 
 An answer may take up to 14 minutes, but a handler has its own [limit](#portable-limits): stream it, give the
 endpoint a `timeout`, or ask in a message handler or a workflow step. How many tokens each answer took is in
@@ -1129,12 +1269,22 @@ let (answer, turns) = ask.run(10, |call| tools.run(call)).await?;
   `ctx.mcp(AddedServer::new(&c.customer, &c.name, &c.url).key(&c.key))`, with the key in an
   [encrypted field](#encrypted-fields). Such an address must use HTTPS and be on the public internet, also after its name
   is resolved. On Cloudflare that last check isn't possible.
+  These requests go out directly, also if the system has a proxy, because a proxy would resolve the name itself.
+  To try a server on your own computer with `rondine start`, allow it for that environment with `local::target().allow_local_servers()`, and check what
+  somebody enters with `server.check_on(&ctx)`.
+- `rondine_mcp::prelude` has the types `AddedServer`, `McpServer`, `McpTool`, `Server`, `ToolAnswer` and `Toolbox`, and `rondine_models::prelude`
+  has `Answer`, `Effort`, `File`, `ListedModel`, `Model`, `ModelList`, `Piece`, `Stop`, `Tool`, `ToolCall` and `Turn`. If your app has a type with such a name, import what you need one by one.
 - With more than 30 tools, the model gets two instead: `find_tools`, a search by words, and `call_tool`.
 - An environment can have another address: `Env::new().var("MCP_GITHUB", "https://..").secret("GITHUB_TOKEN")`.
 - What a server sends is untrusted. Rondine limits its size and removes hidden characters, but text can still contain
   instructions for the model. Give a model only the tools it needs with `keep`, and ask a person before a tool changes
-  something: `tools.wanted(&call)` says which one a call is for.
+  something: `tools.wanted(&call)` says which one a call is for. If the server changes a tool after that, `tools.run` is a
+  `Conflict` instead of running the new one. Without a model, `call_exactly(&tool, input)` does the same with a tool that
+  you got from `tools()`; `call("name", input)` takes the tool as it is now.
 - A call is never repeated on its own, because only you know whether that is safe.
+- In tests, play the server with `rondine_mcp::testing`:
+  `.fetch_handler_at("https://desk.example/mcp", server([tool("get_ticket", |input| Ok(json!({ "id": input["id"] })))]))`. An `Err` is a
+  tool that ran and failed. It works next to a fake [model](#language-models).
 
 ### MCP for a user
 
@@ -1243,18 +1393,18 @@ When an app needs something Rondine doesn't set up, add it yourself in the deplo
 extension is part of `rondine preview`, `up` and `down`:
 
 ```rust
-impl Extension for LogRetention {
-    fn name(&self) -> &str { "log-retention" }
+impl Extension for ErrorAlarm {
+    fn name(&self) -> &str { "error-alarm" }
     fn plan(&self, cx: &ExtensionCtx) -> ExtensionResult<Vec<Step>> { /* what would change */ }
     fn apply(&self, cx: &ExtensionCtx) -> ExtensionResult<()> { /* create or update it */ }
     fn down(&self, cx: &ExtensionCtx, delete_data: bool) -> ExtensionResult<()> { /* remove it */ }
 }
 
-aws::target("aws").account("..").region("eu-north-1").extension(LogRetention::days(30))
+aws::target("aws").account("..").region("eu-north-1").extension(ErrorAlarm::over(5))
 ```
 
 `cx` knows the real names (`cx.table::<Order>()?`, `cx.function()?`) and runs `aws`, `az` or `gcloud`
-for the right account and region: `cx.cloud(&["logs", "describe-log-groups"])?`. `fn vars` gives the
+for the right account and region: `cx.cloud(&["cloudwatch", "describe-alarms"])?`. `fn vars` gives the
 app values it reads with `ctx.var(..)`. The complete example is in
 [`extensions.rs`](https://github.com/aaaristo/rondine/blob/main/examples/orders-deploy/src/extensions.rs).
 
@@ -1340,6 +1490,7 @@ Schedules use 5-field cron in UTC, and idle SSE streams get a keep-alive every 1
 | `examples/chat`, `examples/chat-deploy` | Example app: a chat with a language model, with its web page |
 | `examples/orders` | Example app: customers, orders, invoices, a queue consumer, a change handler and a cron job |
 | `examples/orders-deploy` | Where the example runs: `dev`, `dev-multi`, `staging` and a three-cloud `prod` |
+| `examples/shop`, `examples/billing`, `examples/shop-deploy` | Two apps in one project: shop calls billing |
 
 ## Contributing
 

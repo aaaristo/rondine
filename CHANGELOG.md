@@ -4,6 +4,69 @@ All notable changes to this project are documented in this file. All crates shar
 
 ## [Unreleased]
 
+## [0.0.18](https://github.com/aaaristo/rondine/compare/v0.0.17...v0.0.18) - 2027-01-02
+
+### Added
+
+- ready-made programs of the `rondine` command for macOS, Linux and Windows, with an install script: `curl -fsSL https://github.com/aaaristo/rondine/releases/latest/download/install.sh | sh`. `cargo binstall rondine-cli` works too ([#67](https://github.com/aaaristo/rondine/pull/67))
+- *(cli)* building for AWS, Azure and Google Cloud works without Docker. `rondine` compiles with `rustup`, and downloads Zig once for C and C++ in dependencies. Docker is still used without `rustup`, with `RONDINE_BUILD=docker`, and with an image of your own in `RONDINE_BUILD_IMAGE`. Tested on real accounts on all three clouds ([#74](https://github.com/aaaristo/rondine/pull/74))
+- *(cli)* an app that somebody published on crates.io or in a git repository can be deployed as a normal dependency of the deploy crate: `cargo add gheppio`, then `.app(gheppio::app().private())` ([#73](https://github.com/aaaristo/rondine/pull/73))
+- *(gcp)* `.keep_logs(..)` ([#71](https://github.com/aaaristo/rondine/pull/71))
+- *(models)* lists of models that an environment sets: `ModelList`, `.model_list(TEAM)` and `ctx.models(TEAM)`, for apps in which somebody picks a model for each purpose ([#77](https://github.com/aaaristo/rondine/pull/77))
+- *(models)* `testing::model(|question| ..)` answers in tests and sees the question, whichever provider the app uses; `Say::usage` sets the tokens. The setting `fake:any` answers without a model and a key on local targets ([#76](https://github.com/aaaristo/rondine/pull/76))
+- *(mcp)* `rondine_mcp::testing::server(..)` plays an MCP server in tests ([#76](https://github.com/aaaristo/rondine/pull/76))
+- *(local)* `.fetch_handler_at(address, ..)` plays several services in one test ([#76](https://github.com/aaaristo/rondine/pull/76))
+- *(mcp)* `local::target().allow_local_servers()`: with `rondine start`, users of the app can add an MCP server on your own computer ([#76](https://github.com/aaaristo/rondine/pull/76))
+- *(mcp)* `Client::call_exactly(&tool, input)` refuses to run a tool that changed since you got it ([#75](https://github.com/aaaristo/rondine/pull/75))
+- *(cli)* `rondine start` and `rondine describe` name the secrets that have no value on your computer ([#76](https://github.com/aaaristo/rondine/pull/76))
+- `AGENTS.md` has sections on language models and on common mistakes in workflows, and a new app gets a better guide for coding agents ([#72](https://github.com/aaaristo/rondine/pull/72))
+- a documentation website: https://aaaristo.github.io/rondine/. It can also be read by coding agents, as Markdown and with `llms.txt` ([#69](https://github.com/aaaristo/rondine/pull/69))
+- cold starts, measured on all four clouds: a median of 0.01 to 1.25 s more for a small app, and 0.2 to 1.7 s with sign-in and a document. [Figures, method and script](https://aaaristo.github.io/rondine/look-up/cold-starts/) ([#69](https://github.com/aaaristo/rondine/pull/69))
+
+### Changed
+
+- **logs are kept for 7 days by default on every cloud.** Until now AWS kept them forever, Azure for 90 days and Google Cloud for 30. **The next `rondine up` of an existing app deletes older logs**; `.keep_logs(..)` sets another period, and `rondine preview` shows the change. Google Cloud has one period for all logs of a project, so it also applies to other programs there ([#71](https://github.com/aaaristo/rondine/pull/71))
+- the first `rondine preview` after the update shows new code for every app, because programs are no longer built in Docker ([#74](https://github.com/aaaristo/rondine/pull/74))
+- *(cli)* features of the app that the deploy crate's dependency switches on or off now count in the cloud too; until now they were ignored there ([#73](https://github.com/aaaristo/rondine/pull/73))
+- in tests with a manual clock, `rondine-models` and `rondine-mcp` try again without waiting ([#76](https://github.com/aaaristo/rondine/pull/76))
+- **breaking:** `LocalTarget`, `GcpTarget` and `ModelInfo` have new fields, the traits `AppModels` and `ModelCtx` have new methods, and `ctx.model(..)` and `ctx.embed(..)` take `impl Into<AnyModel>`. Code that passes a `Model` doesn't notice
+- the deploy protocol is now 11: update the `rondine` command together with `rondine-deploy`
+
+### Fixed
+
+- *(mcp)* a toolbox no longer runs a tool that the server changed after a filter or a person had accepted it. It is a `Conflict` now ([#75](https://github.com/aaaristo/rondine/pull/75))
+- *(aws, gcp)* `rondine down --delete-data` also finds tables, buckets, queues and secrets that the code no longer declares. It names them before you confirm. On Cloudflare, and for collections in a shared Firestore database, it only lists them, because a name doesn't prove whose data it is. Tested on real accounts ([#70](https://github.com/aaaristo/rondine/pull/70))
+- *(mcp)* if the server that a user added can't be reached and the system has a proxy, the error says that the proxy is ignored, and why ([#76](https://github.com/aaaristo/rondine/pull/76))
+- *(local)* a file is replaced as a whole, so that a request that reads it at the same time never sees a half-written one ([#66](https://github.com/aaaristo/rondine/pull/66))
+
+## [0.0.17](https://github.com/aaaristo/rondine/compare/v0.0.16...v0.0.17) - 2027-01-01
+
+### Added
+
+- several apps in one project: `rondine_deploy::run(Project::new().app(shop::app()).app(billing::app().private()), environments())`. `rondine start` runs all of them, and `rondine up` deploys all of them, called apps first. Apps can call each other in a circle, a failed `up` continues where it stopped, and `--app` limits a command to one app. On Google Cloud, each new app of such a project gets its own Firestore database, because access can't be limited to single tables there; `.shared_database()` keeps an app in `(default)`, the only one with a free quota. Tested on real accounts on all four clouds ([#59](https://github.com/aaaristo/rondine/pull/59))
+- default values of variables for single clouds: `.var_or("GROUP_MB", "300").var_on(Cloud::Cloudflare, "GROUP_MB", "32")`, for apps that others deploy too. `rondine describe` shows which value a target gets, and why. Not yet tested on real accounts ([#62](https://github.com/aaaristo/rondine/pull/62))
+- calling another app on behalf of a user: `ctx.app("billing").on_behalf_of(&user).post("/invoices")`. The called app takes a `User` as usual, and has to be `.private()`. The user's own token is never forwarded: the sign-in service exchanges it, with `token_exchange(..)` (RFC 8693) or `entra_on_behalf_of(..)` (Entra ID). Tested on real accounts on all four clouds with Entra ID ([#51](https://github.com/aaaristo/rondine/pull/51))
+- *(mcp)* an app as an MCP server: `#[endpoint(.., mcp)]` makes an endpoint a tool, and `App::mcp_server("/mcp")` serves them, with sign-in. Tested on real accounts on all four clouds, and with Claude Code ([#56](https://github.com/aaaristo/rondine/pull/56))
+- *(mcp)* calling an MCP server on behalf of a user: `ctx.mcp(CRM).on_behalf_of(&user)`, also in a toolbox ([#55](https://github.com/aaaristo/rondine/pull/55))
+- *(mcp)* servers that are added while the app runs, for example by a customer: `AddedServer::new(owner, name, url).key(..)`. Their addresses have to be on the public internet ([#50](https://github.com/aaaristo/rondine/pull/50))
+- `ctx.fetch(..).public_only()` refuses private and local addresses, for addresses that come from users, such as webhooks. On Cloudflare only the address itself is checked, not what its name leads to ([#50](https://github.com/aaaristo/rondine/pull/50))
+- graceful shutdown in the local runtime and on Google Cloud: running requests and handlers finish, for up to 6 seconds on Cloud Run, and event streams close between two events, so that clients continue elsewhere ([#49](https://github.com/aaaristo/rondine/pull/49))
+- *(cli)* `rondine preview` and `up` look up the DNS records for email and the sandbox of Amazon SES, and show what is missing, with the record to add ([#58](https://github.com/aaaristo/rondine/pull/58))
+
+### Changed
+
+- **breaking:** structs of the manifest, the sign-in settings and `FetchRequest` have new fields, and `RecordState` has the new variant `Recommended`. Code that only uses the builder methods doesn't notice
+- **breaking:** *(mcp)* `Client::server()` is now `Client::name()` ([#50](https://github.com/aaaristo/rondine/pull/50))
+- the deploy protocol is now 8, 9 for projects with several apps, and 10 for apps with `var_on`: update the `rondine` command together with `rondine-deploy`
+
+### Fixed
+
+- *(aws)* a deployment that takes longer than 15 minutes no longer ends with "Missing Region" when you signed in with `aws login` ([#60](https://github.com/aaaristo/rondine/pull/60))
+- *(gcp)* a long deployment no longer ends with "not signed in to Google Cloud" when gcloud's stored token runs out ([#61](https://github.com/aaaristo/rondine/pull/61))
+- *(gcp)* `rondine up` right after `rondine down --delete-data` waits until Firestore releases the name of the deleted database, instead of failing. Apps with queues or calls to other apps still need another environment name for about 7 days, because Google Cloud keeps the names of deleted tasks queues that long ([#64](https://github.com/aaaristo/rondine/pull/64))
+- *(cloudflare)* an app can call another Worker of the same account by its address, for example an MCP server; before, it got a 404 ([#60](https://github.com/aaaristo/rondine/pull/60))
+- with `RONDINE_LOG_PAYLOADS_UNTIL`, an answer that repeats the credentials of its request no longer puts them into the log ([#55](https://github.com/aaaristo/rondine/pull/55))
+
 ## [0.0.16](https://github.com/aaaristo/rondine/compare/v0.0.15...v0.0.16) - 2027-01-01
 
 ### Added

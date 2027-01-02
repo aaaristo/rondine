@@ -2,8 +2,10 @@
 
 use super::env::{strings, target_var, Env};
 use super::target::{target_ctx, TargetCtx};
-use super::{s, Command};
+use super::{s, AppCtx, Command};
 use crate::project::Project;
+use crate::solution::list;
+use rondine::app::var_default;
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{BufRead, Write};
@@ -90,12 +92,24 @@ fn read_secret(prompt: &str) -> Result<String, String> {
     Ok(value)
 }
 
-fn local_secrets_path(p: &Project) -> std::path::PathBuf {
-    p.root.join(".rondine").join("secrets.local.json")
+fn local_secrets(p: &Project) -> BTreeMap<String, String> {
+    std::fs::read_to_string(p.local_secrets()).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default()
 }
 
-fn local_secrets(p: &Project) -> BTreeMap<String, String> {
-    std::fs::read_to_string(local_secrets_path(p)).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default()
+/// The secrets that the app needs on this computer in the environment `name`, and that have no value. None if the environment has no local
+/// target.
+pub fn missing_locally(p: &Project, d: &Value, name: &str) -> Vec<String> {
+    let Some(json) = d["environments"].as_array().into_iter().flatten().find(|e| e["name"] == name) else { return Vec::new() };
+    let targets: Vec<&Value> = json["targets"].as_array().into_iter().flatten().filter(|t| t["provider"] == "local").collect();
+    if targets.is_empty() {
+        return Vec::new();
+    }
+    let env = Env { name: name.to_owned(), production: false, targets, leader: None, json, local: true, root: p.root.clone() };
+    let set = local_secrets(p);
+    let needed = with_telemetry(d["manifest"].clone(), &env);
+    let names = needed["secrets"].as_array().into_iter().flatten().filter_map(|s| s["name"].as_str());
+    // the keys of encrypted fields are always there on this computer
+    names.filter(|n| !set.contains_key(*n) && !rondine::encrypted::is_key_name(n)).map(str::to_owned).collect()
 }
 
 /// The manifest without the keys of models and mailers that this environment doesn't use, because its cloud hosts the
@@ -107,9 +121,16 @@ pub(super) fn without_unneeded_keys(mut manifest: Value, env: &Env<'_>) -> Value
     let (models, emails) = (list("models"), list("emails"));
     for (m, email) in models.iter().map(|m| (m, false)).chain(emails.iter().map(|m| (m, true))) {
         let var = m["var"].as_str().unwrap_or_default();
-        let default = vars.iter().find(|v| v["name"] == var).and_then(|v| v["default"].as_str()).unwrap_or_default();
+        let declared = vars.iter().find(|v| v["name"] == var);
         for t in &env.targets {
+            let default = declared.and_then(|v| var_default(v, t["provider"].as_str().unwrap_or_default())).unwrap_or_default();
             let setting = target_var(env, t, var).or(env.json["vars"][var].as_str()).unwrap_or(default);
+            if m["list"] == true {
+                chosen.push((false, m["key"].as_str().map(str::to_owned)));
+                let models = rondine::hosted::list(setting).unwrap_or_default();
+                chosen.extend(models.iter().filter(|x| rondine::hosted::parse(x.setting).is_none()).map(|x| (true, x.key.or(m["key"].as_str()).map(str::to_owned))));
+                continue;
+            }
             let keyless = if email { rondine::email::keyless(setting, t["provider"].as_str().unwrap_or_default()) } else { rondine::hosted::parse(setting).is_some() };
             chosen.push((!keyless, m["key"].as_str().map(str::to_owned)));
         }
@@ -121,11 +142,19 @@ pub(super) fn without_unneeded_keys(mut manifest: Value, env: &Env<'_>) -> Value
     manifest
 }
 
-/// The manifest with exactly the secrets this environment needs, those of its telemetry, its exchange of tokens and its encryption
-/// keys included.
+/// The secrets that the environment's lists of models name.
+fn model_keys(manifest: &Value, env: &Env<'_>) -> Vec<Value> {
+    let lists = manifest["models"].as_array().into_iter().flatten().filter(|m| m["list"] == true).filter_map(|m| m["var"].as_str());
+    let settings = lists.flat_map(|var| env.targets.iter().filter_map(move |t| target_var(env, t, var).or(env.json["vars"][var].as_str())));
+    settings.flat_map(|s| rondine::hosted::list(s).unwrap_or_default()).filter_map(|m| m.key.map(Value::from)).collect()
+}
+
+/// The manifest with exactly the secrets this environment needs, those of its telemetry, its exchange of tokens, its lists of models
+/// and its encryption keys included.
 pub(super) fn with_telemetry(manifest: Value, env: &Env<'_>) -> Value {
     let mut manifest = without_unneeded_keys(manifest, env);
-    for name in env.json["telemetry"]["secret_headers"].as_object().into_iter().flat_map(|h| h.values()).chain(env.json["sign_in"]["exchange"].get("client_secret")) {
+    let models = model_keys(&manifest, env);
+    for name in env.json["telemetry"]["secret_headers"].as_object().into_iter().flat_map(|h| h.values()).chain(env.json["sign_in"]["exchange"].get("client_secret")).chain(&models) {
         if let Some(have) = manifest["secrets"].as_array_mut().filter(|a| !a.iter().any(|s| s["name"] == *name)) {
             have.push(serde_json::json!({ "name": name }));
         }
@@ -154,34 +183,46 @@ fn check_secret(declared: &[String], env: &Env<'_>, name: &str) -> Result<(), St
     Ok(())
 }
 
+/// The apps that declare a secret, all of which get its value.
+fn declaring<'a, 'b>(apps: &'b [AppCtx<'a>], name: &str) -> Result<Vec<&'b AppCtx<'a>>, String> {
+    if let [only] = apps {
+        check_secret(&only.secrets, &only.env, name)?;
+        return Ok(vec![only]);
+    }
+    let out: Vec<&AppCtx<'_>> = apps.iter().filter(|a| a.secrets.iter().any(|s| s == name)).collect();
+    if out.is_empty() {
+        return Err(format!("no app declares a secret named `{name}`"));
+    }
+    // each app's fields are encrypted with its own key
+    if out.len() > 1 && rondine::encrypted::is_key_name(name) {
+        return Err(format!("{} each have a key `{name}` of their own; choose one with `--app`", list(out.iter().map(|a| a.m.name.as_str()))));
+    }
+    for a in &out {
+        check_secret(&a.secrets, &a.env, name)?;
+    }
+    println!("`{name}` is a secret of {}", list(out.iter().map(|a| a.m.name.as_str())));
+    Ok(out)
+}
+
 /// The commands of a local environment.
-pub(super) fn local(p: &Project, env: &Env<'_>, declared_secrets: &[String], cmd: Command) -> Result<(), String> {
+pub(super) fn local(apps: &[AppCtx<'_>], cmd: Command) -> Result<(), String> {
+    let env = &apps[0].env;
     match cmd {
         Command::SecretSet { name } => {
-            check_secret(declared_secrets, env, &name)?;
+            let apps = declaring(apps, &name)?;
             let value = read_secret(&format!("value for {name} in `{}`: ", env.name))?;
             if rondine::encrypted::is_key_name(&name) {
                 rondine::encrypted::parse_key(&value)?;
             }
-            let mut all = local_secrets(p);
-            all.insert(name.clone(), value);
-            let path = local_secrets_path(p);
-            if let Some(parent) = path.parent() {
-                std::fs::create_dir_all(parent).map_err(s)?;
-            }
-            std::fs::write(&path, serde_json::to_string_pretty(&all).unwrap_or_default()).map_err(s)?;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
-            }
-            println!("stored `{name}` in {} (gitignored)", path.display());
-            Ok(())
+            apps.iter().try_for_each(|a| store_local(&a.m.p, &name, &value))
         }
         Command::SecretList => {
-            let set = local_secrets(p);
-            for name in declared_secrets {
-                println!("  {name:<24} {}", if set.contains_key(name) { "set" } else { "MISSING" });
+            for a in apps {
+                a.heading();
+                let set = local_secrets(&a.m.p);
+                for name in &a.secrets {
+                    println!("  {name:<24} {}", if set.contains_key(name) { "set" } else { "MISSING" });
+                }
             }
             Ok(())
         }
@@ -189,27 +230,48 @@ pub(super) fn local(p: &Project, env: &Env<'_>, declared_secrets: &[String], cmd
     }
 }
 
-pub(super) fn secret_set(rt: &tokio::runtime::Runtime, app: &str, env: &Env<'_>, declared_secrets: &[String], name: String) -> Result<(), String> {
-    check_secret(declared_secrets, env, &name)?;
-    let value = read_secret(&format!("value for {name} in `{}`: ", env.name))?;
+fn store_local(p: &Project, name: &str, value: &str) -> Result<(), String> {
+    let mut all = local_secrets(p);
+    all.insert(name.to_owned(), value.to_owned());
+    let path = p.local_secrets();
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(s)?;
+    }
+    std::fs::write(&path, serde_json::to_string_pretty(&all).unwrap_or_default()).map_err(s)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+    }
+    println!("stored `{name}` in {} (gitignored)", path.display());
+    Ok(())
+}
+
+pub(super) fn secret_set(rt: &tokio::runtime::Runtime, apps: &[AppCtx<'_>], name: String) -> Result<(), String> {
+    let apps = declaring(apps, &name)?;
+    let value = read_secret(&format!("value for {name} in `{}`: ", apps[0].env.name))?;
     let is_key = rondine::encrypted::is_key_name(&name);
     if is_key {
         rondine::encrypted::parse_key(&value)?;
     }
     rt.block_on(async {
-        for t in env.targets.iter().filter(|_| is_key) {
-            let ctx = target_ctx(app, env, t, None).await?;
-            if ctx.secret_is_set(&name).await? {
-                return Err(format!(
-                    "{} already has `{name}`; another key would make every value that uses it unreadable. For a new key, add `.encryption_keys(..)` to the environment",
-                    ctx.target()
-                ));
+        for a in apps.iter().filter(|_| is_key) {
+            for t in &a.env.targets {
+                let ctx = target_ctx(&a.m.name, &a.env, t, None).await?;
+                if ctx.secret_is_set(&name).await? {
+                    return Err(format!(
+                        "{} already has `{name}`; another key would make every value that uses it unreadable. For a new key, add `.encryption_keys(..)` to the environment",
+                        ctx.target()
+                    ));
+                }
             }
         }
-        for t in &env.targets {
-            let ctx = target_ctx(app, env, t, None).await?;
-            let id = ctx.secret_set(&name, &value).await?;
-            println!("{}: stored `{name}` in {id}", ctx.target());
+        for a in &apps {
+            for t in &a.env.targets {
+                let ctx = target_ctx(&a.m.name, &a.env, t, None).await?;
+                let id = ctx.secret_set(&name, &value).await?;
+                println!("{}: stored `{name}` in {id}", ctx.target());
+            }
         }
         Ok(())
     })
@@ -293,5 +355,40 @@ mod tests {
         // a referenced secret that doesn't exist is somebody else's to create
         plan.steps = vec![step(&two[0], "!", "attention: the referenced secret does not exist")];
         assert!(missing_keys(&mut plan, &two).is_empty());
+    }
+
+    #[test]
+    fn a_list_of_models_brings_its_secrets() {
+        let manifest = serde_json::json!({
+            "secrets": [{ "name": "KEY" }], "vars": [{ "name": "MODELS_TEAM", "default": "" }], "models": [{ "var": "MODELS_TEAM", "key": "KEY", "list": true }],
+        });
+        let wanted = |list: &str| {
+            let e = serde_json::json!({ "name": "prod", "vars": { "MODELS_TEAM": list }, "secrets": [], "targets": [{ "name": "aws", "provider": "aws" }] });
+            let env = Env { name: "prod".into(), production: true, targets: e["targets"].as_array().unwrap().iter().collect(), leader: None, json: &e, local: false, root: "/".into() };
+            let m = with_telemetry(manifest.clone(), &env);
+            m["secrets"].as_array().unwrap().iter().map(|s| s["name"].as_str().unwrap().to_owned()).collect::<Vec<_>>()
+        };
+        assert!(wanted("").is_empty() && wanted("a = bedrock:x.y").is_empty());
+        assert_eq!(wanted("a = bedrock:x.y, b = anthropic:c"), ["KEY"]);
+        assert_eq!(wanted("b = anthropic:c, d = openai:e (ROUTER_KEY), f = openai:g (ROUTER_KEY)"), ["KEY", "ROUTER_KEY"]);
+        assert_eq!(wanted("d = openai:e (ROUTER_KEY)"), ["ROUTER_KEY"]);
+    }
+
+    #[test]
+    fn secrets_without_a_value_on_this_computer() {
+        let root = std::env::temp_dir().join(format!("rondine-missing-{}", std::process::id()));
+        std::fs::create_dir_all(root.join(".rondine")).unwrap();
+        std::fs::write(root.join(".rondine/secrets.local.json"), r#"{"SET":"x"}"#).unwrap();
+        let p = Project { root: root.clone(), ..crate::solution::tests::project(&["shop"]) };
+        let d = |setting: &str| {
+            serde_json::json!({
+                "manifest": { "secrets": [{ "name": "SET" }, { "name": "MODEL_KEY" }], "vars": [{ "name": "MODEL_A", "default": setting }], "models": [{ "var": "MODEL_A", "key": "MODEL_KEY" }], "tables": [{ "encrypted": ["x"] }] },
+                "environments": [{ "name": "dev", "targets": [{ "name": "local", "provider": "local" }] }, { "name": "prod", "targets": [{ "name": "aws", "provider": "aws" }] }],
+            })
+        };
+        assert_eq!(missing_locally(&p, &d("anthropic:x"), "dev"), ["MODEL_KEY"]);
+        assert!(missing_locally(&p, &d("fake:any"), "dev").is_empty());
+        assert!(missing_locally(&p, &d("anthropic:x"), "prod").is_empty() && missing_locally(&p, &d("anthropic:x"), "none").is_empty());
+        std::fs::remove_dir_all(root).unwrap();
     }
 }

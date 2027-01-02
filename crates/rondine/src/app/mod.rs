@@ -14,6 +14,7 @@ pub use handlers::{
     MessageHandlerDef, ScheduleDef, UploadHandlerDef,
 };
 pub use manifest::{ChangeHandlerInfo, EndpointInfo, Manifest, MessageHandlerInfo, PieceInfo, ScheduleInfo, SecretDescriptor, UploadHandlerInfo, VarDescriptor};
+pub use manifest::{manifest_on, var_default, Cloud};
 pub use routing::{parse_route, percent_decode, too_late};
 
 use crate::blob::{Bucket, BucketDescriptor};
@@ -39,6 +40,8 @@ pub struct App {
     schedules: Vec<ScheduleDef>,
     pieces: Arc<Vec<PieceDef>>,
     vars: Vec<VarDescriptor>,
+    /// What is wrong with calls of [`App::var_on`].
+    var_errors: Vec<String>,
     secrets: Vec<SecretDescriptor>,
     jobs: Vec<crate::jobs::JobDef>,
     calls: Vec<&'static str>,
@@ -65,6 +68,7 @@ impl App {
             upload_handlers: Vec::new(),
             schedules: Vec::new(),
             pieces: Default::default(),
+            var_errors: Vec::new(),
             vars: Vec::new(),
             secrets: Vec::new(),
             jobs: Vec::new(),
@@ -82,13 +86,36 @@ impl App {
 
     /// Declares a required configuration variable; every environment must set it.
     pub fn var(mut self, name: &'static str) -> Self {
-        self.vars.push(VarDescriptor { name, default: None });
+        self.vars.push(VarDescriptor { name, default: None, on: Default::default() });
         self
     }
 
     /// Declares a configuration variable with a default used when an environment does not set it.
     pub fn var_or(mut self, name: &'static str, default: &'static str) -> Self {
-        self.vars.push(VarDescriptor { name, default: Some(default) });
+        self.vars.push(VarDescriptor { name, default: Some(default), on: Default::default() });
+        self
+    }
+
+    /// Another default of a variable on one cloud, for an app that others deploy too, and whose author knows the limits of each
+    /// cloud. Comes after the variable itself:
+    ///
+    /// ```
+    /// # use rondine::{App, app::Cloud};
+    /// App::new("search").var_or("GROUP_MB", "300").var_on(Cloud::Cloudflare, "GROUP_MB", "32")
+    /// # ;
+    /// ```
+    ///
+    /// What an environment or a target sets wins. Local targets and tests use the default of [`App::var_or`]. In your own
+    /// project, say such differences in the deploy crate instead, with `.var(..)` on a target.
+    pub fn var_on(mut self, cloud: Cloud, name: &'static str, default: &'static str) -> Self {
+        match self.vars.iter_mut().find(|v| v.name == name) {
+            None => self.var_errors.push(format!("`.var_on(..)` is for the variable `{name}`, which isn't declared before it with `.var(..)` or `.var_or(..)`")),
+            Some(v) => {
+                if v.on.insert(cloud, default).is_some() {
+                    self.var_errors.push(format!("variable `{name}` has two defaults on {}", cloud.name()));
+                }
+            }
+        }
         self
     }
 
@@ -353,6 +380,7 @@ impl App {
                 errs.push(format!("`{name}` is declared twice (variables and secrets share one namespace)"));
             }
         }
+        errs.extend(self.var_errors.iter().cloned());
         errs.extend(as_tool::check(self));
         let mut routes = std::collections::HashSet::new();
         for e in &self.endpoints {

@@ -1,6 +1,6 @@
 use crate::extension::vars_of;
-use crate::topology::{Environments, Mesh, Target};
-use rondine::app::Manifest;
+use crate::topology::{Env, Environments, Mesh, Target};
+use rondine::app::{Cloud, Manifest};
 use rondine::entity::Replicate;
 use rondine::names::validate_resource_name;
 use rondine::schedule::RunPolicy;
@@ -157,6 +157,8 @@ pub fn check(manifest: &Manifest, envs: &Environments) -> Vec<String> {
                 }
                 provided.insert(var);
             }
+            let cloud = Cloud::named(t.provider());
+            provided.extend(manifest.vars.iter().filter(|v| v.default_on(cloud).is_some()).map(|v| v.name.to_owned()));
             from_targets.push(provided);
         }
         for v in manifest.vars.iter().filter(|v| v.default.is_none()) {
@@ -165,7 +167,8 @@ pub fn check(manifest: &Manifest, envs: &Environments) -> Vec<String> {
                 errs.push(p(format!("does not set the required variable `{}`", v.name)));
             }
         }
-        let own = env.own_secrets();
+        let mut own = env.own_secrets();
+        own.extend(model_keys(manifest, name, env));
         for s in &own {
             if manifest.secrets.iter().any(|x| x.name == s) && env.sign_in.iter().flat_map(|c| &c.exchange).any(|x| x.client_secret == *s) {
                 errs.push(p(format!("exchanges tokens with the secret `{s}`, which the app declares too; it belongs to the environment only")));
@@ -215,13 +218,43 @@ pub fn check(manifest: &Manifest, envs: &Environments) -> Vec<String> {
         // the setting of each model and mailer on each target
         let mut chosen = Vec::new();
         let setting_of = |t: &Target, var: &str| {
-            let default = manifest.vars.iter().find(|v| v.name == var).and_then(|v| v.default).unwrap_or_default();
+            let default = manifest.vars.iter().find(|v| v.name == var).and_then(|v| v.default_on(Cloud::named(t.provider()))).unwrap_or_default();
             let from_extension = vars_of(&manifest.app, name, env, t).into_iter().find(|(_, x, _)| x == var).map(|(_, _, v)| v);
             t.vars().get(var).or(env.vars.get(var)).cloned().or(from_extension).unwrap_or_else(|| default.to_owned())
         };
         for m in &manifest.models {
             for t in &env.targets {
                 let setting = setting_of(t, m.var);
+                if m.list {
+                    let models = rondine::hosted::list(&setting).unwrap_or_else(|e| {
+                        errs.push(p(format!("`{}` on target `{}`: {}", m.var, t.name(), e.message())));
+                        Vec::new()
+                    });
+                    // without a model that uses it, the key isn't needed
+                    chosen.push((false, m.key.map(str::to_owned)));
+                    for x in models {
+                        match rondine::hosted::parse(x.setting) {
+                            Some(h) if h.provider != t.provider() => errs.push(p(format!(
+                                "`{}` lists `{}`, but target `{}` has no `{}`: it is part of {}. Give this target a list of its own with `.var(\"{}\", ..)`",
+                                m.var,
+                                x.name,
+                                t.name(),
+                                h.service,
+                                h.provider.to_uppercase(),
+                                m.var
+                            ))),
+                            Some(_) => {}
+                            None => {
+                                let key = x.key.or(m.key);
+                                if let Some(k) = x.key.filter(|k| !env.secrets.contains(*k)) {
+                                    errs.push(p(format!("lists the model `{}` with the secret `{k}`, but does not provide it (add `.secret(\"{k}\")`)", x.name)));
+                                }
+                                chosen.push((true, key.map(str::to_owned)));
+                            }
+                        }
+                    }
+                    continue;
+                }
                 if let Some(h) = rondine::hosted::parse(&setting).filter(|h| h.provider != t.provider()) {
                     errs.push(p(format!(
                         "`{}` is `{setting}`, but target `{}` has no `{}`: it is part of {}. Choose another model with `.var(\"{}\", ..)`, on the environment or on this target",
@@ -232,7 +265,7 @@ pub fn check(manifest: &Manifest, envs: &Environments) -> Vec<String> {
                         m.var
                     )));
                 }
-                chosen.push((rondine::hosted::parse(&setting).is_none(), m.key));
+                chosen.push((rondine::hosted::parse(&setting).is_none(), m.key.map(str::to_owned)));
             }
         }
         for m in &manifest.emails {
@@ -259,10 +292,10 @@ pub fn check(manifest: &Manifest, envs: &Environments) -> Vec<String> {
                     }
                     Ok(_) => {}
                 }
-                chosen.push((!keyless(&setting, t.provider()), m.key));
+                chosen.push((!keyless(&setting, t.provider()), m.key.map(str::to_owned)));
             }
         }
-        let unneeded = rondine::hosted::unneeded_keys(chosen.iter().copied());
+        let unneeded = rondine::hosted::unneeded_keys(chosen.iter().map(|(needs, k)| (*needs, k.as_deref())));
         for s in manifest.secrets.iter().filter(|s| !unneeded.contains(&s.name)) {
             if !env.secrets.contains(s.name) {
                 errs.push(p(format!("does not provide the secret `{}` (add `.secret(\"{}\")`)", s.name, s.name)));
@@ -311,6 +344,7 @@ pub fn check(manifest: &Manifest, envs: &Environments) -> Vec<String> {
             let (days, ok, offers) = match t {
                 crate::Target::Aws(a) => (a.log_days, a.log_days.is_none_or(|d| AWS_LOG_DAYS.contains(&d)), format!("{AWS_LOG_DAYS:?} days")),
                 crate::Target::Azure(a) => (a.log_days, a.log_days.is_none_or(|d| (4..=730).contains(&d)), "4 to 730 days".to_owned()),
+                crate::Target::Gcp(a) => (a.log_days, a.log_days.is_none_or(|d| (1..=3650).contains(&d)), "1 to 3650 days".to_owned()),
                 _ => continue,
             };
             if let (Some(days), false) = (days, ok) {
@@ -516,4 +550,17 @@ fn check_isolation(envs: &Environments) -> Vec<String> {
         }
     }
     errs
+}
+
+/// The secrets that only the environment's lists of models name.
+fn model_keys(manifest: &Manifest, name: &str, env: &Env) -> Vec<String> {
+    let mut keys = Vec::new();
+    for m in manifest.models.iter().filter(|m| m.list) {
+        for t in &env.targets {
+            let setting = t.vars().get(m.var).or(env.vars.get(m.var)).cloned();
+            let setting = setting.or_else(|| vars_of(&manifest.app, name, env, t).into_iter().find(|(_, x, _)| x == m.var).map(|(_, _, v)| v)).unwrap_or_default();
+            keys.extend(rondine::hosted::list(&setting).unwrap_or_default().iter().filter_map(|x| x.key.map(str::to_owned)));
+        }
+    }
+    keys
 }

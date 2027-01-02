@@ -119,16 +119,16 @@ fn model_arns(t: &TargetSpec, m: &ManifestSpec, account: &str) -> Vec<String> {
     let mut arns: Vec<String> = Vec::new();
     for model in &m.models {
         let default = m.vars.iter().find(|v| v.name == model.var).and_then(|v| v.default.as_ref());
-        let Some(id) = t.vars.get(&model.var).or(default).and_then(|s| rondine::hosted::parse(s)).filter(|h| h.service == "bedrock").map(|h| h.model) else {
-            continue;
-        };
-        match id.split_once('.') {
-            // a profile sends requests to the model in one of its Regions; `global` ones also need it without a Region
-            Some((area, model)) if ["eu", "us", "us-gov", "apac", "jp", "au", "ca", "global"].contains(&area) => {
-                arns.push(format!("arn:aws:bedrock:{r}:{account}:inference-profile/{id}"));
-                arns.push(format!("arn:aws:bedrock:*::foundation-model/{model}"));
+        let setting = t.vars.get(&model.var).or(default).map_or("", String::as_str);
+        for id in rondine::hosted::chosen(setting).filter(|h| h.service == "bedrock").map(|h| h.model) {
+            match id.split_once('.') {
+                // a profile sends requests to the model in one of its Regions; `global` ones also need it without a Region
+                Some((area, model)) if ["eu", "us", "us-gov", "apac", "jp", "au", "ca", "global"].contains(&area) => {
+                    arns.push(format!("arn:aws:bedrock:{r}:{account}:inference-profile/{id}"));
+                    arns.push(format!("arn:aws:bedrock:*::foundation-model/{model}"));
+                }
+                _ => arns.push(format!("arn:aws:bedrock:{r}::foundation-model/{id}")),
             }
-            _ => arns.push(format!("arn:aws:bedrock:{r}::foundation-model/{id}")),
         }
     }
     arns.sort();
@@ -226,5 +226,9 @@ mod tests {
         t.vars.insert("MODEL_B".into(), "bedrock:eu.anthropic.claude-opus-5-5".into());
         let profile = ["arn:aws:bedrock:*::foundation-model/anthropic.claude-opus-5-5".to_owned(), format!("arn:aws:bedrock:{r}:111:inference-profile/eu.anthropic.claude-opus-5-5")];
         assert_eq!(model_arns(&t, &m, "111"), profile);
+        // a list of models allows each of them
+        t.vars.insert("MODEL_A".into(), "a = bedrock:x.y, b = anthropic:c, bedrock:x.z".into());
+        t.vars.remove("MODEL_B");
+        assert_eq!(model_arns(&t, &m, "111"), ["x.y", "x.z"].map(|id| format!("arn:aws:bedrock:{r}::foundation-model/{id}")));
     }
 }

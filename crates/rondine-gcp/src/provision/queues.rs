@@ -1,8 +1,9 @@
 //! Queues: Pub/Sub topics and subscriptions, and the Cloud Tasks queue for delayed messages.
 
+use super::leftovers::Leftovers;
 use super::spec::ManifestSpec;
 use super::target::{create, delete_labeled, get_opt, step, Change, Clients, Step, Target};
-use super::{api_err, check_owner, delete, ensure_subscription, ensure_topic, labels_of, list_all, Labels, PushTarget, SubscriptionSpec};
+use super::{check_owner, delete, ensure_subscription, ensure_topic, labels_of, Labels, PushTarget, SubscriptionSpec};
 use crate::events::QUEUE_PATH;
 use crate::rest::enc;
 use rondine::{Error, Result};
@@ -54,23 +55,6 @@ pub(super) async fn plan_queues(c: &Clients, x: &Target<'_>, m: &ManifestSpec, s
         let q = x.tasks_queue();
         let change = if get_opt(c, &format!("{}/v2/{q}", c.apis.tasks), "get Cloud Tasks queue").await?.is_some() { Change::Keep } else { Change::Create };
         steps.push(step("tasks queue", "delayed messages", &q, change));
-    }
-    Ok(())
-}
-
-pub(super) async fn plan_orphan_topics(c: &Clients, x: &Target<'_>, m: &ManifestSpec, enabled: &BTreeSet<String>, steps: &mut Vec<Step>) -> Result<()> {
-    let t = x.t;
-    // orphans: topics that are ours by name and labels but no longer declared
-    let declared: BTreeSet<String> = m.queues.iter().flat_map(|q| [x.topic(&q.name), x.dead_letter_topic(&q.name)]).collect();
-    let prefix = format!("projects/{}/topics/{}-", x.project, x.n.base);
-    if enabled.contains("pubsub.googleapis.com") {
-        let topics = list_all(&c.rest, &format!("{}/v1/projects/{}/topics", c.apis.pubsub, x.project), "topics").await.map_err(api_err("list topics"))?;
-        for tp in topics {
-            let name = tp["name"].as_str().unwrap_or_default();
-            if name.starts_with(&prefix) && !declared.contains(name) && check_owner("topic", name, &labels_of(&tp), t).is_ok() {
-                steps.push(step("topic", "no longer declared", name, Change::Orphan));
-            }
-        }
     }
     Ok(())
 }
@@ -139,7 +123,7 @@ pub(super) async fn delete_push_subscriptions(c: &Clients, x: &Target<'_>, m: &M
     Ok(())
 }
 
-pub(super) async fn delete_queues(c: &Clients, x: &Target<'_>, m: &ManifestSpec, log: &(dyn Fn(String) + Sync)) -> Result<()> {
+pub(super) async fn delete_queues(c: &Clients, x: &Target<'_>, m: &ManifestSpec, left: &Leftovers, log: &(dyn Fn(String) + Sync)) -> Result<()> {
     let t = x.t;
     for q in &m.queues {
         let dls = x.dead_letter_subscription(&q.name);
@@ -148,7 +132,13 @@ pub(super) async fn delete_queues(c: &Clients, x: &Target<'_>, m: &ManifestSpec,
             delete_labeled(c, t, &format!("{}/v1/{topic}", c.apis.pubsub), "topic", &topic, log).await?;
         }
     }
-    if !m.queues.is_empty() && delete(&c.rest, &format!("{}/v2/{}", c.apis.tasks, x.tasks_queue()), "delete Cloud Tasks queue").await? {
+    for kind in ["subscription", "topic"] {
+        for name in left.of(kind) {
+            delete_labeled(c, t, &format!("{}/v1/{name}", c.apis.pubsub), kind, &name, log).await?;
+        }
+    }
+    let had_queues = !m.queues.is_empty() || !left.of("topic").is_empty();
+    if had_queues && delete(&c.rest, &format!("{}/v2/{}", c.apis.tasks, x.tasks_queue()), "delete Cloud Tasks queue").await? {
         log(format!("tasks queue {} (its name stays reserved for about 7 days)", x.tasks_queue()));
     }
     Ok(())

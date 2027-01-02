@@ -45,7 +45,9 @@
 //! the Cloud Run service (public, the app authenticates its users; internal deliveries are
 //! verified by the service); an Eventarc trigger on the outbox; and IAM bindings scoped to
 //! each resource. Firestore access cannot be scoped below the database, so the runtime
-//! account gets `roles/datastore.user` on the project.
+//! account of an app alone gets `roles/datastore.user` on the project. The apps of a project with several each
+//! have a database of their own, or the shared one if they say so ([`Database`]), and a role that is limited to it.
+//! The label `rondine-database` of the image repository says which.
 //!
 //! An app that uses models on Vertex AI also gets that API and the custom role `rondineModels`, whose only
 //! permission is to ask models. Google can't limit it to single models, so it is for all of the project's.
@@ -63,6 +65,7 @@ mod function;
 pub mod image;
 mod iam;
 mod jobs;
+mod leftovers;
 mod logs;
 mod metrics;
 mod permissions;
@@ -77,10 +80,11 @@ mod uploads;
 mod token;
 
 pub use iam::Member;
+pub use leftovers::{leftovers, Leftover, Leftovers};
 pub use logs::logs;
 pub use metrics::metrics;
-pub use restore::{check_data, data_in_use, restore};
-pub use spec::{IndexSpec, ManifestSpec, Names, QueueSpec, ScheduleSpec, TableSpec, TargetSpec};
+pub use restore::{check_data, data_in_use, restore, settle_database};
+pub use spec::{Database, IndexSpec, ManifestSpec, Names, QueueSpec, ScheduleSpec, TableSpec, TargetSpec};
 pub use target::{
     apply, data_locked, desired_indexes, down, operate, plan, secret_set, secret_status, secret_value, status, Apis, Artifact, Change, Clients, IndexDef, Outputs, Plan,
     SecretStatus, Status, Step, REQUIRED_APIS,

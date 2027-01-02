@@ -15,7 +15,9 @@ mod logs;
 mod metrics;
 mod project;
 mod release;
+mod solution;
 mod start;
+mod toolchain;
 mod workflows;
 
 use clap::{Parser, Subcommand};
@@ -28,6 +30,9 @@ struct Cli {
     /// Deploy crate to use when the workspace has more than one.
     #[arg(long, global = true)]
     deploy: Option<String>,
+    /// Only this app, in a project with several (default: all of them).
+    #[arg(long, global = true)]
+    app: Option<String>,
     #[command(subcommand)]
     cmd: Cmd,
 }
@@ -306,19 +311,22 @@ enum SecretCmd {
     },
 }
 
-fn cloud_cmd(deploy: Option<String>, cmd: cloud::Command, env: Option<String>, target: Option<String>) -> Result<(), String> {
-    let p = project::discover(deploy.as_deref())?;
-    cloud::run(&p, cmd, cloud::Selection { env, target })
-}
-
 fn main() -> ExitCode {
+    if let Some(done) = toolchain::as_compiler() {
+        return done;
+    }
     let cli = Cli::parse();
+    let (deploy, app) = (cli.deploy, cli.app);
+    let project = || project::discover(deploy.as_deref());
+    let cloud_cmd = |cmd: cloud::Command, env: Option<String>, target: Option<String>| cloud::run(&project()?, cmd, cloud::Selection { app: app.clone(), env, target });
     let result = match cli.cmd {
+        Cmd::Init { .. } | Cmd::Test { .. } | Cmd::Jobs { cmd: jobs::Cmd::Image { .. } } if app.is_some() => Err("this command doesn't take `--app`".to_owned()),
         Cmd::Init { dir, name, rondine_path, rondine_git } => init::init(&dir, name, rondine_path, rondine_git),
-        Cmd::Describe { json } => project::discover(cli.deploy.as_deref()).and_then(|p| describe::run(&p, json)),
-        Cmd::Start { env, regions, port, chaos, no_watch, fresh, payloads } => project::discover(cli.deploy.as_deref())
-            .and_then(|p| start::run(&p, start::Options { env, regions, port, chaos, watch: !no_watch, fresh, payloads })),
-        Cmd::Test { args } => project::discover(cli.deploy.as_deref()).and_then(|p| {
+        Cmd::Describe { json } => project().and_then(|p| describe::run(&p, json, app.as_deref())),
+        Cmd::Start { env, regions, port, chaos, no_watch, fresh, payloads } => {
+            project().and_then(|p| start::run(&p, start::Options { app: app.clone(), env, regions, port, chaos, watch: !no_watch, fresh, payloads }))
+        }
+        Cmd::Test { args } => project().and_then(|p| {
             let status = std::process::Command::new("cargo")
                 .arg("test")
                 .arg("--workspace")
@@ -332,49 +340,39 @@ fn main() -> ExitCode {
                 Err("tests failed".to_owned())
             }
         }),
-        Cmd::Build { env } => project::discover(cli.deploy.as_deref()).and_then(|p| cloud::build(&p, env)),
-        Cmd::Preview { env, target, artifact } => cloud_cmd(cli.deploy, cloud::Command::Preview { artifact }, env, target),
-        Cmd::Up { env, target, yes, artifact } => cloud_cmd(cli.deploy, cloud::Command::Up { yes, artifact, data: None }, env, target),
-        Cmd::Restore { env, to, target, yes } => cloud_cmd(cli.deploy, cloud::Command::Restore { to, yes }, Some(env), target),
-        Cmd::Rollback { env, to, undo: _, target, yes } => cloud_cmd(cli.deploy, cloud::Command::Rollback { to, yes }, Some(env), target),
-        Cmd::Repoint { env, data, target, yes, artifact } => {
-            cloud_cmd(cli.deploy, cloud::Command::Up { yes, artifact, data: Some(data) }, Some(env), target)
-        }
-        Cmd::Status { env, target } => cloud_cmd(cli.deploy, cloud::Command::Status, env, target),
-        Cmd::Metrics { env, target, since } => cloud_cmd(cli.deploy, cloud::Command::Metrics { since }, env, target),
+        Cmd::Build { env } => project().and_then(|p| cloud::build(&p, env, app.as_deref())),
+        Cmd::Preview { env, target, artifact } => cloud_cmd(cloud::Command::Preview { artifact }, env, target),
+        Cmd::Up { env, target, yes, artifact } => cloud_cmd(cloud::Command::Up { yes, artifact, data: None }, env, target),
+        Cmd::Restore { env, to, target, yes } => cloud_cmd(cloud::Command::Restore { to, yes }, Some(env), target),
+        Cmd::Rollback { env, to, undo: _, target, yes } => cloud_cmd(cloud::Command::Rollback { to, yes }, Some(env), target),
+        Cmd::Repoint { env, data, target, yes, artifact } => cloud_cmd(cloud::Command::Up { yes, artifact, data: Some(data) }, Some(env), target),
+        Cmd::Status { env, target } => cloud_cmd(cloud::Command::Status, env, target),
+        Cmd::Metrics { env, target, since } => cloud_cmd(cloud::Command::Metrics { since }, env, target),
         Cmd::Logs { env, target, since, level, trace, run, follow } => {
-            cloud_cmd(cli.deploy, cloud::Command::Logs(logs::Options { since, level, trace, run, follow }), env, target)
+            cloud_cmd(cloud::Command::Logs(logs::Options { since, level, trace, run, follow }), env, target)
         }
         Cmd::Workflows { cmd } => {
             let (env, target, ask) = cmd.split();
-            cloud_cmd(cli.deploy, cloud::Command::Operate(Box::new(ask)), env, target)
+            cloud_cmd(cloud::Command::Operate(Box::new(ask)), env, target)
         }
         Cmd::Jobs { cmd: jobs::Cmd::Image { image } } => images::show(&image),
         Cmd::Jobs { cmd } => {
             let (env, target, ask) = cmd.split();
-            cloud_cmd(cli.deploy, cloud::Command::Operate(Box::new(ask)), env, target)
+            cloud_cmd(cloud::Command::Operate(Box::new(ask)), env, target)
         }
-        Cmd::Down { env, target, delete_data, yes } => {
-            cloud_cmd(cli.deploy, cloud::Command::Down { yes, delete_data }, Some(env), target)
-        }
-        Cmd::Export { env, target, bucket, name, since, with_files, tables, buckets, parallel, restart } => project::discover(cli.deploy.as_deref()).and_then(|p| {
+        Cmd::Down { env, target, delete_data, yes } => cloud_cmd(cloud::Command::Down { yes, delete_data }, Some(env), target),
+        Cmd::Export { env, target, bucket, name, since, with_files, tables, buckets, parallel, restart } => project().and_then(|p| {
             let o = cloud::transfer::Export { bucket, name, since, with_files, tables, buckets, parallel, restart };
-            cloud::transfer::export(&p, cloud::Selection { env, target }, o)
+            cloud::transfer::export(&p, cloud::Selection { app: app.clone(), env, target }, o)
         }),
-        Cmd::Import { env, target, from, from_target, bucket, name, tables, buckets, no_files, all_files, copy_keys, parallel, yes } => {
-            project::discover(cli.deploy.as_deref()).and_then(|p| {
-                let from = from.map(|env| cloud::Selection { env: Some(env), target: from_target });
-                let o = cloud::transfer::Import { from, bucket, name, tables, buckets, no_files, all_files, copy_keys, parallel, yes };
-                cloud::transfer::import(&p, cloud::Selection { env, target }, o)
-            })
-        }
-        Cmd::Login { env, target } => cloud_cmd(cli.deploy, cloud::Command::Login, env, target),
-        Cmd::Secret { cmd: SecretCmd::Set { env, name, target } } => {
-            cloud_cmd(cli.deploy, cloud::Command::SecretSet { name }, Some(env), target)
-        }
-        Cmd::Secret { cmd: SecretCmd::List { env, target } } => {
-            cloud_cmd(cli.deploy, cloud::Command::SecretList, Some(env), target)
-        }
+        Cmd::Import { env, target, from, from_target, bucket, name, tables, buckets, no_files, all_files, copy_keys, parallel, yes } => project().and_then(|p| {
+            let from = from.map(|env| cloud::Selection { app: app.clone(), env: Some(env), target: from_target });
+            let o = cloud::transfer::Import { from, bucket, name, tables, buckets, no_files, all_files, copy_keys, parallel, yes };
+            cloud::transfer::import(&p, cloud::Selection { app: app.clone(), env, target }, o)
+        }),
+        Cmd::Login { env, target } => cloud_cmd(cloud::Command::Login, env, target),
+        Cmd::Secret { cmd: SecretCmd::Set { env, name, target } } => cloud_cmd(cloud::Command::SecretSet { name }, Some(env), target),
+        Cmd::Secret { cmd: SecretCmd::List { env, target } } => cloud_cmd(cloud::Command::SecretList, Some(env), target),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,

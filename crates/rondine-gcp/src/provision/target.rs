@@ -5,14 +5,15 @@ use super::buckets::{apply_buckets, delete_buckets, plan_buckets, publish_assets
 use super::events::{apply_trigger, delete_trigger, plan_trigger};
 use super::function::{apply_service, code_label, delete_repository, delete_service, ensure_repository, plan_repository, plan_service, run_service};
 use super::image::{self, ContainerImage};
-use super::permissions::{apply_permissions, delete_permissions, ensure_service_account, plan_access, plan_models_role, plan_service_accounts, uses_vertex};
-use super::jobs;
+use super::permissions::{allow_database, apply_permissions, delete_permissions, ensure_service_account, plan_access, plan_models_role, plan_service_accounts, uses_vertex};
+use super::{jobs, logs};
 use super::uploads::{apply_uploads, plan_uploads};
-use super::queues::{apply_push_subscriptions, apply_queues, delete_push_subscriptions, delete_queues, plan_orphan_topics, plan_queues};
+use super::leftovers::{self, Leftovers};
+use super::queues::{apply_push_subscriptions, apply_queues, delete_push_subscriptions, delete_queues, plan_queues};
 use super::restore;
 use super::schedules::{apply_schedules, check_cron, delete_schedules, plan_schedules};
 use super::secrets::{apply_secrets, delete_secrets, plan_secrets};
-use super::spec::{ManifestSpec, Names, TargetSpec};
+use super::spec::{Database, ManifestSpec, Names, TargetSpec};
 use super::tables::{delete_tables, ensure_collections, ensure_database, plan_tables, protect_database};
 use super::{api_err, check_owner, labels_of, list_all, wait_op};
 use crate::rest::{enc, ApiError, Rest, TokenSource};
@@ -373,8 +374,10 @@ pub async fn plan(c: &Clients, t: &TargetSpec, m: &ManifestSpec, artifact_hash: 
     jobs::plan(c, &x, m, artifact_hash, &mut steps).await?;
     plan_trigger(c, &x, m, &mut steps).await?;
     plan_schedules(c, &x, m, &mut steps).await?;
-    plan_orphan_topics(c, &x, m, &enabled, &mut steps).await?;
+    let left = leftovers::find(c, &x, m, false).await?;
+    steps.extend(left.ours.iter().filter(|l| l.kind != "subscription").map(|l| step(l.kind, "no longer declared", &l.physical, Change::Orphan)));
     plan_access(c, &x, m, &mut steps).await?;
+    logs::plan_retention(c, &x, &mut steps).await?;
 
     if let Some(change) = lock_change(t.lock_data, is_locked(repository_labels(c, &x).await?.as_ref())) {
         steps.push(step("lock", "data", &x.n.base, change));
@@ -452,7 +455,12 @@ pub async fn apply(c: &Clients, t: &TargetSpec, m: &ManifestSpec, artifact: &Art
     log(format!("service accounts {} / {}", x.runtime_email(), x.events_email()));
 
     // data
-    ensure_database(c, &x).await?;
+    if t.database != Database::Project {
+        // first, because its label says which database the app has
+        ensure_repository(c, &x).await?;
+        restore::note_database(c, &x).await?;
+    }
+    ensure_database(c, &x, log).await?;
     protect_database(c, &x, log).await?;
     ensure_collections(c, &x, m, log).await?;
     apply_buckets(c, &x, m, log).await?;
@@ -470,6 +478,7 @@ pub async fn apply(c: &Clients, t: &TargetSpec, m: &ManifestSpec, artifact: &Art
     let image_ref = image::push(&c.rest, &path, &artifact.image, &code_label(&artifact.hash)).await?;
     log(format!("image {image_ref}"));
 
+    allow_database(c, &x, log).await?;
     // before the app switches: if this stops halfway, the next `up` finishes it
     restore::set_in_use(c, &x, log).await?;
 
@@ -482,6 +491,7 @@ pub async fn apply(c: &Clients, t: &TargetSpec, m: &ManifestSpec, artifact: &Art
     apply_permissions(c, &x, m, log).await?;
     apply_trigger(c, &x, m, log).await?;
     apply_schedules(c, &x, m, log).await?;
+    logs::apply_retention(c, &x, log).await?;
     // now that nothing starts them any more
     jobs::delete(c, &x, &jobs::places(m), log).await?;
     Ok(Outputs { url: Some(x.service_url()), image: Some(image_ref) })
@@ -521,9 +531,16 @@ pub(super) async fn delete_labeled(c: &Clients, t: &TargetSpec, url: &str, kind:
 /// `delete_data` is set. Only resources labeled for this app, env and target are touched;
 /// re-running after a partial failure is safe.
 pub async fn down(c: &Clients, t: &TargetSpec, m: &ManifestSpec, delete_data: bool, log: &(dyn Fn(String) + Sync)) -> Result<()> {
+    let mut settled = t.clone();
     let x = identity(c, t).await?;
+    let mut left = Leftovers::default();
     if delete_data {
-        check_unlocked(t, is_locked(repository_labels(c, &x).await?.as_ref()))?;
+        let labels = repository_labels(c, &x).await?;
+        check_unlocked(t, is_locked(labels.as_ref()))?;
+        // what is there decides, not what the code says now
+        let own = labels.is_some_and(|l| l.get(restore::DATABASE).is_some_and(|d| d == "own"));
+        settled.database = if own { Database::Own } else { Database::Project };
+        left = leftovers::find(c, &x.beside(&settled), m, true).await?;
     }
 
     // schedules
@@ -543,12 +560,16 @@ pub async fn down(c: &Clients, t: &TargetSpec, m: &ManifestSpec, delete_data: bo
 
     restore::delete_copies(c, &x, log).await?;
     // the original tables
-    let original = TargetSpec { data: None, ..t.clone() };
+    let original = TargetSpec { data: None, ..settled };
     let x = x.beside(&original);
-    delete_tables(c, &x, m, log).await?;
-    delete_buckets(c, &x, m, log).await?;
-    delete_queues(c, &x, m, log).await?;
-    delete_secrets(c, &x, m, log).await?;
+    if original.database == Database::Own {
+        restore::delete_own(c, &x, log).await?;
+    } else {
+        delete_tables(c, &x, m, log).await?;
+    }
+    delete_buckets(c, &x, m, &left, log).await?;
+    delete_queues(c, &x, m, &left, log).await?;
+    delete_secrets(c, &x, m, &left, log).await?;
     delete_repository(c, &x, log).await?;
     Ok(())
 }

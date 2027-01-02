@@ -64,6 +64,7 @@ mod search;
 #[cfg(feature = "server")]
 mod serve;
 mod server;
+pub mod testing;
 mod toolbox;
 mod wire;
 

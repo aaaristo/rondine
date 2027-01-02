@@ -67,6 +67,8 @@ pub fn init(dir: &Path, name: Option<String>, path: Option<PathBuf>, git: Option
         ("Cargo.toml", "[workspace]\nresolver = \"2\"\nmembers = [\"app\", \"deploy\"]\n".to_owned()),
         (".gitignore", "/target\n/.rondine\n".to_owned()),
         ("AGENTS.md", AGENTS.replace("{name}", &name).replace("{guide}", &guide_url(&source))),
+        // Claude Code reads this name; the line includes the other file
+        ("CLAUDE.md", "@AGENTS.md\n".to_owned()),
         (
             "app/Cargo.toml",
             format!(
@@ -117,14 +119,18 @@ doesn't exist: {guide}
 
 ## Rules
 
-1. In `app/`, depend only on `rondine`, `serde` and pure-logic crates. Never add a cloud SDK, a web
-   framework, an HTTP client or `tokio` there, except as dev-dependencies for tests.
+1. In `app/`, depend only on `rondine`, `serde`, pure-logic crates, and Rondine's own crates for what the app
+   needs: `rondine-workflows` (steps that must all happen, long waits), `rondine-jobs` (long or large work),
+   `rondine-models` (AI models), `rondine-mcp` (MCP tools), `rondine-sandbox` (code written by a model) and
+   `rondine-email`. Never add a cloud SDK, a web framework, an HTTP client or `tokio` there, except as
+   dev-dependencies for tests.
 2. Register every handler, table, bucket and queue in `app()`.
 3. Get the time, IDs, outbound HTTP, variables and secrets from `Ctx`, never from the system.
-4. Message, change and schedule handlers can run more than once. Make them idempotent.
+4. Message, change, upload and schedule handlers can run more than once. Make them idempotent.
 5. Never put a secret value in code. Declare its name with `.secret("NAME")`.
 6. Don't run `rondine up`, `rondine down` or `rondine secret set` unless the user asks: they change
-   real cloud accounts. `rondine down --delete-data` destroys data.
+   real cloud accounts. `rondine down --delete-data` destroys data. Never add `.allow_data_deletion()`
+   unless the user asks for the data to be deleted.
 
 ## Check your work
 
@@ -222,6 +228,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         init(&dir, Some("my-app".into()), None, None).unwrap();
         let guide = std::fs::read_to_string(dir.join("AGENTS.md")).unwrap();
+        assert_eq!(std::fs::read_to_string(dir.join("CLAUDE.md")).unwrap(), "@AGENTS.md\n");
         std::fs::remove_dir_all(&dir).unwrap();
         assert!(guide.starts_with("# my-app: guide for coding agents"));
         // no placeholder left behind

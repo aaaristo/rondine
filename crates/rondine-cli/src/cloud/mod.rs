@@ -13,17 +13,20 @@ mod observe;
 mod plan;
 mod release;
 mod restore;
+mod rollout;
 mod secrets;
 mod target;
 pub mod transfer;
 
-use crate::describe::describe;
 use crate::logs;
 use crate::project::Project;
-use env::select;
+use crate::solution::{self, list, Member, Solution};
+use env::{select, Env};
 use secrets::with_telemetry;
+use serde_json::Value;
 
 pub use release::build;
+pub use secrets::missing_locally;
 pub use target::compute_of;
 
 pub enum Command {
@@ -45,6 +48,8 @@ pub enum Command {
 }
 
 pub struct Selection {
+    /// Only this app of a project.
+    pub app: Option<String>,
     pub env: Option<String>,
     pub target: Option<String>,
 }
@@ -70,6 +75,8 @@ fn s<E: std::fmt::Display>(e: E) -> String {
 
 /// A question to a deployed app, and how its answer is shown.
 pub trait Asks {
+    /// The schedule that every app has whose runs these are.
+    fn schedule(&self) -> &'static str;
     fn is_list(&self) -> bool;
     /// What to ask the user before doing it.
     fn question(&self) -> Option<String>;
@@ -77,41 +84,87 @@ pub trait Asks {
     fn print(&self, answer: serde_json::Value, now: rondine::Timestamp) -> Result<Vec<String>, String>;
 }
 
+/// One app of the project in the environment that the command is about.
+pub(crate) struct AppCtx<'a> {
+    /// Its place in the project.
+    index: usize,
+    m: &'a Member,
+    env: Env<'a>,
+    /// The manifest with everything this environment adds.
+    manifest: Value,
+    /// The names of its secrets.
+    secrets: Vec<String>,
+    /// Whether the project has several apps.
+    several: bool,
+}
+
+impl AppCtx<'_> {
+    /// Says whose lines follow.
+    fn heading(&self) {
+        if self.several {
+            println!("\n== {} ==", self.m.name);
+        }
+    }
+
+    fn has_tables(&self) -> bool {
+        self.manifest["tables"].as_array().is_some_and(|t| !t.is_empty())
+    }
+}
+
+/// Runs `f` for every app; one app's trouble doesn't hide the others.
+fn for_each(apps: &[AppCtx<'_>], f: impl Fn(&AppCtx<'_>) -> Result<(), String>) -> Result<(), String> {
+    if let [only] = apps {
+        only.heading();
+        return f(only);
+    }
+    let mut failed = Vec::new();
+    for a in apps {
+        a.heading();
+        if let Err(e) = f(a) {
+            println!("  {e}");
+            failed.push(a.m.name.as_str());
+        }
+    }
+    if failed.is_empty() { Ok(()) } else { Err(format!("this didn't work for {} (see above)", list(failed))) }
+}
+
 // ---------------------------------------------------------------------- run
 
 pub fn run(p: &Project, cmd: Command, sel: Selection) -> Result<(), String> {
-    let d = describe(p)?;
-    let env = select(&p.root, &d, &sel)?;
-    let manifest = &with_telemetry(d["manifest"].clone(), &env);
-    let app = manifest["app"].as_str().unwrap_or_default().to_owned();
-    let declared_secrets: Vec<String> =
-        manifest["secrets"].as_array().into_iter().flatten().filter_map(|s| s["name"].as_str().map(str::to_owned)).collect();
+    let sol = solution::read(p, sel.app.as_deref())?;
+    let mut apps = Vec::new();
+    for index in &sol.chosen {
+        let m = &sol.members[*index];
+        let env = select(&p.root, &m.d, &sel)?;
+        let manifest = with_telemetry(m.d["manifest"].clone(), &env);
+        let secrets = manifest["secrets"].as_array().into_iter().flatten().filter_map(|s| s["name"].as_str().map(str::to_owned)).collect();
+        apps.push(AppCtx { index: *index, m, env, manifest, secrets, several: sol.several });
+    }
     if let Ok(e) = std::env::var("RONDINE_AWS_ENDPOINT") {
         println!("rondine: using the AWS endpoint {e}");
     }
 
     // local environments: only secrets are managed here; running them is `rondine start`
-    if env.local {
-        return secrets::local(p, &env, &declared_secrets, cmd);
+    if apps.iter().all(|a| a.env.local) {
+        return secrets::local(&apps, cmd);
     }
 
     let rt = runtime()?;
+    dispatch(&rt, p, &sol, &apps, cmd)
+}
+
+fn dispatch(rt: &tokio::runtime::Runtime, p: &Project, sol: &Solution, apps: &[AppCtx<'_>], cmd: Command) -> Result<(), String> {
     match cmd {
-        Command::Preview { ref artifact } | Command::Up { ref artifact, .. } => deploy::preview_or_up(&rt, p, &d, &app, &env, &cmd, artifact),
-        Command::Rollback { to, yes } => restore::rollback(&rt, &app, &env, to, yes),
-        Command::Restore { to, yes } => restore::restore(&rt, manifest, &app, &env, to, yes),
-        Command::Status => observe::status(&rt, &app, &env),
-        Command::Operate(asked) => observe::operate(&rt, &app, &env, &*asked),
-        Command::Metrics { since } => observe::metrics(&rt, manifest, &app, &env, since),
-        Command::Logs(o) => observe::logs(&rt, &app, &env, o),
-        Command::Down { yes, delete_data } => deploy::down(&rt, p, manifest, &app, &env, yes, delete_data),
-        Command::SecretSet { name } => secrets::secret_set(&rt, &app, &env, &declared_secrets, name),
-        Command::SecretList => secrets::secret_list(&rt, &app, &env, &declared_secrets),
-        Command::Login => rt.block_on(async {
-            for t in &env.targets {
-                login::login(&app, &env, t).await?;
-            }
-            Ok(())
-        }),
+        Command::Preview { ref artifact } | Command::Up { ref artifact, .. } => deploy::preview_or_up(rt, p, sol, apps, &cmd, artifact),
+        Command::Rollback { to, yes } => restore::rollback(rt, apps, to, yes),
+        Command::Restore { to, yes } => restore::restore(rt, apps, to, yes),
+        Command::Status => for_each(apps, |a| observe::status(rt, &a.m.name, &a.env)),
+        Command::Operate(asked) => observe::operate_all(rt, apps, &*asked),
+        Command::Metrics { since } => for_each(apps, |a| observe::metrics(rt, &a.manifest, &a.m.name, &a.env, since.clone())),
+        Command::Logs(o) => observe::logs(rt, apps, o),
+        Command::Down { yes, delete_data } => deploy::down(rt, sol, apps, yes, delete_data),
+        Command::SecretSet { name } => secrets::secret_set(rt, apps, name),
+        Command::SecretList => for_each(apps, |a| secrets::secret_list(rt, &a.m.name, &a.env, &a.secrets)),
+        Command::Login => rt.block_on(login::login_all(apps)),
     }
 }
